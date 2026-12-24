@@ -303,6 +303,8 @@ struct __UComp
   last_var_ptr: i64
   last_var_len: i64
   last_is_err_ctor: i64
+  # RFD0020 Phase E: quarantined `unsafe` depth (`unsafe ... end` / `unsafe io`) for raw `@syscall`
+  unsafe_depth: i64
 end
 
 # ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -3076,6 +3078,35 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
     p_sid = c.last_str_id
     return __u_apply_postfix c slot p_ek p_sid end_pos 1
   end
+  # Phase E: `@syscall(num, a0..a5)` -> pure-ISA OP_SYSCALL (opcode 64, zero builtin slots!)
+  if k == 5 && (__u_tok_eq c pos "@" 1) != 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 1 && (__u_tok_eq c (pos + 1) "syscall" 7) != 0
+    if c.cur_fn_is_pure != 0
+      __u_err c "@syscall is IO-only" 19
+      return 0
+    end
+    if c.unsafe_depth == 0
+      __u_err c "raw @syscall requires an 'unsafe' block" 39
+      return 0
+    end
+    if pos + 2 >= end_pos || (__u_tok_kind c (pos + 2)) != 3
+      __u_err c "@syscall requires '(num, ...)' argument list" 44
+      return 0
+    end
+    sc_s = vec_new 8; sc_k = vec_new 8; sc_sid = vec_new 8
+    sc_n = __u_parse_paren_args c (pos + 2) end_pos sc_s sc_k sc_sid
+    if c.had_err != 0; return 0; end
+    if sc_n < 1 || sc_n > 7
+      __u_err c "@syscall expects 1..7 args (num, a0..a5)" 41
+      return 0
+    end
+    for sci in 0..sc_n
+      __u_emit c 28 sci sc_s[sci] 0
+    end
+    dst = __u_alloc_tmp c
+    __u_emit c 64 dst 0 sc_n
+    c.last_expr_kind = 0; c.last_str_id = -1
+    return __u_apply_postfix c dst 0 -1 end_pos 1
+  end
   # Unary '-' or '!'
   if k == 5 && (__u_tok_eq c pos "-" 1) != 0
     c.tpos = pos + 1
@@ -4280,6 +4311,44 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       end
       __u_err c "const string array requires [idx] or .len" 41
       return 0
+    end
+    # Phase E: `syscall0(num)` .. `syscall6(num, a0..a5)` -> pure-ISA OP_SYSCALL (opcode 64, zero builtin slots!)
+    if nl == 8 && (mem_eq np "syscall" 7) != 0 && (map_has c.fn_map np nl) == 0 && (map_has c.loc_map np nl) == 0
+      sc_dc = ptr_read_u8 np 7
+      if sc_dc >= '0' && sc_dc <= '6'
+        want_n = 1 + (sc_dc - '0')
+        if c.cur_fn_is_pure != 0
+          __u_err c "@syscall is IO-only" 19
+          return 0
+        end
+        if c.unsafe_depth == 0
+          __u_err c "raw @syscall requires an 'unsafe' block" 39
+          return 0
+        end
+        sc_s2 = vec_new 8; sc_k2 = vec_new 8; sc_sid2 = vec_new 8
+        if (__u_is_call_paren c (pos + 1) end_pos) != 0
+          got_n = __u_parse_paren_args c (pos + 1) end_pos sc_s2 sc_k2 sc_sid2
+          if c.had_err != 0; return 0; end
+          if got_n != want_n
+            __u_err c "syscall arity mismatch" 22
+            return 0
+          end
+        else
+          c.tpos = pos + 1
+          for _si2 in 0..want_n
+            s_v = __u_parse_atom c end_pos
+            if c.had_err != 0; return 0; end
+            vec_push sc_s2 s_v
+          end
+        end
+        for sci2 in 0..want_n
+          __u_emit c 28 sci2 sc_s2[sci2] 0
+        end
+        dst = __u_alloc_tmp c
+        __u_emit c 64 dst 0 want_n
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return __u_apply_postfix c dst 0 -1 end_pos 1
+      end
     end
     # Slot-free emitted-image ABI metadata. Locals/functions keep their names;
     # this native-only I/O expression is not a runtime builtin or trust marker.
@@ -6966,6 +7035,36 @@ io __u_compile_stmt (c:__UComp)
       end
       return 0
     end
+    if kind == 7
+      # Phase E: `unsafe` block end — run block-local defers & linear checks, decrement `unsafe_depth`!
+      if c.cf_term == 0
+        __u_lin_check_exit c depth 0 0 0
+        if c.had_err != 0; return 0; end
+        __u_emit_defers c depth 0
+        if c.had_err != 0; return 0; end
+      end
+      __u_defer_pop_depth c depth
+      __u_lin_pop_depth c depth
+      if c.unsafe_depth > 0
+        c.unsafe_depth = c.unsafe_depth - 1
+      end
+      return 0
+    end
+    return 0
+  end
+
+  # Phase E: `unsafe` / `unsafe:` block (quarantines raw `@syscall` & unsafe ops)
+  if (__u_tok_eq c 0 "unsafe" 6) != 0 && (map_has c.loc_map "unsafe" 6) == 0 && (c.tcnt == 1 || (c.tcnt == 2 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0))
+    if c.cur_fn_is_pure != 0
+      __u_err c "unsafe block is not allowed in pure fn" 38
+      return 0
+    end
+    vec_push cfk 7
+    vec_push cfj -1
+    vec_push cfl 0
+    vec_push cfv -1
+    vec_push cfa 0
+    c.unsafe_depth = c.unsafe_depth + 1
     return 0
   end
 
@@ -7686,21 +7785,21 @@ io __u_compile_stmt (c:__UComp)
   end
   return 0
 
-# Parse `fn name (a[:ty], b[:ty]) -> ty` or `io name (a, b)` header and register params into loc_map/loc_kind (when fill_locals=1).
-io __u_parse_fn_hdr (c:__UComp, fill_locals)
-  if c.tcnt < 4 || (__u_tok_kind c 1) != 1 || (__u_tok_kind c 2) != 3
+# Parse `fn name (a[:ty], b[:ty]) -> ty` or `[unsafe] io name (a, b)` header and register params into loc_map/loc_kind (when fill_locals=1).
+io __u_parse_fn_hdr_at (c:__UComp, fill_locals, base)
+  if c.tcnt < base + 4 || (__u_tok_kind c (base + 1)) != 1 || (__u_tok_kind c (base + 2)) != 3
     __u_err c "invalid fn/io header (expected: io|fn name (params))" 52
     return -1
   end
   # Find matching ')' (handles nested `(` in `@ptr(Struct)`)
-  rp = __u_find_matching c 2 c.tcnt 3 4
+  rp = __u_find_matching c (base + 2) c.tcnt 3 4
   if rp < 0
     __u_err c "fn/io header missing ')'" 24
     return -1
   end
   seen = map_new
   arity = 0
-  ti = 3
+  ti = base + 3
   while ti < rp
     if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
       ti += 1
@@ -7754,6 +7853,9 @@ io __u_parse_fn_hdr (c:__UComp, fill_locals)
   end
   return arity
 
+io __u_parse_fn_hdr (c:__UComp, fill_locals)
+  return __u_parse_fn_hdr_at c fill_locals 0
+
 # Pass 1b helper: parse parameter types and optional `-> ReturnType` for function `fid`.
 io __u_parse_fn_sig (c:__UComp, fid)
   fpo:vec = c.fn_param_off
@@ -7761,11 +7863,12 @@ io __u_parse_fn_sig (c:__UComp, fid)
   fpc_v:vec = c.fn_param_consume
   frk:vec = c.fn_ret_kind
   fpo[fid] = vec_len fpk
-  rp = __u_find_matching c 2 c.tcnt 3 4
+  sig_base = if c.tcnt >= 5 && (__u_tok_eq c 0 "unsafe" 6) != 0 && ((__u_tok_eq c 1 "io" 2) != 0 || (__u_tok_eq c 1 "fn" 2) != 0) then 1 else 0 end
+  rp = __u_find_matching c (sig_base + 2) c.tcnt 3 4
   if rp < 0
     return 0
   end
-  ti = 3
+  ti = sig_base + 3
   while ti < rp
     if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
       ti += 1
@@ -8644,6 +8747,9 @@ io __u_ct_block_delta (c:__UComp)
       elif (__u_tok_eq c ti "while" 5) != 0 || (__u_tok_eq c ti "for_lines" 9) != 0 || (__u_tok_eq c ti "match" 5) != 0 || (__u_tok_eq c ti "pmatch" 6) != 0 || (__u_tok_eq c ti "pmatch_env" 10) != 0
         d += 1
         prev_else = 0
+      elif (__u_tok_eq c ti "unsafe" 6) != 0 && ti == 0 && (c.tcnt == 1 || (c.tcnt == 2 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0))
+        d += 1
+        prev_else = 0
       elif (__u_tok_eq c ti "for" 3) != 0
         # Avoid double-counting `comptime for` (counted on `for`, not `comptime`)
         d += 1
@@ -8998,6 +9104,7 @@ io __u_is_top_decl (c:__UComp)
   if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
   if (__u_tok_eq c 0 "test" 4) != 0 && c.tcnt == 2 && (__u_tok_kind c 1) == 1; return 1; end
   if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_kind c 2) == 3; return 1; end
+  if (__u_tok_eq c 0 "unsafe" 6) != 0 && c.tcnt >= 5 && ((__u_tok_eq c 1 "io" 2) != 0 || (__u_tok_eq c 1 "fn" 2) != 0) && (__u_tok_kind c 2) == 1 && (__u_tok_kind c 3) == 3; return 1; end
   return 0
 
 
@@ -10914,6 +11021,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c.last_var_ptr = 0
   c.last_var_len = 0
   c.last_is_err_ctor = 0
+  c.unsafe_depth = 0
   c.str_data = bytes_new 256
   c.str_off = vec_new 32
   c.str_len = vec_new 32
@@ -11649,11 +11757,17 @@ io __u_compile_raw (src_p, src_l, err_buf)
       end
       continue
     end
-    if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
-      arity = __u_parse_fn_hdr c 0
+    is_u_fn_p1 = if (__u_tok_eq c 0 "unsafe" 6) != 0 && c.tcnt >= 5 && ((__u_tok_eq c 1 "fn" 2) != 0 || (__u_tok_eq c 1 "io" 2) != 0) && (__u_tok_kind c 3) == 3 then 1 else 0 end
+    if is_u_fn_p1 != 0 && (__u_tok_eq c 1 "fn" 2) != 0
+      __u_err c "unsafe is not allowed on pure fn (use unsafe io)" 48
+      return c
+    end
+    if is_u_fn_p1 != 0 || (((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3)
+      fb_p1 = is_u_fn_p1
+      arity = __u_parse_fn_hdr_at c 0 fb_p1
       if c.had_err != 0 || arity < 0; return c; end
-      fnp = __u_tok_ptr c 1
-      fnl = __u_tok_len c 1
+      fnp = __u_tok_ptr c (fb_p1 + 1)
+      fnl = __u_tok_len c (fb_p1 + 1)
       if (__u_sym_has_in_cur_mod c c.fn_map fnp fnl) != 0
         __u_err c "duplicate function definition" 29
         return c
@@ -11662,7 +11776,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
       if fnl == 4 && (mem_eq fnp "main" 4) != 0; need_fn_mangle = 0; end
       fid = c.fn_count
       __u_sym_set c c.fn_map fnp fnl fid
-      is_p_fn = __u_tok_eq c 0 "fn" 2
+      is_p_fn = __u_tok_eq c fb_p1 "fn" 2
       if is_p_fn != 0
         __u_sym_set c c.pure_fn_map fnp fnl fid
       else
@@ -12005,6 +12119,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.cf_fj_dep
       __u_defer_reset c
       __u_lin_reset c
+      c.unsafe_depth = 0
       c.cur_fn_ret_kind = 0
       c.cur_fn_is_pure = 0
       c.next_slot = 0
@@ -12013,8 +12128,9 @@ io __u_compile_raw (src_p, src_l, err_buf)
       __u_emit c 1 c.last_slot 0 0
       continue
     end
-    # New fn / io / tx definition?
-    if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
+    # New fn / io / tx / unsafe io definition?
+    is_u_fn_p2 = if (__u_tok_eq c 0 "unsafe" 6) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "io" 2) != 0 && (__u_tok_kind c 3) == 3 then 1 else 0 end
+    if is_u_fn_p2 != 0 || (((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3)
       if cur_fn >= 0
         if (vec_len cfk) != 0
           __u_err c "unclosed control-flow block (missing end)" 41
@@ -12026,9 +12142,10 @@ io __u_compile_raw (src_p, src_l, err_buf)
         floc[cur_fn] = c.next_slot
       end
       cur_is_test = 0
-      is_tx_fn = if (__u_tok_eq c 0 "tx" 2) != 0 then 1 else 0 end
-      fnp = __u_tok_ptr c 1
-      fnl = __u_tok_len c 1
+      fb_p2 = is_u_fn_p2
+      is_tx_fn = if fb_p2 == 0 && (__u_tok_eq c 0 "tx" 2) != 0 then 1 else 0 end
+      fnp = __u_tok_ptr c (fb_p2 + 1)
+      fnl = __u_tok_len c (fb_p2 + 1)
       cur_fn = __u_sym_get c c.fn_map fnp fnl -1
       map_clear c.loc_map
       map_clear c.loc_kind
@@ -12053,10 +12170,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.cf_fj_dep
       __u_defer_reset c
       __u_lin_reset c
+      c.unsafe_depth = if is_u_fn_p2 != 0 then 1 else 0 end
       frk_p2:vec = c.fn_ret_kind
       c.cur_fn_ret_kind = frk_p2[cur_fn]
-      c.cur_fn_is_pure = __u_tok_eq c 0 "fn" 2
-      ar = __u_parse_fn_hdr c 1
+      c.cur_fn_is_pure = __u_tok_eq c fb_p2 "fn" 2
+      ar = __u_parse_fn_hdr_at c 1 fb_p2
       if c.had_err != 0; return c; end
       c.next_slot = ar
       c.last_slot = __u_alloc_tmp c
@@ -12090,6 +12208,22 @@ io __u_compile_raw (src_p, src_l, err_buf)
       if body_s < ll && (ptr_read_u8 lp body_s) == ':'; body_s += 1; end
       while body_s < ll && ((ptr_read_u8 lp body_s) == ' ' || (ptr_read_u8 lp body_s) == '\t'); body_s += 1; end
       __u_defer_push c (lp + body_s) (ll - body_s) ln is_ed_p2
+      if c.had_err != 0; return c; end
+      continue
+    end
+    # Phase E: single-line `unsafe <stmt>` (e.g. `unsafe rc = @syscall(...)`)
+    if (__u_tok_eq c 0 "unsafe" 6) != 0 && (map_has c.loc_map "unsafe" 6) == 0 && c.tcnt >= 2 && !(c.tcnt == 2 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0)
+      if c.cur_fn_is_pure != 0
+        __u_err c "unsafe block is not allowed in pure fn" 38
+        return c
+      end
+      ws_u = 0
+      while ws_u < ll && ((ptr_read_u8 lp ws_u) == ' ' || (ptr_read_u8 lp ws_u) == '\t'); ws_u += 1; end
+      ub_s = ws_u + 6
+      while ub_s < ll && ((ptr_read_u8 lp ub_s) == ' ' || (ptr_read_u8 lp ub_s) == '\t'); ub_s += 1; end
+      c.unsafe_depth = c.unsafe_depth + 1
+      __u_compile_src_line c (lp + ub_s) (ll - ub_s) ln
+      c.unsafe_depth = c.unsafe_depth - 1
       if c.had_err != 0; return c; end
       continue
     end
@@ -12638,7 +12772,7 @@ io __u_opt_cnt_du (cv:vec, s_pc, n_insns, nl, def_cnt:i64[], use_cnt:i64[])
     dst = cv[ip + 1]
     a = cv[ip + 2]
     b = cv[ip + 3]
-    if op == 1 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61
+    if op == 1 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61 || op == 64
       if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
     elif op == 2 || (op >= 23 && op <= 25) || op == 43 || op == 63
       if a >= 0 && a < nl; use_cnt[a] = use_cnt[a] + 1; end
@@ -12788,7 +12922,7 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
         op = cv[ip]
         dst = cv[ip + 1]
         if dst >= ar && dst < nl && dst == cv[ip + 6] && def_cnt[dst] == 1 && use_cnt[dst] == 1
-          if (op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 62 || op == 63
+          if (op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 62 || op == 63 || op == 64
             cv[ip + 1] = cv[ip + 5]
             cv[ip + 4] = 0
             n_dead_elim += 1
@@ -13113,7 +13247,7 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
             copy_gen[dst] = 0
           end
         end
-      elif (op >= 3 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63
+      elif (op >= 3 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63 || op == 64
         if dst >= 0 && dst < nl
           next_ver += 1; ver[dst] = next_ver
           const_gen[dst] = 0; const_def_pc[dst] = -1; copy_gen[dst] = 0
@@ -14321,6 +14455,8 @@ io __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box)
         regs[base + dst] = a
       elif op == 61
         regs[base + dst] = -1
+      elif op == 64
+        regs[base + dst] = -38
       end
     end
   end
