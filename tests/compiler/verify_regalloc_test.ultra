@@ -19,6 +19,8 @@ use compiler/target_desc
 use compiler/verify_regalloc
 use compiler/arm64
 use compiler/x86_64
+use compiler/wasm
+use compiler/c99
 use binfmt/arm64
 use binfmt/x86_64
 
@@ -398,4 +400,200 @@ test verify_regalloc_call_clobbers_stack_budget_and_real_backends
   assert ((bytes_len bin_x64) > 0)
   rep_live:UltraStackBudgetReport = ultra_verify_stack_budget_ex uc 0 (ULTRA_DEFAULT_STACK_BUDGET) (TD_ARCH_X86_64) 0 5
   assert_eq rep_live.ok 1
+end
+
+// Helper: builds a minimal valid Wasm module (1 type `() -> i32`, 1 func) with a custom body,
+// optional memory, optional global, optional bad export, optional custom section.
+fn _vra_build_synth_wasm (add_mem, add_glob_oob, add_glob_immut, bad_exp, add_custom, body_bytes:bytes) -> bytes effects(read,write,alloc)
+  w = bytes_new 256
+  // Header: \0asm v1
+  bytes_push_u8 w 0x00; bytes_push_u8 w 0x61; bytes_push_u8 w 0x73; bytes_push_u8 w 0x6D
+  bytes_push_u8 w 0x01; bytes_push_u8 w 0x00; bytes_push_u8 w 0x00; bytes_push_u8 w 0x00
+
+  // Type section (1): 1 type: () -> (i32)
+  bytes_push_u8 w 1; bytes_push_u8 w 5
+  bytes_push_u8 w 1; bytes_push_u8 w 0x60; bytes_push_u8 w 0; bytes_push_u8 w 1; bytes_push_u8 w 0x7F
+
+  // Function section (3): 1 func using type 0
+  bytes_push_u8 w 3; bytes_push_u8 w 2
+  bytes_push_u8 w 1; bytes_push_u8 w 0
+
+  // Optional Memory section (5): 1 memory min=1 max=2
+  if add_mem != 0
+    bytes_push_u8 w 5; bytes_push_u8 w 4
+    bytes_push_u8 w 1; bytes_push_u8 w 1; bytes_push_u8 w 1; bytes_push_u8 w 2
+  end
+
+  // Optional Global section (6): global 0 = i32
+  if add_glob_oob != 0
+    // mut i32 = 131072 (0x80 0x80 0x08 in SLEB128 = 131072 > 65536B initial 1-page mem)
+    bytes_push_u8 w 6; bytes_push_u8 w 8
+    bytes_push_u8 w 1; bytes_push_u8 w 0x7F; bytes_push_u8 w 1
+    bytes_push_u8 w 0x41; bytes_push_u8 w 0x80; bytes_push_u8 w 0x80; bytes_push_u8 w 0x08; bytes_push_u8 w 0x0B
+  elif add_glob_immut != 0
+    // immutable i32 = 16
+    bytes_push_u8 w 6; bytes_push_u8 w 6
+    bytes_push_u8 w 1; bytes_push_u8 w 0x7F; bytes_push_u8 w 0
+    bytes_push_u8 w 0x41; bytes_push_u8 w 16; bytes_push_u8 w 0x0B
+  end
+
+  // Export section (7): export "f" -> func 0 (or bad func 9)
+  bytes_push_u8 w 7; bytes_push_u8 w 5
+  bytes_push_u8 w 1; bytes_push_u8 w 1; bytes_push_u8 w 'f'; bytes_push_u8 w 0
+  bytes_push_u8 w (if bad_exp != 0 then 9 else 0 end)
+
+  // Code section (10): 1 body
+  bl = bytes_len body_bytes
+  bytes_push_u8 w 10; bytes_push_u8 w (bl + 2)
+  bytes_push_u8 w 1
+  bytes_push_u8 w bl
+  for i in 0..bl; bytes_push_u8 w body_bytes[i]; end
+
+  // Optional custom section (0)
+  if add_custom != 0
+    bytes_push_u8 w 0; bytes_push_u8 w 5
+    bytes_push_u8 w 3; bytes_push_u8 w 'f'; bytes_push_u8 w 'o'; bytes_push_u8 w 'o'; bytes_push_u8 w 0x42
+  end
+  return w
+
+test verify_regalloc_wasm32_valid_strip_and_malformed_proofs
+  // 1. Real Wasm32 emission (both unstripped and --strip) passes under --verify-regalloc.
+  src = bytes_new 512
+  bytes_push src "fn add_mul (a:i64, b:i64) -> i64 effects(pure)\n"
+  bytes_push src "  return (a + b) * 3\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n"
+  bytes_push src "  return add_mul 4 5\n"
+  u = _vra_compile src
+  ultra_set_verify_regalloc u 1
+  w_stripped = ultra_emit_native_wasm_opts u 0 1
+  assert (w_stripped != 0)
+  assert ((bytes_len w_stripped) > 8)
+  assert_eq (ultra_verify_wasm_bytes u w_stripped 1) 0
+
+  // 2. Malformed Wasm #1: --strip=1 rejects module containing custom section.
+  b_ok = bytes_new 16
+  bytes_push_u8 b_ok 0; bytes_push_u8 b_ok 0x41; bytes_push_u8 b_ok 7; bytes_push_u8 b_ok 0x0B
+  w_cust = _vra_build_synth_wasm 0 0 0 0 1 b_ok
+  assert_eq (ultra_verify_wasm_bytes u w_cust 0) 0
+  assert_eq (ultra_verify_wasm_bytes u w_cust 1) 1
+  _vra_assert_err u "wasm" 4 "--strip enabled but custom section present" 42
+
+  // 3. Malformed Wasm #2: local.get out of declared locals range (0 locals, local.get 5).
+  b_lget = bytes_new 16
+  bytes_push_u8 b_lget 0; bytes_push_u8 b_lget 0x20; bytes_push_u8 b_lget 5; bytes_push_u8 b_lget 0x0B
+  w_lget = _vra_build_synth_wasm 0 0 0 0 0 b_lget
+  assert_eq (ultra_verify_wasm_bytes u w_lget 1) 1
+  _vra_assert_err u "wasm#0" 6 "local.get/set/tee index out of declared locals range" 52
+
+  // 4. Malformed Wasm #3: local.set targets undeclared local index (1 local declared, local.set 2).
+  b_lset = bytes_new 16
+  bytes_push_u8 b_lset 1; bytes_push_u8 b_lset 1; bytes_push_u8 b_lset 0x7F
+  bytes_push_u8 b_lset 0x41; bytes_push_u8 b_lset 1; bytes_push_u8 b_lset 0x21; bytes_push_u8 b_lset 2
+  bytes_push_u8 b_lset 0x41; bytes_push_u8 b_lset 0; bytes_push_u8 b_lset 0x0B
+  w_lset = _vra_build_synth_wasm 0 0 0 0 0 b_lset
+  assert_eq (ultra_verify_wasm_bytes u w_lset 1) 1
+  _vra_assert_err u "wasm#0" 6 "local.get/set/tee index out of declared locals range" 52
+
+  // 5. Malformed Wasm #4: export table references undefined function index 9.
+  w_exp = _vra_build_synth_wasm 0 0 0 1 0 b_ok
+  assert_eq (ultra_verify_wasm_bytes u w_exp 1) 1
+  _vra_assert_err u "wasm#9" 6 "export references undefined function index" 42
+
+  // 6. Malformed Wasm #5: i32.load without declared linear memory.
+  b_mem = bytes_new 16
+  bytes_push_u8 b_mem 0; bytes_push_u8 b_mem 0x41; bytes_push_u8 b_mem 0
+  bytes_push_u8 b_mem 0x28; bytes_push_u8 b_mem 2; bytes_push_u8 b_mem 0; bytes_push_u8 b_mem 0x0B
+  w_nomem = _vra_build_synth_wasm 0 0 0 0 0 b_mem
+  assert_eq (ultra_verify_wasm_bytes u w_nomem 1) 1
+  _vra_assert_err u "wasm#0" 6 "memory load/store without declared linear memory" 48
+
+  // 7. Malformed Wasm #6: i32.load alignment 5 exceeds natural log2 width (2).
+  b_al = bytes_new 16
+  bytes_push_u8 b_al 0; bytes_push_u8 b_al 0x41; bytes_push_u8 b_al 0
+  bytes_push_u8 b_al 0x28; bytes_push_u8 b_al 5; bytes_push_u8 b_al 0; bytes_push_u8 b_al 0x0B
+  w_al = _vra_build_synth_wasm 1 0 0 0 0 b_al
+  assert_eq (ultra_verify_wasm_bytes u w_al 1) 1
+  _vra_assert_err u "wasm#0" 6 "invalid memory load/store alignment or offset" 45
+
+  // 8. Malformed Wasm #7: unbalanced block/end nesting.
+  b_blk = bytes_new 16
+  bytes_push_u8 b_blk 0; bytes_push_u8 b_blk 0x02; bytes_push_u8 b_blk 0x40
+  bytes_push_u8 b_blk 0x41; bytes_push_u8 b_blk 0; bytes_push_u8 b_blk 0x0B
+  w_blk = _vra_build_synth_wasm 0 0 0 0 0 b_blk
+  assert_eq (ultra_verify_wasm_bytes u w_blk 1) 1
+  _vra_assert_err u "wasm#0" 6 "unbalanced block/end nesting" 28
+
+  // 9. Malformed Wasm #8: br depth 4 out of block stack range.
+  b_br = bytes_new 16
+  bytes_push_u8 b_br 0; bytes_push_u8 b_br 0x0C; bytes_push_u8 b_br 4; bytes_push_u8 b_br 0x0B
+  w_br = _vra_build_synth_wasm 0 0 0 0 0 b_br
+  assert_eq (ultra_verify_wasm_bytes u w_br 1) 1
+  _vra_assert_err u "wasm#0" 6 "br/br_if label depth out of range" 33
+
+  // 10. Malformed Wasm #9: linear-memory pointer global 0 initial value exceeds initial memory.
+  w_goob = _vra_build_synth_wasm 1 1 0 0 0 b_ok
+  assert_eq (ultra_verify_wasm_bytes u w_goob 1) 1
+  _vra_assert_err u "wasm" 4 "initial value out of memory bounds" 34
+
+  // 11. Malformed Wasm #10: global.set targets immutable global 0.
+  b_gset = bytes_new 16
+  bytes_push_u8 b_gset 0; bytes_push_u8 b_gset 0x41; bytes_push_u8 b_gset 8
+  bytes_push_u8 b_gset 0x24; bytes_push_u8 b_gset 0
+  bytes_push_u8 b_gset 0x41; bytes_push_u8 b_gset 0; bytes_push_u8 b_gset 0x0B
+  w_gset = _vra_build_synth_wasm 0 0 1 0 0 b_gset
+  assert_eq (ultra_verify_wasm_bytes u w_gset 1) 1
+  _vra_assert_err u "wasm#0" 6 "global.set targets immutable global" 35
+
+  // 12. Malformed Wasm #11: call target function index 42 out of bounds.
+  b_call = bytes_new 16
+  bytes_push_u8 b_call 0; bytes_push_u8 b_call 0x10; bytes_push_u8 b_call 42; bytes_push_u8 b_call 0x0B
+  w_call = _vra_build_synth_wasm 0 0 0 0 0 b_call
+  assert_eq (ultra_verify_wasm_bytes u w_call 1) 1
+  _vra_assert_err u "wasm#0" 6 "call target function index out of bounds" 40
+end
+
+test verify_regalloc_c99_stack_budget_and_frame_mismatch
+  src = bytes_new 512
+  bytes_push src "fn heavy_c99 (n:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  buf = stack_array i64 128\n"
+  bytes_push src "  s = 0\n"
+  bytes_push src "  for i in 0..n; buf[i & 127] = i; s += buf[i & 127]; end\n"
+  bytes_push src "  return s\n"
+  bytes_push src "fn main () -> i64 effects(read,write)\n"
+  bytes_push src "  return heavy_c99 16\n"
+  u = _vra_compile src
+
+  // 1. Exact C99 frame computation + emission succeeds with --verify-regalloc enabled.
+  ultra_set_verify_regalloc u 1
+  assert_eq (ultra_compute_frame_bytes_c99 u 0) 0
+  hfid = _vra_find_fn u "heavy_c99" 9
+  assert (hfid >= 0)
+  hfb = ultra_fn_frame_bytes u hfid
+  assert (hfb >= 1024)
+  c_src = ultra_emit_c u
+  assert (c_src != 0)
+  assert ((bytes_len c_src) > 64)
+
+  // 2. C99 static stack budget: fails closed under tight 512B budget, passes under 8192B budget.
+  rep_tight:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 512 (TD_ARCH_C99) 1 5
+  assert_eq rep_tight.ok 0
+  s_t:bytes = rep_tight.summary
+  assert_eq (_vra_has (bytes_as_ptr s_t) (bytes_len s_t) "exceeds budget=512B" 19) 1
+  assert_eq (_vra_has (bytes_as_ptr s_t) (bytes_len s_t) "heavy_c99" 9) 1
+
+  rep_ok:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 8192 (TD_ARCH_C99) 1 5
+  assert_eq rep_ok.ok 1
+
+  // 3. Malformed C99: mismatched recorded frame size on live `main` is rejected fail-closed during C99 emit.
+  mfid = _vra_find_fn u "main" 4
+  assert (mfid >= 0)
+  mfb = ultra_fn_frame_bytes u mfid
+  ultra_record_frame_bytes u mfid (mfb + 64)
+  c_bad = ultra_emit_c u
+  assert_eq c_bad 0
+  _vra_assert_err u "main" 4 "C99 frame size mismatch" 23
+
+  // 4. Malformed C99: invalid negative stack_arr_bytes rejected fail-closed.
+  assert_eq (ultra_verify_c99_fn_frame u hfid 4 1 32 (-16)) 1
+  _vra_assert_err u "heavy_c99" 9 "invalid C99 locals/ag/stack-array frame bounds" 46
 end

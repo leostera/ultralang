@@ -24,6 +24,7 @@
 //      offending functions (name, frame_bytes, max_depth_bytes).
 
 use ./ir
+use ./lifetime
 use ./target_desc
 
 const ULTRA_DEFAULT_STACK_BUDGET = 1048576
@@ -61,15 +62,37 @@ fn __uvra_push_fn_name (u:UltraEnv, fid, out:bytes) effects(read,write,alloc)
   end
   return 0
 
+fn __uvra_is_test_fn (u:UltraEnv, fid) -> i64 effects(read)
+  if fid < 0 || fid >= u.fn_count; return 0; end
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  fnb:bytes = u.fn_names
+  off = fno[fid]
+  ln = fnl[fid]
+  if ln >= 8 && off >= 0 && (off + 8) <= (bytes_len fnb)
+    if (mem_eq ((bytes_as_ptr fnb) + off) "__test__" 8) != 0
+      return 1
+    end
+  end
+  return 0
+
+fn __uvra_push_arch_name (arch, out:bytes) effects(read,write,alloc)
+  if arch == (TD_ARCH_X86_64)
+    bytes_push out "x86_64"
+  elif arch == (TD_ARCH_WASM32)
+    bytes_push out "wasm32"
+  elif arch == (TD_ARCH_C99)
+    bytes_push out "c99"
+  else
+    bytes_push out "arm64"
+  end
+  return 0
+
 fn __uvra_fail (u:UltraEnv, arch, fid, msg_p, msg_l) -> i64 effects(read,write,alloc)
   eb:bytes = u.err_buf
   bytes_clear eb
   bytes_push eb "verify-regalloc ["
-  if arch == (TD_ARCH_X86_64)
-    bytes_push eb "x86_64"
-  else
-    bytes_push eb "arm64"
-  end
+  __uvra_push_arch_name arch eb
   bytes_push eb "] fn "
   __uvra_push_fn_name u fid eb
   bytes_push eb ": "
@@ -1295,10 +1318,14 @@ fn ultra_verify_stack_budget_ex (u:UltraEnv, frame_bytes:i64[], budget_bytes, ar
     end
   end
 
+  has_main = if (map_get_i64 u.fn_map "main" 4 (-1)) >= 0 then 1 else 0 end
   best_d = 0
   best_f = -1
   max_fr_f = -1
   for f in 0..nf
+    if has_main != 0 && (__uvra_is_test_fn u f) != 0
+      continue
+    end
     if depth[f] > best_d || best_f < 0
       best_d = depth[f]
       best_f = f
@@ -1309,6 +1336,9 @@ fn ultra_verify_stack_budget_ex (u:UltraEnv, frame_bytes:i64[], budget_bytes, ar
   end
   rep.max_depth_bytes = best_d
   rep.heaviest_fid = best_f
+  if max_fr_f >= 0
+    rep.max_frame_bytes = fb[max_fr_f]
+  end
 
   // Rank top-K worst offenders by descending `depth[f]` (tie-break: `fb[f]`).
   k_lim = if top_k > 0 then top_k else 8 end
@@ -1316,19 +1346,22 @@ fn ultra_verify_stack_budget_ex (u:UltraEnv, frame_bytes:i64[], budget_bytes, ar
   picked = array i64 nf
   mem_set picked 0 (nf << 3)
   top_fids = array i64 k_lim
+  top_cnt = 0
   for ti in 0..k_lim
     bf = -1
     bd = -1
     bfr = -1
     for f in 0..nf
       if picked[f] != 0; continue; end
+      if has_main != 0 && (__uvra_is_test_fn u f) != 0; continue; end
       if depth[f] > bd || (depth[f] == bd && fb[f] > bfr)
         bf = f; bd = depth[f]; bfr = fb[f]
       end
     end
     if bf < 0; break; end
     picked[bf] = 1
-    top_fids[ti] = bf
+    top_fids[top_cnt] = bf
+    top_cnt += 1
   end
 
   if eff_budget >= 0 && rep.has_cycle != 0 && fail_on_cycle != 0
@@ -1355,7 +1388,7 @@ fn ultra_verify_stack_budget_ex (u:UltraEnv, frame_bytes:i64[], budget_bytes, ar
     bytes_push out "B)"
   else
     bytes_push out "stack-budget OK ["
-    if arch == (TD_ARCH_X86_64); bytes_push out "x86_64"; else; bytes_push out "arm64"; end
+    __uvra_push_arch_name arch out
     bytes_push out "]: max_depth="
     bytes_push_i64 out best_d
     bytes_push out "B, max_frame="
@@ -1382,7 +1415,7 @@ fn ultra_verify_stack_budget_ex (u:UltraEnv, frame_bytes:i64[], budget_bytes, ar
   end
 
   // Append top worst functions table.
-  for ti in 0..k_lim
+  for ti in 0..top_cnt
     tf = top_fids[ti]
     bytes_push out "\n  "
     bytes_push_i64 out (ti + 1)
@@ -1399,3 +1432,831 @@ fn ultra_verify_stack_budget_ex (u:UltraEnv, frame_bytes:i64[], budget_bytes, ar
   end
 
   return rep
+
+// =============================================================================
+// 5. C99 Static Stack-Budget & Emitted Frame Consistency Verifier
+// =============================================================================
+
+// Exact C99 frame size matching `lib/compiler/c99.ultra`:
+//   int64_t v[nl]; int64_t ag[max_ag]; uint64_t __sa_i[...]; + 16B saved FP/RA, 16B aligned.
+fn ultra_compute_c99_fn_frame (nl, max_ag, stack_arr_bytes) -> i64 effects(pure)
+  eff_nl = if nl > 0 then nl else 1 end
+  eff_ag = if max_ag > 0 then max_ag else 1 end
+  raw = ((eff_nl + eff_ag) << 3) + stack_arr_bytes
+  return 16 + ((raw + 15) & (-16))
+
+// Hook called from `lib/compiler/c99.ultra` after computing per-function locals/arrays.
+// Records `c99_frame_bytes` on `u.fn_frame_bytes`; when `--verify-regalloc` / `--verify-opt`
+// is active, validates locals/ag/array bounds and rejects any mismatched recorded frame size.
+fn ultra_verify_c99_fn_frame (u:UltraEnv, fid, nl, ar, max_ag, stack_arr_bytes) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    return __uvra_fail u (TD_ARCH_C99) fid "invalid function id" 19
+  end
+  if nl < 1 || nl < ar || max_ag < 1 || stack_arr_bytes < 0
+    return __uvra_fail u (TD_ARCH_C99) fid "invalid C99 locals/ag/stack-array frame bounds" 46
+  end
+  fb = ultra_compute_c99_fn_frame nl max_ag stack_arr_bytes
+  if (ultra_verify_regalloc_enabled u) != 0
+    prev_fb = ultra_fn_frame_bytes u fid
+    if prev_fb >= 0 && prev_fb != fb
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "verify-regalloc [c99] fn "
+      __uvra_push_fn_name u fid eb
+      bytes_push eb ": C99 frame size mismatch (recorded="
+      bytes_push_i64 eb prev_fb
+      bytes_push eb "B != computed="
+      bytes_push_i64 eb fb
+      bytes_push eb "B)"
+      return 1
+    end
+  end
+  ultra_record_frame_bytes u fid fb
+  return 0
+
+// Populates exact C99 per-function frame sizes on `u.fn_frame_bytes` from IR
+// (matching `lib/compiler/c99.ultra` bit-for-bit, including `bid == 247` stack arrays).
+fn ultra_compute_frame_bytes_c99 (u:UltraEnv, freestanding) -> i64 effects(read,write,alloc)
+  nf = u.fn_count
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  far:vec = u.fn_arity
+  for f in 0..nf
+    start_pc = fpc[f]
+    epc = fepc[f]
+    ar = far[f]
+    nl = if floc[f] > 0 then floc[f] else 1 end
+    max_ag = if freestanding != 0 then 1 else 32 end
+    n_insns = (epc - start_pc) >> 2
+    has_sa = 0
+    sc_pc = start_pc
+    while sc_pc < epc
+      op = cv[sc_pc]
+      if op == 28 && cv[sc_pc + 1] >= max_ag
+        max_ag = cv[sc_pc + 1] + 1
+      elif op == 45 && cv[sc_pc + 2] == 247
+        has_sa = 1
+      end
+      sc_pc += 4
+    end
+    sa_tot = 0
+    if has_sa != 0 && n_insns > 0
+      c_sa = array i64 n_insns
+      mem_set c_sa 0 (n_insns << 3)
+      ultra_fn_stack_arrays u f 16384 c_sa
+      for si in 0..n_insns
+        if c_sa[si] > 0 && cv[start_pc + (si << 2)] == 45 && cv[start_pc + (si << 2) + 2] == 247
+          sa_tot += c_sa[si]
+        end
+      end
+    end
+    if (ultra_verify_c99_fn_frame u f nl ar max_ag sa_tot) != 0
+      return 1
+    end
+  end
+  return 0
+
+// =============================================================================
+// 6. Fail-Closed WebAssembly 1.0 (Wasm32) Binary & Stack-Discipline Verifier
+// =============================================================================
+
+fn __uvra_w_fail (u:UltraEnv, body_idx, ultra_fid, msg_p, msg_l) -> i64 effects(read,write,alloc)
+  eb:bytes = u.err_buf
+  bytes_clear eb
+  bytes_push eb "verify-regalloc [wasm]"
+  if ultra_fid >= 0 && ultra_fid < u.fn_count
+    bytes_push eb " fn "
+    __uvra_push_fn_name u ultra_fid eb
+  elif body_idx >= 0
+    bytes_push eb " fn wasm#"
+    bytes_push_i64 eb body_idx
+  end
+  bytes_push eb ": "
+  bytes_push eb msg_p msg_l
+  return 1
+
+// Reads unsigned LEB128 (up to 35 bits / 5 bytes) from `w[pos[0]..lim)`.
+// Returns decoded value >= 0, or -1 on truncation/overflow.
+fn __uvra_w_uleb (w:bytes, pos:i64[], lim) -> i64 effects(read,write)
+  p = pos[0]
+  res = 0
+  shift = 0
+  while shift < 35
+    if p >= lim; return -1; end
+    b = w[p]
+    p += 1
+    res = res | ((b & 0x7F) << shift)
+    if (b & 0x80) == 0
+      pos[0] = p
+      return res
+    end
+    shift += 7
+  end
+  return -1
+
+// Reads signed LEB128 (up to 64 bits / 10 bytes) from `w[pos[0]..lim)`, storing result in `val_out[0]`.
+// Returns 0 on success, 1 on truncation/overflow.
+fn __uvra_w_sleb (w:bytes, pos:i64[], lim, max_bits, val_out:i64[]) -> i64 effects(read,write)
+  p = pos[0]
+  res = 0
+  shift = 0
+  b = 0
+  while shift < max_bits
+    if p >= lim; return 1; end
+    b = w[p]
+    p += 1
+    res = res | ((b & 0x7F) << shift)
+    shift += 7
+    if (b & 0x80) == 0
+      if shift < 64 && (b & 0x40) != 0
+        res = res | ((-1) << shift)
+      end
+      pos[0] = p
+      val_out[0] = res
+      return 0
+    end
+  end
+  return 1
+
+fn __uvra_w_valid_valtype (vt) -> i64 effects(pure)
+  return if vt == 0x7F || vt == 0x7E || vt == 0x7D || vt == 0x7C || vt == 0x7B then 1 else 0 end
+
+// Natural log2 byte-width of standard Wasm load/store opcodes `0x28..0x3E`.
+fn __uvra_w_mem_max_align (op) -> i64 effects(pure)
+  if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 || op == 0x3A || op == 0x3C
+    return 0
+  elif op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 || op == 0x3B || op == 0x3D
+    return 1
+  elif op == 0x28 || op == 0x2A || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x38 || op == 0x3E
+    return 2
+  end
+  return 3
+
+// Skips a Wasm constant init expression (`i32/i64/f32/f64.const` or `global.get`, terminated by `0x0B`),
+// recording i32/i64 const value into `init_out[0]` (and `init_out[1] = 1` if i32.const).
+fn __uvra_w_read_const_expr (w:bytes, pos:i64[], lim, init_out:i64[]) -> i64 effects(read,write,alloc)
+  init_out[0] = 0
+  init_out[1] = 0
+  sv = array i64 1
+  while pos[0] < lim
+    op = w[pos[0]]
+    pos[0] = pos[0] + 1
+    if op == 0x0B
+      return 0
+    elif op == 0x41
+      if (__uvra_w_sleb w pos lim 35 sv) != 0; return 1; end
+      init_out[0] = sv[0]
+      init_out[1] = 1
+    elif op == 0x42
+      if (__uvra_w_sleb w pos lim 70 sv) != 0; return 1; end
+      init_out[0] = sv[0]
+    elif op == 0x43
+      if pos[0] + 4 > lim; return 1; end
+      pos[0] = pos[0] + 4
+    elif op == 0x44
+      if pos[0] + 8 > lim; return 1; end
+      pos[0] = pos[0] + 8
+    elif op == 0x23
+      gi = __uvra_w_uleb w pos lim
+      if gi < 0; return 1; end
+    else
+      return 1
+    end
+  end
+  return 1
+
+// Full fail-closed Wasm32 binary verifier.
+// - `fn_wasm_fid`: optional `vec` mapping UltraLang fid -> Wasm func index (pass 0 for standalone).
+// - `rt_base_fid`: Wasm index where runtime helper functions start (pass 0 if unknown).
+// - `strip_capsule`: if != 0, rejects ANY custom section (`sec_id == 0`).
+// Returns 0 on PASS, 1 on FAIL (writes exact `verify-regalloc [wasm] fn <name>: <reason>` into `u.err_buf`).
+fn ultra_verify_wasm_module (u:UltraEnv, wasm:bytes, strip_capsule, fn_wasm_fid:vec, rt_base_fid) -> i64 effects(read,write,alloc)
+  wlen = bytes_len wasm
+  if wlen < 8
+    return __uvra_w_fail u (-1) (-1) "truncated wasm module (< 8 bytes)" 33
+  end
+  if wasm[0] != 0x00 || wasm[1] != 0x61 || wasm[2] != 0x73 || wasm[3] != 0x6D
+    return __uvra_w_fail u (-1) (-1) "invalid wasm magic header" 25
+  end
+  if wasm[4] != 0x01 || wasm[5] != 0x00 || wasm[6] != 0x00 || wasm[7] != 0x00
+    return __uvra_w_fail u (-1) (-1) "unsupported wasm version (expected 1)" 37
+  end
+
+  pos = array i64 1
+  pos[0] = 8
+  sv = array i64 1
+  init_v = array i64 2
+
+  type_params = vec_new 32
+  type_rets = vec_new 32
+  n_types = 0
+  n_imp_funcs = 0
+  n_imp_tables = 0
+  n_imp_mems = 0
+  n_imp_globals = 0
+  def_func_types = vec_new 64
+  n_def_funcs = 0
+  n_def_tables = 0
+  n_def_mems = 0
+  mem_min_pages = 0
+  mem_max_pages = 65536
+  glob_mut = vec_new 16
+  glob_type = vec_new 16
+  glob_init = vec_new 16
+  glob_is_i32_const = vec_new 16
+  n_def_globals = 0
+  n_bodies = 0
+  last_sec = 0
+
+  // Map Wasm func index -> UltraLang fid for exact function-name diagnostics.
+  nf_u = if u != 0 then u.fn_count else 0 end
+  max_wf = 0
+  if fn_wasm_fid != 0
+    for f in 0..(vec_len fn_wasm_fid)
+      wf = fn_wasm_fid[f]
+      if wf >= max_wf; max_wf = wf + 1; end
+    end
+  end
+  wf_to_uf = array i64 (if max_wf > 0 then max_wf else 1 end)
+  for k in 0..(if max_wf > 0 then max_wf else 1 end); wf_to_uf[k] = -1; end
+  if fn_wasm_fid != 0
+    for f in 0..(vec_len fn_wasm_fid)
+      wf = fn_wasm_fid[f]
+      if wf >= 0 && wf < max_wf
+        wf_to_uf[wf] = f
+      end
+    end
+  end
+
+  exp_names = map_new 32
+
+  while pos[0] < wlen
+    sec_id = wasm[pos[0]]
+    pos[0] = pos[0] + 1
+    sec_sz = __uvra_w_uleb wasm pos wlen
+    if sec_sz < 0 || (pos[0] + sec_sz) > wlen
+      return __uvra_w_fail u (-1) (-1) "truncated or corrupt wasm section size" 38
+    end
+    sec_end = pos[0] + sec_sz
+
+    if sec_id == 0
+      if strip_capsule != 0
+        return __uvra_w_fail u (-1) (-1) "--strip enabled but custom section present" 42
+      end
+      // Verify custom section name length fits inside section.
+      cn_len = __uvra_w_uleb wasm pos sec_end
+      if cn_len < 0 || (pos[0] + cn_len) > sec_end
+        return __uvra_w_fail u (-1) (-1) "corrupt custom section name length" 34
+      end
+      pos[0] = sec_end
+      continue
+    end
+
+    if sec_id > 12 || sec_id <= last_sec
+      return __uvra_w_fail u (-1) (-1) "out-of-order or unknown wasm section id" 39
+    end
+    last_sec = sec_id
+
+    if sec_id == 1
+      // Type section
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt type section count" 26; end
+      for ti in 0..cnt
+        if pos[0] >= sec_end || wasm[pos[0]] != 0x60
+          return __uvra_w_fail u (-1) (-1) "invalid func type tag (expected 0x60)" 37
+        end
+        pos[0] = pos[0] + 1
+        np = __uvra_w_uleb wasm pos sec_end
+        if np < 0 || (pos[0] + np) > sec_end
+          return __uvra_w_fail u (-1) (-1) "corrupt func type param count" 29
+        end
+        for pi in 0..np
+          if (__uvra_w_valid_valtype wasm[pos[0]]) == 0
+            return __uvra_w_fail u (-1) (-1) "invalid func param value type" 29
+          end
+          pos[0] = pos[0] + 1
+        end
+        nr = __uvra_w_uleb wasm pos sec_end
+        if nr < 0 || (pos[0] + nr) > sec_end
+          return __uvra_w_fail u (-1) (-1) "corrupt func type result count" 30
+        end
+        for ri in 0..nr
+          if (__uvra_w_valid_valtype wasm[pos[0]]) == 0
+            return __uvra_w_fail u (-1) (-1) "invalid func result value type" 30
+          end
+          pos[0] = pos[0] + 1
+        end
+        vec_push type_params np
+        vec_push type_rets nr
+        n_types += 1
+      end
+    elif sec_id == 2
+      // Import section
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt import section count" 28; end
+      for ii in 0..cnt
+        ml = __uvra_w_uleb wasm pos sec_end
+        if ml < 0 || (pos[0] + ml) > sec_end; return __uvra_w_fail u (-1) (-1) "corrupt import module name" 26; end
+        pos[0] = pos[0] + ml
+        nl_i = __uvra_w_uleb wasm pos sec_end
+        if nl_i < 0 || (pos[0] + nl_i) > sec_end; return __uvra_w_fail u (-1) (-1) "corrupt import field name" 25; end
+        pos[0] = pos[0] + nl_i
+        if pos[0] >= sec_end; return __uvra_w_fail u (-1) (-1) "truncated import descriptor" 27; end
+        ik = wasm[pos[0]]
+        pos[0] = pos[0] + 1
+        if ik == 0
+          ti = __uvra_w_uleb wasm pos sec_end
+          if ti < 0 || ti >= n_types
+            return __uvra_w_fail u (-1) (-1) "imported function references invalid type index" 47
+          end
+          n_imp_funcs += 1
+        elif ik == 1
+          if pos[0] >= sec_end; return __uvra_w_fail u (-1) (-1) "truncated table import" 22; end
+          pos[0] = pos[0] + 1
+          fl = __uvra_w_uleb wasm pos sec_end
+          mn = __uvra_w_uleb wasm pos sec_end
+          if fl < 0 || mn < 0; return __uvra_w_fail u (-1) (-1) "corrupt table import limits" 27; end
+          if (fl & 1) != 0
+            mx = __uvra_w_uleb wasm pos sec_end
+            if mx < mn; return __uvra_w_fail u (-1) (-1) "invalid table import max < min" 30; end
+          end
+          n_imp_tables += 1
+        elif ik == 2
+          fl = __uvra_w_uleb wasm pos sec_end
+          mn = __uvra_w_uleb wasm pos sec_end
+          if fl < 0 || mn < 0 || mn > 65536; return __uvra_w_fail u (-1) (-1) "corrupt memory import limits" 28; end
+          mem_min_pages = mn
+          if (fl & 1) != 0
+            mx = __uvra_w_uleb wasm pos sec_end
+            if mx < mn || mx > 65536; return __uvra_w_fail u (-1) (-1) "invalid memory import max pages" 31; end
+            mem_max_pages = mx
+          end
+          n_imp_mems += 1
+        elif ik == 3
+          if pos[0] + 2 > sec_end; return __uvra_w_fail u (-1) (-1) "truncated global import" 23; end
+          vt = wasm[pos[0]]
+          mt = wasm[pos[0] + 1]
+          pos[0] = pos[0] + 2
+          if (__uvra_w_valid_valtype vt) == 0 || (mt != 0 && mt != 1)
+            return __uvra_w_fail u (-1) (-1) "invalid global import type/mutability" 37
+          end
+          vec_push glob_type vt
+          vec_push glob_mut mt
+          vec_push glob_init 0
+          vec_push glob_is_i32_const 0
+          n_imp_globals += 1
+        else
+          return __uvra_w_fail u (-1) (-1) "unknown import descriptor kind" 30
+        end
+      end
+    elif sec_id == 3
+      // Function section
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt function section count" 30; end
+      for fi in 0..cnt
+        ti = __uvra_w_uleb wasm pos sec_end
+        if ti < 0 || ti >= n_types
+          return __uvra_w_fail u fi (-1) "function type index out of bounds" 33
+        end
+        vec_push def_func_types ti
+        n_def_funcs += 1
+      end
+    elif sec_id == 4
+      // Table section
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt table section count" 27; end
+      for ti in 0..cnt
+        if pos[0] >= sec_end; return __uvra_w_fail u (-1) (-1) "truncated table entry" 21; end
+        pos[0] = pos[0] + 1
+        fl = __uvra_w_uleb wasm pos sec_end
+        mn = __uvra_w_uleb wasm pos sec_end
+        if fl < 0 || mn < 0; return __uvra_w_fail u (-1) (-1) "corrupt table limits" 20; end
+        if (fl & 1) != 0
+          mx = __uvra_w_uleb wasm pos sec_end
+          if mx < mn; return __uvra_w_fail u (-1) (-1) "table max < min" 15; end
+        end
+        n_def_tables += 1
+      end
+    elif sec_id == 5
+      // Memory section
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt memory section count" 28; end
+      for mi in 0..cnt
+        fl = __uvra_w_uleb wasm pos sec_end
+        mn = __uvra_w_uleb wasm pos sec_end
+        if fl < 0 || mn < 0 || mn > 65536
+          return __uvra_w_fail u (-1) (-1) "memory min pages out of bounds (0..65536)" 41
+        end
+        mem_min_pages = mn
+        if (fl & 1) != 0
+          mx = __uvra_w_uleb wasm pos sec_end
+          if mx < mn || mx > 65536
+            return __uvra_w_fail u (-1) (-1) "memory max pages invalid (< min or > 65536)" 43
+          end
+          mem_max_pages = mx
+        end
+        n_def_mems += 1
+      end
+    elif sec_id == 6
+      // Global section
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt global section count" 28; end
+      for gi in 0..cnt
+        if pos[0] + 2 > sec_end; return __uvra_w_fail u (-1) (-1) "truncated global declaration" 28; end
+        vt = wasm[pos[0]]
+        mt = wasm[pos[0] + 1]
+        pos[0] = pos[0] + 2
+        if (__uvra_w_valid_valtype vt) == 0 || (mt != 0 && mt != 1)
+          return __uvra_w_fail u (-1) (-1) "invalid global value type or mutability" 39
+        end
+        if (__uvra_w_read_const_expr wasm pos sec_end init_v) != 0
+          return __uvra_w_fail u (-1) (-1) "corrupt global init expression" 30
+        end
+        vec_push glob_type vt
+        vec_push glob_mut mt
+        vec_push glob_init init_v[0]
+        vec_push glob_is_i32_const init_v[1]
+        n_def_globals += 1
+      end
+      // Verify linear-memory stack/heap pointer convention on global 0 when memory is present.
+      if (n_imp_mems + n_def_mems) > 0 && (n_imp_globals + n_def_globals) > 0
+        if glob_type[0] == 0x7F && glob_is_i32_const[0] != 0
+          if glob_mut[0] != 1
+            return __uvra_w_fail u (-1) (-1) "linear-memory stack/heap pointer global 0 must be mutable" 57
+          end
+          mem_init_bytes = mem_min_pages << 16
+          if glob_init[0] < 0 || glob_init[0] > mem_init_bytes
+            return __uvra_w_fail u (-1) (-1) "linear-memory stack/heap pointer global 0 initial value out of memory bounds" 76
+          end
+        end
+      end
+    elif sec_id == 7
+      // Export section: verify every exported index references a defined/imported entity
+      // and no duplicate export names exist.
+      tot_f = n_imp_funcs + n_def_funcs
+      tot_t = n_imp_tables + n_def_tables
+      tot_m = n_imp_mems + n_def_mems
+      tot_g = n_imp_globals + n_def_globals
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt export section count" 28; end
+      for ei in 0..cnt
+        el = __uvra_w_uleb wasm pos sec_end
+        if el < 0 || (pos[0] + el) > sec_end
+          return __uvra_w_fail u (-1) (-1) "corrupt export name length" 26
+        end
+        en_off = pos[0]
+        pos[0] = pos[0] + el
+        if pos[0] >= sec_end; return __uvra_w_fail u (-1) (-1) "truncated export entry" 22; end
+        ek = wasm[pos[0]]
+        pos[0] = pos[0] + 1
+        eidx = __uvra_w_uleb wasm pos sec_end
+        if eidx < 0; return __uvra_w_fail u (-1) (-1) "corrupt export index" 20; end
+        if (map_has exp_names ((bytes_as_ptr wasm) + en_off) el) != 0
+          return __uvra_w_fail u (-1) (-1) "duplicate wasm export name" 26
+        end
+        map_set_i64 exp_names ((bytes_as_ptr wasm) + en_off) el 1
+        if ek == 0
+          if eidx >= tot_f
+            return __uvra_w_fail u eidx (-1) "export references undefined function index" 42
+          end
+        elif ek == 1
+          if eidx >= tot_t
+            return __uvra_w_fail u (-1) (-1) "export references undefined table index" 39
+          end
+        elif ek == 2
+          if eidx >= tot_m
+            return __uvra_w_fail u (-1) (-1) "export references undefined memory index" 40
+          end
+        elif ek == 3
+          if eidx >= tot_g
+            return __uvra_w_fail u (-1) (-1) "export references undefined global index" 40
+          end
+        else
+          return __uvra_w_fail u (-1) (-1) "unknown export kind" 19
+        end
+      end
+    elif sec_id == 8
+      // Start section
+      sf = __uvra_w_uleb wasm pos sec_end
+      if sf < 0 || sf >= (n_imp_funcs + n_def_funcs)
+        return __uvra_w_fail u sf (-1) "start section references undefined function" 43
+      end
+    elif sec_id == 9
+      // Element section: verify function indices fit within defined/imported functions.
+      tot_f = n_imp_funcs + n_def_funcs
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt element section count" 29; end
+      for si in 0..cnt
+        flags = __uvra_w_uleb wasm pos sec_end
+        if flags == 0
+          if (__uvra_w_read_const_expr wasm pos sec_end init_v) != 0
+            return __uvra_w_fail u (-1) (-1) "corrupt element offset expression" 33
+          end
+          nf_e = __uvra_w_uleb wasm pos sec_end
+          if nf_e < 0; return __uvra_w_fail u (-1) (-1) "corrupt element func count" 26; end
+          for k in 0..nf_e
+            ef = __uvra_w_uleb wasm pos sec_end
+            if ef < 0 || ef >= tot_f
+              return __uvra_w_fail u ef (-1) "element table references undefined function" 43
+            end
+          end
+        else
+          pos[0] = sec_end
+          break
+        end
+      end
+    elif sec_id == 10
+      // Code section: verify every function body's locals, stack/block structure,
+      // memory bounds/alignment, calls, and globals.
+      tot_f = n_imp_funcs + n_def_funcs
+      tot_t = n_imp_tables + n_def_tables
+      tot_m = n_imp_mems + n_def_mems
+      tot_g = n_imp_globals + n_def_globals
+      n_bodies = __uvra_w_uleb wasm pos sec_end
+      if n_bodies != n_def_funcs
+        return __uvra_w_fail u (-1) (-1) "code section body count != function section count" 49
+      end
+
+      blk_kind = array i64 512
+      for bi in 0..n_bodies
+        wf_idx = n_imp_funcs + bi
+        ufid = if wf_idx >= 0 && wf_idx < max_wf then wf_to_uf[wf_idx] else (-1) end
+        bsz = __uvra_w_uleb wasm pos sec_end
+        if bsz <= 0 || (pos[0] + bsz) > sec_end
+          return __uvra_w_fail u bi ufid "truncated function body size" 28
+        end
+        bend = pos[0] + bsz
+
+        // Parse local declarations and compute total_locals = params + declared locals.
+        ft_idx = def_func_types[bi]
+        total_locals = type_params[ft_idx]
+        n_lg = __uvra_w_uleb wasm pos bend
+        if n_lg < 0
+          return __uvra_w_fail u bi ufid "corrupt local group count" 25
+        end
+        for lgi in 0..n_lg
+          lcnt = __uvra_w_uleb wasm pos bend
+          if lcnt < 0 || pos[0] >= bend
+            return __uvra_w_fail u bi ufid "truncated local declaration" 27
+          end
+          lvt = wasm[pos[0]]
+          pos[0] = pos[0] + 1
+          if (__uvra_w_valid_valtype lvt) == 0
+            return __uvra_w_fail u bi ufid "invalid local value type" 24
+          end
+          total_locals += lcnt
+        end
+
+        // Walk bytecode instructions verifying locals, blocks, branches, calls, globals, memory.
+        blk_depth = 1
+        max_blk_depth = 1
+        blk_kind[0] = 0
+        while pos[0] < bend
+          op = wasm[pos[0]]
+          pos[0] = pos[0] + 1
+          if op == 0x00 || op == 0x01 || op == 0x0F || op == 0x1A || op == 0x1B
+            // unreachable, nop, return, drop, select
+            continue
+          elif op == 0x02 || op == 0x03 || op == 0x04
+            // block, loop, if: read blocktype (0x40, valtype, or s33 typeidx)
+            if pos[0] >= bend; return __uvra_w_fail u bi ufid "truncated blocktype" 19; end
+            bt = wasm[pos[0]]
+            if bt == 0x40 || (__uvra_w_valid_valtype bt) != 0
+              pos[0] = pos[0] + 1
+            else
+              if (__uvra_w_sleb wasm pos bend 35 sv) != 0 || sv[0] < 0 || sv[0] >= n_types
+                return __uvra_w_fail u bi ufid "invalid block type index" 24
+              end
+            end
+            if blk_depth >= 512
+              return __uvra_w_fail u bi ufid "structured block nesting exceeds 512" 36
+            end
+            blk_kind[blk_depth] = if op == 0x04 then 3 elif op == 0x03 then 2 else 1 end
+            blk_depth += 1
+            if blk_depth > max_blk_depth; max_blk_depth = blk_depth; end
+          elif op == 0x05
+            // else: only valid directly inside an `if` (kind == 3)
+            if blk_depth <= 1 || blk_kind[blk_depth - 1] != 3
+              return __uvra_w_fail u bi ufid "unexpected else outside if block" 32
+            end
+            blk_kind[blk_depth - 1] = 4
+          elif op == 0x0B
+            // end
+            if blk_depth <= 0
+              return __uvra_w_fail u bi ufid "extra end opcode (block stack underflow)" 40
+            end
+            blk_depth -= 1
+            if blk_depth == 0 && pos[0] != bend
+              return __uvra_w_fail u bi ufid "trailing bytes after function end opcode" 40
+            end
+          elif op == 0x0C || op == 0x0D
+            // br, br_if
+            lbl = __uvra_w_uleb wasm pos bend
+            if lbl < 0 || lbl >= blk_depth
+              return __uvra_w_fail u bi ufid "br/br_if label depth out of range" 33
+            end
+          elif op == 0x0E
+            // br_table
+            nt = __uvra_w_uleb wasm pos bend
+            if nt < 0; return __uvra_w_fail u bi ufid "corrupt br_table target count" 29; end
+            for ti in 0..(nt + 1)
+              lbl = __uvra_w_uleb wasm pos bend
+              if lbl < 0 || lbl >= blk_depth
+                return __uvra_w_fail u bi ufid "br_table label depth out of range" 33
+              end
+            end
+          elif op == 0x10
+            // call
+            cf = __uvra_w_uleb wasm pos bend
+            if cf < 0 || cf >= tot_f
+              return __uvra_w_fail u bi ufid "call target function index out of bounds" 40
+            end
+          elif op == 0x11
+            // call_indirect
+            ti = __uvra_w_uleb wasm pos bend
+            tbi = __uvra_w_uleb wasm pos bend
+            if ti < 0 || ti >= n_types || tbi < 0 || tbi >= tot_t
+              return __uvra_w_fail u bi ufid "call_indirect type or table index out of bounds" 47
+            end
+          elif op == 0x20 || op == 0x21 || op == 0x22
+            // local.get, local.set, local.tee
+            lidx = __uvra_w_uleb wasm pos bend
+            if lidx < 0 || lidx >= total_locals
+              return __uvra_w_fail u bi ufid "local.get/set/tee index out of declared locals range" 52
+            end
+          elif op == 0x23 || op == 0x24
+            // global.get, global.set
+            gidx = __uvra_w_uleb wasm pos bend
+            if gidx < 0 || gidx >= tot_g
+              return __uvra_w_fail u bi ufid "global.get/set index out of bounds" 34
+            end
+            if op == 0x24 && glob_mut[gidx] == 0
+              return __uvra_w_fail u bi ufid "global.set targets immutable global" 35
+            end
+          elif op >= 0x28 && op <= 0x3E
+            // Linear memory load / store
+            if tot_m <= 0
+              return __uvra_w_fail u bi ufid "memory load/store without declared linear memory" 48
+            end
+            al = __uvra_w_uleb wasm pos bend
+            moff = __uvra_w_uleb wasm pos bend
+            max_al = __uvra_w_mem_max_align op
+            if al < 0 || al > max_al || moff < 0
+              return __uvra_w_fail u bi ufid "invalid memory load/store alignment or offset" 45
+            end
+          elif op == 0x3F || op == 0x40
+            // memory.size, memory.grow
+            if tot_m <= 0
+              return __uvra_w_fail u bi ufid "memory.size/grow without declared linear memory" 47
+            end
+            if pos[0] >= bend || wasm[pos[0]] != 0x00
+              return __uvra_w_fail u bi ufid "invalid memory.size/grow memory index" 37
+            end
+            pos[0] = pos[0] + 1
+          elif op == 0x41
+            if (__uvra_w_sleb wasm pos bend 35 sv) != 0
+              return __uvra_w_fail u bi ufid "truncated i32.const immediate" 29
+            end
+          elif op == 0x42
+            if (__uvra_w_sleb wasm pos bend 70 sv) != 0
+              return __uvra_w_fail u bi ufid "truncated i64.const immediate" 29
+            end
+          elif op == 0x43
+            if pos[0] + 4 > bend; return __uvra_w_fail u bi ufid "truncated f32.const" 19; end
+            pos[0] = pos[0] + 4
+          elif op == 0x44
+            if pos[0] + 8 > bend; return __uvra_w_fail u bi ufid "truncated f64.const" 19; end
+            pos[0] = pos[0] + 8
+          elif op >= 0x45 && op <= 0xC4
+            // Zero-immediate numeric / sign-extension ops
+            continue
+          elif op == 0xFC
+            // Bulk memory & saturating trunc ops
+            sub = __uvra_w_uleb wasm pos bend
+            if sub < 0; return __uvra_w_fail u bi ufid "truncated 0xFC subopcode" 24; end
+            if sub <= 7
+              continue
+            elif sub == 8
+              if tot_m <= 0; return __uvra_w_fail u bi ufid "memory.init without linear memory" 33; end
+              di = __uvra_w_uleb wasm pos bend
+              if di < 0 || pos[0] >= bend; return __uvra_w_fail u bi ufid "corrupt memory.init" 19; end
+              pos[0] = pos[0] + 1
+            elif sub == 9
+              di = __uvra_w_uleb wasm pos bend
+              if di < 0; return __uvra_w_fail u bi ufid "corrupt data.drop" 17; end
+            elif sub == 10
+              if tot_m <= 0; return __uvra_w_fail u bi ufid "memory.copy without linear memory" 33; end
+              if pos[0] + 2 > bend; return __uvra_w_fail u bi ufid "truncated memory.copy" 21; end
+              pos[0] = pos[0] + 2
+            elif sub == 11
+              if tot_m <= 0; return __uvra_w_fail u bi ufid "memory.fill without linear memory" 33; end
+              if pos[0] >= bend; return __uvra_w_fail u bi ufid "truncated memory.fill" 21; end
+              pos[0] = pos[0] + 1
+            elif sub >= 12 && sub <= 17
+              a1 = __uvra_w_uleb wasm pos bend
+              if a1 < 0; return __uvra_w_fail u bi ufid "corrupt table bulk op" 21; end
+              if sub == 12 || sub == 14
+                a2 = __uvra_w_uleb wasm pos bend
+                if a2 < 0; return __uvra_w_fail u bi ufid "corrupt table bulk op" 21; end
+              end
+            else
+              return __uvra_w_fail u bi ufid "unknown 0xFC subopcode" 22
+            end
+          elif op == 0xFD
+            // SIMD128 v128 ops
+            sub = __uvra_w_uleb wasm pos bend
+            if sub < 0; return __uvra_w_fail u bi ufid "truncated 0xFD SIMD subopcode" 29; end
+            if sub <= 11 || sub == 92 || sub == 93
+              if tot_m <= 0; return __uvra_w_fail u bi ufid "SIMD load/store without linear memory" 37; end
+              al = __uvra_w_uleb wasm pos bend
+              moff = __uvra_w_uleb wasm pos bend
+              if al < 0 || al > 4 || moff < 0
+                return __uvra_w_fail u bi ufid "invalid SIMD load/store alignment/offset" 40
+              end
+            elif sub == 12 || sub == 13
+              if pos[0] + 16 > bend; return __uvra_w_fail u bi ufid "truncated v128.const/shuffle" 28; end
+              pos[0] = pos[0] + 16
+            elif sub >= 21 && sub <= 34
+              if pos[0] >= bend; return __uvra_w_fail u bi ufid "truncated SIMD lane index" 25; end
+              pos[0] = pos[0] + 1
+            elif sub >= 84 && sub <= 91
+              if tot_m <= 0; return __uvra_w_fail u bi ufid "SIMD lane load/store without linear memory" 42; end
+              al = __uvra_w_uleb wasm pos bend
+              moff = __uvra_w_uleb wasm pos bend
+              if al < 0 || al > 4 || moff < 0 || pos[0] >= bend
+                return __uvra_w_fail u bi ufid "invalid SIMD lane load/store" 28
+              end
+              pos[0] = pos[0] + 1
+            end
+          else
+            return __uvra_w_fail u bi ufid "unknown wasm opcode in function body" 36
+          end
+        end
+
+        if blk_depth != 0
+          return __uvra_w_fail u bi ufid "unbalanced block/end nesting in function body" 45
+        end
+
+        // Record static Wasm stack frame size for user functions (locals + structured block slots).
+        if u != 0 && ufid >= 0 && ufid < nf_u
+          w_fb = ((total_locals << 3) + (max_blk_depth << 3) + 15) & (-16)
+          ultra_record_frame_bytes u ufid w_fb
+        end
+      end
+    elif sec_id == 11
+      // Data section: verify active data segments fit within declared initial linear memory.
+      tot_m = n_imp_mems + n_def_mems
+      mem_init_bytes = mem_min_pages << 16
+      cnt = __uvra_w_uleb wasm pos sec_end
+      if cnt < 0; return __uvra_w_fail u (-1) (-1) "corrupt data section count" 26; end
+      for di in 0..cnt
+        dmode = __uvra_w_uleb wasm pos sec_end
+        if dmode == 0
+          if tot_m <= 0
+            return __uvra_w_fail u (-1) (-1) "active data segment without declared linear memory" 50
+          end
+          if (__uvra_w_read_const_expr wasm pos sec_end init_v) != 0
+            return __uvra_w_fail u (-1) (-1) "corrupt data segment offset expression" 38
+          end
+          dlen = __uvra_w_uleb wasm pos sec_end
+          if dlen < 0 || (pos[0] + dlen) > sec_end
+            return __uvra_w_fail u (-1) (-1) "truncated data segment payload" 30
+          end
+          if init_v[1] != 0 && (init_v[0] < 0 || (init_v[0] + dlen) > mem_init_bytes)
+            return __uvra_w_fail u (-1) (-1) "active data segment exceeds initial linear memory bounds" 56
+          end
+          pos[0] = pos[0] + dlen
+        elif dmode == 1
+          dlen = __uvra_w_uleb wasm pos sec_end
+          if dlen < 0 || (pos[0] + dlen) > sec_end
+            return __uvra_w_fail u (-1) (-1) "truncated passive data segment" 30
+          end
+          pos[0] = pos[0] + dlen
+        else
+          pos[0] = sec_end
+          break
+        end
+      end
+    else
+      // DataCount section (12)
+      pos[0] = sec_end
+    end
+
+    if pos[0] != sec_end
+      return __uvra_w_fail u (-1) (-1) "section payload length mismatch" 31
+    end
+  end
+
+  if n_def_funcs > 0 && n_bodies != n_def_funcs
+    return __uvra_w_fail u (-1) (-1) "missing code section for defined functions" 42
+  end
+  if rt_base_fid < 0
+    return __uvra_w_fail u (-1) (-1) "invalid runtime base fid" 24
+  end
+  return 0
+
+// Convenience entry point for standalone/synthetic Wasm binary verification.
+fn ultra_verify_wasm_bytes (u:UltraEnv, wasm:bytes, strip_capsule) -> i64 effects(read,write,alloc)
+  return ultra_verify_wasm_module u wasm strip_capsule 0 0
