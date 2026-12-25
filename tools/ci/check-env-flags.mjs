@@ -62,6 +62,7 @@ const STANDARD_OS_ENV = new Set([
   "USER",
   "WAYLAND_DISPLAY",
   "WINDIR",
+  "XDG_CONFIG_HOME",
   "XDG_SESSION_TYPE",
   "http_proxy",
   "https_proxy",
@@ -142,6 +143,13 @@ export const ALLOWLIST = [
     status: "ok",
     flag: "--libc <glibc|musl>",
     note: "Silent back-compat env fallback for --libc",
+  },
+  {
+    file: "sites/ultra.leostera.dev/install.sh",
+    name: "ULTRA_LIB_PATH",
+    status: "ok",
+    flag: "--default-lib-dir <dir> / --lib-dir <dir>",
+    note: "Back-compat wrapper fallback for <= v0.89 binaries that predate --default-lib-dir",
   },
 
   // --- sites/ultra.leostera.dev/install.ps1 (Windows PowerShell installer) ---
