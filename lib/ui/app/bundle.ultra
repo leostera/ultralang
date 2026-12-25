@@ -1014,6 +1014,162 @@ fn ui_app_bundle_linux_metainfo_xml (s:UiAppBundleSpec) -> bytes effects(read,wr
   return out
 end
 
+fn __ubnd_push_le64 (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  __ubnd_push_le32 out (v & 0xFFFFFFFF)
+  __ubnd_push_le32 out ((v >> 32) & 0xFFFFFFFF)
+  return 0
+end
+
+fn __ubnd_read_le64 (b:bytes, off:i64) -> i64 effects(read)
+  lo = __ubnd_read_le32 b off
+  hi = __ubnd_read_le32 b (off + 4)
+  return lo | (hi << 32)
+end
+
+fn __ubnd_patch_le16 (b:bytes, off:i64, v:i64) -> i64 effects(read,write)
+  p = bytes_as_ptr b
+  p[off] = (v & 255)
+  p[off + 1] = ((v >> 8) & 255)
+  return 0
+end
+
+fn __ubnd_patch_le64 (b:bytes, off:i64, v:i64) -> i64 effects(read,write)
+  p = bytes_as_ptr b
+  for i in 0..8
+    p[off + i] = ((v >> (i * 8)) & 255)
+  end
+  return 0
+end
+
+// Append a valid `SHT_NOTE` (`.note.ultralang`) section containing app id, version, and name
+// to any little-endian ELF64 executable without modifying `PT_LOAD` or runtime virtual addresses.
+// Readable via `readelf -n` and `readelf -S`. Returns total output size (> 0) or <= 0 on invalid ELF64.
+fn ui_elf_append_app_note (elf_in:bytes, app_id_p:i64, app_id_l:i64, ver_p:i64, ver_l:i64, name_p:i64, name_l:i64, out_elf:bytes) -> i64 effects(read,write,alloc)
+  if elf_in == 0 || out_elf == 0; return -1; end
+  n = bytes_len elf_in
+  if n < 64; return -1; end
+  // Verify ELF64 little-endian magic: \x7fELF, class=2 (64-bit), data=1 (LE)
+  if (elf_in[0] & 255) != 0x7F || (elf_in[1] & 255) != 69 || (elf_in[2] & 255) != 76 || (elf_in[3] & 255) != 70; return -1; end
+  if (elf_in[4] & 255) != 2 || (elf_in[5] & 255) != 1; return -1; end
+
+  bytes_clear out_elf
+  bytes_push out_elf (bytes_ptr elf_in) n
+
+  // Build Elf64_Nhdr + name ("ULTRALANG\0") + desc ("id=...;version=...;name=...\0")
+  desc = bytes_new 128
+  bytes_push desc "id=" 3
+  if app_id_p != 0 && app_id_l > 0; bytes_push desc app_id_p app_id_l; end
+  bytes_push desc ";version=" 9
+  if ver_p != 0 && ver_l > 0; bytes_push desc ver_p ver_l; else; bytes_push desc "0.89" 4; end
+  bytes_push desc ";name=" 6
+  if name_p != 0 && name_l > 0; bytes_push desc name_p name_l; end
+  bytes_push_u8 desc 0
+
+  note = bytes_new (24 + (bytes_len desc) + 4)
+  __ubnd_push_le32 note 10               // namesz = len("ULTRALANG\0")
+  __ubnd_push_le32 note (bytes_len desc) // descsz
+  __ubnd_push_le32 note 0x554C5452       // type = "ULTR"
+  bytes_push note "ULTRALANG" 9
+  bytes_push_u8 note 0
+  bytes_push_u8 note 0
+  bytes_push_u8 note 0 // 4-byte align name (12 B)
+  bytes_push note (bytes_ptr desc) (bytes_len desc)
+  while ((bytes_len note) & 3) != 0; bytes_push_u8 note 0; end
+
+  // Align output to 4 bytes and append `.note.ultralang`
+  while ((bytes_len out_elf) & 3) != 0; bytes_push_u8 out_elf 0; end
+  note_off = bytes_len out_elf
+  note_len = bytes_len note
+  bytes_push out_elf (bytes_ptr note) note_len
+
+  e_shoff     = __ubnd_read_le64 elf_in 40
+  e_shentsize = __ubnd_read_le16 elf_in 58
+  e_shnum     = __ubnd_read_le16 elf_in 60
+  e_shstrndx  = __ubnd_read_le16 elf_in 62
+
+  if e_shoff == 0 || e_shnum == 0 || e_shentsize != 64 || (e_shoff + e_shnum * 64) > n
+    // Fresh minimal section header table: [NULL, .note.ultralang, .shstrtab]
+    shstr_off = bytes_len out_elf
+    bytes_push_u8 out_elf 0
+    bytes_push out_elf ".note.ultralang" 15
+    bytes_push_u8 out_elf 0
+    bytes_push out_elf ".shstrtab" 9
+    bytes_push_u8 out_elf 0
+    shstr_len = 27
+
+    while ((bytes_len out_elf) & 7) != 0; bytes_push_u8 out_elf 0; end
+    shoff = bytes_len out_elf
+    // Shdr 0: SHT_NULL
+    for zi in 0..64; bytes_push_u8 out_elf 0; end
+    // Shdr 1: .note.ultralang (SHT_NOTE = 7)
+    __ubnd_push_le32 out_elf 1        // sh_name
+    __ubnd_push_le32 out_elf 7        // sh_type = SHT_NOTE
+    __ubnd_push_le64 out_elf 0        // sh_flags
+    __ubnd_push_le64 out_elf 0        // sh_addr
+    __ubnd_push_le64 out_elf note_off // sh_offset
+    __ubnd_push_le64 out_elf note_len // sh_size
+    __ubnd_push_le32 out_elf 0        // sh_link
+    __ubnd_push_le32 out_elf 0        // sh_info
+    __ubnd_push_le64 out_elf 4        // sh_addralign
+    __ubnd_push_le64 out_elf 0        // sh_entsize
+    // Shdr 2: .shstrtab (SHT_STRTAB = 3)
+    __ubnd_push_le32 out_elf 17        // sh_name
+    __ubnd_push_le32 out_elf 3         // sh_type = SHT_STRTAB
+    __ubnd_push_le64 out_elf 0         // sh_flags
+    __ubnd_push_le64 out_elf 0         // sh_addr
+    __ubnd_push_le64 out_elf shstr_off // sh_offset
+    __ubnd_push_le64 out_elf shstr_len // sh_size
+    __ubnd_push_le32 out_elf 0         // sh_link
+    __ubnd_push_le32 out_elf 0         // sh_info
+    __ubnd_push_le64 out_elf 1         // sh_addralign
+    __ubnd_push_le64 out_elf 0         // sh_entsize
+
+    __ubnd_patch_le64 out_elf 40 shoff
+    __ubnd_patch_le16 out_elf 58 64
+    __ubnd_patch_le16 out_elf 60 3
+    __ubnd_patch_le16 out_elf 62 2
+  else
+    // Extend existing section header table + copy/grow existing .shstrtab
+    old_str_sh = e_shoff + e_shstrndx * 64
+    old_str_off = if e_shstrndx < e_shnum then (__ubnd_read_le64 elf_in (old_str_sh + 24)) else 0 end
+    old_str_sz  = if e_shstrndx < e_shnum then (__ubnd_read_le64 elf_in (old_str_sh + 32)) else 0 end
+    new_str_off = bytes_len out_elf
+    if old_str_off > 0 && old_str_sz > 0 && (old_str_off + old_str_sz) <= n
+      bytes_push out_elf ((bytes_ptr elf_in) + old_str_off) old_str_sz
+    else
+      bytes_push_u8 out_elf 0
+      old_str_sz = 1
+    end
+    note_name_off = old_str_sz
+    bytes_push out_elf ".note.ultralang" 15
+    bytes_push_u8 out_elf 0
+    new_str_sz = (bytes_len out_elf) - new_str_off
+
+    while ((bytes_len out_elf) & 7) != 0; bytes_push_u8 out_elf 0; end
+    new_shoff = bytes_len out_elf
+    bytes_push out_elf ((bytes_ptr elf_in) + e_shoff) (e_shnum * 64)
+    if e_shstrndx < e_shnum
+      __ubnd_patch_le64 out_elf (new_shoff + e_shstrndx * 64 + 24) new_str_off
+      __ubnd_patch_le64 out_elf (new_shoff + e_shstrndx * 64 + 32) new_str_sz
+    end
+    // Append new SHT_NOTE section header for `.note.ultralang`
+    __ubnd_push_le32 out_elf note_name_off
+    __ubnd_push_le32 out_elf 7
+    __ubnd_push_le64 out_elf 0
+    __ubnd_push_le64 out_elf 0
+    __ubnd_push_le64 out_elf note_off
+    __ubnd_push_le64 out_elf note_len
+    __ubnd_push_le32 out_elf 0
+    __ubnd_push_le32 out_elf 0
+    __ubnd_push_le64 out_elf 4
+    __ubnd_push_le64 out_elf 0
+
+    __ubnd_patch_le64 out_elf 40 new_shoff
+    __ubnd_patch_le16 out_elf 60 (e_shnum + 1)
+  end
+  return bytes_len out_elf
+end
+
 // Write a complete, directly executable & `appimagetool`-ready Linux AppImage `AppDir`:
 //   - `<AppDir>/AppRun` (`chmod +x` POSIX launcher)
 //   - `<AppDir>/usr/bin/<exec_name>` (copied from `spec.binary_path` if non-empty, `chmod +x`)
@@ -1061,12 +1217,21 @@ fn ui_app_bundle_write_appdir (appdir_p:i64, appdir_l:i64, spec:UiAppBundleSpec)
   end
   _ = __ubnd_chmod_x apprun_p
 
-  // 2. Copy Linux ELF binary into `usr/bin/<exec_name>` if provided
+  // 2. Copy Linux ELF binary into `usr/bin/<exec_name>` if provided (embedding `.note.ultralang` for ELF64)
   if spec.binary_path != 0 && (bytes_len spec.binary_path) > 0
     bin_b:bytes = file_read (bytes_ptr spec.binary_path) (bytes_len spec.binary_path)
     if bin_b == 0 || (bytes_len bin_b) <= 0; return -3; end
+    out_bin:bytes = bin_b
+    if (bytes_len bin_b) >= 64 && (bin_b[0] & 255) == 0x7F && (bin_b[1] & 255) == 69 && (bin_b[2] & 255) == 76 && (bin_b[3] & 255) == 70 && (bin_b[4] & 255) == 2
+      noted = bytes_new ((bytes_len bin_b) + 512)
+      vp = if spec.short_version != 0 then (bytes_ptr spec.short_version) else "0.89" end
+      vl = if spec.short_version != 0 then (bytes_len spec.short_version) else 4 end
+      if (ui_elf_append_app_note bin_b (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id) vp vl (bytes_ptr spec.name) (bytes_len spec.name) noted) > 0
+        out_bin = noted
+      end
+    end
     dst_bin = __ubnd_join2 (bytes_ptr bin_dir) (bytes_len bin_dir) (bytes_ptr spec.exec_name) (bytes_len spec.exec_name)
-    if (file_write (bytes_ptr dst_bin) (bytes_len dst_bin) (bytes_ptr bin_b) (bytes_len bin_b)) != 0
+    if (file_write (bytes_ptr dst_bin) (bytes_len dst_bin) (bytes_ptr out_bin) (bytes_len out_bin)) != 0
       return -4
     end
     _ = __ubnd_chmod_x dst_bin
