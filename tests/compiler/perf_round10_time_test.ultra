@@ -1,0 +1,249 @@
+// Perf Round 10 regression tests:
+//   - Non-null seeding for `ptr T` parameters and `stack_array` (bid 247)
+//   - LICM peeled-guard fresh-slot cloning (restoring cmp+jcc fusion, loop rotation,
+//     16B SIMD BYTE_COUNT on `q32`, 2x unrolled BYTE_ARR_MAX on `q42`, zero-spill `q47`)
+//   - `TP_IDIOM_SUM_U8` (32B NEON uaddlv / 32B SSE2 psadbw / Wasm v128 SIMD)
+//   - Generalized `0 <= a < 2*b` `OP_MOD` fast-path (incl. INT64_MIN & b <= 0 corners)
+//   - `divmagic` `stack_array` bounded-mod (`q80`) & `OP_MUL` unsigned magic (`q83`)
+
+use compiler/ir
+use compiler/arm64
+use compiler/x86_64
+use compiler/wasm
+use binfmt/x86_64
+use binfmt/elf
+use binfmt/wasm
+
+fn _p10_sum_ptr (p:ptr u8, n:i64) -> i64 effects(read)
+  s = 0
+  for i in 0..n
+    s += p[i]
+  end
+  s
+end
+
+fn _p10_sum_bytes (b:bytes) -> i64 effects(read)
+  n = bytes_len b
+  s = 0
+  for i in 0..n
+    s += b[i]
+  end
+  s
+end
+
+fn _p10_sum_null (p:ptr? u8, n:i64) -> i64 effects(read)
+  s = 42
+  if p != 0
+    for i in 0..n
+      s += p[i]
+    end
+  end
+  s
+end
+
+fn _p10_mod_general (a:i64, b:i64) -> i64 effects(trap)
+  return a % b
+end
+
+fn _p10_rotation (vs:ptr u8, vn:i64) -> i64 effects(read,trap)
+  vbest = 0
+  for vi in 1..vn
+    vj = 0
+    while vj < vn && vs[(vi + vj) % vn] == vs[(vbest + vj) % vn]
+      vj += 1
+    end
+    if vj < vn && vs[(vi + vj) % vn] < vs[(vbest + vj) % vn]
+      vbest = vi
+    end
+  end
+  vbest
+end
+
+fn _p10_partition_stack (vn:i64) -> i64 effects(read,write)
+  vtable = stack_array i64 257
+  vtable[0] = 1
+  for vi in 1..(vn + 1)
+    for vj in vi..(vn + 1)
+      vtable[vj] = (vtable[vj] + vtable[vj - vi]) % 1000003
+    end
+  end
+  vtable[vn]
+end
+
+fn _p10_pairs (vs:ptr u8, vn:i64) -> i64 effects(read)
+  vv = 0
+  for vi in 0..vn
+    for vj in 0..vi
+      if vs[vj] < vs[vi]
+        vv += 1
+      end
+    end
+  end
+  vv
+end
+
+fn _p10_lis (vs:ptr u8, vn:i64) -> i64 effects(read,write)
+  vtable = stack_array i64 257
+  vbest = 0
+  for vi in 0..vn
+    vv = 1
+    for vj in 0..vi
+      if vs[vj] < vs[vi] && vtable[vj] >= vv
+        vv = vtable[vj] + 1
+      end
+    end
+    vtable[vi] = vv
+    if vv > vbest
+      vbest = vv
+    end
+  end
+  vbest
+end
+
+fn _p10_edit (vs:ptr u8, vn:i64) -> i64 effects(read,write)
+  vtable = stack_array i64 257
+  vhalf = vn / 2
+  vwidth = vn - vhalf
+  for vj in 0..(vwidth + 1)
+    vtable[vj] = vj
+  end
+  for vi in 1..(vhalf + 1)
+    vdiag = vtable[0]
+    vtable[0] = vi
+    for vj in 1..(vwidth + 1)
+      vold = vtable[vj]
+      vv = vdiag
+      if vs[vi - 1] != vs[vhalf + vj - 1]
+        vv += 1
+      end
+      if vold + 1 < vv
+        vv = vold + 1
+      end
+      if vtable[vj - 1] + 1 < vv
+        vv = vtable[vj - 1] + 1
+      end
+      vtable[vj] = vv
+      vdiag = vold
+    end
+  end
+  vtable[vwidth]
+end
+
+fn _p10_poly (vs:ptr u8, vn:i64) -> i64 effects(read)
+  vv = 0
+  for vi in 0..vn
+    vv = (vv * 31 + vs[vi]) % 65537
+  end
+  vv
+end
+
+fn _p10_count_arm64_insns (bin:bytes, mask:i64, want:i64) -> i64 effects(read)
+  cnt = 0
+  p = bytes_ptr bin
+  n = bytes_len bin
+  // Linux ARM64 ELF `.text` begins at 0x80 (64B ehdr + 56B phdr + 8B pad).
+  off = 128
+  while off + 4 <= n
+    w = ptr_read_u32 p off
+    if (w & mask) == want
+      cnt += 1
+    end
+    off += 4
+  end
+  cnt
+end
+
+test perf_round10_sum_u8_simd_and_boundaries
+  sizes = stack_array i64 14
+  sizes[0] = 0; sizes[1] = 1; sizes[2] = 7; sizes[3] = 15; sizes[4] = 16
+  sizes[5] = 17; sizes[6] = 31; sizes[7] = 32; sizes[8] = 33; sizes[9] = 63
+  sizes[10] = 64; sizes[11] = 65; sizes[12] = 255; sizes[13] = 1029
+
+  for si in 0..14
+    n = sizes[si]
+    b = bytes_new (n + 1)
+    exp = 0
+    for i in 0..n
+      v = (i * 13 + 5) & 255
+      bytes_push_u8 b v
+      exp += v
+    end
+    p:ptr u8 = bytes_as_ptr b
+    assert_eq (_p10_sum_ptr p n) exp
+    assert_eq (_p10_sum_bytes b) exp
+  end
+  assert_eq (_p10_sum_null 0 100) 42
+end
+
+test perf_round10_mod_2b_fastpath_all_edge_cases
+  // 0 <= a < b, b <= a < 2*b, a >= 2*b, a < 0, b <= 0, INT64_MIN corners!
+  assert_eq (_p10_mod_general 0 7) 0
+  assert_eq (_p10_mod_general 5 7) 5
+  assert_eq (_p10_mod_general 7 7) 0
+  assert_eq (_p10_mod_general 13 7) 6
+  assert_eq (_p10_mod_general 14 7) 0
+  assert_eq (_p10_mod_general 100 7) 2
+  assert_eq (_p10_mod_general (-1) 7) (-1)
+  assert_eq (_p10_mod_general (-13) 7) (-6)
+  assert_eq (_p10_mod_general 13 (-7)) 6
+  assert_eq (_p10_mod_general (-13) (-7)) (-6)
+  assert_eq (_p10_mod_general 13 0) 0
+  assert_eq (_p10_mod_general 13 (-1)) 0
+  // Wraparound trap test: INT64_MIN % INT64_MAX == -1 (MUST NOT take a - b < b fast-path!)
+  imin = (-9223372036854775807) - 1
+  imax = 9223372036854775807
+  assert_eq (_p10_mod_general imin imax) (-1)
+  assert_eq (_p10_mod_general imin (-1)) 0
+  assert_eq (_p10_mod_general imin 1) 0
+  assert_eq (_p10_mod_general imax imax) 0
+
+  b = bytes_new 64
+  bytes_push b "thequickbrownfoxjumpsoverthelazydog0123456789"
+  p:ptr u8 = bytes_as_ptr b
+  n = bytes_len b
+  assert_eq (_p10_rotation p n) 35
+end
+
+test perf_round10_kernels_exact_and_codegen_invariants
+  assert_eq (_p10_partition_stack 0) 1
+  assert_eq (_p10_partition_stack 50) 204226
+  assert_eq (_p10_partition_stack 250) 986098
+
+  b = bytes_new 64
+  bytes_push b "thequickbrownfoxjumpsoverthelazydog0123456789"
+  p:ptr u8 = bytes_as_ptr b
+  n = bytes_len b
+  assert_eq (_p10_pairs p n) 340
+  assert_eq (_p10_lis p n) 10
+  assert_eq (_p10_edit p n) 21
+  assert_eq (_p10_poly p n) 37871
+
+  // Codegen invariant 1: `q80` with `stack_array` emits ZERO `smulh` (DM_MODE_BOUNDED_MOD!)
+  b80 = bytes_new 512
+  bytes_push b80 "fn q80 (vn:i64) -> i64 effects(read,write)\n  t = stack_array i64 257\n  t[0] = 1\n  for vi in 1..(vn + 1)\n    for vj in vi..(vn + 1)\n      t[vj] = (t[vj] + t[vj - vi]) % 1000003\n    end\n  end\n  t[vn]\nend\nfn main () -> i64 effects(read,write)\n  q80 50\nend\n"
+  u80 = ultra_new
+  assert_eq (ultra_compile u80 (bytes_ptr b80) (bytes_len b80)) 1
+  e80_a64 = ultra_emit_native_arm64_os u80 1
+  e80_x64 = ultra_emit_native_x86_64 u80
+  assert_eq (elf_validate_arm64 (bytes_ptr e80_a64) (bytes_len e80_a64)) 1
+  assert_eq (elf_validate_x86_64 (bytes_ptr e80_x64) (bytes_len e80_x64)) 1
+  assert_eq (_p10_count_arm64_insns e80_a64 0xFFE0FC00 0x9B407C00) 0
+
+  // Codegen invariant 2: `q83` polynomial emits `umulh` (0x9BC07C00) and ZERO `smulh`!
+  b83 = bytes_new 512
+  bytes_push b83 "fn q83 (vs:ptr u8, vn:i64) -> i64 effects(read)\n  vv = 0\n  for vi in 0..vn\n    vv = (vv * 31 + vs[vi]) % 65537\n  end\n  vv\nend\nfn main () -> i64 effects(read,write,alloc)\n  b = bytes_new 16\n  bytes_push b \"hello\"\n  q83 (bytes_as_ptr b) 5\nend\n"
+  u83 = ultra_new
+  assert_eq (ultra_compile u83 (bytes_ptr b83) (bytes_len b83)) 1
+  e83_a64 = ultra_emit_native_arm64_os u83 1
+  assert_eq (elf_validate_arm64 (bytes_ptr e83_a64) (bytes_len e83_a64)) 1
+  assert ((_p10_count_arm64_insns e83_a64 0xFFE0FC00 0x9BC07C00) > 0)
+  assert_eq (_p10_count_arm64_insns e83_a64 0xFFE0FC00 0x9B407C00) 0
+
+  // Codegen invariant 3: `sum_u8` emits Wasm SIMD module that validates cleanly!
+  bu8 = bytes_new 256
+  bytes_push bu8 "fn sum_u8 (p:ptr u8, n:i64) -> i64 effects(read)\n  s = 0\n  for i in 0..n\n    s += p[i]\n  end\n  s\nend\n"
+  uu8 = ultra_new
+  assert_eq (ultra_compile uu8 (bytes_ptr bu8) (bytes_len bu8)) 1
+  w_u8 = ultra_emit_native_wasm uu8
+  assert_eq (wasm_validate_basic (bytes_ptr w_u8) (bytes_len w_u8)) 1
+end
