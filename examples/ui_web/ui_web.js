@@ -79,10 +79,10 @@ function keyToCode(e) {
   if (e.key === 'Tab')        return 9;
   if (e.key === 'Enter')      return 13;
   if (e.key === 'Escape')     return 27;
-  if (e.key === 'ArrowLeft')  return 37;
-  if (e.key === 'ArrowUp')    return 38;
-  if (e.key === 'ArrowRight') return 39;
-  if (e.key === 'ArrowDown')  return 40;
+  if (e.key === 'ArrowLeft')  return 256;
+  if (e.key === 'ArrowUp')    return 257;
+  if (e.key === 'ArrowRight') return 258;
+  if (e.key === 'ArrowDown')  return 259;
   if (e.key.length === 1) {
     const cp = e.key.charCodeAt(0);
     if (cp >= 32 && cp <= 126) return cp;
