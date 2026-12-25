@@ -1,4 +1,4 @@
-import { bytes, read, write, check } from './wasm.js'
+import { bytes, ptr, read, write, check } from './wasm.js'
 
 // Separate each run from the page so even non-terminating input can be stopped.
 // app.wasm selects the export, parses the integers and formats the arguments.
@@ -8,7 +8,7 @@ async function compile(module, appModule, source, input) {
   const ux = (await WebAssembly.instantiate(module)).exports
   const env = ux.ultra_new()
   const buf = write(ux, source)
-  if (ux.ultra_compile(env, ux.bytes_ptr(buf), ux.bytes_len(buf)) !== 1n)
+  if (ux.ultra_compile(env, ptr(ux, buf), ux.bytes_len(buf)) !== 1n)
     throw new Error('The compiler could not read this program. Check the UltraLang syntax.')
   const wasm = bytes(ux, ux.ultra_emit_native_wasm(env))
   const cMs = performance.now() - start

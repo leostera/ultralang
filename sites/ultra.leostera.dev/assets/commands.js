@@ -1,4 +1,4 @@
-import { bytes, read, loadModule } from './wasm.js'
+import { bytes, ptr, read, loadModule } from './wasm.js'
 export { demos } from './data-demos.js'
 
 const encoder = new TextEncoder()
@@ -7,7 +7,7 @@ const encoder = new TextEncoder()
 export function put(ex, value) {
   const data = typeof value === 'string' ? encoder.encode(value) : value
   const handle = ex.web_input(BigInt(data.byteLength))
-  new Uint8Array(ex.memory.buffer, Number(ex.bytes_ptr(handle)), data.byteLength).set(data)
+  new Uint8Array(ex.memory.buffer, Number(ptr(ex, handle)), data.byteLength).set(data)
   return handle
 }
 

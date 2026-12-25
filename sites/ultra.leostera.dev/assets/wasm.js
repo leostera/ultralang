@@ -8,8 +8,12 @@ export async function loadModule(name) {
   return WebAssembly.compile(await response.arrayBuffer())
 }
 
+export function ptr(ex, handle) {
+  return (ex.bytes_as_ptr ?? ex.bytes_ptr)(handle)
+}
+
 export function bytes(ex, handle) {
-  return new Uint8Array(ex.memory.buffer, Number(ex.bytes_ptr(handle)), Number(ex.bytes_len(handle))).slice()
+  return new Uint8Array(ex.memory.buffer, Number(ptr(ex, handle)), Number(ex.bytes_len(handle))).slice()
 }
 
 export function read(ex, handle) {
@@ -38,7 +42,7 @@ export async function check(module, source) {
   const start = performance.now()
   const cx = (await WebAssembly.instantiate(module)).exports
   const buf = write(cx, source)
-  const model = cx.checker_parse(cx.bytes_ptr(buf), cx.bytes_len(buf))
+  const model = cx.checker_parse(ptr(cx, buf), cx.bytes_len(buf))
   if (!model) return { ok: 0, states: 0, ex: 0, trace: '', err: 'Check the state machine syntax.', ms: performance.now() - start }
   const ok = Number(cx.checker_run(model, 10000n) === 1n)
   const trace = cx.bytes_new(512n)
