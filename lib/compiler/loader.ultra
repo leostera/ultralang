@@ -32,6 +32,7 @@ struct UltracLoader
   pure_fn_n: i64
   file_n: i64
   module_paths_by_logical_key: i64
+  canonical_path_aliases: i64
   units: i64
   resolution_roots_by_path: i64
   resolution_kinds_by_path: i64
@@ -107,6 +108,7 @@ fn uc_loader_new (sd_p, sd_l) effects(read,write,alloc)
   ld.pure_fn_n = 0
   ld.file_n = 0
   ld.module_paths_by_logical_key = map_new
+  ld.canonical_path_aliases = map_new
   ld.units = vec_new 16
   ld.resolution_roots_by_path = map_new
   ld.resolution_kinds_by_path = map_new
@@ -155,10 +157,50 @@ fn uc_loader_set_target (ld:UltracLoader, tp, tl) effects(read,write,alloc)
   return 0
 end
 
+// POSIX single-quote shell escaping: wraps in '...' and replaces ' with '\''
+fn uc_push_sh_quoted (dst:bytes, p, l) effects(read,write,alloc)
+  bytes_push_u8 dst '\''
+  for i in 0..l
+    c = ptr_cast(u8, p)[i]
+    if c == '\''
+      bytes_push dst "'\\''"
+    else
+      bytes_push_u8 dst c
+    end
+  end
+  bytes_push_u8 dst '\''
+  return 0
+end
+
+// Returns 1 iff `p1[0..l1]` and `p2[0..l2]` resolve to the exact same file on disk
+// (identical device and inode via POSIX `test -ef`, handling relative vs absolute
+// paths and symlinks while failing closed on genuinely distinct files).
+fn uc_same_file_path (p1, l1, p2, l2) effects(read,write,alloc,io)
+  if l1 <= 0 || l2 <= 0
+    return 0
+  end
+  if l1 == l2 && (mem_eq p1 p2 l1) != 0
+    return 1
+  end
+  if (path_stat p1 l1) < 0 || (path_stat p2 l2) < 0
+    return 0
+  end
+  cmd = bytes_new (l1 + l2 + 32)
+  bytes_push cmd "test " 5
+  uc_push_sh_quoted cmd p1 l1
+  bytes_push cmd " -ef " 5
+  uc_push_sh_quoted cmd p2 l2
+  rc = proc_exec (bytes_as_ptr cmd) (bytes_len cmd) 0
+  return if rc == 0 then 1 else 0 end
+end
+
 // A logical lib: key is not source identity. Bind it to one resolved path before
-// any visited-key shortcut. Distinct paths fail closed, even for identical bytes:
+// any visited-key shortcut. Distinct files fail closed, even for identical bytes:
 // content equality does not establish identical relative-import environments.
-fn uc_bind_module_path (ld:UltracLoader, key:bytes, path:bytes) effects(read,write,alloc)
+// If two spellings (e.g. relative `lib/...` and `$PWD/lib/...` via ULTRA_LIB_PATH)
+// refer to the exact same file (device+inode), canonicalize `path` to the first
+// bound path and return 2 so visited_paths & module_ids dedup cleanly.
+fn uc_bind_module_path (ld:UltracLoader, key:bytes, path:bytes) effects(read,write,alloc,io)
   kp = bytes_as_ptr key
   kl = bytes_len key
   pp = bytes_as_ptr path
@@ -172,6 +214,21 @@ fn uc_bind_module_path (ld:UltracLoader, key:bytes, path:bytes) effects(read,wri
   order = mem_cmp previous_p previous_l pp pl
   if order == 0
     return 1
+  end
+  if (map_has ld.canonical_path_aliases pp pl) != 0
+    ap = map_get_ptr ld.canonical_path_aliases pp pl
+    al = map_get_len ld.canonical_path_aliases pp pl
+    if (mem_cmp ap al previous_p previous_l) == 0
+      bytes_clear path
+      bytes_push path previous_p previous_l
+      return 2
+    end
+  end
+  if (uc_same_file_path previous_p previous_l pp pl) != 0
+    map_set ld.canonical_path_aliases pp pl previous_p previous_l
+    bytes_clear path
+    bytes_push path previous_p previous_l
+    return 2
   end
   message = bytes_new 256
   bytes_push message "conflicting module paths for `"
@@ -228,21 +285,6 @@ fn uc_record_unit (ld:UltracLoader, path:bytes, raw:bytes, is_std, load_role) ef
   units:vec = ld.units
   vec_push units unit
   return unit
-end
-
-// POSIX single-quote shell escaping: wraps in '...' and replaces ' with '\''
-fn uc_push_sh_quoted (dst:bytes, p, l) effects(read,write,alloc)
-  bytes_push_u8 dst '\''
-  for i in 0..l
-    c = ptr_cast(u8, p)[i]
-    if c == '\''
-      bytes_push dst "'\\''"
-    else
-      bytes_push_u8 dst c
-    end
-  end
-  bytes_push_u8 dst '\''
-  return 0
 end
 
 fn uc_is_dir (p, l) effects(read,alloc,io)
@@ -2070,8 +2112,20 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
 
   skey = bytes_new 64
   has_skey = uc_std_key_ex (bytes_as_ptr sd_norm) (bytes_len sd_norm) np nl skey
-  if has_skey != 0 && (uc_bind_module_path ld skey norm) == 0
-    return 0
+  orig_norm:bytes = 0
+  if has_skey != 0
+    orig_norm = bytes_new nl
+    bytes_push orig_norm np nl
+    bind_rc = uc_bind_module_path ld skey norm
+    if bind_rc == 0
+      return 0
+    end
+    if bind_rc == 2
+      np = bytes_as_ptr norm
+      nl = bytes_len norm
+    else
+      orig_norm = 0
+    end
   end
   st = map_get_i64 ld.visited_paths np nl 0
   if st == 1
@@ -2079,6 +2133,10 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     return 0
   end
   if st == 2
+    if orig_norm != 0
+      canon_mid = map_get_i64 module_ids_by_path np nl 0
+      map_set_i64 module_ids_by_path (bytes_as_ptr orig_norm) (bytes_len orig_norm) canon_mid
+    end
     return 1
   end
 
@@ -2169,6 +2227,9 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   end
   mod_has_exp[mod_id] = has_exp
   map_set_i64 module_ids_by_path np nl mod_id
+  if orig_norm != 0
+    map_set_i64 module_ids_by_path (bytes_as_ptr orig_norm) (bytes_len orig_norm) mod_id
+  end
 
   // Pass 2: Emit structured per-module compilation-unit headers BEFORE `unit.merged_line_start`
   // so `unit.merged_line_start..unit.merged_line_end` remains 1-to-1 with `unit.raw_source` lines,
