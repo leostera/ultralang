@@ -184,6 +184,23 @@ struct UltraChecker
   fn_blk_in_else:i64
   fn_blk_arm_val:i64
   fn_blk_arm_cond:i64
+  // Soundness & lint state (div/rem/mod/overflow traps, incomplete fn tracking,
+  // dead_tx bitset, vacuous inv lint, deadlock detection)
+  eval_trap:i64
+  fn_incomplete_id:i64
+  fn_name_buf:i64
+  fn_name_off:i64
+  fn_name_len:i64
+  fn_err_buf:i64
+  fn_err_off:i64
+  fn_err_len:i64
+  tx_fired:i64
+  dead_tx_count:i64
+  vacuous_inv:i64
+  vacuous_inv_count:i64
+  check_deadlock:i64
+  deadlock_inv_name:i64
+  deny_dead_tx:i64
 end
 
 struct ChkState
@@ -312,6 +329,22 @@ fn __chk_new () effects(write,alloc)
   ch.model_line_kind = vec_new 32
   ch.has_state = 0
   ch.in_fn_mode = 0
+
+  ch.eval_trap = 0
+  ch.fn_incomplete_id = -1
+  ch.fn_name_buf = bytes_new 128
+  ch.fn_name_off = vec_new 16
+  ch.fn_name_len = vec_new 16
+  ch.fn_err_buf = bytes_new 256
+  ch.fn_err_off = vec_new 16
+  ch.fn_err_len = vec_new 16
+  ch.tx_fired = vec_new 16
+  ch.dead_tx_count = 0
+  ch.vacuous_inv = vec_new 16
+  ch.vacuous_inv_count = 0
+  ch.check_deadlock = 0
+  ch.deadlock_inv_name = bytes_new 32
+  ch.deny_dead_tx = 0
   return ch
 
 fn __chk_err (ch:UltraChecker, msg_p, msg_l) effects(read,write,alloc,trap)
@@ -522,7 +555,11 @@ fn __chk_emit (ch:UltraChecker, kind, a, b, c) effects(read,write,alloc)
   vec_push ch.op_a a
   vec_push ch.op_b b
   vec_push ch.op_c c
-  vec_push ch.op_d 0
+  d = 0
+  if kind == 7 || kind == 8 || kind == 24
+    d = ch.cur_cond_slot
+  end
+  vec_push ch.op_d d
   return ch.cur_param_cnt + (idx - ch.cur_op_start)
 
 fn __chk_emit4 (ch:UltraChecker, kind, a, b, c, d) effects(read,write,alloc)
@@ -783,6 +820,16 @@ fn __chk_parse_primary (ch:UltraChecker) effects(read,write,alloc,trap)
   ch.expr_depth = ch.expr_depth - 1
   return r
 
+fn __chk_push_cond (ch:UltraChecker, old_c, cond_slot) effects(read,write,alloc)
+  if old_c == 0
+    ch.cur_cond_slot = cond_slot + 1
+  else
+    ch.cur_cond_slot = old_c
+    comb = __chk_emit ch 8 20 (old_c - 1) cond_slot
+    ch.cur_cond_slot = comb + 1
+  end
+  return 0
+
 fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
   if ch.status == -1
     return -1
@@ -845,6 +892,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
 
   // Conditional expression: `if <cond> then <t> else <f>`
   if (__chk_tok_eq ch p "if" 2) != 0
+    old_c = ch.cur_cond_slot
     ch.tok_pos = p + 1
     cs = __chk_parse_expr ch 1
     if ch.status == -1; return -1; end
@@ -852,13 +900,18 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       return __chk_err ch "expected 'then' in if-expression" 32
     end
     ch.tok_pos += 1
+    __chk_push_cond ch old_c cs
     ts = __chk_parse_expr ch 1
+    ch.cur_cond_slot = old_c
     if ch.status == -1; return -1; end
     if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos "else" 4) == 0
       return __chk_err ch "expected 'else' in if-expression" 32
     end
     ch.tok_pos += 1
+    not_cs = __chk_emit ch 7 3 cs 0
+    __chk_push_cond ch old_c not_cs
     fs = __chk_parse_expr ch 1
+    ch.cur_cond_slot = old_c
     if ch.status == -1; return -1; end
     if ch.tok_pos < ch.tok_end && (__chk_tok_eq ch ch.tok_pos "end" 3) != 0
       ch.tok_pos += 1
@@ -1545,7 +1598,15 @@ fn __chk_parse_expr (ch:UltraChecker, min_prec) effects(read,write,alloc,trap)
       // `=>` is right-associative
       next_prec = prec
     end
+    old_c = ch.cur_cond_slot
+    if bop == 20 || bop == 22
+      __chk_push_cond ch old_c lhs
+    elif bop == 21
+      not_lhs = __chk_emit ch 7 3 lhs 0
+      __chk_push_cond ch old_c not_lhs
+    end
     rhs = __chk_parse_expr ch next_prec
+    ch.cur_cond_slot = old_c
     if ch.status == -1
       return -1
     end
@@ -1957,6 +2018,7 @@ fn __chk_is_inv_pred_kw (ch:UltraChecker, idx) effects(read)
   if (__chk_tok_eq ch idx "count_bound" 11) != 0; return 1; end
   if (__chk_tok_eq ch idx "reg_bound" 9) != 0; return 1; end
   if (__chk_tok_eq ch idx "expr" 4) != 0; return 1; end
+  if (__chk_tok_eq ch idx "no_deadlock" 11) != 0; return 1; end
   return 0
 
 fn __chk_push_inv (ch:UltraChecker, noff, nl, ik, r, cmp, rhs, d, e, ost, ocnt) effects(read,write,alloc)
@@ -2002,7 +2064,10 @@ fn __chk_parse_count_target (ch:UltraChecker, kind_idx, name_idx, out_pair) effe
   return 0
 
 fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
-  if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1
+  if ch.tok_end < 2 || (__chk_tok_kind ch 1) != 1
+    return __chk_err ch "invalid inv declaration" 23
+  end
+  if ch.tok_end == 2 && (__chk_tok_eq ch 1 "no_deadlock" 11) == 0
     return __chk_err ch "invalid inv declaration" 23
   end
 
@@ -2011,12 +2076,32 @@ fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
   nl = 0
   kpos = 2
   if (__chk_is_inv_pred_kw ch 1) != 0
+    if (__chk_tok_eq ch 1 "no_deadlock" 11) != 0
+      if ch.tok_end > 2
+        return __chk_err ch "trailing tokens in no_deadlock" 30
+      end
+      ch.check_deadlock = 1
+      bytes_clear ch.deadlock_inv_name
+      bytes_push ch.deadlock_inv_name "deadlock"
+      __chk_mark_model_line ch 7
+      return 0
+    end
     // Unnamed invariant: auto-name `inv_<idx>`
     bytes_push ib "inv_"
     bytes_push_i64 ib ch.inv_count
     nl = (bytes_len ib) - noff
     kpos = 1
   else
+    if (__chk_tok_eq ch 2 "no_deadlock" 11) != 0
+      if ch.tok_end > 3
+        return __chk_err ch "trailing tokens in no_deadlock" 30
+      end
+      ch.check_deadlock = 1
+      bytes_clear ch.deadlock_inv_name
+      bytes_push ch.deadlock_inv_name (__chk_tok_ptr ch 1) (__chk_tok_len ch 1)
+      __chk_mark_model_line ch 7
+      return 0
+    end
     np = __chk_tok_ptr ch 1
     nl = __chk_tok_len ch 1
     bytes_push ib np nl
@@ -2200,11 +2285,57 @@ fn __chk_register_fn_header (ch:UltraChecker) effects(read,write,alloc)
   fid = ch.fn_count
   ch.fn_count += 1
   map_set_i64 ch.fn_map np nl fid
+  fnb:bytes = ch.fn_name_buf
+  vec_push ch.fn_name_off (bytes_len fnb)
+  vec_push ch.fn_name_len nl
+  bytes_push fnb np nl
+  vec_push ch.fn_err_off 0
+  vec_push ch.fn_err_len 0
   vec_push ch.fn_param_cnt pcnt
   vec_push ch.fn_op_start 0
   vec_push ch.fn_op_count 0
   vec_push ch.fn_valid 0
   return fid
+
+fn __chk_mark_fn_invalid (ch:UltraChecker, cur_fn) effects(read,write,alloc)
+  if cur_fn >= 0 && cur_fn < ch.fn_count
+    if (vec_get ch.fn_err_len cur_fn) == 0 && (bytes_len ch.err_buf) > 0
+      feb:bytes = ch.fn_err_buf
+      vec_set ch.fn_err_off cur_fn (bytes_len feb)
+      vec_set ch.fn_err_len cur_fn (bytes_len ch.err_buf)
+      bytes_push feb (bytes_as_ptr ch.err_buf) (bytes_len ch.err_buf)
+    end
+    vec_set ch.fn_valid cur_fn 0
+  end
+  ch.status = 2
+  bytes_clear ch.err_buf
+  ch.fn_blk_kind = 0
+  return 0
+
+fn __chk_set_incomplete_fn_err (ch:UltraChecker, fid) effects(read,write,alloc,trap)
+  ch.status = -1
+  ch.exhaustive = 0
+  eb:bytes = ch.err_buf
+  bytes_clear eb
+  if fid >= 0 && fid < ch.fn_count
+    fnp = (bytes_as_ptr ch.fn_name_buf) + (vec_get ch.fn_name_off fid)
+    fnl = vec_get ch.fn_name_len fid
+    el = vec_get ch.fn_err_len fid
+    if el > 0
+      ep = (bytes_as_ptr ch.fn_err_buf) + (vec_get ch.fn_err_off fid)
+      bytes_push eb "incomplete fn: "
+      bytes_push eb fnp fnl
+      bytes_push eb " ("
+      bytes_push eb ep el
+      bytes_push eb ")"
+    else
+      bytes_push eb "incomplete fn: "
+      bytes_push eb fnp fnl
+    end
+  else
+    bytes_push eb "incomplete fn"
+  end
+  return -1
 
 fn __chk_begin_fn_body (ch:UltraChecker) effects(read,write,alloc)
   if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1
@@ -2349,6 +2480,29 @@ fn __chk_fn_close_blk (ch:UltraChecker) effects(read,write,alloc)
   ch.fn_blk_has_tvar = 0
   return 0
 
+fn __chk_fn_arm_gate (ch:UltraChecker) effects(read,write,alloc)
+  ch.cur_cond_slot = 0
+  if ch.fn_blk_arm_cond >= 0
+    ch.cur_cond_slot = ch.fn_blk_arm_cond + 1
+    return 0
+  end
+  if ch.fn_blk_in_else != 0
+    nc = vec_len ch.fn_blk_conds
+    acc = -1
+    for i in 0..nc
+      ni = __chk_emit ch 7 3 (vec_get ch.fn_blk_conds i) 0
+      if acc < 0
+        acc = ni
+      else
+        acc = __chk_emit ch 8 20 acc ni
+      end
+    end
+    if acc >= 0
+      ch.cur_cond_slot = acc + 1
+    end
+  end
+  return 0
+
 fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
   if cur_fn < 0 || (vec_get ch.fn_valid cur_fn) == 0
     return 0
@@ -2365,7 +2519,7 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
         ch.tok_pos = 1
         cs = __chk_parse_expr ch 1
         if ch.status == -1
-          ch.status = 2; vec_set ch.fn_valid cur_fn 0; ch.fn_blk_kind = 0; return 0
+          __chk_mark_fn_invalid ch cur_fn; return 0
         end
         ch.fn_blk_arm_cond = cs
         ch.fn_blk_in_else = 0
@@ -2379,9 +2533,11 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
       end
       // Branch body line (optional `return ` prefix)
       ch.tok_pos = if (__chk_tok_eq ch 0 "return" 6) != 0 && ch.tok_end > 1 then 1 else 0 end
+      __chk_fn_arm_gate ch
       bv = __chk_parse_expr ch 1
+      ch.cur_cond_slot = 0
       if ch.status == -1
-        ch.status = 2; vec_set ch.fn_valid cur_fn 0; ch.fn_blk_kind = 0; return 0
+        __chk_mark_fn_invalid ch cur_fn; return 0
       end
       ch.fn_blk_arm_val = bv
       return 0
@@ -2408,7 +2564,7 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
           while ch.tok_pos < arrow
             ps = __chk_parse_primary ch
             if ch.status == -1
-              ch.tok_end = old_end; ch.status = 2; vec_set ch.fn_valid cur_fn 0; ch.fn_blk_kind = 0; return 0
+              ch.tok_end = old_end; __chk_mark_fn_invalid ch cur_fn; return 0
             end
             eq_s = __chk_emit ch 8 9 ch.fn_blk_scrut ps
             if acc_c < 0
@@ -2430,9 +2586,11 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
           if (__chk_tok_eq ch ch.tok_pos "return" 6) != 0 && ch.tok_pos + 1 < ch.tok_end
             ch.tok_pos += 1
           end
+          __chk_fn_arm_gate ch
           av = __chk_parse_expr ch 1
+          ch.cur_cond_slot = 0
           if ch.status == -1
-            ch.status = 2; vec_set ch.fn_valid cur_fn 0; ch.fn_blk_kind = 0; return 0
+            __chk_mark_fn_invalid ch cur_fn; return 0
           end
           ch.fn_blk_arm_val = av
           __chk_fn_flush_arm ch
@@ -2441,9 +2599,11 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
       end
       // Multi-line arm body
       ch.tok_pos = if (__chk_tok_eq ch 0 "return" 6) != 0 && ch.tok_end > 1 then 1 else 0 end
+      __chk_fn_arm_gate ch
       av2 = __chk_parse_expr ch 1
+      ch.cur_cond_slot = 0
       if ch.status == -1
-        ch.status = 2; vec_set ch.fn_valid cur_fn 0; ch.fn_blk_kind = 0; return 0
+        __chk_mark_fn_invalid ch cur_fn; return 0
       end
       ch.fn_blk_arm_val = av2
       return 0
@@ -2454,14 +2614,14 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
   // `match <scrut> [Enum]`
   if (__chk_tok_eq ch 0 "match" 5) != 0 && ch.tok_end >= 2
     if (__chk_fn_open_match ch 1 0 0 0) < 0
-      ch.status = 2; vec_set ch.fn_valid cur_fn 0
+      __chk_mark_fn_invalid ch cur_fn
     end
     return 0
   end
   // Multi-line `if <cond>` (without `then`)
   if (__chk_tok_eq ch 0 "if" 2) != 0 && ch.tok_end >= 2 && (__chk_fn_has_then ch 1) == 0
     if (__chk_fn_open_if ch 1 0 0 0) < 0
-      ch.status = 2; vec_set ch.fn_valid cur_fn 0
+      __chk_mark_fn_invalid ch cur_fn
     end
     return 0
   end
@@ -2469,20 +2629,20 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
   if (__chk_tok_eq ch 0 "return" 6) != 0 && ch.tok_end >= 2
     if (__chk_tok_eq ch 1 "match" 5) != 0
       if (__chk_fn_open_match ch 2 0 0 0) < 0
-        ch.status = 2; vec_set ch.fn_valid cur_fn 0
+        __chk_mark_fn_invalid ch cur_fn
       end
       return 0
     end
     if (__chk_tok_eq ch 1 "if" 2) != 0 && (__chk_fn_has_then ch 2) == 0
       if (__chk_fn_open_if ch 2 0 0 0) < 0
-        ch.status = 2; vec_set ch.fn_valid cur_fn 0
+        __chk_mark_fn_invalid ch cur_fn
       end
       return 0
     end
     ch.tok_pos = 1
     rres = __chk_parse_expr ch 1
     if ch.status == -1
-      ch.status = 2; vec_set ch.fn_valid cur_fn 0; return 0
+      __chk_mark_fn_invalid ch cur_fn; return 0
     end
     if (vec_len ch.op_kind) == before_ops
       __chk_emit ch 2 rres 0 0
@@ -2501,13 +2661,13 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
     ll = __chk_tok_len ch 0
     if (__chk_tok_eq ch (eq_p + 1) "match" 5) != 0
       if (__chk_fn_open_match ch (eq_p + 2) 1 lp ll) < 0
-        ch.status = 2; vec_set ch.fn_valid cur_fn 0
+        __chk_mark_fn_invalid ch cur_fn
       end
       return 0
     end
     if (__chk_tok_eq ch (eq_p + 1) "if" 2) != 0 && (__chk_fn_has_then ch (eq_p + 2)) == 0
       if (__chk_fn_open_if ch (eq_p + 2) 1 lp ll) < 0
-        ch.status = 2; vec_set ch.fn_valid cur_fn 0
+        __chk_mark_fn_invalid ch cur_fn
       end
       return 0
     end
@@ -2517,9 +2677,8 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
     end
     vs = __chk_parse_expr ch 1
     if ch.status == -1
-      // Non-fatal for unused/complex fn bodies: mark invalid and clear error
-      ch.status = 2
-      vec_set ch.fn_valid cur_fn 0
+      // Record parse error on fn so any model tx/inv calling it surfaces the error
+      __chk_mark_fn_invalid ch cur_fn
       return 0
     end
     map_set_i64 ch.cur_param_map lp ll vs
@@ -2531,8 +2690,7 @@ fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
   end
   res = __chk_parse_expr ch 1
   if ch.status == -1
-    ch.status = 2
-    vec_set ch.fn_valid cur_fn 0
+    __chk_mark_fn_invalid ch cur_fn
     return 0
   end
   if (vec_len ch.op_kind) == before_ops
@@ -2638,6 +2796,7 @@ fn __chk_parse_tx_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
     end
     old_c = vec_get ch.if_old_cond (n_if - 1)
     cs = vec_get ch.if_cslot (n_if - 1)
+    ch.cur_cond_slot = old_c
     not_c = __chk_emit ch 7 3 cs 0
     if old_c == 0
       ch.cur_cond_slot = not_c + 1
@@ -2786,6 +2945,7 @@ fn __chk_parse_tx_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
     ch.tok_end = saved_end
     __chk_parse_tx_stmt ch (then_idx + 1) then_end
     if ch.status != -1 && else_idx >= 0
+      ch.cur_cond_slot = old_c
       not_c = __chk_emit ch 7 3 cs 0
       if old_c == 0
         ch.cur_cond_slot = not_c + 1
@@ -2886,7 +3046,7 @@ fn __chk_is_enum_decl (ch:UltraChecker) effects(read)
   return 0
 
 fn __chk_is_inv_decl (ch:UltraChecker) effects(read)
-  if ch.tok_end >= 3 && (__chk_tok_eq ch 0 "inv" 3) != 0 && (__chk_tok_kind ch 1) == 1
+  if ((ch.tok_end >= 3) || (ch.tok_end == 2 && (__chk_tok_eq ch 1 "no_deadlock" 11) != 0)) && (__chk_tok_eq ch 0 "inv" 3) != 0 && (__chk_tok_kind ch 1) == 1
     return 1
   end
   return 0
@@ -3368,7 +3528,51 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
 
   __chk_finish_cur_tx ch cur_tx
   __chk_finish_cur_fn ch cur_fn
+  __chk_validate_model_fns ch
   return ch
+
+fn __chk_scan_ops_for_fns (ch:UltraChecker, op_st, op_cnt, seen, stack) effects(read,write,alloc)
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    fid = -1
+    if k == 24 || (k >= 39 && k <= 43)
+      fid = vec_get ch.op_a idx
+    elif k == 44
+      fid = vec_get ch.op_b idx
+    end
+    if fid >= 0 && fid < ch.fn_count && (vec_get seen fid) == 0
+      vec_set seen fid 1
+      vec_push stack fid
+    end
+  end
+  return 0
+
+fn __chk_validate_model_fns (ch:UltraChecker) effects(read,write,alloc,trap)
+  if ch.fn_count == 0 || ch.status == -1
+    return 0
+  end
+  seen = vec_new (ch.fn_count + 1)
+  for _f in 0..(ch.fn_count); vec_push seen 0; end
+  stack = vec_new (ch.fn_count + 1)
+  for t in 0..(ch.tx_count)
+    __chk_scan_ops_for_fns ch (vec_get ch.tx_op_start t) (vec_get ch.tx_op_count t) seen stack
+  end
+  for iv in 0..(ch.inv_count)
+    if (vec_get ch.inv_kind iv) == 3
+      __chk_scan_ops_for_fns ch (vec_get ch.inv_op_start iv) (vec_get ch.inv_op_count iv) seen stack
+    end
+  end
+  sp = 0
+  while sp < (vec_len stack)
+    fid = vec_get stack sp
+    sp += 1
+    if (vec_get ch.fn_valid fid) == 0
+      return __chk_set_incomplete_fn_err ch fid
+    end
+    __chk_scan_ops_for_fns ch (vec_get ch.fn_op_start fid) (vec_get ch.fn_op_count fid) seen stack
+  end
+  return 0
 
 // ---- Bounded State Container Operations (`ChkState`) ----
 
@@ -4046,6 +4250,78 @@ fn __chk_eval_un (uop, a) effects(pure)
   end
   return 0
 
+fn __chk_eval_un_checked (ch:UltraChecker, uop, a) effects(write)
+  i64_min = -9223372036854775807 - 1
+  if (uop == 1 || uop == 2) && a == i64_min
+    ch.eval_trap = 4
+    return 0
+  end
+  return __chk_eval_un uop a
+
+fn __chk_eval_bin_checked (ch:UltraChecker, bop, a, b) effects(write,trap)
+  i64_max = 9223372036854775807
+  i64_min = -9223372036854775807 - 1
+  if bop == 1
+    if (b > 0 && a > i64_max - b) || (b < 0 && a < i64_min - b)
+      ch.eval_trap = 4
+      return 0
+    end
+    return a + b
+  end
+  if bop == 2
+    if (b < 0 && a > i64_max + b) || (b > 0 && a < i64_min + b)
+      ch.eval_trap = 4
+      return 0
+    end
+    return a - b
+  end
+  if bop == 3
+    if a == 0 || b == 0; return 0; end
+    if (a == -1 && b == i64_min) || (b == -1 && a == i64_min)
+      ch.eval_trap = 4
+      return 0
+    end
+    prod = a * b
+    if (prod / a) != b
+      ch.eval_trap = 4
+      return 0
+    end
+    return prod
+  end
+  if bop == 4
+    if b == 0; ch.eval_trap = 1; return 0; end
+    if a == i64_min && b == -1; ch.eval_trap = 4; return 0; end
+    return a / b
+  end
+  if bop == 28
+    if b == 0; return 0; end
+    if a == i64_min && b == -1; ch.eval_trap = 4; return 0; end
+    return a / b
+  end
+  if bop == 5
+    if b == 0; ch.eval_trap = 2; return 0; end
+    if a == i64_min && b == -1; ch.eval_trap = 4; return 0; end
+    return a % b
+  end
+  if bop == 6
+    if b == 0; ch.eval_trap = 3; return 0; end
+    if a == i64_min && b == -1; ch.eval_trap = 4; return 0; end
+    r = a % b
+    if r < 0
+      if b > 0; return r + b; end
+      return r - b
+    end
+    return r
+  end
+  return __chk_eval_bin bop a b
+
+fn __chk_set_trap_viol (ch:UltraChecker) effects(read,write,alloc)
+  t = ch.eval_trap
+  if t == 1; return __chk_set_viol ch "div_by_zero" 11; end
+  if t == 2; return __chk_set_viol ch "rem_by_zero" 11; end
+  if t == 3; return __chk_set_viol ch "mod_by_zero" 11; end
+  return __chk_set_viol ch "arith_overflow" 14
+
 fn __chk_fn_call1 (ch:UltraChecker, fid, x, depth) effects(read,write,alloc,trap)
   av = vec_new 1
   ak = vec_new 1
@@ -4054,7 +4330,12 @@ fn __chk_fn_call1 (ch:UltraChecker, fid, x, depth) effects(read,write,alloc,trap
   vec_push ak 0
   vec_push ok 0
   r = __chk_eval_fn_val ch fid av ak depth ok
-  if (vec_get ok 0) != 0; ch.fn_incomplete = 1; return 0; end
+  if ch.eval_trap != 0; return 0; end
+  if (vec_get ok 0) != 0
+    ch.fn_incomplete = 1
+    if ch.fn_incomplete_id < 0 && fid >= 0 && fid < ch.fn_count; ch.fn_incomplete_id = fid; end
+    return 0
+  end
   return r
 
 fn __chk_fn_call2 (ch:UltraChecker, fid, x, y, depth) effects(read,write,alloc,trap)
@@ -4067,7 +4348,12 @@ fn __chk_fn_call2 (ch:UltraChecker, fid, x, y, depth) effects(read,write,alloc,t
   vec_push ak 0
   vec_push ok 0
   r = __chk_eval_fn_val ch fid av ak depth ok
-  if (vec_get ok 0) != 0; ch.fn_incomplete = 1; return 0; end
+  if ch.eval_trap != 0; return 0; end
+  if (vec_get ok 0) != 0
+    ch.fn_incomplete = 1
+    if ch.fn_incomplete_id < 0 && fid >= 0 && fid < ch.fn_count; ch.fn_incomplete_id = fid; end
+    return 0
+  end
   return r
 
 fn __chk_eval_fn_arr (ch:UltraChecker, k, a, b, c, fvals, fkinds, depth, out_kind) effects(read,write,alloc,trap)
@@ -4291,15 +4577,18 @@ fn __chk_eval_fn_val (ch:UltraChecker, fid, fn_args, fn_akinds, depth, out_kind)
   vec_set out_kind 0 0
   if depth >= 64 || fid < 0 || fid >= ch.fn_count
     ch.fn_incomplete = 1
+    if ch.fn_incomplete_id < 0 && fid >= 0 && fid < ch.fn_count; ch.fn_incomplete_id = fid; end
     return 0
   end
   if (vec_get ch.fn_valid fid) == 0
     ch.fn_incomplete = 1
+    if ch.fn_incomplete_id < 0; ch.fn_incomplete_id = fid; end
     return 0
   end
   pcnt = vec_get ch.fn_param_cnt fid
   if (vec_len fn_args) != pcnt
     ch.fn_incomplete = 1
+    if ch.fn_incomplete_id < 0; ch.fn_incomplete_id = fid; end
     return 0
   end
   op_st = vec_get ch.fn_op_start fid
@@ -4314,6 +4603,7 @@ fn __chk_eval_fn_val (ch:UltraChecker, fid, fn_args, fn_akinds, depth, out_kind)
   oa_v = ch.op_a
   ob_v = ch.op_b
   oc_v = ch.op_c
+  od_v = ch.op_d
   sub_ok = vec_new 1
   vec_push sub_ok 0
   last_v = 0
@@ -4324,6 +4614,7 @@ fn __chk_eval_fn_val (ch:UltraChecker, fid, fn_args, fn_akinds, depth, out_kind)
     a = vec_get oa_v idx
     b = vec_get ob_v idx
     c = vec_get oc_v idx
+    d = vec_get od_v idx
     val = 0
     vk = 0
     if k == 1
@@ -4368,52 +4659,80 @@ fn __chk_eval_fn_val (ch:UltraChecker, fid, fn_args, fn_akinds, depth, out_kind)
         vk = 1
       end
     elif k == 7
-      if (vec_get fkinds b) == 0
-        val = __chk_eval_un a (vec_get fvals b)
+      if d > 0 && (vec_get fkinds (d - 1)) == 0 && (vec_get fvals (d - 1)) == 0
+        val = 0
+      elif (vec_get fkinds b) == 0
+        val = __chk_eval_un_checked ch a (vec_get fvals b)
+        if ch.eval_trap != 0; return 0; end
       else
         xs = vec_get fvals b
         xn = vec_len xs
         ov = vec_new (xn + 1)
-        for j in 0..xn; vec_push ov (__chk_eval_un a (vec_get xs j)); end
+        for j in 0..xn
+          uv = __chk_eval_un_checked ch a (vec_get xs j)
+          if ch.eval_trap != 0; return 0; end
+          vec_push ov uv
+        end
         val = ov
         vk = 1
       end
     elif k == 8
-      kb = vec_get fkinds b
-      kc = vec_get fkinds c
-      if kb == 0 && kc == 0
-        val = __chk_eval_bin a (vec_get fvals b) (vec_get fvals c)
+      if d > 0 && (vec_get fkinds (d - 1)) == 0 && (vec_get fvals (d - 1)) == 0
+        val = 0
       else
-        n = 0
-        if kb == 1; n = vec_len (vec_get fvals b); else; n = vec_len (vec_get fvals c); end
-        if kb == 1 && kc == 1 && (vec_len (vec_get fvals c)) != n
-          ch.fn_incomplete = 1; return 0
+        kb = vec_get fkinds b
+        kc = vec_get fkinds c
+        if kb == 0 && kc == 0
+          val = __chk_eval_bin_checked ch a (vec_get fvals b) (vec_get fvals c)
+          if ch.eval_trap != 0; return 0; end
+        else
+          n = 0
+          if kb == 1; n = vec_len (vec_get fvals b); else; n = vec_len (vec_get fvals c); end
+          if kb == 1 && kc == 1 && (vec_len (vec_get fvals c)) != n
+            ch.fn_incomplete = 1
+            if ch.fn_incomplete_id < 0; ch.fn_incomplete_id = fid; end
+            return 0
+          end
+          ov = vec_new (n + 1)
+          for j in 0..n
+            xv = vec_get fvals b
+            if kb == 1; xv = vec_get xv j; end
+            yv = vec_get fvals c
+            if kc == 1; yv = vec_get yv j; end
+            bv = __chk_eval_bin_checked ch a xv yv
+            if ch.eval_trap != 0; return 0; end
+            vec_push ov bv
+          end
+          val = ov
+          vk = 1
         end
-        ov = vec_new (n + 1)
-        for j in 0..n
-          xv = vec_get fvals b
-          if kb == 1; xv = vec_get xv j; end
-          yv = vec_get fvals c
-          if kc == 1; yv = vec_get yv j; end
-          vec_push ov (__chk_eval_bin a xv yv)
-        end
-        val = ov
-        vk = 1
       end
     elif k == 24
-      sub_args = vec_new (c + 1)
-      sub_ak = vec_new (c + 1)
-      for j in 0..c
-        sl = vec_get ch.op_args (b + j)
-        vec_push sub_args (vec_get fvals sl)
-        vec_push sub_ak (vec_get fkinds sl)
+      if d > 0 && (vec_get fkinds (d - 1)) == 0 && (vec_get fvals (d - 1)) == 0
+        val = 0
+      else
+        sub_args = vec_new (c + 1)
+        sub_ak = vec_new (c + 1)
+        for j in 0..c
+          sl = vec_get ch.op_args (b + j)
+          vec_push sub_args (vec_get fvals sl)
+          vec_push sub_ak (vec_get fkinds sl)
+        end
+        val = __chk_eval_fn_val ch a sub_args sub_ak (depth + 1) sub_ok
+        if ch.eval_trap != 0; return 0; end
+        if ch.fn_incomplete != 0
+          if ch.fn_incomplete_id < 0; ch.fn_incomplete_id = fid; end
+          return 0
+        end
+        vk = vec_get sub_ok 0
       end
-      val = __chk_eval_fn_val ch a sub_args sub_ak (depth + 1) sub_ok
-      if ch.fn_incomplete != 0; return 0; end
-      vk = vec_get sub_ok 0
     elif k >= 26 && k <= 44
       val = __chk_eval_fn_arr ch k a b c fvals fkinds depth sub_ok
-      if ch.fn_incomplete != 0; return 0; end
+      if ch.eval_trap != 0; return 0; end
+      if ch.fn_incomplete != 0
+        if ch.fn_incomplete_id < 0; ch.fn_incomplete_id = fid; end
+        return 0
+      end
       vk = vec_get sub_ok 0
     elif k == 50
       ix50 = vec_get fvals b
@@ -4425,6 +4744,7 @@ fn __chk_eval_fn_val (ch:UltraChecker, fid, fn_args, fn_akinds, depth, out_kind)
       end
     else
       ch.fn_incomplete = 1
+      if ch.fn_incomplete_id < 0; ch.fn_incomplete_id = fid; end
       return 0
     end
     vec_push fvals val
@@ -4442,15 +4762,23 @@ fn __chk_eval_fn (ch:UltraChecker, fid, fn_args, depth) effects(read,write,alloc
   ok = vec_new 1
   vec_push ok 0
   r = __chk_eval_fn_val ch fid fn_args ak depth ok
+  if ch.eval_trap != 0
+    return 0
+  end
   if ch.fn_incomplete != 0 || (vec_get ok 0) != 0
     ch.fn_incomplete = 1
+    if ch.fn_incomplete_id < 0 && fid >= 0 && fid < ch.fn_count; ch.fn_incomplete_id = fid; end
     return 0
   end
   return r
 
 // Executes tx `tx_idx` with args at `arg_pool[arg_off .. arg_off + pcnt]` on `st`.
-// Returns: 1=committed, 0=guard_failed (aborted), -1=reg_range_safety violation!
+// Returns: 1=committed, 0=guard_failed (aborted), -1=reg_range_safety violation,
+//          -2=arithmetic trap (`ch.eval_trap`), -3=incomplete fn (`ch.fn_incomplete`).
 fn __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, st:ChkState, slots, tmp_tup) effects(read,write,alloc,trap)
+  ch.eval_trap = 0
+  ch.fn_incomplete = 0
+  ch.fn_incomplete_id = -1
   vec_clear slots
   pcnt = vec_get ch.tx_param_count tx_idx
   for j in 0..pcnt
@@ -4511,9 +4839,19 @@ fn __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, st:ChkState, slots
         val = vec_get slots c
       end
     elif k == 7
-      val = __chk_eval_un a (vec_get slots b)
+      if d > 0 && (vec_get slots (d - 1)) == 0
+        val = 0
+      else
+        val = __chk_eval_un_checked ch a (vec_get slots b)
+        if ch.eval_trap != 0; return -2; end
+      end
     elif k == 8
-      val = __chk_eval_bin a (vec_get slots b) (vec_get slots c)
+      if d > 0 && (vec_get slots (d - 1)) == 0
+        val = 0
+      else
+        val = __chk_eval_bin_checked ch a (vec_get slots b) (vec_get slots c)
+        if ch.eval_trap != 0; return -2; end
+      end
     elif k == 50
       ix50 = vec_get slots b
       cl50 = vec_get ch.const_arr_len a
@@ -4587,11 +4925,17 @@ fn __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, st:ChkState, slots
         val = __chk_q_pop st a
       end
     elif k == 24
-      vec_clear tmp_tup
-      for j in 0..c
-        vec_push tmp_tup (vec_get slots (vec_get ch.op_args (b + j)))
+      if d > 0 && (vec_get slots (d - 1)) == 0
+        val = 0
+      else
+        vec_clear tmp_tup
+        for j in 0..c
+          vec_push tmp_tup (vec_get slots (vec_get ch.op_args (b + j)))
+        end
+        val = __chk_eval_fn ch a tmp_tup 0
+        if ch.eval_trap != 0; return -2; end
+        if ch.fn_incomplete != 0; return -3; end
       end
-      val = __chk_eval_fn ch a tmp_tup 0
     elif k == 25
       val = 1
     end
@@ -4605,7 +4949,11 @@ fn __chk_target_count (st:ChkState, tkind, tidx) effects(read)
   return vec_get st.q_len tidx
 
 // Evaluates invariant `inv_idx` on `st`. Returns 1 if holds, 0 if violated.
+// Sets `ch.eval_trap != 0` on arithmetic trap, `ch.fn_incomplete != 0` on incomplete fn.
 fn __chk_eval_inv (ch:UltraChecker, inv_idx, st:ChkState, slots, tmp_tup) effects(read,write,alloc,trap)
+  ch.eval_trap = 0
+  ch.fn_incomplete = 0
+  ch.fn_incomplete_id = -1
   ik = vec_get ch.inv_kind inv_idx
   if ik == 1
     lv = vec_get st.regs (vec_get ch.inv_reg inv_idx)
@@ -4689,6 +5037,7 @@ fn __chk_eval_inv (ch:UltraChecker, inv_idx, st:ChkState, slots, tmp_tup) effect
   oa_v = ch.op_a
   ob_v = ch.op_b
   oc_v = ch.op_c
+  od_v = ch.op_d
   last_v = 0
   for i in 0..op_cnt
     idx = op_st + i
@@ -4696,6 +5045,7 @@ fn __chk_eval_inv (ch:UltraChecker, inv_idx, st:ChkState, slots, tmp_tup) effect
     a = vec_get oa_v idx
     b = vec_get ob_v idx
     c = vec_get oc_v idx
+    d = vec_get od_v idx
     val = 0
     if k == 1
       val = a
@@ -4710,9 +5060,19 @@ fn __chk_eval_inv (ch:UltraChecker, inv_idx, st:ChkState, slots, tmp_tup) effect
         val = vec_get slots c
       end
     elif k == 7
-      val = __chk_eval_un a (vec_get slots b)
+      if d > 0 && (vec_get slots (d - 1)) == 0
+        val = 0
+      else
+        val = __chk_eval_un_checked ch a (vec_get slots b)
+        if ch.eval_trap != 0; return 0; end
+      end
     elif k == 8
-      val = __chk_eval_bin a (vec_get slots b) (vec_get slots c)
+      if d > 0 && (vec_get slots (d - 1)) == 0
+        val = 0
+      else
+        val = __chk_eval_bin_checked ch a (vec_get slots b) (vec_get slots c)
+        if ch.eval_trap != 0; return 0; end
+      end
     elif k == 50
       ix50 = vec_get slots b
       cl50 = vec_get ch.const_arr_len a
@@ -4744,11 +5104,16 @@ fn __chk_eval_inv (ch:UltraChecker, inv_idx, st:ChkState, slots, tmp_tup) effect
         val = 0
       end
     elif k == 24
-      vec_clear tmp_tup
-      for j in 0..c
-        vec_push tmp_tup (vec_get slots (vec_get ch.op_args (b + j)))
+      if d > 0 && (vec_get slots (d - 1)) == 0
+        val = 0
+      else
+        vec_clear tmp_tup
+        for j in 0..c
+          vec_push tmp_tup (vec_get slots (vec_get ch.op_args (b + j)))
+        end
+        val = __chk_eval_fn ch a tmp_tup 0
+        if ch.eval_trap != 0 || ch.fn_incomplete != 0; return 0; end
       end
-      val = __chk_eval_fn ch a tmp_tup 0
     end
     vec_push slots val
     last_v = val
@@ -4899,6 +5264,13 @@ fn __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs) effects(read,write
       if (vec_get slice (off_q + a)) != 0
         if b > 0; vec_set obs (b - 1) 1; end
       end
+    elif k == 8 && (a == 4 || a == 5 || a == 6)
+      vec_set obs b 1
+      vec_set obs c 1
+      if d > 0; vec_set obs (d - 1) 1; end
+    elif k == 24
+      for j in 0..c; vec_set obs (vec_get ch.op_args (b + j)) 1; end
+      if d > 0; vec_set obs (d - 1) 1; end
     end
   end
 
@@ -4913,13 +5285,16 @@ fn __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs) effects(read,write
       a = vec_get ch.op_a idx
       b = vec_get ch.op_b idx
       c = vec_get ch.op_c idx
+      d = vec_get ch.op_d idx
       if k == 2
         vec_set obs a 1
       elif k == 7
         vec_set obs b 1
+        if d > 0; vec_set obs (d - 1) 1; end
       elif k == 8
         vec_set obs b 1
         vec_set obs c 1
+        if d > 0; vec_set obs (d - 1) 1; end
       elif k == 6
         vec_set obs a 1
         vec_set obs b 1
@@ -4928,6 +5303,7 @@ fn __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs) effects(read,write
         for j in 0..c
           vec_set obs (vec_get ch.op_args (b + j)) 1
         end
+        if d > 0; vec_set obs (d - 1) 1; end
       elif k == 50
         vec_set obs b 1
       elif k == 3
@@ -5161,6 +5537,13 @@ fn __chk_compute_tx_obs_params (ch:UltraChecker, tx_idx, slice, obs) effects(rea
       if (vec_get slice (off_q + a)) != 0
         if b > 0; vec_set obs (b - 1) 1; end
       end
+    elif k == 8 && (a == 4 || a == 5 || a == 6)
+      vec_set obs b 1
+      vec_set obs c 1
+      if d > 0; vec_set obs (d - 1) 1; end
+    elif k == 24
+      for j in 0..c; vec_set obs (vec_get ch.op_args (b + j)) 1; end
+      if d > 0; vec_set obs (d - 1) 1; end
     end
   end
 
@@ -5172,13 +5555,16 @@ fn __chk_compute_tx_obs_params (ch:UltraChecker, tx_idx, slice, obs) effects(rea
       a = vec_get ch.op_a idx
       b = vec_get ch.op_b idx
       c = vec_get ch.op_c idx
+      d = vec_get ch.op_d idx
       if k == 2
         vec_set obs a 1
       elif k == 7
         vec_set obs b 1
+        if d > 0; vec_set obs (d - 1) 1; end
       elif k == 8
         vec_set obs b 1
         vec_set obs c 1
+        if d > 0; vec_set obs (d - 1) 1; end
       elif k == 6
         vec_set obs a 1
         vec_set obs b 1
@@ -5187,6 +5573,7 @@ fn __chk_compute_tx_obs_params (ch:UltraChecker, tx_idx, slice, obs) effects(rea
         for j in 0..c
           vec_set obs (vec_get ch.op_args (b + j)) 1
         end
+        if d > 0; vec_set obs (d - 1) 1; end
       elif k == 50
         vec_set obs b 1
       elif k == 9 || k == 10 || k == 11 || k == 12
@@ -5308,8 +5695,10 @@ fn __chk_append_step (ch:UltraChecker, tb:bytes, tx_idx, args_idx, arg_pool, tx_
 fn __chk_build_trace (ch:UltraChecker, bfs_parent, bfs_tx, bfs_args, cur_node, last_tx, last_args, arg_pool, tx_cstart) effects(read,write,alloc)
   rev_tx = vec_new 16
   rev_args = vec_new 16
-  vec_push rev_tx last_tx
-  vec_push rev_args last_args
+  if last_tx >= 0
+    vec_push rev_tx last_tx
+    vec_push rev_args last_args
+  end
   nd = cur_node
   while nd >= 0
     par = vec_get bfs_parent nd
@@ -5330,10 +5719,431 @@ fn __chk_build_trace (ch:UltraChecker, bfs_parent, bfs_tx, bfs_args, cur_node, l
   end
   return 0
 
+// ---- Static tx range/trap safety, uncovered-tx COI, deadlock COI, & vacuous inv lint ----
+
+fn __chk_i64_add_ovf (a, b) effects(pure)
+  i64_max = 9223372036854775807
+  i64_min = -9223372036854775807 - 1
+  if (b > 0 && a > i64_max - b) || (b < 0 && a < i64_min - b); return 1; end
+  return 0
+
+fn __chk_i64_sub_ovf (a, b) effects(pure)
+  i64_max = 9223372036854775807
+  i64_min = -9223372036854775807 - 1
+  if (b < 0 && a > i64_max + b) || (b > 0 && a < i64_min + b); return 1; end
+  return 0
+
+fn __chk_i64_mul_ovf (a, b) effects(trap)
+  i64_min = -9223372036854775807 - 1
+  if a == 0 || b == 0; return 0; end
+  if (a == -1 && b == i64_min) || (b == -1 && a == i64_min); return 1; end
+  p = a * b
+  if (p / a) != b; return 1; end
+  return 0
+
+// Returns 1 if `tx_idx` is statically guaranteed free of `reg_range_safety` and arithmetic traps
+// for ALL states in declared register/container bounds; 0 otherwise (requires BFS exploration).
+fn __chk_tx_is_statically_safe (ch:UltraChecker, tx_idx) effects(read,write,alloc,trap)
+  i64_max = 9223372036854775807
+  i64_min = -9223372036854775807 - 1
+  pstart = vec_get ch.tx_param_start tx_idx
+  pcnt = vec_get ch.tx_param_count tx_idx
+  op_st = vec_get ch.tx_op_start tx_idx
+  op_cnt = vec_get ch.tx_op_count tx_idx
+  slo = vec_new (pcnt + op_cnt + 2)
+  shi = vec_new (pcnt + op_cnt + 2)
+  for j in 0..pcnt
+    vec_push slo (vec_get ch.param_lo (pstart + j))
+    vec_push shi (vec_get ch.param_hi (pstart + j))
+  end
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    a = vec_get ch.op_a idx
+    b = vec_get ch.op_b idx
+    c = vec_get ch.op_c idx
+    lo = i64_min
+    hi = i64_max
+    if k == 1
+      lo = a; hi = a
+    elif k == 2
+      lo = vec_get slo a; hi = vec_get shi a
+    elif k == 3
+      lo = vec_get ch.reg_lo a; hi = vec_get ch.reg_hi a
+    elif k == 4
+      vlo = vec_get slo b
+      vhi = vec_get shi b
+      if vlo < (vec_get ch.reg_lo a) || vhi > (vec_get ch.reg_hi a)
+        return 0
+      end
+      lo = 1; hi = 1
+    elif k == 5 || k == 25
+      lo = 1; hi = 1
+    elif k == 6
+      blo = vec_get slo b; bhi = vec_get shi b
+      clo = vec_get slo c; chi = vec_get shi c
+      lo = if blo < clo then blo else clo end
+      hi = if bhi > chi then bhi else chi end
+    elif k == 7
+      blo = vec_get slo b; bhi = vec_get shi b
+      if a == 1
+        if blo == i64_min; return 0; end
+        lo = 0 - bhi; hi = 0 - blo
+      elif a == 2
+        if blo == i64_min; return 0; end
+        if blo >= 0; lo = blo; hi = bhi
+        elif bhi <= 0; lo = 0 - bhi; hi = 0 - blo
+        else
+          lo = 0
+          nb = 0 - blo
+          hi = if nb > bhi then nb else bhi end
+        end
+      elif a == 3
+        lo = 0; hi = 1
+      end
+    elif k == 8
+      blo = vec_get slo b; bhi = vec_get shi b
+      clo = vec_get slo c; chi = vec_get shi c
+      if a == 1
+        if (__chk_i64_add_ovf blo clo) != 0 || (__chk_i64_add_ovf bhi chi) != 0; return 0; end
+        lo = blo + clo; hi = bhi + chi
+      elif a == 2
+        if (__chk_i64_sub_ovf blo chi) != 0 || (__chk_i64_sub_ovf bhi clo) != 0; return 0; end
+        lo = blo - chi; hi = bhi - clo
+      elif a == 3
+        if (__chk_i64_mul_ovf blo clo) != 0 || (__chk_i64_mul_ovf blo chi) != 0 || (__chk_i64_mul_ovf bhi clo) != 0 || (__chk_i64_mul_ovf bhi chi) != 0
+          return 0
+        end
+        p0 = blo * clo; p1 = blo * chi; p2 = bhi * clo; p3 = bhi * chi
+        lo = p0
+        if p1 < lo; lo = p1; end
+        if p2 < lo; lo = p2; end
+        if p3 < lo; lo = p3; end
+        hi = p0
+        if p1 > hi; hi = p1; end
+        if p2 > hi; hi = p2; end
+        if p3 > hi; hi = p3; end
+      elif a == 4 || a == 5 || a == 6
+        if clo <= 0 && chi >= 0; return 0; end
+        if blo == i64_min && clo <= -1 && chi >= -1; return 0; end
+      elif a == 28
+        if blo == i64_min && clo <= -1 && chi >= -1; return 0; end
+      elif a == 7
+        lo = if blo < clo then blo else clo end
+        hi = if bhi < chi then bhi else chi end
+      elif a == 8
+        lo = if blo > clo then blo else clo end
+        hi = if bhi > chi then bhi else chi end
+      elif (a >= 9 && a <= 14) || (a >= 20 && a <= 22) || (a >= 24 && a <= 27)
+        lo = 0; hi = 1
+      end
+    elif k == 9 || k == 14 || k == 20
+      lo = 0; hi = 1
+    elif k == 13
+      lo = 0; hi = vec_get ch.tbl_cap a
+    elif k == 18
+      lo = 0; hi = vec_get ch.rel_cap a
+    elif k == 19
+      lo = 0; hi = vec_get ch.q_cap a
+    elif k == 24
+      return 0
+    end
+    vec_push slo lo
+    vec_push shi hi
+  end
+  return 1
+
+// Collects all state variables read by `tx_idx`'s GUARD ops into `slice`. Returns 1 if any added.
+fn __chk_collect_tx_guard_reads (ch:UltraChecker, tx_idx, slice, obs) effects(read,write,alloc)
+  rc = ch.reg_count
+  off_t = rc
+  off_tc = rc + ch.tbl_count
+  off_r = off_tc + ch.total_tcols
+  off_q = off_r + ch.rel_count
+
+  pcnt = vec_get ch.tx_param_count tx_idx
+  op_st = vec_get ch.tx_op_start tx_idx
+  op_cnt = vec_get ch.tx_op_count tx_idx
+  total_slots = pcnt + op_cnt
+  vec_clear obs
+  for _s in 0..total_slots; vec_push obs 0; end
+
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    if k == 5
+      vec_set obs (vec_get ch.op_a idx) 1
+      b = vec_get ch.op_b idx
+      if b > 0; vec_set obs (b - 1) 1; end
+    end
+  end
+
+  changed = 0
+  i = op_cnt - 1
+  while i >= 0
+    if (vec_get obs (pcnt + i)) != 0
+      idx = op_st + i
+      k = vec_get ch.op_kind idx
+      a = vec_get ch.op_a idx
+      b = vec_get ch.op_b idx
+      c = vec_get ch.op_c idx
+      d = vec_get ch.op_d idx
+      if k == 2
+        vec_set obs a 1
+      elif k == 7
+        vec_set obs b 1
+        if d > 0; vec_set obs (d - 1) 1; end
+      elif k == 8
+        vec_set obs b 1; vec_set obs c 1
+        if d > 0; vec_set obs (d - 1) 1; end
+      elif k == 6
+        vec_set obs a 1; vec_set obs b 1; vec_set obs c 1
+      elif k == 24
+        for j in 0..c; vec_set obs (vec_get ch.op_args (b + j)) 1; end
+        if d > 0; vec_set obs (d - 1) 1; end
+      elif k == 50
+        vec_set obs b 1
+      elif k == 3
+        if (vec_get slice a) == 0; vec_set slice a 1; changed = 1; end
+      elif k == 9
+        vec_set obs b 1
+        if (vec_get slice (off_t + a)) == 0; vec_set slice (off_t + a) 1; changed = 1; end
+      elif k == 10
+        vec_set obs b 1
+        if (vec_get slice (off_t + a)) == 0; vec_set slice (off_t + a) 1; changed = 1; end
+        cpos = off_tc + (vec_get ch.tbl_col_off a) + c
+        if (vec_get slice cpos) == 0; vec_set slice cpos 1; changed = 1; end
+      elif k == 13
+        if (vec_get slice (off_t + a)) == 0; vec_set slice (off_t + a) 1; changed = 1; end
+      elif k == 14
+        ar = vec_get ch.rel_arity a
+        for j in 0..ar; vec_set obs (vec_get ch.op_args (b + j)) 1; end
+        if (vec_get slice (off_r + a)) == 0; vec_set slice (off_r + a) 1; changed = 1; end
+      elif k == 18
+        if (vec_get slice (off_r + a)) == 0; vec_set slice (off_r + a) 1; changed = 1; end
+      elif k == 19 || k == 20 || k == 22
+        if (vec_get slice (off_q + a)) == 0; vec_set slice (off_q + a) 1; changed = 1; end
+      end
+    end
+    i -= 1
+  end
+  return changed
+
+// COI slice for an uncovered unsafe tx `tx_idx` (seeds all its reg writes, guards, & trapping ops).
+fn __chk_compute_tx_coi (ch:UltraChecker, tx_idx, slice, active_txs, obs) effects(read,write,alloc)
+  slen = __chk_slice_len ch
+  vec_clear slice
+  for _s in 0..slen; vec_push slice 0; end
+
+  op_st = vec_get ch.tx_op_start tx_idx
+  op_cnt = vec_get ch.tx_op_count tx_idx
+  pcnt = vec_get ch.tx_param_count tx_idx
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    if k == 4
+      vec_set slice (vec_get ch.op_a idx) 1
+    end
+  end
+  __chk_collect_tx_obs ch tx_idx slice obs
+  vec_clear obs
+  for _s in 0..(pcnt + op_cnt); vec_push obs 0; end
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    a = vec_get ch.op_a idx
+    b = vec_get ch.op_b idx
+    c = vec_get ch.op_c idx
+    d = vec_get ch.op_d idx
+    if k == 4
+      vec_set obs b 1
+      if c > 0; vec_set obs (c - 1) 1; end
+    elif k == 5
+      vec_set obs a 1
+      if b > 0; vec_set obs (b - 1) 1; end
+    elif k == 7 && (a == 1 || a == 2)
+      vec_set obs b 1
+      if d > 0; vec_set obs (d - 1) 1; end
+    elif k == 8 && (a >= 1 && a <= 6)
+      vec_set obs b 1; vec_set obs c 1
+      if d > 0; vec_set obs (d - 1) 1; end
+    elif k == 24
+      for j in 0..c; vec_set obs (vec_get ch.op_args (b + j)) 1; end
+      if d > 0; vec_set obs (d - 1) 1; end
+    end
+  end
+  rc = ch.reg_count
+  off_t = rc
+  off_tc = rc + ch.tbl_count
+  off_r = off_tc + ch.total_tcols
+  off_q = off_r + ch.rel_count
+  bi = op_cnt - 1
+  while bi >= 0
+    if (vec_get obs (pcnt + bi)) != 0
+      idx = op_st + bi
+      k = vec_get ch.op_kind idx
+      a = vec_get ch.op_a idx
+      b = vec_get ch.op_b idx
+      c = vec_get ch.op_c idx
+      d = vec_get ch.op_d idx
+      if k == 2; vec_set obs a 1
+      elif k == 7; vec_set obs b 1; if d > 0; vec_set obs (d - 1) 1; end
+      elif k == 8; vec_set obs b 1; vec_set obs c 1; if d > 0; vec_set obs (d - 1) 1; end
+      elif k == 6; vec_set obs a 1; vec_set obs b 1; vec_set obs c 1
+      elif k == 24; for j in 0..c; vec_set obs (vec_get ch.op_args (b + j)) 1; end; if d > 0; vec_set obs (d - 1) 1; end
+      elif k == 50; vec_set obs b 1
+      elif k == 3; vec_set slice a 1
+      elif k == 9; vec_set obs b 1; vec_set slice (off_t + a) 1
+      elif k == 10; vec_set obs b 1; vec_set slice (off_t + a) 1; vec_set slice (off_tc + (vec_get ch.tbl_col_off a) + c) 1
+      elif k == 13; vec_set slice (off_t + a) 1
+      elif k == 14; ar = vec_get ch.rel_arity a; for j in 0..ar; vec_set obs (vec_get ch.op_args (b + j)) 1; end; vec_set slice (off_r + a) 1
+      elif k == 18; vec_set slice (off_r + a) 1
+      elif k == 19 || k == 20 || k == 22; vec_set slice (off_q + a) 1
+      end
+    end
+    bi -= 1
+  end
+
+  while 1
+    changed = 0
+    for t in 0..(ch.tx_count)
+      if (__chk_tx_writes_slice ch t slice) != 0
+        if (__chk_collect_tx_obs ch t slice obs) != 0
+          changed = 1
+        end
+      end
+    end
+    if changed == 0; break; end
+  end
+
+  vec_clear active_txs
+  for t in 0..(ch.tx_count)
+    if (__chk_tx_writes_slice ch t slice) != 0 || t == tx_idx
+      vec_push active_txs t
+    end
+  end
+  return 0
+
+// COI slice for whole-system deadlock detection (seeds all tx guard reads + fixpoint, all txs active).
+fn __chk_compute_deadlock_coi (ch:UltraChecker, slice, active_txs, obs) effects(read,write,alloc)
+  slen = __chk_slice_len ch
+  vec_clear slice
+  for _s in 0..slen; vec_push slice 0; end
+  for t in 0..(ch.tx_count)
+    __chk_collect_tx_guard_reads ch t slice obs
+  end
+  while 1
+    changed = 0
+    for t in 0..(ch.tx_count)
+      if (__chk_tx_writes_slice ch t slice) != 0
+        if (__chk_collect_tx_obs ch t slice obs) != 0
+          changed = 1
+        end
+      end
+    end
+    if changed == 0; break; end
+  end
+  vec_clear active_txs
+  for t in 0..(ch.tx_count)
+    vec_push active_txs t
+  end
+  return 0
+
+// Constant-fold SSA expr ops `[op_st .. op_st + op_cnt)` to detect vacuous const-true/const-false invs.
+// Returns: 1=const-true, -1=const-false, 0=non-constant.
+fn __chk_expr_is_vacuous (ch:UltraChecker, op_st, op_cnt) effects(read,write,alloc,trap)
+  if op_cnt <= 0; return 0; end
+  is_c = vec_new (op_cnt + 2)
+  cval = vec_new (op_cnt + 2)
+  i64_min = -9223372036854775807 - 1
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    a = vec_get ch.op_a idx
+    b = vec_get ch.op_b idx
+    c = vec_get ch.op_c idx
+    ic = 0
+    cv = 0
+    if k == 1
+      ic = 1; cv = a
+    elif k == 2
+      if a >= 0 && a < (vec_len is_c)
+        ic = vec_get is_c a; cv = vec_get cval a
+      end
+    elif k == 6
+      if a >= 0 && a < (vec_len is_c) && (vec_get is_c a) != 0
+        pick = if (vec_get cval a) != 0 then b else c end
+        if pick >= 0 && pick < (vec_len is_c)
+          ic = vec_get is_c pick; cv = vec_get cval pick
+        end
+      elif b == c && b >= 0 && b < (vec_len is_c)
+        ic = vec_get is_c b; cv = vec_get cval b
+      end
+    elif k == 7
+      if b >= 0 && b < (vec_len is_c) && (vec_get is_c b) != 0
+        vb = vec_get cval b
+        if !((a == 1 || a == 2) && vb == i64_min)
+          ic = 1; cv = __chk_eval_un a vb
+        end
+      end
+    elif k == 8
+      ib = if b >= 0 && b < (vec_len is_c) then vec_get is_c b else 0 end
+      ic2 = if c >= 0 && c < (vec_len is_c) then vec_get is_c c else 0 end
+      if ib != 0 && ic2 != 0
+        vb = vec_get cval b
+        vc = vec_get cval c
+        can_fold = 1
+        if a == 1 && (__chk_i64_add_ovf vb vc) != 0; can_fold = 0; end
+        if a == 2 && (__chk_i64_sub_ovf vb vc) != 0; can_fold = 0; end
+        if a == 3 && (__chk_i64_mul_ovf vb vc) != 0; can_fold = 0; end
+        if (a == 4 || a == 5 || a == 6) && vc == 0; can_fold = 0; end
+        if (a == 4 || a == 5 || a == 6 || a == 28) && vb == i64_min && vc == -1; can_fold = 0; end
+        if can_fold != 0
+          ic = 1; cv = __chk_eval_bin a vb vc
+        end
+      elif b == c
+        if a == 9 || a == 12 || a == 14 || a == 22 || a == 25 || a == 27
+          ic = 1; cv = 1
+        elif a == 10 || a == 11 || a == 13 || a == 24 || a == 26
+          ic = 1; cv = 0
+        end
+      else
+        if a == 20 && ((ib != 0 && (vec_get cval b) == 0) || (ic2 != 0 && (vec_get cval c) == 0))
+          ic = 1; cv = 0
+        elif a == 21 && ((ib != 0 && (vec_get cval b) != 0) || (ic2 != 0 && (vec_get cval c) != 0))
+          ic = 1; cv = 1
+        elif a == 22 && ((ib != 0 && (vec_get cval b) == 0) || (ic2 != 0 && (vec_get cval c) != 0))
+          ic = 1; cv = 1
+        end
+      end
+    end
+    vec_push is_c ic
+    vec_push cval cv
+  end
+  last = (vec_len is_c) - 1
+  if last >= 0 && (vec_get is_c last) != 0
+    if (vec_get cval last) != 0; return 1; end
+    return -1
+  end
+  return 0
+
+fn __chk_compute_vacuous_invs (ch:UltraChecker) effects(read,write,alloc,trap)
+  vec_clear ch.vacuous_inv
+  ch.vacuous_inv_count = 0
+  for iv in 0..(ch.inv_count)
+    v = 0
+    if (vec_get ch.inv_kind iv) == 3
+      v = __chk_expr_is_vacuous ch (vec_get ch.inv_op_start iv) (vec_get ch.inv_op_count iv)
+    end
+    vec_push ch.vacuous_inv v
+    if v != 0; ch.vacuous_inv_count += 1; end
+  end
+  return 0
+
 // ---- Exhaustive BFS Model Checker ----
 
 // Public API: Run exhaustive BFS up to `max_states` per COI slice.
-// Returns: 1=OK, 0=FAIL(counterexample), -1=parse error.
+// Returns: 1=OK, 0=FAIL(counterexample), -1=parse/model error (including incomplete fn).
 fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   if ch == 0
     return -1
@@ -5344,16 +6154,25 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   ch.states = 0
   ch.transitions = 0
   ch.exhaustive = 1
+  ch.eval_trap = 0
+  ch.fn_incomplete = 0
+  ch.fn_incomplete_id = -1
+  ch.dead_tx_count = 0
+  ch.vacuous_inv_count = 0
+  vec_clear ch.tx_fired
+  for _tf in 0..(ch.tx_count); vec_push ch.tx_fired 0; end
   bytes_clear ch.viol_buf
   bytes_clear ch.trace_buf
 
-  if ch.has_state == 0 || ch.inv_count == 0 || max_states <= 0
+  if ch.has_state == 0 || (ch.inv_count == 0 && ch.check_deadlock == 0 && ch.tx_count == 0) || max_states <= 0
     ch.status = 1
     if max_states <= 0
       ch.exhaustive = 0
     end
     return 1
   end
+
+  __chk_compute_vacuous_invs ch
 
   rc = ch.reg_count
   slen = __chk_slice_len ch
@@ -5365,13 +6184,20 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   init_regs = init_st.regs
 
   // 1. Check ALL invariants on initial state
-  init_fn_inc = 0
   for iv in 0..(ch.inv_count)
-    ch.fn_incomplete = 0
     ok_iv = __chk_eval_inv ch iv init_st slots tmp_tup
     if ch.fn_incomplete != 0
-      init_fn_inc = 1
-    elif ok_iv == 0
+      return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+    end
+    if ch.eval_trap != 0
+      ch.status = 0
+      ch.states = 1
+      ch.exhaustive = 0
+      __chk_set_trap_viol ch
+      bytes_push ch.trace_buf "init"
+      return 0
+    end
+    if ok_iv == 0
       ch.status = 0
       ch.states = 1
       ch.exhaustive = 0
@@ -5392,12 +6218,13 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     vec_push tx_ccount 0
   end
 
-  // 3. Compute COI groups (merging invariants with identical (slice, active_txs))
+  // 3. Compute COI groups (merging identical (slice, active_txs))
   grp_count = 0
   grp_slices = vec_new 128
   grp_tx_pool = vec_new 64
   grp_tx_st = vec_new 16
   grp_tx_cnt = vec_new 16
+  grp_is_dl = vec_new 16
   inv_group = vec_new (ch.inv_count + 1)
   for _iv in 0..(ch.inv_count)
     vec_push inv_group -1
@@ -5455,12 +6282,107 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
       end
       vec_push grp_tx_st (vec_len grp_tx_pool)
       vec_push grp_tx_cnt nt
+      vec_push grp_is_dl 0
       for j in 0..nt
         ti = vec_get tmp_txs j
         vec_push grp_tx_pool ti
         vec_set covered_tx ti 1
       end
       vec_set inv_group iv found_g
+    end
+  end
+
+  // 3b. Add COI groups for any uncovered tx not statically proven range/trap-safe
+  for tx_idx in 0..(ch.tx_count)
+    if (vec_get covered_tx tx_idx) != 0
+      continue
+    end
+    if (__chk_tx_is_statically_safe ch tx_idx) != 0
+      continue
+    end
+    __chk_compute_tx_coi ch tx_idx tmp_slice tmp_txs tmp_obs
+    nt = vec_len tmp_txs
+    found_g = -1
+    for g in 0..grp_count
+      same = 1
+      sbase = g * slen
+      for s in 0..slen
+        if (vec_get grp_slices (sbase + s)) != (vec_get tmp_slice s)
+          same = 0; break
+        end
+      end
+      if same != 0
+        if (vec_get grp_tx_cnt g) != nt
+          same = 0
+        else
+          tbase = vec_get grp_tx_st g
+          for j in 0..nt
+            if (vec_get grp_tx_pool (tbase + j)) != (vec_get tmp_txs j)
+              same = 0; break
+            end
+          end
+        end
+      end
+      if same != 0; found_g = g; break; end
+    end
+    if found_g < 0
+      grp_count += 1
+      for s in 0..slen
+        vec_push grp_slices (vec_get tmp_slice s)
+      end
+      vec_push grp_tx_st (vec_len grp_tx_pool)
+      vec_push grp_tx_cnt nt
+      vec_push grp_is_dl 0
+      for j in 0..nt
+        ti = vec_get tmp_txs j
+        vec_push grp_tx_pool ti
+        vec_set covered_tx ti 1
+      end
+    end
+  end
+
+  // 3c. Add/merge whole-system deadlock group when deadlock checking is enabled
+  if ch.check_deadlock != 0
+    __chk_compute_deadlock_coi ch tmp_slice tmp_txs tmp_obs
+    nt = vec_len tmp_txs
+    found_g = -1
+    for g in 0..grp_count
+      same = 1
+      sbase = g * slen
+      for s in 0..slen
+        if (vec_get grp_slices (sbase + s)) != (vec_get tmp_slice s)
+          same = 0; break
+        end
+      end
+      if same != 0
+        if (vec_get grp_tx_cnt g) != nt
+          same = 0
+        else
+          tbase = vec_get grp_tx_st g
+          for j in 0..nt
+            if (vec_get grp_tx_pool (tbase + j)) != (vec_get tmp_txs j)
+              same = 0; break
+            end
+          end
+        end
+      end
+      if same != 0; found_g = g; break; end
+    end
+    if found_g >= 0
+      vec_set grp_is_dl found_g 1
+    else
+      grp_count += 1
+      for s in 0..slen
+        vec_push grp_slices (vec_get tmp_slice s)
+      end
+      vec_push grp_tx_st (vec_len grp_tx_pool)
+      vec_push grp_tx_cnt nt
+      vec_push grp_is_dl 1
+      for j in 0..nt
+        ti = vec_get tmp_txs j
+        vec_push grp_tx_pool ti
+        vec_set covered_tx ti 1
+      end
     end
   end
 
@@ -5477,9 +6399,6 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   total_states = 0
   total_trans = 0
   all_exh = 1
-  if init_fn_inc != 0
-    all_exh = 0
-  end
 
   off_t = rc
   off_r = rc + ch.tbl_count + ch.total_tcols
@@ -5488,7 +6407,22 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   // 4. Run exact BFS per COI group
   for g in 0..grp_count
     nt = vec_get grp_tx_cnt g
+    is_dl = vec_get grp_is_dl g
     if nt == 0
+      if is_dl != 0
+        ch.status = 0
+        ch.states = total_states + 1
+        ch.transitions = total_trans
+        ch.exhaustive = 0
+        if (bytes_len ch.deadlock_inv_name) > 0
+          __chk_set_viol ch (bytes_as_ptr ch.deadlock_inv_name) (bytes_len ch.deadlock_inv_name)
+        else
+          __chk_set_viol ch "deadlock" 8
+        end
+        bytes_clear ch.trace_buf
+        bytes_push ch.trace_buf "init"
+        return 0
+      end
       total_states += 1
       continue
     end
@@ -5557,10 +6491,10 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     vis_cnt = 1
     q_head = 0
     bfs_complete = 1
-    fn_inc = 0
 
     while q_head < (vec_len bfs_parent) && bfs_complete != 0
       __chk_state_deserialize ch state_pool (vec_get state_off q_head) cur_st
+      enabled_edges = 0
 
       for ti_i in 0..nt
         if bfs_complete == 0; break; end
@@ -5572,13 +6506,21 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
         for ai in 0..ccnt
           __chk_state_copy ch nxt_st cur_st
           aoff = cbase + ai * pcnt
-          ch.fn_incomplete = 0
           res = __chk_exec_tx ch tx_idx arg_pool aoff nxt_st slots tmp_tup
           total_trans += 1
 
-          if ch.fn_incomplete != 0
-            fn_inc = 1
-            continue
+          if res == -3 || ch.fn_incomplete != 0
+            return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+          end
+
+          if res == -2 || ch.eval_trap != 0
+            ch.status = 0
+            ch.states = total_states + vis_cnt
+            ch.transitions = total_trans
+            ch.exhaustive = 0
+            __chk_set_trap_viol ch
+            __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
+            return 0
           end
 
           if res < 0
@@ -5594,16 +6536,28 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             continue
           end
 
+          enabled_edges += 1
+          vec_set ch.tx_fired tx_idx 1
+
           __chk_state_project ch nxt_st init_regs tmp_slice
 
           // Check all invariants in this COI group
           for gi in 0..n_ginvs
             iv = vec_get grp_invs gi
-            ch.fn_incomplete = 0
             ok_iv = __chk_eval_inv ch iv nxt_st slots tmp_tup
             if ch.fn_incomplete != 0
-              fn_inc = 1
-            elif ok_iv == 0
+              return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+            end
+            if ch.eval_trap != 0
+              ch.status = 0
+              ch.states = total_states + vis_cnt
+              ch.transitions = total_trans
+              ch.exhaustive = 0
+              __chk_set_trap_viol ch
+              __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
+              return 0
+            end
+            if ok_iv == 0
               ch.status = 0
               ch.states = total_states + vis_cnt
               ch.transitions = total_trans
@@ -5632,44 +6586,171 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
           end
         end
       end
+
+      if is_dl != 0 && bfs_complete != 0 && enabled_edges == 0
+        ch.status = 0
+        ch.states = total_states + vis_cnt
+        ch.transitions = total_trans
+        ch.exhaustive = 0
+        if (bytes_len ch.deadlock_inv_name) > 0
+          __chk_set_viol ch (bytes_as_ptr ch.deadlock_inv_name) (bytes_len ch.deadlock_inv_name)
+        else
+          __chk_set_viol ch "deadlock" 8
+        end
+        __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head -1 0 arg_pool tx_cstart
+        return 0
+      end
+
       q_head += 1
     end
 
     total_states += vis_cnt
-    if bfs_complete == 0 || cap_shrunk != 0 || params_truncated != 0 || fn_inc != 0
+    if bfs_complete == 0 || cap_shrunk != 0 || params_truncated != 0
       all_exh = 0
     end
   end
 
-  // 5. Check `reg_range_safety` for uncovered txs from `init`
+  // 5. Probe statically-safe uncovered txs for `dead_tx` accuracy (guard-COI probe, stops on first fire)
   for tx_idx in 0..(ch.tx_count)
-    if (vec_get covered_tx tx_idx) != 0
+    if (vec_get ch.tx_fired tx_idx) != 0 || (vec_get covered_tx tx_idx) != 0
       continue
     end
+    vec_clear tmp_slice
+    for _s in 0..slen; vec_push tmp_slice 0; end
+    __chk_collect_tx_guard_reads ch tx_idx tmp_slice tmp_obs
+    // Try on `init_st` first using guard-observable params
     vec_clear arg_pool
-    __chk_build_tx_combos ch tx_idx 0 tmp_obs arg_pool tx_cstart tx_ccount
+    tr_u = __chk_build_tx_combos ch tx_idx 1 tmp_obs arg_pool tx_cstart tx_ccount
     ccnt = vec_get tx_ccount tx_idx
     cbase = vec_get tx_cstart tx_idx
     pcnt = vec_get ch.tx_param_count tx_idx
+    fired_u = 0
     for ai in 0..ccnt
       __chk_state_copy ch nxt_st init_st
-      ch.fn_incomplete = 0
       res = __chk_exec_tx ch tx_idx arg_pool (cbase + ai * pcnt) nxt_st slots tmp_tup
-      total_trans += 1
-      if res < 0 && ch.fn_incomplete == 0
-        ch.status = 0
-        st_rep = total_states
-        if st_rep < 1; st_rep = 1; end
-        ch.states = st_rep
-        ch.transitions = total_trans
-        ch.exhaustive = 0
-        __chk_set_viol ch "reg_range_safety" 16
-        bytes_clear ch.trace_buf
-        bytes_push ch.trace_buf "init"
-        __chk_append_step ch ch.trace_buf tx_idx ai arg_pool tx_cstart
-        return 0
+      if res == -3 || ch.fn_incomplete != 0
+        return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+      end
+      if res == 1
+        vec_set ch.tx_fired tx_idx 1
+        fired_u = 1
+        break
       end
     end
+    if fired_u != 0; continue; end
+    has_greads = 0
+    for s in 0..slen
+      if (vec_get tmp_slice s) != 0; has_greads = 1; break; end
+    end
+    if has_greads == 0
+      if tr_u != 0; all_exh = 0; end
+      continue
+    end
+    // Guard depends on state: run guard-COI BFS until `tx_idx` fires once
+    while 1
+      changed = 0
+      for t in 0..(ch.tx_count)
+        if (__chk_tx_writes_slice ch t tmp_slice) != 0
+          if (__chk_collect_tx_obs ch t tmp_slice tmp_obs) != 0; changed = 1; end
+        end
+      end
+      if changed == 0; break; end
+    end
+    vec_clear tmp_txs
+    for t in 0..(ch.tx_count)
+      if (__chk_tx_writes_slice ch t tmp_slice) != 0; vec_push tmp_txs t; end
+    end
+    pnt = vec_len tmp_txs
+    if pnt == 0; continue; end
+    vec_clear arg_pool
+    for pi in 0..pnt
+      pt = vec_get tmp_txs pi
+      __chk_compute_tx_obs_params ch pt tmp_slice tmp_obs
+      __chk_build_tx_combos ch pt 1 tmp_obs arg_pool tx_cstart tx_ccount
+    end
+    // Also build combos for target `tx_idx` at end of `arg_pool`
+    __chk_collect_tx_guard_reads ch tx_idx tmp_slice tmp_obs
+    __chk_build_tx_combos ch tx_idx 1 tmp_obs arg_pool tx_cstart tx_ccount
+    t_ccnt = vec_get tx_ccount tx_idx
+    t_cbase = vec_get tx_cstart tx_idx
+    t_pcnt = vec_get ch.tx_param_count tx_idx
+
+    map_clear visited
+    vec_clear state_pool
+    vec_clear state_off
+    __chk_state_copy ch cur_st init_st
+    __chk_state_project ch cur_st init_regs tmp_slice
+    klen = __chk_state_pack_key ch cur_st key_buf
+    map_set_i64 visited (bytes_as_ptr key_buf) klen 1
+    vec_push state_off (vec_len state_pool)
+    __chk_state_serialize ch cur_st state_pool
+    p_vis = 1
+    p_head = 0
+    while p_head < (vec_len state_off) && fired_u == 0
+      __chk_state_deserialize ch state_pool (vec_get state_off p_head) cur_st
+      if p_head > 0
+        for ai in 0..t_ccnt
+          __chk_state_copy ch nxt_st cur_st
+          res = __chk_exec_tx ch tx_idx arg_pool (t_cbase + ai * t_pcnt) nxt_st slots tmp_tup
+          if res == 1
+            vec_set ch.tx_fired tx_idx 1
+            fired_u = 1
+            break
+          end
+        end
+        if fired_u != 0; break; end
+      end
+      for pi in 0..pnt
+        if p_vis >= max_states; break; end
+        pt = vec_get tmp_txs pi
+        pcc = vec_get tx_ccount pt
+        pcb = vec_get tx_cstart pt
+        ppc = vec_get ch.tx_param_count pt
+        for ai in 0..pcc
+          __chk_state_copy ch nxt_st cur_st
+          res = __chk_exec_tx ch pt arg_pool (pcb + ai * ppc) nxt_st slots tmp_tup
+          if res != 1; continue; end
+          __chk_state_project ch nxt_st init_regs tmp_slice
+          klen = __chk_state_pack_key ch nxt_st key_buf
+          if (map_has visited (bytes_as_ptr key_buf) klen) == 0
+            map_set_i64 visited (bytes_as_ptr key_buf) klen 1
+            p_vis += 1
+            if p_vis >= max_states; break; end
+            vec_push state_off (vec_len state_pool)
+            __chk_state_serialize ch nxt_st state_pool
+          end
+        end
+      end
+      p_head += 1
+    end
+    if fired_u == 0 && (tr_u != 0 || p_vis >= max_states)
+      all_exh = 0
+    end
+  end
+
+  // 6. Tally dead transactions
+  dead_cnt = 0
+  first_dead = -1
+  for tx_idx in 0..(ch.tx_count)
+    if (vec_get ch.tx_fired tx_idx) == 0
+      dead_cnt += 1
+      if first_dead < 0; first_dead = tx_idx; end
+    end
+  end
+  ch.dead_tx_count = dead_cnt
+
+  if ch.deny_dead_tx != 0 && dead_cnt > 0 && all_exh != 0
+    ch.status = 0
+    ch.states = total_states
+    ch.transitions = total_trans
+    ch.exhaustive = 0
+    vb:bytes = ch.viol_buf
+    bytes_clear vb
+    bytes_push vb "dead_tx:"
+    bytes_push vb ((bytes_as_ptr ch.tx_name_buf) + (vec_get ch.tx_name_off first_dead)) (vec_get ch.tx_name_len first_dead)
+    bytes_clear ch.trace_buf
+    bytes_push ch.trace_buf "unreachable"
+    return 0
   end
 
   ch.status = 1
@@ -5699,6 +6780,56 @@ fn checker_set_max_cap (ch:UltraChecker, cap) effects(write)
   end
   ch.max_cap = cap
   return 0
+
+fn checker_set_check_deadlock (ch:UltraChecker, enable) effects(write)
+  if ch == 0; return -1; end
+  ch.check_deadlock = if enable != 0 then 1 else 0 end
+  return 0
+
+fn checker_set_deny_dead_tx (ch:UltraChecker, enable) effects(write)
+  if ch == 0; return -1; end
+  ch.deny_dead_tx = if enable != 0 then 1 else 0 end
+  return 0
+
+fn checker_dead_tx_count (ch:UltraChecker) effects(read)
+  if ch == 0; return 0; end
+  return ch.dead_tx_count
+
+fn checker_tx_fired (ch:UltraChecker, tx_idx) effects(read)
+  if ch == 0 || tx_idx < 0 || tx_idx >= (vec_len ch.tx_fired); return 0; end
+  return vec_get ch.tx_fired tx_idx
+
+fn checker_dead_txs (ch:UltraChecker, out_bytes:bytes) effects(read,write,alloc)
+  if out_bytes == 0; return 0; end
+  bytes_clear out_bytes
+  if ch == 0; return 0; end
+  first = 1
+  for t in 0..(vec_len ch.tx_fired)
+    if (vec_get ch.tx_fired t) == 0
+      if first == 0; bytes_push_u8 out_bytes ','; end
+      bytes_push out_bytes ((bytes_as_ptr ch.tx_name_buf) + (vec_get ch.tx_name_off t)) (vec_get ch.tx_name_len t)
+      first = 0
+    end
+  end
+  return bytes_len out_bytes
+
+fn checker_vacuous_inv_count (ch:UltraChecker) effects(read)
+  if ch == 0; return 0; end
+  return ch.vacuous_inv_count
+
+fn checker_vacuous_invs (ch:UltraChecker, out_bytes:bytes) effects(read,write,alloc)
+  if out_bytes == 0; return 0; end
+  bytes_clear out_bytes
+  if ch == 0; return 0; end
+  first = 1
+  for iv in 0..(vec_len ch.vacuous_inv)
+    if (vec_get ch.vacuous_inv iv) != 0
+      if first == 0; bytes_push_u8 out_bytes ','; end
+      bytes_push out_bytes ((bytes_as_ptr ch.inv_name_buf) + (vec_get ch.inv_name_off iv)) (vec_get ch.inv_name_len iv)
+      first = 0
+    end
+  end
+  return bytes_len out_bytes
 
 fn checker_ok (ch:UltraChecker) effects(read)
   if ch == 0
@@ -5774,6 +6905,18 @@ fn checker_summary (ch:UltraChecker, out_bytes:bytes) effects(read,write,alloc,t
   end
   if ch.status == 1
     fmt_into2 out_bytes "OK states:{} exhaustive:{s}" ch.states (if ch.exhaustive != 0 then "true" else "false" end)
+    if ch.dead_tx_count > 0
+      dt_b = bytes_new 64
+      checker_dead_txs ch dt_b
+      bytes_push out_bytes " dead_tx:"
+      bytes_push out_bytes (bytes_as_ptr dt_b) (bytes_len dt_b)
+    end
+    if ch.vacuous_inv_count > 0
+      vi_b = bytes_new 64
+      checker_vacuous_invs ch vi_b
+      bytes_push out_bytes " vacuous_inv:"
+      bytes_push out_bytes (bytes_as_ptr vi_b) (bytes_len vi_b)
+    end
   elif ch.status == 0
     fmt_into3 out_bytes "FAIL inv:{b} states:{} trace:{b}" ch.viol_buf ch.states ch.trace_buf
   else
@@ -6172,6 +7315,133 @@ test checker_soundness_audit_parity
   a2 = bytes_new 256
   bytes_push a2 "state HugeFn\nreg r 0..10 0\nfn huge () -> i64\n  a = fill 100000 1\n  s = sum a\n  min s 10\nend\ninv ok expr r != 10\ntx SET ()\n  x = call huge\n  r = x\nend\n"
   ch6 = checker_parse (bytes_as_ptr a2) (bytes_len a2)
-  assert_eq (checker_run ch6 4096) 1
+  assert_eq (checker_run ch6 4096) -1
+  assert_eq (checker_ok ch6) -1
   assert_eq (checker_exhaustive ch6) 0
+  eb6 = bytes_new 128
+  checker_err ch6 eb6
+  assert ((mem_find (bytes_as_ptr eb6) (bytes_len eb6) "incomplete fn: huge" 19) >= 0)
+end
+
+test checker_soundness_div_rem_mod_overflow_traps
+  // 1. div by 0 traps (NOT silently returning 0)
+  s_div = bytes_new 256
+  bytes_push s_div "state DivZero\nreg x 0..10 4\nreg d 0..2 2\ninv ok expr x <= 10\ntx DEC ()\n  guard d > 0\n  d -= 1\ntx RUN ()\n  x = x / d\n"
+  c1 = checker_parse (bytes_as_ptr s_div) (bytes_len s_div)
+  assert_eq (checker_run c1 4096) 0
+  vb = bytes_new 64
+  tb = bytes_new 128
+  checker_violated_inv c1 vb
+  checker_trace c1 tb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "div_by_zero")
+  assert (str_eq (bytes_as_ptr tb) (bytes_len tb) "init -> DEC -> DEC -> RUN")
+
+  // 2. rem and mod by 0 trap, while divz by 0 remains total (= 0)
+  s_rem = bytes_new 256
+  bytes_push s_rem "state RemZero\nreg x 0..10 4\ninv ok expr x <= 10\ntx RUN (d:0..2)\n  x = x % d\n"
+  c2 = checker_parse (bytes_as_ptr s_rem) (bytes_len s_rem)
+  assert_eq (checker_run c2 4096) 0
+  checker_violated_inv c2 vb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "rem_by_zero")
+
+  s_mod = bytes_new 256
+  bytes_push s_mod "state ModZero\nreg x 0..10 4\ninv ok expr x <= 10\ntx RUN (d:0..2)\n  x = mod x d\n"
+  c3 = checker_parse (bytes_as_ptr s_mod) (bytes_len s_mod)
+  assert_eq (checker_run c3 4096) 0
+  checker_violated_inv c3 vb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "mod_by_zero")
+
+  s_divz = bytes_new 256
+  bytes_push s_divz "state DivzOk\nreg x 0..10 4\ninv ok expr x <= 10\ntx RUN (d:0..2)\n  x = divz x d\n"
+  c4 = checker_parse (bytes_as_ptr s_divz) (bytes_len s_divz)
+  assert_eq (checker_run c4 4096) 1
+  assert_eq (checker_exhaustive c4) 1
+
+  // 3. Guarded short-circuit / inline-if / else branches do NOT false-positive trap
+  s_safe = bytes_new 512
+  bytes_push s_safe "state SafeDiv\nreg x 0..10 4\nreg d 0..2 0\ninv ok expr d != 0 => (x / d) <= 10\ntx SET (v:0..2)\n  d = v\n  if d != 0 then x = x / d else x = 4\ntx STEP ()\n  if d == 0\n    x = 2\n  else\n    x = x / d\n  end\ntx INLINE ()\n  x = if d != 0 then x / d else 0\n"
+  c5 = checker_parse (bytes_as_ptr s_safe) (bytes_len s_safe)
+  assert_eq (checker_run c5 4096) 1
+  assert_eq (checker_exhaustive c5) 1
+
+  // 4. Signed i64 arithmetic overflow traps honestly instead of silently wrapping
+  s_ovf = bytes_new 256
+  bytes_push s_ovf "state Ovf\nreg x 0..10 0\ninv ok expr x <= 10\ntx BOOM ()\n  y = 9223372036854775807 + 1\n  x = 0\n"
+  c6 = checker_parse (bytes_as_ptr s_ovf) (bytes_len s_ovf)
+  assert_eq (checker_run c6 4096) 0
+  checker_violated_inv c6 vb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "arith_overflow")
+end
+
+test checker_soundness_incomplete_fn_and_parse_err
+  // Pure fn referenced by tx whose body fails to parse must surface error at parse time
+  s_bad = bytes_new 256
+  bytes_push s_bad "fn broken (x:i64) -> i64\n  unknown_sym + x\nend\nstate S\nreg r 0..5 0\ninv ok expr r <= 5\ntx GO ()\n  r = call broken r\n"
+  c1 = checker_parse (bytes_as_ptr s_bad) (bytes_len s_bad)
+  assert_eq (checker_ok c1) -1
+  assert_eq (checker_run c1 4096) -1
+  eb = bytes_new 128
+  checker_err c1 eb
+  assert ((mem_find (bytes_as_ptr eb) (bytes_len eb) "incomplete fn: broken" 21) >= 0)
+end
+
+test checker_soundness_uncovered_tx_multistep_and_truncation
+  // 1. Uncovered tx overflowing reg range on step 3 (not step 1!) MUST be caught
+  s1 = bytes_new 256
+  bytes_push s1 "state UncovOvf\nreg a 0..2 0\nreg b 0..2 0\ninv a_ok expr a <= 2\ntx INC_A ()\n  guard a < 2\n  a += 1\ntx INC_B ()\n  b += 1\n"
+  c1 = checker_parse (bytes_as_ptr s1) (bytes_len s1)
+  assert_eq (checker_run c1 4096) 0
+  vb = bytes_new 64
+  tb = bytes_new 128
+  checker_violated_inv c1 vb
+  checker_trace c1 tb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "reg_range_safety")
+  assert (str_eq (bytes_as_ptr tb) (bytes_len tb) "init -> INC_B -> INC_B -> INC_B")
+
+  // 2. Uncovered tx with truncated param domain MUST clear exhaustive
+  s2 = bytes_new 256
+  bytes_push s2 "state UncovTrunc\nreg a 0..2 0\nreg b 0..20 0\ninv a_ok expr a <= 2\ntx INC_A ()\n  guard a < 2\n  a += 1\ntx SET_B (p:0..50)\n  guard p <= 20\n  b = p\n"
+  c2 = checker_parse (bytes_as_ptr s2) (bytes_len s2)
+  assert_eq (checker_run c2 4096) 1
+  assert_eq (checker_exhaustive c2) 0
+end
+
+test checker_soundness_dead_tx_vacuous_inv_and_deadlock
+  // 1. dead_tx & vacuous_inv lint
+  s1 = bytes_new 512
+  bytes_push s1 "state LintDemo\nreg x 0..2 0\ninv real_ok expr x <= 2\ninv taut expr 1 == 1\ntx INC ()\n  guard x < 2\n  x += 1\ntx NEVER ()\n  guard x == 2 && x == 0\n  x = 0\n"
+  c1 = checker_parse (bytes_as_ptr s1) (bytes_len s1)
+  assert_eq (checker_run c1 4096) 1
+  assert_eq (checker_dead_tx_count c1) 1
+  dt = bytes_new 64
+  checker_dead_txs c1 dt
+  assert (str_eq (bytes_as_ptr dt) (bytes_len dt) "NEVER")
+  assert_eq (checker_vacuous_inv_count c1) 1
+  vi = bytes_new 64
+  checker_vacuous_invs c1 vi
+  assert (str_eq (bytes_as_ptr vi) (bytes_len vi) "taut")
+  sum_b = bytes_new 128
+  checker_summary c1 sum_b
+  assert ((mem_find (bytes_as_ptr sum_b) (bytes_len sum_b) "dead_tx:NEVER" 13) >= 0)
+  assert ((mem_find (bytes_as_ptr sum_b) (bytes_len sum_b) "vacuous_inv:taut" 16) >= 0)
+
+  // 2. Deadlock detection via `inv no_deadlock` and `checker_set_check_deadlock`
+  s2 = bytes_new 256
+  bytes_push s2 "state Deadlocker\nreg s 0..2 0\ninv ok expr s <= 2\ninv no_deadlock\ntx STEP ()\n  guard s < 2\n  s += 1\n"
+  c2 = checker_parse (bytes_as_ptr s2) (bytes_len s2)
+  assert_eq (checker_run c2 4096) 0
+  vb = bytes_new 64
+  tb = bytes_new 128
+  checker_violated_inv c2 vb
+  checker_trace c2 tb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "deadlock")
+  assert (str_eq (bytes_as_ptr tb) (bytes_len tb) "init -> STEP -> STEP")
+
+  // 3. Deadlock-free spec passes `inv no_deadlock`
+  s3 = bytes_new 256
+  bytes_push s3 "state LiveRing\nreg s 0..2 0\ninv ok expr s <= 2\ninv no_deadlock\ntx STEP ()\n  s = (s + 1) % 3\n"
+  c3 = checker_parse (bytes_as_ptr s3) (bytes_len s3)
+  assert_eq (checker_run c3 4096) 1
+  assert_eq (checker_exhaustive c3) 1
+  assert_eq (checker_dead_tx_count c3) 0
 end
