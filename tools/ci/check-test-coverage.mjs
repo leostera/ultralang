@@ -41,6 +41,7 @@ export const SKIP_TESTS = new Map([
 const FIXTURE_PREFIXES = [
   "tests/fixtures/",
   "tests/native_cli/fixtures/",
+  "tests/net/fixtures/",
 ];
 
 function walkFiles(absDir, relPrefix, out) {
@@ -181,10 +182,14 @@ export function auditTestCoverage(rootDir, skipMap = SKIP_TESTS) {
       directlyCovered.add(rel);
       continue;
     }
-    for (const dir of coveredDirs) {
-      if (rel.startsWith(`${dir}/`)) {
-        directlyCovered.add(rel);
-        break;
+    // Directory coverage (e.g. `ultra test tests/net`) only runs `.ultra` files;
+    // `.mjs` scripts MUST be explicitly referenced by file path in CI or by a covered caller.
+    if (rel.endsWith(".ultra")) {
+      for (const dir of coveredDirs) {
+        if (rel.startsWith(`${dir}/`)) {
+          directlyCovered.add(rel);
+          break;
+        }
       }
     }
   }
@@ -279,13 +284,20 @@ function runSelfTest() {
     assert.deepEqual(r3.uncovered, ["tests/orphan_js/unwired.mjs"]);
     fs.rmSync(path.join(tmp, "tests/orphan_js"), { recursive: true, force: true });
 
-    // 4. Stale SKIP entry -> FAIL
+    // 4. Unwired .mjs inside an already-covered .ultra directory -> FAIL
+    mk("tests/crypto/unwired_driver.mjs", "console.log(1)\n");
+    const r3b = auditTestCoverage(tmp, skip);
+    assert.equal(r3b.ok, false);
+    assert.deepEqual(r3b.uncovered, ["tests/crypto/unwired_driver.mjs"]);
+    fs.rmSync(path.join(tmp, "tests/crypto/unwired_driver.mjs"), { force: true });
+
+    // 5. Stale SKIP entry -> FAIL
     const badSkip = new Map([["tests/does_not_exist.mjs", "stale"]]);
     const r4 = auditTestCoverage(tmp, badSkip);
     assert.equal(r4.ok, false);
     assert.equal(r4.staleSkips.length, 1);
 
-    console.log("test-coverage-guard SELF-TEST PASS (4/4)");
+    console.log("test-coverage-guard SELF-TEST PASS (5/5)");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
