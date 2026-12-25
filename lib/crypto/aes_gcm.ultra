@@ -3,7 +3,18 @@
 // straight-line S-box, zero lookup tables) + branchless constant-time NIST SP 800-38D
 // GHASH & AES-128-GCM / AES-256-GCM (`ext:0`, zero OS deps, zero heap allocs).
 
-use ./hkdf
+fn _gcm_tag16_eq (a: ptr u8, b: ptr u8) -> i64 effects(read)
+  diff = 0
+  for i in 0..16
+    diff = diff | ((a[i] ^ b[i]) & 255)
+  end
+  return ((ushr (diff | (0 - diff)) 63) ^ 1) & 1
+end
+
+fn _gcm_zero64 (p: ptr u8) -> i64 effects(write)
+  for i in 0..64; p[i] = 0; end
+  return 0
+end
 
 // ---- Constant-time Boyar-Peralta (2012) AES S-box on 64-bit bitplanes ----
 // Input bitplanes `q[0..7]` where `q[0]` is LSB (bit 0) and `q[7]` is MSB (bit 7).
@@ -525,12 +536,14 @@ fn _gcm_inc32 (ctr16: ptr u8) -> i64 effects(read,write)
   return 0
 end
 
-// 4-block parallel GCTR encryption/decryption (supports in-place `out == input`).
-fn _gcm_gctr (out: ptr? u8, input: ptr? u8, len: i64, icb16: ptr u8, rk_bs: ptr i64, nr: i64) -> i64 effects(read,write)
+// 4-block parallel GCTR with constant-time write mask (`mask = -1` writes decrypted
+// output; `mask = 0` leaves `out` unchanged without branching on auth status).
+fn _gcm_gctr_masked (out: ptr? u8, input: ptr? u8, len: i64, icb16: ptr u8, rk_bs: ptr i64, nr: i64, mask: i64) -> i64 effects(read,write)
   if len <= 0; return 0; end
   if out == 0; return -1; end
   if input == 0; return -1; end
 
+  nmask = mask ^ -1
   ctr = stack_array u8 16
   mem_copy ctr icb16 16
   in4 = stack_array u8 64
@@ -554,17 +567,17 @@ fn _gcm_gctr (out: ptr? u8, input: ptr? u8, len: i64, icb16: ptr u8, rk_bs: ptr 
       po64: ptr i64 = ptr_cast(i64, ptr_add out pos)
       pi64: ptr i64 = ptr_cast(i64, ptr_add input pos)
       for w in 0..8
-        po64[w] = pi64[w] ^ ks64[w]
+        po64[w] = (po64[w] & nmask) | ((pi64[w] ^ ks64[w]) & mask)
       end
       pos += 64
     else
       for j in 0..rem
-        out[pos + j] = input[pos + j] ^ ks4[j]
+        out[pos + j] = ((out[pos + j] & nmask) | ((input[pos + j] ^ ks4[j]) & mask)) & 255
       end
       pos += rem
     end
   end
-  _ = ct_zero_ptr ks4 64
+  _ = _gcm_zero64 ks4
   return len
 end
 
@@ -608,7 +621,7 @@ fn _aes_gcm_seal_core (ct: ptr? u8, tag16: ptr u8, key: ptr u8, nk: i64, iv: ptr
     icb = stack_array u8 16
     mem_copy icb j0 16
     _ = _gcm_inc32 icb
-    _ = _gcm_gctr ct pt pt_len icb rk_bs nr
+    _ = _gcm_gctr_masked ct pt pt_len icb rk_bs nr -1
   end
 
   // Compute S = GHASH_H(AAD || pad || CT || pad || [len(AAD)]_64 || [len(CT)]_64)
@@ -634,7 +647,7 @@ fn _aes_gcm_seal_core (ct: ptr? u8, tag16: ptr u8, key: ptr u8, nk: i64, iv: ptr
   _ = _aes_store_be64 tag16 8 (ej_lo ^ s_lo)
 
   for i in 0..120; rk_bs[i] = 0; end
-  _ = ct_zero_ptr h64 64
+  _ = _gcm_zero64 h64
   return 1
 end
 
@@ -678,18 +691,18 @@ fn _aes_gcm_open_core (pt: ptr? u8, key: ptr u8, nk: i64, iv: ptr u8, iv_len: i6
   expected = stack_array u8 16
   _ = _aes_store_be64 expected 0 (ej_hi ^ s_hi)
   _ = _aes_store_be64 expected 8 (ej_lo ^ s_lo)
-  ok = ct_eq_ptr expected tag16 16
-  _ = ct_zero_ptr expected 16
+  ok = _gcm_tag16_eq expected tag16
+  for i in 0..16; expected[i] = 0; end
 
-  if ok != 0 && ct_len > 0
+  if ct_len > 0
     icb = stack_array u8 16
     mem_copy icb j0 16
     _ = _gcm_inc32 icb
-    _ = _gcm_gctr pt ct ct_len icb rk_bs nr
+    _ = _gcm_gctr_masked pt ct ct_len icb rk_bs nr (0 - ok)
   end
 
   for i in 0..120; rk_bs[i] = 0; end
-  _ = ct_zero_ptr h64 64
+  _ = _gcm_zero64 h64
   return ok
 end
 

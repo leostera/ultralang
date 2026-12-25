@@ -1,0 +1,82 @@
+// UltraLang Pure Standard Library: crypto/random
+// OS-backed cryptographic random byte generator (CSPRNG) for TLS 1.3 & key generation.
+//
+// Platform support:
+//   - macOS (arm64, x86_64) & Linux (arm64, x86_64, riscv64): `/dev/urandom` via
+//     `fd_open("/dev/urandom", 0)` + `io_read` loop + `io_close` (char-device safe).
+//   - Windows (x86_64, arm64): `bcrypt.dll` `BCryptGenRandom(NULL, out, len, 2)`
+//     via RFD0035 dynamic FFI (`dl_open` / `dl_sym` / `ffi_call`).
+//   - Wasm / WASI: fails closed returning -1 until WASI `random_get` is wired in
+//     `lib/compiler/wasm.ultra` (tracked outside T1).
+
+// Fill `out[0..len]` with cryptographically strong random bytes.
+// Returns 0 on success, -1 on error (and zeroizes `out` on partial failure).
+fn crypto_random_bytes (out: ptr? u8, len: i64) -> i32 effects(read,write,alloc,io)
+  if len < 0; return -1; end
+  if len == 0; return 0; end
+  if out == 0; return -1; end
+
+  tgt = native_image_target
+
+  // Windows native targets (6=windows-x86_64, 7=windows-arm64): BCryptGenRandom
+  if tgt == 6 || tgt == 7
+    return _rand_windows out len
+  end
+
+  // Unix native targets (0=macos-arm64, 1=macos-x86_64, 3=linux-arm64, 4=linux-x86_64, 5=linux-riscv64)
+  // and POSIX C99 hosts: read directly from /dev/urandom via fd_open + io_read loop.
+  fd = fd_open "/dev/urandom" 0
+  if fd >= 0
+    pos = 0
+    retries = 0
+    while pos < len
+      n = io_read fd (ptr_add out pos) (len - pos)
+      if n > 0
+        pos += n
+        retries = 0
+      elif n == -2 && retries < 16
+        retries += 1
+      else
+        _ = io_close fd
+        for i in 0..len; out[i] = 0; end
+        return -1
+      end
+    end
+    _ = io_close fd
+    return 0
+  end
+
+  // Fallback for Windows targets where `native_image_target` is -1 (e.g. C99 on Windows).
+  if tgt < 0
+    wrc = _rand_windows out len
+    if wrc == 0; return 0; end
+  end
+
+  for i in 0..len; out[i] = 0; end
+  return -1
+end
+
+fn _rand_windows (out: ptr u8, len: i64) -> i32 effects(read,write,alloc,io)
+  h = dl_open("bcrypt.dll")
+  if h == 0; return -1; end
+  f_gen = dl_sym(h, "BCryptGenRandom")
+  if f_gen == 0
+    _ = dl_close(h)
+    return -1
+  end
+  // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2; cap per-call chunk at 1 GiB (ULONG safe)
+  pos = 0
+  while pos < len
+    rem = len - pos
+    chunk = if rem > 1073741824 then 1073741824 else rem end
+    rc = ffi_call(f_gen, 0, (ptr_add out pos), chunk, 2)
+    if (rc & 0xFFFFFFFF) != 0
+      _ = dl_close(h)
+      for i in 0..len; out[i] = 0; end
+      return -1
+    end
+    pos += chunk
+  end
+  _ = dl_close(h)
+  return 0
+end

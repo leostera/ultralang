@@ -2,9 +2,20 @@
 // Constant-time pure-Ultra RFC 8439 ChaCha20, Poly1305 (radix-2^26), and
 // AEAD_CHACHA20_POLY1305 (`ext:0`, zero OS deps, zero heap allocs).
 
-use ./hkdf
+const POLY1305_STATE_WORDS = 14
 
-const POLY1305_STATE_WORDS = 17
+fn _cc_tag16_eq (a: ptr u8, b: ptr u8) -> i64 effects(read)
+  diff = 0
+  for i in 0..16
+    diff = diff | ((a[i] ^ b[i]) & 255)
+  end
+  return ((ushr (diff | (0 - diff)) 63) ^ 1) & 1
+end
+
+fn _cc_zero64 (p: ptr u8) -> i64 effects(write)
+  for i in 0..64; p[i] = 0; end
+  return 0
+end
 
 fn _cc_load4 (p: ptr u8, off: i64) -> i64 effects(read)
   return (p[off] & 255) | ((p[off + 1] & 255) << 8) | ((p[off + 2] & 255) << 16) | ((p[off + 3] & 255) << 24)
@@ -105,12 +116,13 @@ fn chacha20_block (out64: ptr u8, key32: ptr u8, counter: i64, nonce12: ptr u8) 
   return 64
 end
 
-// RFC 8439 §2.4 ChaCha20 stream XOR (supports in-place `out == input`).
-fn chacha20_xor (out: ptr? u8, input: ptr? u8, len: i64, key32: ptr u8, counter: i64, nonce12: ptr u8) -> i64 effects(read,write)
+// Constant-time masked ChaCha20 XOR (`mask = -1` writes XOR output; `mask = 0` preserves `out`).
+fn _chacha20_xor_masked (out: ptr? u8, input: ptr? u8, len: i64, key32: ptr u8, counter: i64, nonce12: ptr u8, mask: i64) -> i64 effects(read,write)
   if len < 0; return -1; end
   if len == 0; return 0; end
   if out == 0; return -1; end
   if input == 0; return -1; end
+  nmask = mask ^ -1
   ks = stack_array u8 64
   ks64: ptr i64 = ptr_cast(i64, ks)
   pos = 0
@@ -122,19 +134,24 @@ fn chacha20_xor (out: ptr? u8, input: ptr? u8, len: i64, key32: ptr u8, counter:
       po64: ptr i64 = ptr_cast(i64, ptr_add out pos)
       pi64: ptr i64 = ptr_cast(i64, ptr_add input pos)
       for w in 0..8
-        po64[w] = pi64[w] ^ ks64[w]
+        po64[w] = (po64[w] & nmask) | ((pi64[w] ^ ks64[w]) & mask)
       end
       pos += 64
     else
       for j in 0..rem
-        out[pos + j] = input[pos + j] ^ ks[j]
+        out[pos + j] = ((out[pos + j] & nmask) | ((input[pos + j] ^ ks[j]) & mask)) & 255
       end
       pos += rem
     end
     ctr = (ctr + 1) & 0xFFFFFFFF
   end
-  _ = ct_zero_ptr ks 64
+  _ = _cc_zero64 ks
   return len
+end
+
+// RFC 8439 §2.4 ChaCha20 stream XOR (supports in-place `out == input`).
+fn chacha20_xor (out: ptr? u8, input: ptr? u8, len: i64, key32: ptr u8, counter: i64, nonce12: ptr u8) -> i64 effects(read,write)
+  return _chacha20_xor_masked out input len key32 counter nonce12 -1
 end
 
 // ---- RFC 8439 §2.5 Poly1305 (5-limb radix-2^26, constant-time, zero alloc) ----
@@ -188,29 +205,26 @@ fn poly1305_init (st: ptr i64, key32: ptr u8) -> i64 effects(read,write)
   st[11] = _cc_load4 key32 20
   st[12] = _cc_load4 key32 24
   st[13] = _cc_load4 key32 28
-  st[14] = 0
-  st[15] = 0
-  st[16] = 0
   return 0
 end
 
-fn poly1305_update (st: ptr i64, msg: ptr? u8, len: i64) -> i64 effects(read,write)
-  if msg == 0; return 0; end
-  if len <= 0; return 0; end
-  buf: ptr u8 = ptr_cast(u8, ptr_add st 15)
-  left = st[14]
+// Streaming Poly1305 update. Caller maintains `buf16` (16-byte stack_array u8) and
+// public pending byte count `left` (initially 0); returns updated `left` (0..15).
+fn poly1305_update (st: ptr i64, buf16: ptr u8, left: i64, msg: ptr? u8, len: i64) -> i64 effects(read,write)
+  if msg == 0; return left; end
+  if len <= 0; return left; end
+  cur_left = left
   pos = 0
-  if left > 0
-    need = 16 - left
+  if cur_left > 0
+    need = 16 - cur_left
     if len < need
-      mem_copy (ptr_add buf left) msg len
-      st[14] = left + len
-      return 0
+      mem_copy (ptr_add buf16 cur_left) msg len
+      return cur_left + len
     end
-    mem_copy (ptr_add buf left) msg need
-    _ = _p1305_blocks st buf 1 16777216
+    mem_copy (ptr_add buf16 cur_left) msg need
+    _ = _p1305_blocks st buf16 1 16777216
     pos = need
-    st[14] = 0
+    cur_left = 0
   end
   rem = len - pos
   nblk = rem >> 4
@@ -220,22 +234,19 @@ fn poly1305_update (st: ptr i64, msg: ptr? u8, len: i64) -> i64 effects(read,wri
     rem = len - pos
   end
   if rem > 0
-    mem_copy buf (ptr_add msg pos) rem
-    st[14] = rem
+    mem_copy buf16 (ptr_add msg pos) rem
+    cur_left = rem
   end
-  return 0
+  return cur_left
 end
 
-fn poly1305_final (st: ptr i64, tag16: ptr u8) -> i64 effects(read,write)
-  left = st[14]
+fn poly1305_final (st: ptr i64, buf16: ptr u8, left: i64, tag16: ptr u8) -> i64 effects(read,write)
   if left > 0
-    buf: ptr u8 = ptr_cast(u8, ptr_add st 15)
-    buf[left] = 1
+    buf16[left] = 1
     for i in (left + 1)..16
-      buf[i] = 0
+      buf16[i] = 0
     end
-    _ = _p1305_blocks st buf 1 0
-    st[14] = 0
+    _ = _p1305_blocks st buf16 1 0
   end
 
   h0 = st[5]; h1 = st[6]; h2 = st[7]; h3 = st[8]; h4 = st[9]
@@ -273,45 +284,49 @@ fn poly1305_final (st: ptr i64, tag16: ptr u8) -> i64 effects(read,write)
   _ = _cc_store4 tag16 8  (f2 & 0xFFFFFFFF)
   _ = _cc_store4 tag16 12 (f3 & 0xFFFFFFFF)
 
-  for i in 0..17; st[i] = 0; end
+  for i in 0..14; st[i] = 0; end
   return 16
 end
 
 fn poly1305_mac (tag16: ptr u8, msg: ptr? u8, msg_len: i64, key32: ptr u8) -> i64 effects(read,write)
   if msg_len < 0 || (msg_len > 0 && msg == 0); return 0; end
-  st = stack_array i64 17
+  st = stack_array i64 14
+  buf = stack_array u8 16
   _ = poly1305_init st key32
+  left = 0
   if msg_len > 0
-    _ = poly1305_update st msg msg_len
+    left = poly1305_update st buf left msg msg_len
   end
-  return poly1305_final st tag16
+  return poly1305_final st buf left tag16
 end
 
 // ---- RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 ----
 
 fn _aead_cc_compute_tag (tag16: ptr u8, otk32: ptr u8, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64) -> i64 effects(read,write)
-  st = stack_array i64 17
+  st = stack_array i64 14
+  buf = stack_array u8 16
   zeros = stack_array u8 16
   for i in 0..16; zeros[i] = 0; end
 
   _ = poly1305_init st otk32
+  left = 0
   if aad_len > 0
-    _ = poly1305_update st aad aad_len
+    left = poly1305_update st buf left aad aad_len
     pad_a = (16 - (aad_len & 15)) & 15
-    if pad_a > 0; _ = poly1305_update st zeros pad_a; end
+    if pad_a > 0; left = poly1305_update st buf left zeros pad_a; end
   end
   if ct_len > 0
-    _ = poly1305_update st ct ct_len
+    left = poly1305_update st buf left ct ct_len
     pad_c = (16 - (ct_len & 15)) & 15
-    if pad_c > 0; _ = poly1305_update st zeros pad_c; end
+    if pad_c > 0; left = poly1305_update st buf left zeros pad_c; end
   end
   lens = stack_array u8 16
   _ = _cc_store4 lens 0  (aad_len & 0xFFFFFFFF)
   _ = _cc_store4 lens 4  ((aad_len >> 32) & 0xFFFFFFFF)
   _ = _cc_store4 lens 8  (ct_len & 0xFFFFFFFF)
   _ = _cc_store4 lens 12 ((ct_len >> 32) & 0xFFFFFFFF)
-  _ = poly1305_update st lens 16
-  return poly1305_final st tag16
+  left = poly1305_update st buf left lens 16
+  return poly1305_final st buf left tag16
 end
 
 // Encrypt `pt[0..pt_len]` into `ct[0..pt_len]` and write 16-byte tag to `tag16`.
@@ -328,7 +343,7 @@ fn chacha20_poly1305_seal (ct: ptr? u8, tag16: ptr u8, key32: ptr u8, nonce12: p
     _ = chacha20_xor ct pt pt_len key32 1 nonce12
   end
   _ = _aead_cc_compute_tag tag16 otk aad aad_len ct pt_len
-  _ = ct_zero_ptr otk 64
+  _ = _cc_zero64 otk
   return 1
 end
 
@@ -343,14 +358,11 @@ fn chacha20_poly1305_open (pt: ptr? u8, key32: ptr u8, nonce12: ptr u8, aad: ptr
   _ = chacha20_block otk key32 0 nonce12
   expected = stack_array u8 16
   _ = _aead_cc_compute_tag expected otk aad aad_len ct ct_len
-  ok = ct_eq_ptr expected tag16 16
-  _ = ct_zero_ptr expected 16
-  _ = ct_zero_ptr otk 64
-  if ok == 0
-    return 0
-  end
+  ok = _cc_tag16_eq expected tag16
+  for i in 0..16; expected[i] = 0; end
+  _ = _cc_zero64 otk
   if ct_len > 0
-    _ = chacha20_xor pt ct ct_len key32 1 nonce12
+    _ = _chacha20_xor_masked pt ct ct_len key32 1 nonce12 (0 - ok)
   end
-  return 1
+  return ok
 end
