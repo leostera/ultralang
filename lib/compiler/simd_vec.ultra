@@ -1,0 +1,493 @@
+// UltraLang Pure Standard Library: compiler/simd_vec
+// Unit-stride SIMD loop auto-vectorizer for `for i in 0..n` loops over
+// array / stack_array of f64, f32, i64, and i32.
+// Emits bit-exact 128-bit NEON (ARM64) and SSE2 (x86-64) vector pre-loops
+// with runtime null + partial-overlap alias checks and exact scalar fallback.
+// Controlled by TargetDesc.enable_loop_idiom_vec (off-switchable via --target-profile).
+
+// Vector loop kinds
+fn SV_NONE () -> i64 effects(pure); return 0; end
+fn SV_F64_BIN () -> i64 effects(pure); return 1; end
+fn SV_F64_SCALAR () -> i64 effects(pure); return 2; end
+fn SV_F32_BIN () -> i64 effects(pure); return 3; end
+fn SV_F32_SCALAR () -> i64 effects(pure); return 4; end
+fn SV_I64_BIN () -> i64 effects(pure); return 5; end
+fn SV_I64_SCALAR () -> i64 effects(pure); return 6; end
+fn SV_I32_BIN () -> i64 effects(pure); return 7; end
+fn SV_I32_SCALAR () -> i64 effects(pure); return 8; end
+fn SV_I64_REDUCE () -> i64 effects(pure); return 9; end
+
+struct SimdVecPlan
+  cap_insns: i64
+  has_vec: i64
+  kind: i64[]
+  alu_op: i64[]
+  idx_slot: i64[]
+  end_slot: i64[]
+  dst_slot: i64[]
+  src1_slot: i64[]
+  src2_slot: i64[]
+  scalar_lhs: i64[]
+end
+
+fn simd_vec_plan_new () -> SimdVecPlan effects(alloc,write)
+  sv = alloc SimdVecPlan
+  sv.cap_insns = 0
+  sv.has_vec = 0
+  return sv
+end
+
+fn __sv_ensure (sv:SimdVecPlan, n_insns) effects(read,write,alloc)
+  need = n_insns + 4
+  if sv.cap_insns < need
+    nc = if sv.cap_insns > 0 then sv.cap_insns else 512 end
+    while nc < need; nc = nc << 1; end
+    sv.cap_insns = nc
+    sv.kind = array i64 nc
+    sv.alu_op = array i64 nc
+    sv.idx_slot = array i64 nc
+    sv.end_slot = array i64 nc
+    sv.dst_slot = array i64 nc
+    sv.src1_slot = array i64 nc
+    sv.src2_slot = array i64 nc
+    sv.scalar_lhs = array i64 nc
+  end
+  mem_set sv.kind 0 (n_insns << 3)
+  sv.has_vec = 0
+  return 0
+end
+
+// Helper: verify a slot is invariant (never written) inside loop body [lo..hi)
+fn __sv_is_invariant (cv:vec, start_pc, lo, hi, slot) -> i64 effects(read)
+  if slot < 0; return 0; end
+  for ii in lo..hi
+    pc = start_pc + (ii << 2)
+    op = cv[pc]
+    dst = cv[pc + 1]
+    if dst == slot && op != 26 && op != 27 && op != 28 && op != 30 && op != 32 && op != 33 && op != 38 && op != 40 && op != 42 && op != 44 && op != 47 && op != 54 && op != 58 && op != 59
+      return 0
+    end
+  end
+  return 1
+end
+
+// Helper: check no instruction inside [lo..hi) is a jump target or branch/call
+fn __sv_body_straight_line (cv:vec, start_pc, is_target:i64[], lo, hi) -> i64 effects(read)
+  for ii in lo..hi
+    if is_target[ii] != 0; return 0; end
+    op = cv[start_pc + (ii << 2)]
+    if op == 26 || op == 27 || op == 29 || op == 30 || op == 33 || op == 64
+      return 0
+    end
+  end
+  return 1
+end
+
+// Helper: match unit-stride `i = i + 1` at [inc_i .. le - 1) where le - 1 is `JMP ls`
+// Supports either `CONST 1 tmp; ADD i, i, tmp` (2 insns) or `ADD i, i, one_slot` (1 insn).
+// Returns start index of increment sequence, or -1 if not matched.
+fn __sv_match_inc1 (cv:vec, start_pc, ls, le, i_slot, const_seen:i64[], const_val:i64[]) -> i64 effects(read)
+  if le - ls < 5; return -1; end
+  jmp_pc = start_pc + ((le - 1) << 2)
+  if cv[jmp_pc] != 26 || ((cv[jmp_pc + 2] - start_pc) >> 2) != ls; return -1; end
+  add_i = le - 2
+  add_pc = start_pc + (add_i << 2)
+  if cv[add_pc] != 3 || cv[add_pc + 1] != i_slot; return -1; end
+  a = cv[add_pc + 2]; b = cv[add_pc + 3]
+  one_s = if a == i_slot then b elif b == i_slot then a else (-1) end
+  if one_s < 0; return -1; end
+  if add_i - 1 >= ls + 2
+    prev_pc = start_pc + ((add_i - 1) << 2)
+    if cv[prev_pc] == 1 && cv[prev_pc + 1] == one_s && cv[prev_pc + 2] == 1
+      return add_i - 1
+    end
+  end
+  if const_seen[one_s] == (-1) && const_val[one_s] == 1
+    return add_i
+  end
+  return -1
+end
+
+// Analyze all simple innermost loops in function [start_pc .. start_pc + 4*n_insns).
+// Records recognized bit-exact SIMD vector loops in `sv` at their header index `ls`.
+fn simd_vec_analyze_fn (sv:SimdVecPlan, cv:vec, start_pc, n_insns, nl, ar, n_loops, lp_s:i64[], lp_e:i64[], is_target:i64[], def_cnt:i64[], use_cnt:i64[], const_seen:i64[], const_val:i64[], dead_sc:i64[], tp_li_kind:i64[], has_tp_idiom) effects(read,write,alloc)
+  __sv_ensure sv n_insns
+  if n_loops <= 0; return 0; end
+  sv_kind:i64[] = sv.kind
+  sv_op:i64[] = sv.alu_op
+  sv_idx:i64[] = sv.idx_slot
+  sv_end:i64[] = sv.end_slot
+  sv_dst:i64[] = sv.dst_slot
+  sv_s1:i64[] = sv.src1_slot
+  sv_s2:i64[] = sv.src2_slot
+  sv_slhs:i64[] = sv.scalar_lhs
+
+  for li in 0..n_loops
+    ls = lp_s[li]
+    le = lp_e[li]
+    if ls < 0 || le > n_insns || (le - ls) < 6 || (le - ls) > 24; continue; end
+    if dead_sc[ls] != 0; continue; end
+    if has_tp_idiom != 0 && tp_li_kind[ls] != 0; continue; end
+
+    // Header: ls: LT c, i, end; ls+1: JZ c, le
+    hpc = start_pc + (ls << 2)
+    if cv[hpc] != 10; continue; end
+    c_slot = cv[hpc + 1]
+    i_slot = cv[hpc + 2]
+    e_slot = cv[hpc + 3]
+    if i_slot < 0 || i_slot >= nl || e_slot < 0 || e_slot >= nl || i_slot == e_slot; continue; end
+    jz_pc = start_pc + ((ls + 1) << 2)
+    if cv[jz_pc] != 27 || cv[jz_pc + 1] != c_slot || ((cv[jz_pc + 2] - start_pc) >> 2) != le; continue; end
+    if is_target[ls + 1] != 0; continue; end
+
+    inc_start = __sv_match_inc1 cv start_pc ls le i_slot const_seen const_val
+    if inc_start < ls + 4; continue; end
+    if (__sv_body_straight_line cv start_pc is_target (ls + 2) (le - 1)) == 0; continue; end
+    if (__sv_is_invariant cv start_pc (ls + 2) inc_start e_slot) == 0; continue; end
+    if (__sv_is_invariant cv start_pc (ls + 2) inc_start i_slot) == 0; continue; end
+
+    body_lo = ls + 2
+    body_len = inc_start - body_lo
+
+    // Case A: 4-insn binary elementwise: LD v1, s1, i; LD v2, s2, i; ALU res, v1, v2; ST dst, i, res
+    if body_len == 4
+      p0 = start_pc + (body_lo << 2)
+      p1 = p0 + 4; p2 = p0 + 8; p3 = p0 + 12
+      op0 = cv[p0]; v1 = cv[p0 + 1]; s1 = cv[p0 + 2]; i0 = cv[p0 + 3]
+      op1 = cv[p1]; v2 = cv[p1 + 1]; s2 = cv[p1 + 2]; i1 = cv[p1 + 3]
+      op2 = cv[p2]; vr = cv[p2 + 1]; a2 = cv[p2 + 2]; b2 = cv[p2 + 3]
+      op3 = cv[p3]; dp = cv[p3 + 1]; i3 = cv[p3 + 2]; v3 = cv[p3 + 3]
+      if i0 == i_slot && i1 == i_slot && i3 == i_slot && v3 == vr && v1 != v2 && v1 != i_slot && v2 != i_slot && vr != i_slot
+        if a2 == v1 && b2 == v2 && v1 >= ar && v2 >= ar && vr >= ar && def_cnt[v1] == 1 && use_cnt[v1] == 1 && def_cnt[v2] == 1 && use_cnt[v2] == 1 && def_cnt[vr] == 1 && use_cnt[vr] == 1
+          if (__sv_is_invariant cv start_pc body_lo inc_start dp) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start s1) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start s2) != 0
+            k = 0
+            if op0 == 37 && op1 == 37 && op3 == 38
+              if op2 >= 65 && op2 <= 68; k = SV_F64_BIN
+              elif op2 == 3 || op2 == 4 || op2 == 14 || op2 == 15 || op2 == 16; k = SV_I64_BIN
+              end
+            elif op0 == 41 && op1 == 41 && op3 == 42
+              if op2 == 3 || op2 == 4 || op2 == 14 || op2 == 15 || op2 == 16; k = SV_I32_BIN; end
+            end
+            if k != 0
+              sv_kind[ls] = k; sv_op[ls] = op2; sv_idx[ls] = i_slot; sv_end[ls] = e_slot
+              sv_dst[ls] = dp; sv_s1[ls] = s1; sv_s2[ls] = s2; sv_slhs[ls] = 0
+              sv.has_vec = 1
+              continue
+            end
+          end
+        end
+      end
+    end
+
+    // Case B: 3-insn scalar elementwise: LD v1, s1, i; ALU res, v1, sc (or sc, v1); ST dst, i, res
+    if body_len == 3
+      p0 = start_pc + (body_lo << 2)
+      p1 = p0 + 4; p2 = p0 + 8
+      op0 = cv[p0]; v1 = cv[p0 + 1]; s1 = cv[p0 + 2]; i0 = cv[p0 + 3]
+      op1 = cv[p1]; vr = cv[p1 + 1]; a1 = cv[p1 + 2]; b1 = cv[p1 + 3]
+      op2 = cv[p2]; dp = cv[p2 + 1]; i2 = cv[p2 + 2]; v2 = cv[p2 + 3]
+      if i0 == i_slot && i2 == i_slot && v2 == vr && v1 >= ar && vr >= ar && def_cnt[v1] == 1 && use_cnt[v1] == 1 && def_cnt[vr] == 1 && use_cnt[vr] == 1
+        sc_s = (-1); slhs = 0
+        if a1 == v1 && b1 != v1; sc_s = b1; slhs = 0
+        elif b1 == v1 && a1 != v1; sc_s = a1; slhs = 1
+        end
+        if sc_s >= 0 && sc_s < nl && sc_s != i_slot && (__sv_is_invariant cv start_pc body_lo inc_start sc_s) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start dp) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start s1) != 0
+          k = 0
+          if op0 == 37 && op2 == 38
+            if op1 >= 65 && op1 <= 68; k = SV_F64_SCALAR
+            elif op1 == 3 || op1 == 4 || op1 == 14 || op1 == 15 || op1 == 16; k = SV_I64_SCALAR
+            end
+          elif op0 == 41 && op2 == 42
+            if op1 == 3 || op1 == 4 || op1 == 14 || op1 == 15 || op1 == 16; k = SV_I32_SCALAR; end
+          end
+          if k != 0
+            sv_kind[ls] = k; sv_op[ls] = op1; sv_idx[ls] = i_slot; sv_end[ls] = e_slot
+            sv_dst[ls] = dp; sv_s1[ls] = s1; sv_s2[ls] = sc_s; sv_slhs[ls] = slhs
+            sv.has_vec = 1
+            continue
+          end
+        end
+      end
+    end
+
+    // Case C: 2-insn i64 reduction: LD8 v1, s1, i; ALU acc, acc, v1 (for ADD/AND/OR/XOR)
+    if body_len == 2
+      p0 = start_pc + (body_lo << 2)
+      p1 = p0 + 4
+      op0 = cv[p0]; v1 = cv[p0 + 1]; s1 = cv[p0 + 2]; i0 = cv[p0 + 3]
+      op1 = cv[p1]; acc = cv[p1 + 1]; a1 = cv[p1 + 2]; b1 = cv[p1 + 3]
+      if op0 == 37 && i0 == i_slot && v1 >= ar && def_cnt[v1] == 1 && use_cnt[v1] == 1 && acc >= 0 && acc < nl && acc != i_slot && acc != s1 && acc != e_slot && acc != v1
+        if (op1 == 3 || op1 == 14 || op1 == 15 || op1 == 16) && ((a1 == acc && b1 == v1) || (a1 == v1 && b1 == acc))
+          if (__sv_is_invariant cv start_pc body_lo inc_start s1) != 0
+            sv_kind[ls] = SV_I64_REDUCE; sv_op[ls] = op1; sv_idx[ls] = i_slot; sv_end[ls] = e_slot
+            sv_dst[ls] = acc; sv_s1[ls] = s1; sv_s2[ls] = (-1); sv_slhs[ls] = 0
+            sv.has_vec = 1
+            continue
+          end
+        end
+      end
+    end
+
+    // Case D: 13-insn f32[] binary elementwise via mem_get_u32 (bid=201) + F32_OP (79..82) + mem_set_u32 (bid=203)
+    // Layout:
+    //   0: CONST 2, sh2
+    //   1: SHL off, i, sh2
+    //   2: ARG 0, s1; 3: ARG 1, off; 4: BUILTIN v1, 201, 2
+    //   5: ARG 0, s2; 6: ARG 1, off; 7: BUILTIN v2, 201, 2
+    //   8: F32_ALU vr, v1, v2 (79..82)
+    //   9: ARG 0, dp; 10: ARG 1, off; 11: ARG 2, vr; 12: BUILTIN _, 203, 3
+    if body_len == 13
+      p = start_pc + (body_lo << 2)
+      if cv[p] == 1 && cv[p + 2] == 2 && cv[p + 4] == 17 && cv[p + 6] == i_slot && cv[p + 7] == cv[p + 1]
+        off_s = cv[p + 5]
+        if cv[p + 8] == 28 && cv[p + 9] == 0 && cv[p + 12] == 28 && cv[p + 13] == 1 && cv[p + 14] == off_s && cv[p + 16] == 45 && cv[p + 18] == 201 && cv[p + 19] == 2
+          s1 = cv[p + 10]; v1 = cv[p + 17]
+          if cv[p + 20] == 28 && cv[p + 21] == 0 && cv[p + 24] == 28 && cv[p + 25] == 1 && cv[p + 26] == off_s && cv[p + 28] == 45 && cv[p + 30] == 201 && cv[p + 31] == 2
+            s2 = cv[p + 22]; v2 = cv[p + 29]
+            fop = cv[p + 32]; vr = cv[p + 33]
+            if fop >= 79 && fop <= 82 && cv[p + 34] == v1 && cv[p + 35] == v2
+              if cv[p + 36] == 28 && cv[p + 37] == 0 && cv[p + 40] == 28 && cv[p + 41] == 1 && cv[p + 42] == off_s && cv[p + 44] == 28 && cv[p + 45] == 2 && cv[p + 46] == vr && cv[p + 48] == 45 && cv[p + 50] == 203 && cv[p + 51] == 3
+                dp = cv[p + 38]
+                if v1 >= ar && v2 >= ar && vr >= ar && def_cnt[v1] == 1 && use_cnt[v1] == 1 && def_cnt[v2] == 1 && use_cnt[v2] == 1 && def_cnt[vr] == 1 && use_cnt[vr] == 1
+                  if (__sv_is_invariant cv start_pc body_lo inc_start dp) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start s1) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start s2) != 0
+                    sv_kind[ls] = SV_F32_BIN; sv_op[ls] = fop; sv_idx[ls] = i_slot; sv_end[ls] = e_slot
+                    sv_dst[ls] = dp; sv_s1[ls] = s1; sv_s2[ls] = s2; sv_slhs[ls] = 0
+                    sv.has_vec = 1
+                    continue
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    // Case E: 10-insn f32[] scalar elementwise via mem_get_u32 (201) + F32_OP (79..82) + mem_set_u32 (203)
+    if body_len == 10
+      p = start_pc + (body_lo << 2)
+      if cv[p] == 1 && cv[p + 2] == 2 && cv[p + 4] == 17 && cv[p + 6] == i_slot && cv[p + 7] == cv[p + 1]
+        off_s = cv[p + 5]
+        if cv[p + 8] == 28 && cv[p + 9] == 0 && cv[p + 12] == 28 && cv[p + 13] == 1 && cv[p + 14] == off_s && cv[p + 16] == 45 && cv[p + 18] == 201 && cv[p + 19] == 2
+          s1 = cv[p + 10]; v1 = cv[p + 17]
+          fop = cv[p + 20]; vr = cv[p + 21]; fa = cv[p + 22]; fb = cv[p + 23]
+          if fop >= 79 && fop <= 82 && cv[p + 24] == 28 && cv[p + 25] == 0 && cv[p + 28] == 28 && cv[p + 29] == 1 && cv[p + 30] == off_s && cv[p + 32] == 28 && cv[p + 33] == 2 && cv[p + 34] == vr && cv[p + 36] == 45 && cv[p + 38] == 203 && cv[p + 39] == 3
+            dp = cv[p + 26]
+            sc_s = (-1); slhs = 0
+            if fa == v1 && fb != v1; sc_s = fb; slhs = 0
+            elif fb == v1 && fa != v1; sc_s = fa; slhs = 1
+            end
+            if sc_s >= 0 && sc_s < nl && sc_s != i_slot && v1 >= ar && vr >= ar && def_cnt[v1] == 1 && use_cnt[v1] == 1 && def_cnt[vr] == 1 && use_cnt[vr] == 1
+              if (__sv_is_invariant cv start_pc body_lo inc_start sc_s) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start dp) != 0 && (__sv_is_invariant cv start_pc body_lo inc_start s1) != 0
+                sv_kind[ls] = SV_F32_SCALAR; sv_op[ls] = fop; sv_idx[ls] = i_slot; sv_end[ls] = e_slot
+                sv_dst[ls] = dp; sv_s1[ls] = s1; sv_s2[ls] = sc_s; sv_slhs[ls] = slhs
+                sv.has_vec = 1
+                continue
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+// =========================================================================
+// ARM64 128-bit NEON low-level instruction emitters (scratch v0, v1 only!)
+// =========================================================================
+fn __sv_a64_u32 (code:bytes, w) effects(read,write,alloc)
+  bytes_push_u8 code (w & 255)
+  bytes_push_u8 code ((w >> 8) & 255)
+  bytes_push_u8 code ((w >> 16) & 255)
+  bytes_push_u8 code ((w >> 24) & 255)
+  return 0
+end
+
+fn sv_a64_ldr_q0_off (code:bytes, vt, xn) effects(read,write,alloc)
+  __sv_a64_u32 code (0x3DC00000 | ((xn & 31) << 5) | (vt & 31))
+  return 0
+end
+
+fn sv_a64_str_q0_off (code:bytes, vt, xn) effects(read,write,alloc)
+  __sv_a64_u32 code (0x3D800000 | ((xn & 31) << 5) | (vt & 31))
+  return 0
+end
+
+fn sv_a64_dup_2d_x (code:bytes, vd, xn) effects(read,write,alloc)
+  __sv_a64_u32 code (0x4E080C00 | ((xn & 31) << 5) | (vd & 31))
+  return 0
+end
+
+fn sv_a64_dup_4s_w (code:bytes, vd, xn) effects(read,write,alloc)
+  __sv_a64_u32 code (0x4E040C00 | ((xn & 31) << 5) | (vd & 31))
+  return 0
+end
+
+fn sv_a64_dup_2d_elem0 (code:bytes, vd, vn) effects(read,write,alloc)
+  __sv_a64_u32 code (0x4E080400 | ((vn & 31) << 5) | (vd & 31))
+  return 0
+end
+
+fn sv_a64_umov_x_d (code:bytes, xd, vn, lane) effects(read,write,alloc)
+  // lane 0: imm5=01000 (0x4E083C00), lane 1: imm5=11000 (0x4E183C00)
+  imm5 = if lane != 0 then 0x18 else 0x08 end
+  __sv_a64_u32 code (0x4E003C00 | (imm5 << 16) | ((vn & 31) << 5) | (xd & 31))
+  return 0
+end
+
+fn sv_a64_emit_vec_op (code:bytes, kind, alu_op, vd, vn, vm) effects(read,write,alloc)
+  base = 0
+  if kind == (SV_F64_BIN) || kind == (SV_F64_SCALAR)
+    if alu_op == 65; base = 0x4E60D400     // fadd.2d
+    elif alu_op == 66; base = 0x4EE0D400   // fsub.2d
+    elif alu_op == 67; base = 0x6E60DC00   // fmul.2d
+    else; base = 0x6E60FC00                // fdiv.2d
+    end
+  elif kind == (SV_F32_BIN) || kind == (SV_F32_SCALAR)
+    if alu_op == 79; base = 0x4E20D400     // fadd.4s
+    elif alu_op == 80; base = 0x4EA0D400   // fsub.4s
+    elif alu_op == 81; base = 0x6E20DC00   // fmul.4s
+    else; base = 0x6E20FC00                // fdiv.4s
+    end
+  elif kind == (SV_I64_BIN) || kind == (SV_I64_SCALAR) || kind == (SV_I64_REDUCE)
+    if alu_op == 3; base = 0x4EE08400      // add.2d
+    elif alu_op == 4; base = 0x6EE08400    // sub.2d
+    elif alu_op == 14; base = 0x4E201C00   // and.16b
+    elif alu_op == 15; base = 0x4EA01C00   // orr.16b
+    else; base = 0x6E201C00                // eor.16b
+    end
+  else
+    // SV_I32_BIN / SV_I32_SCALAR
+    if alu_op == 3; base = 0x4EA08400      // add.4s
+    elif alu_op == 4; base = 0x6EA08400    // sub.4s
+    elif alu_op == 14; base = 0x4E201C00   // and.16b
+    elif alu_op == 15; base = 0x4EA01C00   // orr.16b
+    else; base = 0x6E201C00                // eor.16b
+    end
+  end
+  __sv_a64_u32 code (base | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+  return 0
+end
+
+// =========================================================================
+// x86-64 128-bit SSE2 low-level instruction emitters (scratch xmm0, xmm1 only!)
+// =========================================================================
+fn sv_x64_movdqu_load_sib (code:bytes, dst_x, base_r, idx_r) effects(read,write,alloc)
+  // movdqu xmm(dst_x), [base_r + idx_r*1]  (base_r != RSP, idx_r != RSP)
+  bytes_push_u8 code 0xF3
+  rex = 0x40
+  if dst_x >= 8; rex = rex | 4; end
+  if idx_r >= 8; rex = rex | 2; end
+  if base_r >= 8; rex = rex | 1; end
+  if rex != 0x40; bytes_push_u8 code rex; end
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0x6F
+  b3 = base_r & 7
+  i3 = idx_r & 7
+  d3 = dst_x & 7
+  if b3 == 5
+    // RBP/R13 base requires mod=01 + disp8=0
+    bytes_push_u8 code (0x44 | (d3 << 3))
+    bytes_push_u8 code ((i3 << 3) | 5)
+    bytes_push_u8 code 0
+  else
+    bytes_push_u8 code (0x04 | (d3 << 3))
+    bytes_push_u8 code ((i3 << 3) | b3)
+  end
+  return 0
+end
+
+fn sv_x64_movdqu_store_sib (code:bytes, base_r, idx_r, src_x) effects(read,write,alloc)
+  // movdqu [base_r + idx_r*1], xmm(src_x)
+  bytes_push_u8 code 0xF3
+  rex = 0x40
+  if src_x >= 8; rex = rex | 4; end
+  if idx_r >= 8; rex = rex | 2; end
+  if base_r >= 8; rex = rex | 1; end
+  if rex != 0x40; bytes_push_u8 code rex; end
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0x7F
+  b3 = base_r & 7
+  i3 = idx_r & 7
+  s3 = src_x & 7
+  if b3 == 5
+    bytes_push_u8 code (0x44 | (s3 << 3))
+    bytes_push_u8 code ((i3 << 3) | 5)
+    bytes_push_u8 code 0
+  else
+    bytes_push_u8 code (0x04 | (s3 << 3))
+    bytes_push_u8 code ((i3 << 3) | b3)
+  end
+  return 0
+end
+
+fn sv_x64_punpcklqdq (code:bytes, dst_x, src_x) effects(read,write,alloc)
+  bytes_push_u8 code 0x66
+  rex = 0x40
+  if dst_x >= 8; rex = rex | 4; end
+  if src_x >= 8; rex = rex | 1; end
+  if rex != 0x40; bytes_push_u8 code rex; end
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0x6C
+  bytes_push_u8 code (0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
+  return 0
+end
+
+fn sv_x64_movaps (code:bytes, dst_x, src_x) effects(read,write,alloc)
+  rex = 0x40
+  if dst_x >= 8; rex = rex | 4; end
+  if src_x >= 8; rex = rex | 1; end
+  if rex != 0x40; bytes_push_u8 code rex; end
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0x28
+  bytes_push_u8 code (0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
+  return 0
+end
+
+fn sv_x64_emit_vec_op (code:bytes, kind, alu_op, dst_x, src_x) effects(read,write,alloc)
+  // Emit 128-bit SSE2 op: xmm(dst_x) = xmm(dst_x) op xmm(src_x)
+  need_66 = 1
+  opc = 0x58
+  if kind == (SV_F64_BIN) || kind == (SV_F64_SCALAR)
+    need_66 = 1
+    if alu_op == 65; opc = 0x58        // addpd
+    elif alu_op == 66; opc = 0x5C      // subpd
+    elif alu_op == 67; opc = 0x59      // mulpd
+    else; opc = 0x5E                   // divpd
+    end
+  elif kind == (SV_F32_BIN) || kind == (SV_F32_SCALAR)
+    need_66 = 0
+    if alu_op == 79; opc = 0x58        // addps
+    elif alu_op == 80; opc = 0x5C      // subps
+    elif alu_op == 81; opc = 0x59      // mulps
+    else; opc = 0x5E                   // divps
+    end
+  elif kind == (SV_I64_BIN) || kind == (SV_I64_SCALAR) || kind == (SV_I64_REDUCE)
+    need_66 = 1
+    if alu_op == 3; opc = 0xD4         // paddq
+    elif alu_op == 4; opc = 0xFB       // psubq
+    elif alu_op == 14; opc = 0xDB      // pand
+    elif alu_op == 15; opc = 0xEB      // por
+    else; opc = 0xEF                   // pxor
+    end
+  else
+    // SV_I32_BIN / SV_I32_SCALAR
+    need_66 = 1
+    if alu_op == 3; opc = 0xFE         // paddd
+    elif alu_op == 4; opc = 0xFA       // psubd
+    elif alu_op == 14; opc = 0xDB      // pand
+    elif alu_op == 15; opc = 0xEB      // por
+    else; opc = 0xEF                   // pxor
+    end
+  end
+  if need_66 != 0; bytes_push_u8 code 0x66; end
+  rex = 0x40
+  if dst_x >= 8; rex = rex | 4; end
+  if src_x >= 8; rex = rex | 1; end
+  if rex != 0x40; bytes_push_u8 code rex; end
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code opc
+  bytes_push_u8 code (0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
+  return 0
+end

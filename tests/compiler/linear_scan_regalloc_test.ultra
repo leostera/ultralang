@@ -1,0 +1,141 @@
+// Regression tests for Poletto-Sarkar linear-scan register allocation
+// (lib/compiler/regalloc.ultra) on x86-64 and ARM64 backends.
+
+use compiler/ir
+use compiler/regalloc
+use compiler/x86_64
+use compiler/arm64
+
+fn ls_seq_24_locals (x) -> i64 effects(pure)
+  // 24 sequential non-overlapping live ranges (> old fixed rc < 16 cap per register)
+  acc = x
+  t0 = acc * 3 + 1; acc = acc ^ t0
+  t1 = acc * 5 + 2; acc = acc + t1
+  t2 = acc * 7 + 3; acc = acc ^ t2
+  t3 = acc * 11 + 4; acc = acc + t3
+  t4 = acc * 13 + 5; acc = acc ^ t4
+  t5 = acc * 17 + 6; acc = acc + t5
+  t6 = acc * 19 + 7; acc = acc ^ t6
+  t7 = acc * 23 + 8; acc = acc + t7
+  t8 = acc * 29 + 9; acc = acc ^ t8
+  t9 = acc * 31 + 10; acc = acc + t9
+  t10 = acc * 37 + 11; acc = acc ^ t10
+  t11 = acc * 41 + 12; acc = acc + t11
+  t12 = acc * 43 + 13; acc = acc ^ t12
+  t13 = acc * 47 + 14; acc = acc + t13
+  t14 = acc * 53 + 15; acc = acc ^ t14
+  t15 = acc * 59 + 16; acc = acc + t15
+  t16 = acc * 61 + 17; acc = acc ^ t16
+  t17 = acc * 67 + 18; acc = acc + t17
+  t18 = acc * 71 + 19; acc = acc ^ t18
+  t19 = acc * 73 + 20; acc = acc + t19
+  t20 = acc * 79 + 21; acc = acc ^ t20
+  t21 = acc * 83 + 22; acc = acc + t21
+  t22 = acc * 89 + 23; acc = acc ^ t22
+  t23 = acc * 97 + 24; acc = acc + t23
+  return acc & 0x7FFFFFFF
+end
+
+fn ls_helper (a, b) -> i64 effects(pure)
+  return ((a * 17) ^ (b * 31) + 7) & 0x7FFFFFFF
+end
+
+fn ls_high_pressure_loop (seed, n) -> i64 effects(pure)
+  // 12 live values across calls + hot inner loop to stress spill-cost eviction
+  v0 = seed + 1; v1 = seed + 2; v2 = seed + 3; v3 = seed + 4
+  v4 = seed + 5; v5 = seed + 6; v6 = seed + 7; v7 = seed + 8
+  v8 = seed + 9; v9 = seed + 10; v10 = seed + 11; v11 = seed + 12
+  hot = 0
+  for i in 0..n
+    h0 = (hot + i + v0) ^ v1
+    h1 = (h0 + v2) ^ v3
+    h2 = (h1 + v4) ^ v5
+    hot = (hot + h2 + v6) & 0x7FFFFFFF
+  end
+  c = ls_helper hot (v7 + v8)
+  return (c + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11) & 0x7FFFFFFF
+end
+
+test regalloc_unlimited_csr_and_eviction_unit
+  // Verify CSR packs > 16 sequential disjoint intervals into 1 physical register
+  ra:RegAllocScratch = ra_scratch_new 16
+  nl = 24
+  skip = array i64 nl
+  is_ib = array i64 nl
+  wt = array i64 nl
+  lo = array i64 nl
+  hi = array i64 nl
+  cc = array i64 nl
+  regs = array i64 nl
+  for si in 0..nl
+    skip[si] = 0
+    is_ib[si] = 0
+    wt[si] = 4
+    lo[si] = si * 3
+    hi[si] = si * 3 + 1
+    cc[si] = 0
+    regs[si] = (-1)
+  end
+  caller = array i64 1
+  caller[0] = 10
+  callee = array i64 1
+  callee[0] = 3
+  amap = array i64 1
+  amap[0] = (-1)
+  cv:vec = vec_new 16
+  lwt = array i64 1
+  lwt[0] = 1
+  nc = ra_linear_scan ra cv 0 0 nl 0 0 skip is_ib wt lo hi cc lwt regs caller 1 callee 0 2 2 0 amap 0 0 0
+  assert_eq nc 0
+  // Every single one of the 24 disjoint intervals must get reg 10 (no rc < 16 cap!)
+  for si in 0..nl
+    assert_eq regs[si] 10
+  end
+  assert_eq ra.reg_cnt[10] 24
+  assert_eq (ra_is_reg_live ra 10 0) 1
+  assert_eq (ra_is_reg_live ra 10 1) 1
+  assert_eq (ra_is_reg_live ra 10 2) 0
+  assert_eq (ra_is_reg_live ra 10 69) 1
+  assert_eq (ra_is_reg_live ra 10 71) 0
+
+  // Verify spill-cost eviction: hot short interval [10..20] (wt=500) evicts cold long [0..1000] (wt=4)
+  nl2 = 2
+  skip2 = array i64 2; is_ib2 = array i64 2; wt2 = array i64 2
+  lo2 = array i64 2; hi2 = array i64 2; cc2 = array i64 2; reg2 = array i64 2
+  reg2[0] = (-1); reg2[1] = (-1)
+  lo2[0] = 0;  hi2[0] = 1000; wt2[0] = 4
+  lo2[1] = 10; hi2[1] = 20;   wt2[1] = 500
+  nc2 = ra_linear_scan ra cv 0 0 nl2 0 0 skip2 is_ib2 wt2 lo2 hi2 cc2 lwt reg2 caller 1 callee 0 2 2 0 amap 0 0 0
+  assert_eq nc2 0
+  assert_eq reg2[0] (-1)
+  assert_eq reg2[1] 10
+end
+
+test regalloc_high_pressure_semantics_and_verify_opt
+  // Semantics check for sequential 24-local & high-pressure loop across calls
+  r1 = ls_seq_24_locals 42
+  r2 = ls_seq_24_locals 42
+  assert_eq r1 r2
+  assert (r1 != 0)
+  hp1 = ls_high_pressure_loop 7 50
+  hp2 = ls_high_pressure_loop 7 50
+  assert_eq hp1 hp2
+  assert (hp1 != 0)
+
+  // Compile a spill-heavy program with --verify-opt on both x86-64 and ARM64
+  sb:bytes = bytes_new 1024
+  src = "fn big_spill (a, b, c, d, e, f) -> i64 effects(pure)\n  v0 = a + 1; v1 = b + 2; v2 = c + 3; v3 = d + 4\n  v4 = e + 5; v5 = f + 6; v6 = a * 3; v7 = b * 5\n  v8 = c * 7; v9 = d * 11; v10 = e * 13; v11 = f * 17\n  s = 0\n  for i in 0..20\n    s = s + ((v0 + i) ^ v1) + ((v2 + v3) ^ v4) + v5\n  end\n  return s + v6 + v7 + v8 + v9 + v10 + v11\nend\nfn main () effects(pure)\n  return (big_spill 1 2 3 4 5 6) & 127\nend\n"
+  bytes_push sb src (str_len src)
+
+  ux:UltraEnv = ultra_new
+  ux.verify_opt = 1
+  assert_eq (ultra_compile ux (bytes_as_ptr sb) (bytes_len sb)) 1
+  x64_bin:bytes = ultra_emit_native_x86_64 ux
+  assert ((bytes_len x64_bin) > 256)
+
+  ua:UltraEnv = ultra_new
+  ua.verify_opt = 1
+  assert_eq (ultra_compile ua (bytes_as_ptr sb) (bytes_len sb)) 1
+  a64_bin:bytes = ultra_emit_native_arm64 ua
+  assert ((bytes_len a64_bin) > 256)
+end

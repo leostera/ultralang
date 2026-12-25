@@ -3,6 +3,8 @@
 
 use ./target_desc
 use ./target_passes
+use ./regalloc
+use ./simd_vec
 use ./ir
 use ./verify_regalloc
 use ./float_lit
@@ -23,6 +25,11 @@ struct __NaScratch
   cap_slots: i64
   cap_loops: i64
   tp: TargetPlan
+  ra: RegAllocScratch
+  ra_caller: i64[]
+  ra_callee: i64[]
+  ra_arg_map: i64[]
+  sv: SimdVecPlan
   // Per-insn arrays (size >= cap_insns)
   is_target: i64[]
   back_end: i64[]
@@ -86,7 +93,6 @@ struct __NaScratch
   upward_exposed: i64[]
   bb_def_gen: i64[]
   ret_hoist: i64[]
-  ib_busy: i64[]
   // Fixed-size reusable arrays
   pending_arg: i64[]
   pending_arg_bb: i64[]
@@ -119,6 +125,14 @@ end
 
 fn __na_scratch_new () -> __NaScratch effects(read,write,alloc)
   sc = alloc __NaScratch; sc.tp = alloc TargetPlan
+  sc.ra = ra_scratch_new 32
+  sc.ra_caller = array i64 16
+  sc.ra_callee = array i64 10
+  for ci in 0..9; sc.ra_callee[ci] = 19 + ci; end
+  sc.ra_arg_map = array i64 8
+  sc.ra_arg_map[0] = (-1)
+  for ak in 1..8; sc.ra_arg_map[ak] = ak; end
+  sc.sv = simd_vec_plan_new
   sc.pending_arg = array i64 32; sc.pending_arg_bb = array i64 32; sc.sim_free = array i64 6
   sc.riv_cnt = array i64 32; sc.riv_lo = array i64 512; sc.riv_hi = array i64 512
   sc.tpool_reg = array i64 14; sc.free_pool = array i64 14; sc.cs_all = array i64 6; sc.tpool_free = array i64 14
@@ -138,7 +152,7 @@ fn __na_scratch_ensure (sc:__NaScratch, need_insns, need_slots) -> i64 effects(r
     sc.call_prefix = array i64 nc; sc.loop_delta = array i64 nc; sc.loop_wt = array i64 nc; sc.bb_of_idx = array i64 nc
     sc.dead_sc = array i64 nc; sc.sc_redir = array i64 nc; sc.ib_at_def = array i64 nc; sc.sp_cnt = array i64 nc
     sc.stack_arr_sz = array i64 nc; sc.stack_arr_off = array i64 nc; sc.stack_arr_zlo = array i64 nc; sc.stack_arr_zhi = array i64 nc
-    sc.pc_offs = array i64 nc; sc.tgts = array i64 nc; sc.ret_hoist = array i64 nc; sc.ib_busy = array i64 nc
+    sc.pc_offs = array i64 nc; sc.tgts = array i64 nc; sc.ret_hoist = array i64 nc
   end
   if sc.cap_slots < need_slots
     nc = if sc.cap_slots > 0 then sc.cap_slots else 512 end
@@ -9891,35 +9905,15 @@ fn __na_pick_dead_from_mask (na:__UNative, mask, avoid_mask) -> i64 effects(read
   end
   return -1
 
-// Per-instruction mask of registers held by in-block temps, so the dead-mask query below is O(1)
-// in the slot count. Temps sharing a register barely overlap, so filling costs O(regs * insns).
-fn __na_fill_ib_busy (ib_busy:i64[], is_ib_temp:i64[], reg_of_slot:i64[], first_def_idx:i64[], last_use_idx:i64[], ar, nl, n_insns) effects(read,write)
-  for si in ar..nl
-    rr = reg_of_slot[si]
-    if is_ib_temp[si] != 0 && rr > 0 && rr < 18
-      lo = max first_def_idx[si] 0
-      hi = min (last_use_idx[si] + 1) n_insns
-      for k in lo..hi
-        ib_busy[k] = ib_busy[k] | (1 << rr)
-      end
-    end
-  end
-  return 0
-
-fn __na_compute_dead_mask (idx, cand_mask, riv_cnt:i64[], riv_lo:i64[], riv_hi:i64[], ib_busy:i64[]) -> i64 effects(read)
-  dm = cand_mask & (ib_busy[idx] ^ (-1))
+fn __na_compute_dead_mask (idx, cand_mask, ra:RegAllocScratch) -> i64 effects(read)
+  dm = cand_mask
   if dm == 0
     return 0
   end
   for r in 1..18
     if ((dm >> r) & 1) != 0
-      rc = riv_cnt[r]
-      rb = r << 4
-      for ki in 0..rc
-        if idx >= riv_lo[rb + ki] && idx <= riv_hi[rb + ki]
-          dm = dm & ((1 << r) ^ (-1))
-          break
-        end
+      if (ra_is_reg_live ra r idx) != 0
+        dm = dm & ((1 << r) ^ (-1))
       end
     end
   end
@@ -13793,11 +13787,9 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   allow_ip = if (nl + max_out) < 4000 then 1 else 0 end
   max_tpool = if allow_ip != 0 then 6 else 4 end
   peak_ib = 0
-  if n_ib_cand > 0
+  if has_call == 0 && n_ib_cand > 0
     sim_free = sc.sim_free
-    for ti in 0..6
-      sim_free[ti] = (-1)
-    end
+    for ti in 0..6; sim_free[ti] = (-1); end
     for ii in ib_min_di..(ib_max_di + 1)
       s1 = ib_at_def[ii]
       if s1 > 0
@@ -13805,9 +13797,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         for ti in 0..max_tpool
           if sim_free[ti] < ii
             sim_free[ti] = last_use_idx[si]
-            if (ti + 1) > peak_ib
-              peak_ib = ti + 1
-            end
+            if (ti + 1) > peak_ib; peak_ib = ti + 1; end
             break
           end
         end
@@ -13821,214 +13811,35 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   crosses_call = sc.crosses_call; mem_set crosses_call 0 nl_b
   target_pass_compute_live_intervals_n n_insns nl ar n_loops has_call skip_slot first_def_idx s_def_idx first_use_idx last_use_idx is_target tgt_min_src tgt_max_src lp_s lp_e call_prefix iv_lo iv_hi slot_dom crosses_call
 
-  riv_cnt = sc.riv_cnt; mem_set riv_cnt 0 256
-  riv_lo = sc.riv_lo
-  riv_hi = sc.riv_hi
-
-  tpool_reg = sc.tpool_reg
-  n_tpool = 0
-  free_pool = sc.free_pool
-  n_free = 0
-  n_callee = 0
-
-  if has_call == 0
+  ra_sc:RegAllocScratch = sc.ra
+  ra_caller:i64[] = sc.ra_caller
+  ra_callee:i64[] = sc.ra_callee
+  ra_arg_map:i64[] = sc.ra_arg_map
+  cs_all = sc.cs_all
+  cs_all[0] = 13; cs_all[1] = 14; cs_all[2] = 15; cs_all[3] = 8; cs_all[4] = 16; cs_all[5] = 17
+  t_reserve = 0
+  if has_call == 0 && peak_ib > 0
     n_persist = 0
     for si in 0..nl
-      if skip_slot[si] == 0 && is_ib_temp[si] == 0 && slot_wt[si] > 0
-        n_persist += 1
-      end
+      if skip_slot[si] == 0 && is_ib_temp[si] == 0 && slot_wt[si] > 0; n_persist += 1; end
     end
     t_cap = if n_persist > 16 then 4 else max_tpool end
-    t_want = if peak_ib < t_cap then peak_ib else t_cap end
-
-    cs_all = sc.cs_all
-    cs_all[0] = 13
-    cs_all[1] = 14
-    cs_all[2] = 15
-    cs_all[3] = 8
-    cs_all[4] = 16
-    cs_all[5] = 17
-    for ci in 0..max_tpool
-      if ci < t_want
-        tpool_reg[n_tpool] = cs_all[ci]
-        n_tpool += 1
-      else
-        free_pool[n_free] = cs_all[ci]
-        n_free += 1
-      end
-    end
-
-    for k in 1..8
-      if k < ar && skip_slot[k] == 0
-        reg_of_slot[k] = k
-        riv_lo[(k << 4)] = iv_lo[k]
-        riv_hi[(k << 4)] = iv_hi[k]
-        riv_cnt[k] = 1
-      end
-      free_pool[n_free] = k
-      n_free += 1
-    end
-
-    cand_ra = vec_new 64
-    for si in 0..nl
-      if reg_of_slot[si] == (-1) && skip_slot[si] == 0 && is_ib_temp[si] == 0
-        sw = slot_wt[si]
-        if sw >= 1
-          wc = if sw > 4398046511103 then 4398046511103 else sw end
-          vec_push cand_ra (((4398046511103 - wc) << 20) | (si & 1048575))
-        end
-      end
-    end
-    vec_sort cand_ra
-    n_cand_ra = vec_len cand_ra
-    g_lim = if n_cand_ra < 256 then n_cand_ra else 256 end
-    for g_iter in 0..g_lim
-      best_s = cand_ra[g_iter] & 1048575
-      best_w = slot_wt[best_s]
-      s_lo = iv_lo[best_s]
-      s_hi = iv_hi[best_s]
-      placed = (-1)
-      for fi in 0..n_free
-        pr = free_pool[fi]
-        rc = riv_cnt[pr]
-        if rc < 16
-          ok_r = 1
-          rb = pr << 4
-          for ki in 0..rc
-            if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-              ok_r = 0; break
-            end
-          end
-          if ok_r != 0; placed = pr; break; end
-        end
-      end
-      if placed < 0
-        for ci in 0..n_callee
-          pr = 19 + ci
-          rc = riv_cnt[pr]
-          if rc < 16
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0; placed = pr; break; end
-          end
-        end
-      end
-      if placed < 0 && n_callee < 9
-        min_w = if (n_callee & 1) != 0 then 1 else 4 end
-        if best_w >= min_w
-          placed = 19 + n_callee
-          n_callee += 1
-        end
-      end
-      if placed >= 0
-        reg_of_slot[best_s] = placed
-        rc = riv_cnt[placed]
-        riv_lo[(placed << 4) + rc] = s_lo
-        riv_hi[(placed << 4) + rc] = s_hi
-        riv_cnt[placed] = rc + 1
-      else
-        reg_of_slot[best_s] = (-2)
-      end
-    end
-    for si in 0..nl
-      if reg_of_slot[si] == (-2); reg_of_slot[si] = (-1); end
-    end
-    for fi in 0..n_free
-      pr = free_pool[fi]
-      if riv_cnt[pr] == 0 && n_tpool < 14
-        tpool_reg[n_tpool] = pr
-        n_tpool += 1
-      end
-    end
-  else
-    tpool_reg[0] = 13
-    tpool_reg[1] = 14
-    tpool_reg[2] = 15
-    tpool_reg[3] = 8
-    n_tpool = 4
-    if allow_ip != 0
-      tpool_reg[4] = 16
-      tpool_reg[5] = 17
-      n_tpool = 6
-    end
-
-    cand_ra2 = vec_new 64
-    for si in 0..nl
-      if reg_of_slot[si] == (-1) && skip_slot[si] == 0 && is_ib_temp[si] == 0
-        sw = slot_wt[si]
-        if sw >= 1
-          wc = if sw > 4398046511103 then 4398046511103 else sw end
-          vec_push cand_ra2 (((4398046511103 - wc) << 20) | (si & 1048575))
-        end
-      end
-    end
-    vec_sort cand_ra2
-    n_cand_ra2 = vec_len cand_ra2
-    g_lim2 = if n_cand_ra2 < 256 then n_cand_ra2 else 256 end
-    for g_iter in 0..g_lim2
-      best_s = cand_ra2[g_iter] & 1048575
-      best_w = slot_wt[best_s]
-      s_lo = iv_lo[best_s]
-      s_hi = iv_hi[best_s]
-      placed = (-1)
-      if crosses_call[best_s] == 0
-        for fi in 0..n_tpool
-          pr = tpool_reg[fi]
-          rc = riv_cnt[pr]
-          if rc < 16
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0; placed = pr; break; end
-          end
-        end
-      end
-      if placed < 0
-        for ci in 0..n_callee
-          pr = 19 + ci
-          rc = riv_cnt[pr]
-          if rc < 16
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0; placed = pr; break; end
-          end
-        end
-      end
-      if placed < 0 && n_callee < 9
-        min_w = if (n_callee & 1) != 0 then 1 else 4 end
-        if best_w >= min_w
-          placed = 19 + n_callee
-          n_callee += 1
-        end
-      end
-      if placed >= 0
-        reg_of_slot[best_s] = placed
-        rc = riv_cnt[placed]
-        riv_lo[(placed << 4) + rc] = s_lo
-        riv_hi[(placed << 4) + rc] = s_hi
-        riv_cnt[placed] = rc + 1
-      else
-        reg_of_slot[best_s] = (-2)
-      end
-    end
-    for si in 0..nl
-      if reg_of_slot[si] == (-2); reg_of_slot[si] = (-1); end
+    t_reserve = if peak_ib < t_cap then peak_ib else t_cap end
+  end
+  n_ra_caller = 0
+  for ci in t_reserve..max_tpool
+    ra_caller[n_ra_caller] = cs_all[ci]
+    n_ra_caller += 1
+  end
+  if has_call == 0
+    for ak in 1..8
+      ra_caller[n_ra_caller] = ak
+      n_ra_caller += 1
     end
   end
+  ra_ar_chk = if has_call == 0 then (if ar < 8 then ar else 8 end) else 0 end
+  ra_pin_leaf = if has_call == 0 then 1 else 0 end
+  n_callee = ra_linear_scan ra_sc cv start_pc n_insns nl ar has_call skip_slot is_ib_temp slot_wt iv_lo iv_hi crosses_call loop_wt reg_of_slot ra_caller n_ra_caller ra_callee 9 4 1 0 ra_arg_map ra_ar_chk ra_pin_leaf 0
 
   for si in ar..nl
     if is_ib_temp[si] != 0 && reg_of_slot[si] < 0 && def_cnt[si] == 1 && use_cnt[si] == 1 && def_idx[si] >= 0
@@ -14065,38 +13876,20 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
       end
     end
   end
-  if n_ib_cand > 0 && n_tpool > 0
-    tpool_free = sc.tpool_free
-    for ti in 0..n_tpool
-      tpool_free[ti] = (-1)
+  if n_ib_cand > 0
+    // Build full ib caller pool: reserved scratch regs first, then remaining caller-saved regs
+    ib_call_n = 0
+    for ci in 0..max_tpool
+      ra_caller[ib_call_n] = cs_all[ci]
+      ib_call_n += 1
     end
-    for ii in ib_min_di..(ib_max_di + 1)
-      s1 = ib_at_def[ii]
-      if s1 > 0
-        si = s1 - 1
-        if reg_of_slot[si] < 0
-          ui = last_use_idx[si]
-          for ti in 0..n_tpool
-            if tpool_free[ti] < ii
-              pr = tpool_reg[ti]
-              rc = riv_cnt[pr]
-              ok_r = 1
-              rb = pr << 4
-              for ki in 0..rc
-                if !(ui < riv_lo[rb + ki] || ii > riv_hi[rb + ki])
-                  ok_r = 0; break
-                end
-              end
-              if ok_r != 0
-                reg_of_slot[si] = pr
-                tpool_free[ti] = ui
-                break
-              end
-            end
-          end
-        end
+    if has_call == 0
+      for ak in 1..8
+        ra_caller[ib_call_n] = ak
+        ib_call_n += 1
       end
     end
+    n_callee = ra_alloc_ib_temps ra_sc n_insns nl ib_min_di ib_max_di ib_at_def 1 skip_slot reg_of_slot iv_lo iv_hi last_use_idx loop_wt ra_caller ib_call_n ra_callee n_callee 9 0
   end
 
   if u.no_magic_div != 0
@@ -14750,6 +14543,19 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   if na.enable_loop_idiom_vec != 0 && n_loops > 0 && (scan_flags & 17) != 0
     target_pass_analyze_loop_idioms_n tp cv start_pc n_insns nl ar n_loops lp_s is_target tgt_min_src tgt_max_src def_cnt use_cnt const_seen const_val skip_const const_def_idx dead_sc 0
   end
+  sv_plan:SimdVecPlan = sc.sv
+  sv_plan.has_vec = 0
+  if na.enable_loop_idiom_vec != 0 && n_loops > 0
+    simd_vec_analyze_fn sv_plan cv start_pc n_insns nl ar n_loops lp_s lp_e is_target def_cnt use_cnt const_seen const_val dead_sc tp.li_kind tp.has_loop_idiom
+  end
+  sv_kind:i64[] = sv_plan.kind
+  sv_op:i64[] = sv_plan.alu_op
+  sv_idx:i64[] = sv_plan.idx_slot
+  sv_end:i64[] = sv_plan.end_slot
+  sv_dst:i64[] = sv_plan.dst_slot
+  sv_s1:i64[] = sv_plan.src1_slot
+  sv_s2:i64[] = sv_plan.src2_slot
+  sv_slhs:i64[] = sv_plan.scalar_lhs
   jt_n = 0
   jt_head:i64[] = 0; jt_skip:i64[] = 0; jt_is_tgt:i64[] = 0
   jt_skip_end:vec = 0; jt_scrut_v:vec = 0; jt_min_v:vec = 0; jt_len_v:vec = 0
@@ -14803,10 +14609,6 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   end
   na.fwd_dead_mask = 0
   __na_st_clear na
-  ib_busy = sc.ib_busy; mem_set ib_busy 0 ni1_b
-  if n_spill > 0 && n_ib_cand > 0
-    __na_fill_ib_busy ib_busy is_ib_temp reg_of_slot first_def_idx last_use_idx ar nl n_insns
-  end
 
   epilogue_off = 0
   epil_start = 0
@@ -14941,7 +14743,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         if b >= 0 && b < nl && reg_of_slot[b] < 0 && skip_const[b] == 0; has_sp_here = 1; end
       end
       if has_sp_here != 0
-        dm_here = __na_compute_dead_mask idx fwd_cand_mask riv_cnt riv_lo riv_hi ib_busy
+        dm_here = __na_compute_dead_mask idx fwd_cand_mask ra_sc
         na.fwd_dead_mask = dm_here
         if fuse_ret == 0 && dest_reg == 0 && dm_here != 0 && eff_dst >= 0 && eff_dst < nl && skip_slot[eff_dst] == 0 && fp_reg_of_slot[eff_dst] < 0 && use_cnt[eff_dst] > 0 && last_use_idx[eff_dst] > idx
           if (op >= 3 && op <= 25) || (op >= 48 && op <= 52) || op == 31 || op == 34 || op == 37 || op == 39 || op == 41 || op == 43 || op == 46 || op == 62 || op == 63
@@ -14969,6 +14771,180 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
     c_res = 0
     emit_store_res = 0
     is_u32_res = 0
+
+    // SIMD auto-vectorizer pre-loop (ARM64 128-bit NEON, scratch v0/v1 + x0/x9..x12 only).
+    // Falls directly into the existing scalar loop for remaining < lanes tail or null/alias fallback.
+    if em_phase == 0 && sv_plan.has_vec != 0 && sv_kind[idx] != 0
+      vk = sv_kind[idx]; vop = sv_op[idx]
+      vi = sv_idx[idx]; ve = sv_end[idx]; vd = sv_dst[idx]
+      vs1 = sv_s1[idx]; vs2 = sv_s2[idx]; vslhs = sv_slhs[idx]
+      is_32 = if vk == (SV_F32_BIN) || vk == (SV_F32_SCALAR) || vk == (SV_I32_BIN) || vk == (SV_I32_SCALAR) then 1 else 0 end
+      lanes = if is_32 != 0 then 4 else 2 end
+      sh_lanes = if is_32 != 0 then 2 else 1 end
+      esh = if is_32 != 0 then 2 else 3 end
+      // Load i -> x9, end -> x10; guard i >= 0 and (end - i) >= lanes
+      ri_v = __na_load_op na vi 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if ri_v != 9; __na_mov_reg code 9 ri_v; end
+      re_v = __na_load_op na ve 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if re_v != 10; __na_mov_reg code 10 re_v; end
+      arm64_cmp_imm code 9 0
+      j_sv_neg = bytes_len code; arm64_b_cond code 11 0 // b.lt L_sv_skip
+      arm64_sub code 12 10 9
+      arm64_cmp_imm code 12 lanes
+      j_sv_short = bytes_len code; arm64_b_cond code 11 0 // b.lt L_sv_skip
+      // n_vec = (end - i) & ~(lanes - 1); x0 = byte_len = n_vec << esh
+      arm64_lsr_imm code 12 12 sh_lanes
+      arm64_lsl_imm code 12 12 sh_lanes
+      arm64_lsl_imm code 0 12 esh
+      if vk == (SV_I64_REDUCE)
+        rs1_v = __na_load_op na vs1 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if rs1_v != 10; __na_mov_reg code 10 rs1_v; end
+        j_sv_ns1 = bytes_len code; arm64_cbz code 10 0
+        // ptr_s1 = src1 + (i << 3)
+        arm64_lsl_imm code 11 9 3
+        arm64_add code 10 10 11
+        if vop == 14
+          arm64_mov_imm64 code 11 (-1)
+          sv_a64_dup_2d_x code 0 11
+        else
+          sv_a64_emit_vec_op code (SV_I64_BIN) 16 0 0 0 // eor v0.16b, v0, v0
+        end
+        sv_lp = bytes_len code
+        sv_a64_ldr_q0_off code 1 10
+        sv_a64_emit_vec_op code vk vop 0 0 1
+        arm64_add_imm code 10 10 16
+        arm64_sub_imm code 0 0 16
+        arm64_cbnz code 0 (sv_lp - (bytes_len code))
+        // Horizontal 2-lane combine into acc (vd)
+        sv_a64_umov_x_d code 10 0 0
+        sv_a64_umov_x_d code 11 0 1
+        racc_v = __na_load_op na vd 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+        if racc_v != 0; __na_mov_reg code 0 racc_v; end
+        if vop == 3
+          arm64_add code 0 0 10; arm64_add code 0 0 11
+        elif vop == 14
+          arm64_and code 0 0 10; arm64_and code 0 0 11
+        elif vop == 15
+          arm64_orr code 0 0 10; arm64_orr code 0 0 11
+        else
+          arm64_eor code 0 0 10; arm64_eor code 0 0 11
+        end
+        if reg_of_slot[vd] >= 0; __na_mov_reg code reg_of_slot[vd] 0
+        else; __na_store_sp code 0 slot_off[vd]; end
+        // Advance i += n_vec (x9 + x12)
+        arm64_add code 9 9 12
+        if reg_of_slot[vi] >= 0; __na_mov_reg code reg_of_slot[vi] 9
+        else; __na_store_sp code 9 slot_off[vi]; end
+        sv_skip_off = bytes_len code
+        arm64_patch_b_cond code j_sv_neg 11 sv_skip_off
+        arm64_patch_b_cond code j_sv_short 11 sv_skip_off
+        arm64_patch_cbz code j_sv_ns1 10 sv_skip_off
+      else
+        // Elementwise binary or scalar: x9 = byte_off = i << esh, x0 = byte_len
+        is_bin = if vk == (SV_F64_BIN) || vk == (SV_F32_BIN) || vk == (SV_I64_BIN) || vk == (SV_I32_BIN) then 1 else 0 end
+        arm64_lsl_imm code 12 9 esh // x12 = byte_off
+        rd_v = __na_load_op na vd 9 (-1) const_seen const_val const_gen reg_of_slot slot_off
+        if rd_v != 9; __na_mov_reg code 9 rd_v; end
+        j_sv_nd = bytes_len code; arm64_cbz code 9 0
+        rs1_v = __na_load_op na vs1 10 (-1) const_seen const_val const_gen reg_of_slot slot_off
+        if rs1_v != 10; __na_mov_reg code 10 rs1_v; end
+        j_sv_ns1 = bytes_len code; arm64_cbz code 10 0
+        j_sv_ns2 = (-1)
+        if is_bin != 0
+          rs2_v = __na_load_op na vs2 11 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if rs2_v != 11; __na_mov_reg code 11 rs2_v; end
+          j_sv_ns2 = bytes_len code; arm64_cbz code 11 0
+        end
+        // Offset pointers by byte_off (x12)
+        arm64_add code 9 9 12
+        arm64_add code 10 10 12
+        if is_bin != 0; arm64_add code 11 11 12; end
+        // Partial-overlap alias check: x9 vs x10
+        j_sv_al1 = (-1)
+        if vd != vs1
+          arm64_cmp code 9 10
+          j_al1_eq = bytes_len code; arm64_b_cond code 0 0 // b.eq ok
+          arm64_sub code 12 9 10
+          j_al1_hi = bytes_len code; arm64_b_cond code 8 0 // b.hi chk
+          arm64_sub code 12 10 9
+          arm64_patch_b_cond code j_al1_hi 8 (bytes_len code)
+          arm64_cmp code 12 0
+          j_sv_al1 = bytes_len code; arm64_b_cond code 3 0 // b.lo L_sv_skip
+          arm64_patch_b_cond code j_al1_eq 0 (bytes_len code)
+        end
+        // Partial-overlap alias check: x9 vs x11 (binary)
+        j_sv_al2 = (-1)
+        if is_bin != 0 && vd != vs2 && vs2 != vs1
+          arm64_cmp code 9 11
+          j_al2_eq = bytes_len code; arm64_b_cond code 0 0
+          arm64_sub code 12 9 11
+          j_al2_hi = bytes_len code; arm64_b_cond code 8 0
+          arm64_sub code 12 11 9
+          arm64_patch_b_cond code j_al2_hi 8 (bytes_len code)
+          arm64_cmp code 12 0
+          j_sv_al2 = bytes_len code; arm64_b_cond code 3 0
+          arm64_patch_b_cond code j_al2_eq 0 (bytes_len code)
+        end
+        // Broadcast scalar into v1 if scalar op
+        if is_bin == 0
+          if vk == (SV_F64_SCALAR) && fp_reg_of_slot[vs2] >= 0
+            sv_a64_dup_2d_elem0 code 1 fp_reg_of_slot[vs2]
+          else
+            rsc_v = __na_load_op na vs2 11 (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if is_32 != 0
+              sv_a64_dup_4s_w code 1 rsc_v
+            else
+              sv_a64_dup_2d_x code 1 rsc_v
+            end
+          end
+        end
+        sv_lp = bytes_len code
+        sv_a64_ldr_q0_off code 0 10
+        if is_bin != 0
+          sv_a64_ldr_q0_off code 1 11
+          sv_a64_emit_vec_op code vk vop 0 0 1
+          sv_a64_str_q0_off code 0 9
+          arm64_add_imm code 9 9 16
+          arm64_add_imm code 10 10 16
+          arm64_add_imm code 11 11 16
+        else
+          if vslhs == 0
+            sv_a64_emit_vec_op code vk vop 0 0 1
+          else
+            sv_a64_emit_vec_op code vk vop 0 1 0
+          end
+          sv_a64_str_q0_off code 0 9
+          arm64_add_imm code 9 9 16
+          arm64_add_imm code 10 10 16
+        end
+        arm64_sub_imm code 0 0 16
+        arm64_cbnz code 0 (sv_lp - (bytes_len code))
+        // Advance i += ((end - i) & ~(lanes - 1))
+        ri_v2 = __na_load_op na vi 9 (-1) const_seen const_val const_gen reg_of_slot slot_off
+        if ri_v2 != 9; __na_mov_reg code 9 ri_v2; end
+        re_v2 = __na_load_op na ve 10 (-1) const_seen const_val const_gen reg_of_slot slot_off
+        if re_v2 != 10; __na_mov_reg code 10 re_v2; end
+        arm64_sub code 12 10 9
+        arm64_lsr_imm code 12 12 sh_lanes
+        arm64_lsl_imm code 12 12 sh_lanes
+        arm64_add code 9 9 12
+        if reg_of_slot[vi] >= 0; __na_mov_reg code reg_of_slot[vi] 9
+        else; __na_store_sp code 9 slot_off[vi]; end
+        sv_skip_off = bytes_len code
+        arm64_patch_b_cond code j_sv_neg 11 sv_skip_off
+        arm64_patch_b_cond code j_sv_short 11 sv_skip_off
+        arm64_patch_cbz code j_sv_nd 9 sv_skip_off
+        arm64_patch_cbz code j_sv_ns1 10 sv_skip_off
+        if j_sv_ns2 >= 0; arm64_patch_cbz code j_sv_ns2 11 sv_skip_off; end
+        if j_sv_al1 >= 0; arm64_patch_b_cond code j_sv_al1 3 sv_skip_off; end
+        if j_sv_al2 >= 0; arm64_patch_b_cond code j_sv_al2 3 sv_skip_off; end
+      end
+      cache_slot = (-1)
+      const_gen += 1
+      const_seen[vi] = 0
+      if vk == (SV_I64_REDUCE); const_seen[vd] = 0; end
+      __na_st_clear na
+    end
 
     did_loop_idiom = 0
     if tp.has_loop_idiom != 0 && fuse_ret == 0 && fuse_mov == 0
@@ -22193,7 +22169,8 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   na.data_fix_rd = vec_new 64
   na.data_fix_doff = vec_new 64
   na.rt_offs = vec_new 120
-  __na_apply_target_desc na (target_desc_for (if target_os == 0 then 0 else 3 end) profile_id)
+  __na_apply_target_desc na (target_desc_for (if target_os == 0 then 0 else 3 end) (if profile_id == (-2) then (TD_PROF_DEFAULT) else profile_id end))
+  if profile_id == (-2); na.enable_loop_idiom_vec = 0; end
   na.verify_opt = if is_test != 0 || u.verify_opt != 0 then 1 else 0 end
   na.probe_sids = vec_new 16
   na.probe_offs = vec_new 16
@@ -22851,6 +22828,9 @@ fn ultra_build_native_test_arm64_os (u:UltraEnv, target_os, out_p, out_l) effect
   end
   exe = ultra_emit_native_test_arm64_os u target_os
   return ultra_write_native_exe exe out_p out_l
+
+fn ultra_emit_native_arm64_no_simd (u:UltraEnv) effects(read,write,alloc,trap)
+  return __na_emit_native_arm64_os_trace_profile_ex u 0 0 0 (-2)
 
 fn ultra_build_native_test_arm64 (u:UltraEnv, out_p, out_l) effects(read,write,alloc,io,trap)
   return ultra_build_native_test_arm64_os u 0 out_p out_l

@@ -1,0 +1,657 @@
+// UltraLang Pure Standard Library: compiler/regalloc
+// Target-independent Poletto-Sarkar linear-scan register allocator with
+// spill-cost eviction, move/ABI coalescing, post-eviction gap filling, and
+// an unlimited sorted CSR per-register interval index (zero fixed-16 cap).
+
+struct RegAllocScratch
+  cap_slots: i64
+  cap_iv: i64
+  n_regs: i64
+  cost: i64[]
+  copy_hint: i64[]
+  copy_wt: i64[]
+  abi_hint: i64[]
+  active_slot: i64[]
+  active_end: i64[]
+  active_cost: i64[]
+  active_pin: i64[]
+  pool_flag: i64[]
+  reg_off: i64[]
+  reg_cnt: i64[]
+  reg_lo: i64[]
+  reg_hi: i64[]
+  evicted: i64[]
+  ord_v: vec
+  gap_v: vec
+  ib_free: i64[]
+  ib_pool: i64[]
+  gf_reg: i64[]
+  gf_lo: i64[]
+  gf_hi: i64[]
+  arg_hint_mask: i64
+end
+
+fn ra_scratch_new (n_regs) -> RegAllocScratch effects(alloc,write)
+  ra = alloc RegAllocScratch
+  ra.cap_slots = 0
+  ra.cap_iv = 0
+  ra.n_regs = n_regs
+  ra.active_slot = array i64 32
+  ra.active_end = array i64 32
+  ra.active_cost = array i64 32
+  ra.active_pin = array i64 32
+  ra.pool_flag = array i64 32
+  ra.reg_off = array i64 33
+  ra.reg_cnt = array i64 32
+  ra.ib_free = array i64 32
+  ra.ib_pool = array i64 32
+  ra.gf_reg = array i64 256
+  ra.gf_lo = array i64 256
+  ra.gf_hi = array i64 256
+  ra.ord_v = vec_new 128
+  ra.gap_v = vec_new 64
+  ra.arg_hint_mask = 0
+  return ra
+end
+
+fn __ra_ensure (ra:RegAllocScratch, need_slots) effects(read,write,alloc)
+  if ra.cap_slots < need_slots
+    nc = if ra.cap_slots > 0 then ra.cap_slots else 256 end
+    while nc < need_slots; nc = nc << 1; end
+    ra.cap_slots = nc
+    ra.cost = array i64 nc
+    ra.copy_hint = array i64 nc
+    ra.copy_wt = array i64 nc
+    ra.abi_hint = array i64 nc
+    ra.evicted = array i64 nc
+  end
+  need_iv = need_slots + 64
+  if ra.cap_iv < need_iv
+    ni = if ra.cap_iv > 0 then ra.cap_iv else 256 end
+    while ni < need_iv; ni = ni << 1; end
+    ra.cap_iv = ni
+    ra.reg_lo = array i64 ni
+    ra.reg_hi = array i64 ni
+  end
+  return 0
+end
+
+fn ra_ilg2 (x) -> i64 effects(pure)
+  if x <= 1; return 0; end
+  v = x
+  lg = 0
+  if v >= 65536; v = v >> 16; lg += 16; end
+  if v >= 256; v = v >> 8; lg += 8; end
+  if v >= 16; v = v >> 4; lg += 4; end
+  if v >= 4; v = v >> 2; lg += 2; end
+  if v >= 2; lg += 1; end
+  return lg
+end
+
+// Returns 1 if any assigned interval in physical register `r` overlaps `[lo..hi]`.
+// Intervals in `reg_lo[off..off+cnt]` are sorted and mutually disjoint.
+fn ra_reg_conflicts (ra:RegAllocScratch, r, lo, hi) -> i64 effects(read)
+  cnt = ra.reg_cnt[r]
+  if cnt <= 0; return 0; end
+  base = ra.reg_off[r]
+  rlo:i64[] = ra.reg_lo
+  rhi:i64[] = ra.reg_hi
+  // Binary search for first interval with rhi[mid] >= lo
+  l = 0
+  h = cnt
+  while l < h
+    m = (l + h) >> 1
+    if rhi[base + m] < lo
+      l = m + 1
+    else
+      h = m
+    end
+  end
+  if l < cnt && rlo[base + l] <= hi
+    return 1
+  end
+  return 0
+end
+
+// Returns 1 if physical register `r` is live at instruction index `idx`.
+fn ra_is_reg_live (ra:RegAllocScratch, r, idx) -> i64 effects(read)
+  return ra_reg_conflicts ra r idx idx
+end
+
+// Build the sorted CSR per-register interval table from `reg_of_slot[0..nl]`.
+// Also includes optional extra intervals (`n_extra`, `ex_reg`, `ex_lo`, `ex_hi`).
+fn ra_build_csr_ex (ra:RegAllocScratch, nl, skip_slot:i64[], reg_of_slot:i64[], iv_lo:i64[], iv_hi:i64[], n_extra, ex_reg:i64[], ex_lo:i64[], ex_hi:i64[]) effects(read,write,alloc)
+  n_regs = ra.n_regs
+  rcnt:i64[] = ra.reg_cnt
+  roff:i64[] = ra.reg_off
+  for r in 0..n_regs; rcnt[r] = 0; end
+  tot = 0
+  for si in 0..nl
+    if skip_slot[si] == 0
+      r = reg_of_slot[si]
+      if r >= 0 && r < n_regs
+        rcnt[r] += 1
+        tot += 1
+      end
+    end
+  end
+  for ei in 0..n_extra
+    r = ex_reg[ei]
+    if r >= 0 && r < n_regs
+      rcnt[r] += 1
+      tot += 1
+    end
+  end
+  if ra.cap_iv < tot + 16
+    ni = if ra.cap_iv > 0 then ra.cap_iv else 256 end
+    while ni < tot + 16; ni = ni << 1; end
+    ra.cap_iv = ni
+    ra.reg_lo = array i64 ni
+    ra.reg_hi = array i64 ni
+  end
+  cur = 0
+  for r in 0..n_regs
+    roff[r] = cur
+    cur += rcnt[r]
+    rcnt[r] = 0
+  end
+  roff[n_regs] = cur
+  rlo:i64[] = ra.reg_lo
+  rhi:i64[] = ra.reg_hi
+  // Collect packed (reg << 56) | (lo << 28) | hi or sort per-register via ord_v
+  ov:vec = ra.ord_v
+  vec_clear ov
+  for si in 0..nl
+    if skip_slot[si] == 0
+      r = reg_of_slot[si]
+      if r >= 0 && r < n_regs
+        lo = iv_lo[si]
+        if lo < 0; lo = 0; end
+        if lo > 1048575; lo = 1048575; end
+        vec_push ov (((r & 31) << 40) | ((lo & 1048575) << 20) | (si & 1048575))
+      end
+    end
+  end
+  for ei in 0..n_extra
+    r = ex_reg[ei]
+    if r >= 0 && r < n_regs
+      lo = ex_lo[ei]
+      if lo < 0; lo = 0; end
+      if lo > 1048575; lo = 1048575; end
+      vec_push ov (((r & 31) << 40) | ((lo & 1048575) << 20) | ((nl + ei) & 1048575))
+    end
+  end
+  vec_sort ov
+  n_ov = vec_len ov
+  for i in 0..n_ov
+    k = ov[i]
+    r = (k >> 40) & 31
+    id = k & 1048575
+    pos = roff[r] + rcnt[r]
+    if id < nl
+      rlo[pos] = iv_lo[id]
+      rhi[pos] = iv_hi[id]
+    else
+      ei = id - nl
+      rlo[pos] = ex_lo[ei]
+      rhi[pos] = ex_hi[ei]
+    end
+    rcnt[r] += 1
+  end
+  return 0
+end
+
+fn ra_build_csr (ra:RegAllocScratch, nl, skip_slot:i64[], reg_of_slot:i64[], iv_lo:i64[], iv_hi:i64[]) effects(read,write,alloc)
+  dummy = ra.reg_off
+  ra_build_csr_ex ra nl skip_slot reg_of_slot iv_lo iv_hi 0 dummy dummy dummy
+  return 0
+end
+
+// Collect OP_MOV copy-coalescing hints and ABI argument hints in one linear scan.
+fn __ra_collect_hints (ra:RegAllocScratch, cv:vec, start_pc, n_insns, nl, ar, skip_slot:i64[], is_ib_temp:i64[], iv_lo:i64[], iv_hi:i64[], crosses_call:i64[], loop_wt:i64[], arg_reg_map:i64[], reg_ar_chk, enable_call_arg_hints) effects(read,write)
+  ch:i64[] = ra.copy_hint
+  cw:i64[] = ra.copy_wt
+  ah:i64[] = ra.abi_hint
+  for si in 0..nl
+    ch[si] = (-1)
+    cw[si] = 0
+    ah[si] = (-1)
+  end
+  for a in 0..reg_ar_chk
+    if a < nl && skip_slot[a] == 0
+      ar_r = arg_reg_map[a]
+      if ar_r >= 0
+        ah[a] = ar_r
+      end
+    end
+  end
+  pc = start_pc
+  for ii in 0..n_insns
+    op = cv[pc]
+    if op == 2
+      dst = cv[pc + 1]
+      src = cv[pc + 2]
+      if dst >= 0 && dst < nl && src >= 0 && src < nl && dst != src && skip_slot[dst] == 0 && skip_slot[src] == 0
+        // Only coalesce strictly non-overlapping intervals (verifier invariant: hi1 < lo2 || lo1 > hi2)
+        if iv_hi[src] < iv_lo[dst] || iv_hi[dst] < iv_lo[src]
+          w = loop_wt[ii]
+          if w > cw[dst]
+            cw[dst] = w
+            ch[dst] = src
+          end
+          if w > cw[src]
+            cw[src] = w
+            ch[src] = dst
+          end
+        end
+      end
+    elif op == 28 && enable_call_arg_hints != 0
+      ai = cv[pc + 1]
+      sa = cv[pc + 2]
+      if ai >= 0 && ai < reg_ar_chk && sa >= ar && sa < nl && skip_slot[sa] == 0 && is_ib_temp[sa] == 0 && crosses_call[sa] == 0 && ah[sa] < 0
+        hr = arg_reg_map[ai]
+        if hr >= 0
+          ah[sa] = hr
+        end
+      end
+    end
+    pc += 4
+  end
+  return 0
+end
+
+// Helper: check if `pr` is safe for slot `si` with start `s_lo` given entry `live_arg_regs`.
+fn __ra_reg_entry_ok (si, s_lo, pr, live_arg_regs, arg_reg_map:i64[], reg_ar_chk) -> i64 effects(read)
+  if s_lo == 0 && ((live_arg_regs >> pr) & 1) != 0
+    if !(si < reg_ar_chk && pr == arg_reg_map[si])
+      return 0
+    end
+  end
+  return 1
+end
+
+// Poletto-Sarkar Linear-Scan Register Allocation with:
+//   - Live-interval sorting by (iv_lo, iv_hi, slot)
+//   - Unlimited interval reuse per register (active-set expiration)
+//   - Spill-cost density eviction: cost = (slot_wt * 64) / (ilg2(len) + 2)
+//   - Move & ABI argument coalescing hints
+//   - Callee-saved open-cost model (supports ARM64 paired stp/ldp thresholds)
+//   - Post-eviction gap-fill pass against the unlimited CSR interval table
+// Returns `n_callee_used`.
+fn ra_linear_scan (ra:RegAllocScratch, cv:vec, start_pc, n_insns, nl, ar, has_call, skip_slot:i64[], is_ib_temp:i64[], slot_wt:i64[], iv_lo:i64[], iv_hi:i64[], crosses_call:i64[], loop_wt:i64[], reg_of_slot:i64[], caller_pool:i64[], n_caller, callee_pool:i64[], max_callee, cs_even_min_wt, cs_odd_min_wt, live_arg_regs, arg_reg_map:i64[], reg_ar_chk, pin_leaf_args, enable_call_arg_hints) -> i64 effects(read,write,alloc,trap)
+  if nl <= 0
+    return 0
+  end
+  __ra_ensure ra nl
+  __ra_collect_hints ra cv start_pc n_insns nl ar skip_slot is_ib_temp iv_lo iv_hi crosses_call loop_wt arg_reg_map reg_ar_chk enable_call_arg_hints
+
+  n_regs = ra.n_regs
+  aslot:i64[] = ra.active_slot
+  aend:i64[] = ra.active_end
+  acost:i64[] = ra.active_cost
+  apin:i64[] = ra.active_pin
+  pflag:i64[] = ra.pool_flag
+  cost:i64[] = ra.cost
+  ch:i64[] = ra.copy_hint
+  ah:i64[] = ra.abi_hint
+  evicted:i64[] = ra.evicted
+
+  for r in 0..n_regs
+    aslot[r] = (-1)
+    aend[r] = (-1)
+    acost[r] = 0
+    apin[r] = 0
+    pflag[r] = 0
+  end
+  for fi in 0..n_caller
+    pflag[caller_pool[fi]] = 1
+  end
+  for ci in 0..max_callee
+    pflag[callee_pool[ci]] = 2
+  end
+
+  n_callee = 0
+
+  // Pin ARM64 leaf entry arguments k in 1..min(ar,8) into x1..x7 so prologue has 0 arg moves.
+  if pin_leaf_args != 0 && has_call == 0
+    for k in 1..reg_ar_chk
+      if k < ar && k < nl && skip_slot[k] == 0 && reg_of_slot[k] < 0
+        pr = arg_reg_map[k]
+        if pr >= 0
+          reg_of_slot[k] = pr
+          aslot[pr] = k
+          aend[pr] = iv_hi[k]
+          acost[pr] = 9223372036854775800
+          apin[pr] = 1
+        end
+      end
+    end
+  end
+
+  // Build candidate list (persistent locals; intra-block temps allocated by ra_alloc_ib_temps)
+  ov:vec = ra.ord_v
+  vec_clear ov
+  for si in 0..nl
+    evicted[si] = 0
+    if reg_of_slot[si] < 0 && skip_slot[si] == 0 && is_ib_temp[si] == 0
+      sw = slot_wt[si]
+      if sw >= 1
+        lo = iv_lo[si]
+        hi = iv_hi[si]
+        len = hi - lo + 1
+        if len < 1; len = 1; end
+        sc_w = if sw > 140737488355327 then 140737488355327 else sw end
+        c_val = (sc_w << 6) / ((ra_ilg2 len) + 2)
+        if c_val < 1; c_val = 1; end
+        cost[si] = c_val
+        klo = if lo < 0 then 0 elif lo > 1048575 then 1048575 else lo end
+        khi = if hi < 0 then 0 elif hi > 1048575 then 1048575 else hi end
+        vec_push ov ((klo << 40) | (khi << 20) | (si & 1048575))
+      end
+    end
+  end
+  vec_sort ov
+  n_cand = vec_len ov
+
+  for ci_idx in 0..n_cand
+    si = ov[ci_idx] & 1048575
+    s_lo = iv_lo[si]
+    s_hi = iv_hi[si]
+    s_wt = slot_wt[si]
+    s_cost = cost[si]
+    allow_caller = if has_call == 0 || crosses_call[si] == 0 then 1 else 0 end
+
+    // 1. Expire all active intervals that ended strictly before s_lo
+    for fi in 0..n_caller
+      pr = caller_pool[fi]
+      if aslot[pr] >= 0 && aend[pr] < s_lo
+        aslot[pr] = (-1)
+        apin[pr] = 0
+      end
+    end
+    for ki in 0..n_callee
+      pr = callee_pool[ki]
+      if aslot[pr] >= 0 && aend[pr] < s_lo
+        aslot[pr] = (-1)
+        apin[pr] = 0
+      end
+    end
+
+    placed = (-1)
+
+    // 2A. Try ABI hint register (entry param or call-arg coalescing)
+    hr = ah[si]
+    if hr >= 0 && hr < n_regs && aslot[hr] < 0
+      pf = pflag[hr]
+      if (pf == 1 && allow_caller != 0) || (pf == 2)
+        // Only use callee-saved hint if already opened
+        ok_open = 1
+        if pf == 2
+          ok_open = 0
+          for ki in 0..n_callee
+            if callee_pool[ki] == hr; ok_open = 1; break; end
+          end
+        end
+        if ok_open != 0 && (__ra_reg_entry_ok si s_lo hr live_arg_regs arg_reg_map reg_ar_chk) != 0
+          placed = hr
+        end
+      end
+    end
+
+    // 2B. Try OP_MOV copy-partner coalescing register
+    if placed < 0
+      partner = ch[si]
+      if partner >= 0 && partner < nl
+        pr = reg_of_slot[partner]
+        if pr >= 0 && pr < n_regs && aslot[pr] < 0
+          pf = pflag[pr]
+          if (pf == 1 && allow_caller != 0) || (pf == 2)
+            ok_open = 1
+            if pf == 2
+              ok_open = 0
+              for ki in 0..n_callee
+                if callee_pool[ki] == pr; ok_open = 1; break; end
+              end
+            end
+            if ok_open != 0 && (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0
+              placed = pr
+            end
+          end
+        end
+      end
+    end
+
+    // 2C. Try any free caller-saved register (when interval does not cross a call)
+    if placed < 0 && allow_caller != 0
+      for fi in 0..n_caller
+        pr = caller_pool[fi]
+        if aslot[pr] < 0 && (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0
+          placed = pr
+          break
+        end
+      end
+    end
+
+    // 2D. Try any free already-opened callee-saved register
+    if placed < 0
+      for ki in 0..n_callee
+        pr = callee_pool[ki]
+        if aslot[pr] < 0 && (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0
+          placed = pr
+          break
+        end
+      end
+    end
+
+    // 2E. Open next callee-saved register if spill weight justifies save/restore cost
+    if placed < 0 && n_callee < max_callee
+      min_w = if (n_callee & 1) != 0 then cs_odd_min_wt else cs_even_min_wt end
+      if s_wt >= min_w
+        pr = callee_pool[n_callee]
+        if (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0
+          placed = pr
+          n_callee += 1
+        end
+      end
+    end
+
+    // 3. Spill-cost eviction: if all legal registers are occupied, evict the lowest-cost
+    //    active interval (tie-broken by furthest end) when `si` has strictly higher priority.
+    if placed < 0
+      vic_r = (-1)
+      vic_cost = s_cost
+      vic_end = s_hi
+      if allow_caller != 0
+        for fi in 0..n_caller
+          pr = caller_pool[fi]
+          if aslot[pr] >= 0 && apin[pr] == 0 && (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0
+            vc = acost[pr]
+            ve = aend[pr]
+            if vc < vic_cost || (vc == vic_cost && ve > vic_end)
+              vic_r = pr; vic_cost = vc; vic_end = ve
+            end
+          end
+        end
+      end
+      for ki in 0..n_callee
+        pr = callee_pool[ki]
+        if aslot[pr] >= 0 && apin[pr] == 0 && (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0
+          vc = acost[pr]
+          ve = aend[pr]
+          if vc < vic_cost || (vc == vic_cost && ve > vic_end)
+            vic_r = pr; vic_cost = vc; vic_end = ve
+          end
+        end
+      end
+      if vic_r >= 0
+        old_s = aslot[vic_r]
+        reg_of_slot[old_s] = (-1)
+        evicted[old_s] = 1
+        placed = vic_r
+      end
+    end
+
+    if placed >= 0
+      reg_of_slot[si] = placed
+      aslot[placed] = si
+      aend[placed] = s_hi
+      acost[placed] = s_cost
+      apin[placed] = 0
+    else
+      evicted[si] = 1
+    end
+  end
+
+  // Build unlimited CSR interval table from surviving linear-scan assignments
+  ra_build_csr ra nl skip_slot reg_of_slot iv_lo iv_hi
+
+  // 4. Post-eviction gap-fill pass: any spilled/evicted interval may now fit cleanly into
+  //    a gap vacated by another evicted interval. Process highest slot_wt first.
+  gv:vec = ra.gap_v
+  vec_clear gv
+  for si in 0..nl
+    if evicted[si] != 0 && reg_of_slot[si] < 0 && skip_slot[si] == 0 && is_ib_temp[si] == 0
+      sw = slot_wt[si]
+      if sw >= 1
+        wc = if sw > 4398046511103 then 4398046511103 else sw end
+        vec_push gv (((4398046511103 - wc) << 20) | (si & 1048575))
+      end
+    end
+  end
+  n_gap = vec_len gv
+  if n_gap > 0
+    vec_sort gv
+    gfr:i64[] = ra.gf_reg
+    gfl:i64[] = ra.gf_lo
+    gfh:i64[] = ra.gf_hi
+    n_gf = 0
+    g_lim = if n_gap < 256 then n_gap else 256 end
+    for gi in 0..g_lim
+      si = gv[gi] & 1048575
+      s_lo = iv_lo[si]
+      s_hi = iv_hi[si]
+      allow_caller = if has_call == 0 || crosses_call[si] == 0 then 1 else 0 end
+      placed = (-1)
+      // Try copy hint first
+      partner = ch[si]
+      if partner >= 0 && partner < nl
+        pr = reg_of_slot[partner]
+        if pr >= 0 && pr < n_regs && (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0
+          pf = pflag[pr]
+          if (pf == 1 && allow_caller != 0) || pf == 2
+            ok_open = 1
+            if pf == 2
+              ok_open = 0
+              for ki in 0..n_callee
+                if callee_pool[ki] == pr; ok_open = 1; break; end
+              end
+            end
+            if ok_open != 0 && (ra_reg_conflicts ra pr s_lo s_hi) == 0
+              ok_gf = 1
+              for fk in 0..n_gf
+                if gfr[fk] == pr && !(s_hi < gfl[fk] || s_lo > gfh[fk]); ok_gf = 0; break; end
+              end
+              if ok_gf != 0; placed = pr; end
+            end
+          end
+        end
+      end
+      if placed < 0 && allow_caller != 0
+        for fi in 0..n_caller
+          pr = caller_pool[fi]
+          if (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0 && (ra_reg_conflicts ra pr s_lo s_hi) == 0
+            ok_gf = 1
+            for fk in 0..n_gf
+              if gfr[fk] == pr && !(s_hi < gfl[fk] || s_lo > gfh[fk]); ok_gf = 0; break; end
+            end
+            if ok_gf != 0; placed = pr; break; end
+          end
+        end
+      end
+      if placed < 0
+        for ki in 0..n_callee
+          pr = callee_pool[ki]
+          if (__ra_reg_entry_ok si s_lo pr live_arg_regs arg_reg_map reg_ar_chk) != 0 && (ra_reg_conflicts ra pr s_lo s_hi) == 0
+            ok_gf = 1
+            for fk in 0..n_gf
+              if gfr[fk] == pr && !(s_hi < gfl[fk] || s_lo > gfh[fk]); ok_gf = 0; break; end
+            end
+            if ok_gf != 0; placed = pr; break; end
+          end
+        end
+      end
+      if placed >= 0
+        reg_of_slot[si] = placed
+        gfr[n_gf] = placed
+        gfl[n_gf] = s_lo
+        gfh[n_gf] = s_hi
+        n_gf += 1
+      end
+    end
+    if n_gf > 0
+      ra_build_csr ra nl skip_slot reg_of_slot iv_lo iv_hi
+    end
+  end
+
+  return n_callee
+end
+
+// Allocate intra-block short-lived temps (`is_ib_temp`) into free gaps of caller-saved
+// and already-opened callee-saved registers using the unlimited CSR table, then rebuild CSR.
+// `ib_at_def` encoding: when `ib_one_based != 0`, `ib_at_def[ii] = si + 1` (ARM64 convention);
+// when `ib_one_based == 0`, `ib_at_def[ii] = si` with `-1` for none (x86-64 convention).
+fn ra_alloc_ib_temps (ra:RegAllocScratch, n_insns, nl, min_di, max_di, ib_at_def:i64[], ib_one_based, skip_slot:i64[], reg_of_slot:i64[], iv_lo:i64[], iv_hi:i64[], last_use_idx:i64[], loop_wt:i64[], caller_pool:i64[], n_caller, callee_pool:i64[], n_callee, max_callee, allow_open_cs_in_loop) -> i64 effects(read,write,alloc)
+  ibp:i64[] = ra.ib_pool
+  ibf:i64[] = ra.ib_free
+  n_ibp = 0
+  for fi in 0..n_caller
+    ibp[n_ibp] = caller_pool[fi]
+    ibf[n_ibp] = (-1)
+    n_ibp += 1
+  end
+  for ki in 0..n_callee
+    ibp[n_ibp] = callee_pool[ki]
+    ibf[n_ibp] = (-1)
+    n_ibp += 1
+  end
+  cur_callee = n_callee
+  lo_i = if min_di < 0 then 0 else min_di end
+  hi_i = if max_di >= n_insns then (n_insns - 1) else max_di end
+  placed_any = 0
+  for ii in lo_i..(hi_i + 1)
+    raw = ib_at_def[ii]
+    si = if ib_one_based != 0 then (raw - 1) else raw end
+    if si >= 0 && si < nl && skip_slot[si] == 0 && reg_of_slot[si] < 0
+      ui = last_use_idx[si]
+      s_lo = iv_lo[si]
+      s_hi = iv_hi[si]
+      // Check against actual [s_lo..s_hi] (which covers [ii..ui]) for 100% verifier parity
+      if s_lo > ii; s_lo = ii; end
+      if s_hi < ui; s_hi = ui; end
+      for ti in 0..n_ibp
+        if ibf[ti] < s_lo
+          pr = ibp[ti]
+          if (ra_reg_conflicts ra pr s_lo s_hi) == 0
+            reg_of_slot[si] = pr
+            ibf[ti] = s_hi
+            placed_any += 1
+            break
+          end
+        end
+      end
+      if reg_of_slot[si] < 0 && allow_open_cs_in_loop != 0 && loop_wt[ii] > 1 && cur_callee < max_callee && n_ibp < 32
+        pr = callee_pool[cur_callee]
+        cur_callee += 1
+        ibp[n_ibp] = pr
+        ibf[n_ibp] = s_hi
+        n_ibp += 1
+        reg_of_slot[si] = pr
+        placed_any += 1
+      end
+    end
+  end
+  if placed_any > 0
+    ra_build_csr ra nl skip_slot reg_of_slot iv_lo iv_hi
+  end
+  return cur_callee
+end

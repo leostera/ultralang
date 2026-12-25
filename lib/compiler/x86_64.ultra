@@ -3,6 +3,8 @@
 
 use ./target_desc
 use ./target_passes
+use ./regalloc
+use ./simd_vec
 use ./ir
 use ./verify_regalloc
 use ./float_lit
@@ -22,6 +24,11 @@ struct __NxScratch
   cap_slots: i64
   cap_loops: i64
   tp: TargetPlan
+  ra: RegAllocScratch
+  ra_caller: i64[]
+  ra_callee: i64[]
+  ra_arg_map: i64[]
+  sv: SimdVecPlan
   is_target: i64[]
   back_end: i64[]
   tgt_min_src: i64[]
@@ -101,6 +108,13 @@ end
 
 fn __nx_scratch_new () -> __NxScratch effects(read,write,alloc)
   sc = alloc __NxScratch; sc.tp = alloc TargetPlan
+  sc.ra = ra_scratch_new 16
+  sc.ra_caller = array i64 8
+  sc.ra_callee = array i64 4
+  sc.ra_callee[0] = (X64_RBX); sc.ra_callee[1] = (X64_R12); sc.ra_callee[2] = (X64_R13); sc.ra_callee[3] = (X64_R14)
+  sc.ra_arg_map = array i64 8
+  sc.ra_arg_map[0] = (X64_RDI); sc.ra_arg_map[1] = (X64_RSI); sc.ra_arg_map[2] = (-1); sc.ra_arg_map[3] = (-1); sc.ra_arg_map[4] = (X64_R8); sc.ra_arg_map[5] = (X64_R9)
+  sc.sv = simd_vec_plan_new
   sc.pending_arg = array i64 32; sc.pending_arg_bb = array i64 32; sc.sim_free = array i64 6
   sc.riv_cnt = array i64 16; sc.riv_lo = array i64 256; sc.riv_hi = array i64 256
   sc.tpool_reg = array i64 8; sc.free_pool = array i64 8; sc.tpool_free = array i64 10; sc.arg_slots = array i64 32
@@ -8230,7 +8244,7 @@ fn __nx_st_find (nx:__UX64, slot) -> i64 effects(read)
   end
   return -1
 
-fn __nx_pick_dead_reg (nx:__UX64, idx, avoid_mask, riv_cnt:i64[], riv_lo:i64[], riv_hi:i64[], is_ib_temp:i64[], reg_of_slot:i64[], first_def_idx:i64[], last_use_idx:i64[], nl, ar, n_ib_cand, n_lp_promo, lp_p_lo:i64[], lp_p_hi:i64[], lp_p_reg:i64[]) -> i64 effects(read)
+fn __nx_pick_dead_reg (nx:__UX64, idx, avoid_mask, ra:RegAllocScratch, n_lp_promo, lp_p_lo:i64[], lp_p_hi:i64[], lp_p_reg:i64[]) -> i64 effects(read)
   // Candidate caller-saved safe regs: R10(10), R11(11), R8(8), R9(9), RSI(6), RDI(7)
   fm = nx.fwd_mask
   best_evict = -1
@@ -8239,24 +8253,11 @@ fn __nx_pick_dead_reg (nx:__UX64, idx, avoid_mask, riv_cnt:i64[], riv_lo:i64[], 
     if ((avoid_mask >> r) & 1) != 0
       continue
     end
-    rc = riv_cnt[r]
-    busy = 0
-    rb = r << 4
-    for ki in 0..rc
-      if idx >= riv_lo[rb + ki] && idx <= riv_hi[rb + ki]
-        busy = 1; break
-      end
-    end
-    if busy != 0; continue; end
-    if n_ib_cand > 0
-      for si in ar..nl
-        if is_ib_temp[si] != 0 && reg_of_slot[si] == r && idx >= first_def_idx[si] && idx <= last_use_idx[si]
-          busy = 1; break
-        end
-      end
-      if busy != 0; continue; end
+    if (ra_is_reg_live ra r idx) != 0
+      continue
     end
     if n_lp_promo > 0
+      busy = 0
       for pi in 0..n_lp_promo
         if lp_p_reg[pi] == r && idx >= lp_p_lo[pi] && idx <= lp_p_hi[pi]
           busy = 1; break
@@ -13245,211 +13246,30 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
   crosses_call = sc.crosses_call; mem_set crosses_call 0 nl_b
   target_pass_compute_live_intervals_n n_insns nl ar n_loops has_call skip_slot first_def_idx s_def_idx first_use_idx last_use_idx is_target tgt_min_src tgt_max_src lp_s lp_e call_prefix iv_lo iv_hi slot_dom crosses_call
 
-  riv_cnt = sc.riv_cnt; mem_set riv_cnt 0 128
-  riv_lo = sc.riv_lo
-  riv_hi = sc.riv_hi
-
+  ra_sc:RegAllocScratch = sc.ra
+  ra_caller:i64[] = sc.ra_caller
+  ra_callee:i64[] = sc.ra_callee
+  ra_arg_map:i64[] = sc.ra_arg_map
   tpool_reg = sc.tpool_reg
-  n_tpool = 0
-  free_pool = sc.free_pool
-  n_free = 0
-  k_saved = 0
-
   if has_call == 0
-    free_pool[0] = (X64_R10)
-    free_pool[1] = (X64_R11)
-    free_pool[2] = (X64_RDI)
-    free_pool[3] = (X64_RSI)
-    free_pool[4] = (X64_R8)
-    free_pool[5] = (X64_R9)
-    n_free = 6
-    for ci in 0..6
-      tpool_reg[ci] = free_pool[ci]
-    end
-    n_tpool = 6
-
-    live_arg_regs = 0
-    reg_ar_chk = if ar < 6 then ar else 6 end
-    for ak in 0..reg_ar_chk
-      if skip_slot[ak] == 0
-        live_arg_regs = live_arg_regs | (1 << (__nx_arg_reg ak))
-      end
-    end
-
-    cand_ra = vec_new 64
-    for si in 0..nl
-      if skip_slot[si] == 0 && is_ib_temp[si] == 0 && reg_of_slot[si] == (-1)
-        sw = slot_wt[si]
-        if sw >= 1
-          wc = if sw > 4398046511103 then 4398046511103 else sw end
-          vec_push cand_ra (((4398046511103 - wc) << 20) | (si & 1048575))
-        end
-      end
-    end
-    vec_sort cand_ra
-    n_cand_ra = vec_len cand_ra
-    g_lim = if n_cand_ra < 160 then n_cand_ra else 160 end
-    for g_iter in 0..g_lim
-      best_s = cand_ra[g_iter] & 1048575
-      best_w = slot_wt[best_s]
-      s_lo = iv_lo[best_s]
-      s_hi = iv_hi[best_s]
-      placed = -1
-      if best_s < reg_ar_chk && best_s != 2 && best_s != 3
-        pr = __nx_arg_reg best_s
-        rc = riv_cnt[pr]
-        if rc < 16
-          ok_r = 1
-          rb = pr << 4
-          for ki in 0..rc
-            if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-              ok_r = 0; break
-            end
-          end
-          if ok_r != 0; placed = pr; end
-        end
-      end
-      if placed < 0
-        for fi in 0..n_free
-          pr = free_pool[fi]
-          if s_lo == 0 && ((live_arg_regs >> pr) & 1) != 0 && !(best_s < reg_ar_chk && pr == (__nx_arg_reg best_s))
-            continue
-          end
-          rc = riv_cnt[pr]
-          if rc < 16
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0; placed = pr; break; end
-          end
-        end
-      end
-      if placed < 0
-        for ci in 0..k_saved
-          pr = __nx_cs_reg ci
-          rc = riv_cnt[pr]
-          if rc < 16
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0; placed = pr; break; end
-          end
-        end
-      end
-      if placed < 0 && k_saved < 4 && best_w > 1
-        placed = __nx_cs_reg k_saved
-        k_saved += 1
-      end
-      if placed >= 0
-        reg_of_slot[best_s] = placed
-        rc = riv_cnt[placed]
-        riv_lo[(placed << 4) + rc] = s_lo
-        riv_hi[(placed << 4) + rc] = s_hi
-        riv_cnt[placed] = rc + 1
-      else
-        reg_of_slot[best_s] = -2
-      end
-    end
-    for si in 0..nl
-      if reg_of_slot[si] == (-2); reg_of_slot[si] = (-1); end
-    end
+    ra_caller[0] = (X64_R10); ra_caller[1] = (X64_R11); ra_caller[2] = (X64_RDI)
+    ra_caller[3] = (X64_RSI); ra_caller[4] = (X64_R8);  ra_caller[5] = (X64_R9)
   else
-    tpool_reg[0] = (X64_R10)
-    tpool_reg[1] = (X64_R11)
-    tpool_reg[2] = (X64_R8)
-    tpool_reg[3] = (X64_R9)
-    tpool_reg[4] = (X64_RSI)
-    tpool_reg[5] = (X64_RDI)
-    n_tpool = 6
+    ra_caller[0] = (X64_R10); ra_caller[1] = (X64_R11); ra_caller[2] = (X64_R8)
+    ra_caller[3] = (X64_R9);  ra_caller[4] = (X64_RSI); ra_caller[5] = (X64_RDI)
+  end
+  for ci in 0..6; tpool_reg[ci] = ra_caller[ci]; end
+  n_tpool = 6
 
-    live_arg_regs = 0
-    reg_ar_chk = if ar < 6 then ar else 6 end
-    for ak in 0..reg_ar_chk
-      if skip_slot[ak] == 0
-        live_arg_regs = live_arg_regs | (1 << (__nx_arg_reg ak))
-      end
-    end
-
-    cand_ra2 = vec_new 64
-    for si in 0..nl
-      if skip_slot[si] == 0 && is_ib_temp[si] == 0 && reg_of_slot[si] == (-1)
-        sw = slot_wt[si]
-        if sw >= 1
-          wc = if sw > 4398046511103 then 4398046511103 else sw end
-          vec_push cand_ra2 (((4398046511103 - wc) << 20) | (si & 1048575))
-        end
-      end
-    end
-    vec_sort cand_ra2
-    n_cand_ra2 = vec_len cand_ra2
-    g_lim2 = if n_cand_ra2 < 160 then n_cand_ra2 else 160 end
-    for g_iter in 0..g_lim2
-      best_s = cand_ra2[g_iter] & 1048575
-      best_w = slot_wt[best_s]
-      s_lo = iv_lo[best_s]
-      s_hi = iv_hi[best_s]
-      placed = -1
-      if crosses_call[best_s] == 0
-        for fi in 0..n_tpool
-          pr = tpool_reg[fi]
-          if s_lo == 0 && ((live_arg_regs >> pr) & 1) != 0 && !(best_s < reg_ar_chk && pr == (__nx_arg_reg best_s))
-            continue
-          end
-          rc = riv_cnt[pr]
-          if rc < 16
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0; placed = pr; break; end
-          end
-        end
-      end
-      if placed < 0
-        for ci in 0..k_saved
-          pr = __nx_cs_reg ci
-          rc = riv_cnt[pr]
-          if rc < 16
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(s_hi < riv_lo[rb + ki] || s_lo > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0; placed = pr; break; end
-          end
-        end
-      end
-      if placed < 0 && k_saved < 4 && best_w > 1
-        placed = __nx_cs_reg k_saved
-        k_saved += 1
-      end
-      if placed >= 0
-        reg_of_slot[best_s] = placed
-        rc = riv_cnt[placed]
-        riv_lo[(placed << 4) + rc] = s_lo
-        riv_hi[(placed << 4) + rc] = s_hi
-        riv_cnt[placed] = rc + 1
-      else
-        reg_of_slot[best_s] = -2
-      end
-    end
-    for si in 0..nl
-      if reg_of_slot[si] == (-2); reg_of_slot[si] = (-1); end
+  live_arg_regs = 0
+  reg_ar_chk = if ar < 6 then ar else 6 end
+  for ak in 0..reg_ar_chk
+    if skip_slot[ak] == 0
+      live_arg_regs = live_arg_regs | (1 << (__nx_arg_reg ak))
     end
   end
+  ra_call_hints = if has_call != 0 then 1 else 0 end
+  k_saved = ra_linear_scan ra_sc cv start_pc n_insns nl ar has_call skip_slot is_ib_temp slot_wt iv_lo iv_hi crosses_call loop_wt reg_of_slot ra_caller 6 ra_callee 4 2 2 live_arg_regs ra_arg_map reg_ar_chk 0 ra_call_hints
 
   for si in ar..nl
     if is_ib_temp[si] != 0 && reg_of_slot[si] < 0 && def_cnt[si] == 1 && use_cnt[si] == 1 && def_idx[si] >= 0
@@ -13487,52 +13307,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
     end
   end
   if n_ib_cand > 0
-    ib_pool = array i64 10
-    n_ib_pool = 0
-    for ti in 0..n_tpool
-      ib_pool[n_ib_pool] = tpool_reg[ti]
-      n_ib_pool += 1
-    end
-    for ci in 0..k_saved
-      ib_pool[n_ib_pool] = __nx_cs_reg ci
-      n_ib_pool += 1
-    end
-    tpool_free = sc.tpool_free
-    for ti in 0..10
-      tpool_free[ti] = (-1)
-    end
-    for ii in 0..n_insns
-      si = ib_at_def[ii]
-      if si >= 0 && reg_of_slot[si] < 0
-        ui = last_use_idx[si]
-        for ti in 0..n_ib_pool
-          if tpool_free[ti] < ii
-            pr = ib_pool[ti]
-            rc = riv_cnt[pr]
-            ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !(ui < riv_lo[rb + ki] || ii > riv_hi[rb + ki])
-                ok_r = 0; break
-              end
-            end
-            if ok_r != 0
-              reg_of_slot[si] = pr
-              tpool_free[ti] = ui
-              break
-            end
-          end
-        end
-        if reg_of_slot[si] < 0 && loop_wt[ii] > 1 && k_saved < 4 && n_ib_pool < 10
-          pr = __nx_cs_reg k_saved
-          k_saved += 1
-          ib_pool[n_ib_pool] = pr
-          tpool_free[n_ib_pool] = ui
-          n_ib_pool += 1
-          reg_of_slot[si] = pr
-        end
-      end
-    end
+    k_saved = ra_alloc_ib_temps ra_sc n_insns nl 0 (n_insns - 1) ib_at_def 0 skip_slot reg_of_slot iv_lo iv_hi last_use_idx loop_wt ra_caller 6 ra_callee k_saved 4 1
   end
 
   if u.no_magic_div != 0
@@ -13998,22 +13773,11 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
       if lp_cf != 0
         for fi in 0..n_tpool
           pr = tpool_reg[fi]
-          rc = riv_cnt[pr]
-          if rc < 16
+          if (ra_reg_conflicts ra_sc pr ls (le - 1)) == 0
             ok_r = 1
-            rb = pr << 4
-            for ki in 0..rc
-              if !((le - 1) < riv_lo[rb + ki] || ls > riv_hi[rb + ki])
+            for pi in 0..n_lp_promo
+              if lp_p_reg[pi] == pr && !((le - 1) < lp_p_lo[pi] || ls > (lp_p_hi[pi] - 1))
                 ok_r = 0; break
-              end
-            end
-            if ok_r != 0 && n_ib_cand > 0
-              for si in ar..nl
-                if is_ib_temp[si] != 0 && reg_of_slot[si] == pr
-                  if !((le - 1) < first_def_idx[si] || ls > last_use_idx[si])
-                    ok_r = 0; break
-                  end
-                end
               end
             end
             if ok_r != 0
@@ -14025,22 +13789,11 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
       end
       for ci in 0..k_saved
         pr = __nx_cs_reg ci
-        rc = riv_cnt[pr]
-        if rc < 16
+        if (ra_reg_conflicts ra_sc pr ls (le - 1)) == 0
           ok_r = 1
-          rb = pr << 4
-          for ki in 0..rc
-            if !((le - 1) < riv_lo[rb + ki] || ls > riv_hi[rb + ki])
+          for pi in 0..n_lp_promo
+            if lp_p_reg[pi] == pr && !((le - 1) < lp_p_lo[pi] || ls > (lp_p_hi[pi] - 1))
               ok_r = 0; break
-            end
-          end
-          if ok_r != 0 && n_ib_cand > 0
-            for si in ar..nl
-              if is_ib_temp[si] != 0 && reg_of_slot[si] == pr
-                if !((le - 1) < first_def_idx[si] || ls > last_use_idx[si])
-                  ok_r = 0; break
-                end
-              end
             end
           end
           if ok_r != 0
@@ -14117,10 +13870,6 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
         lp_p_active[n_lp_promo] = 0
         n_lp_promo += 1
         lp_end_at[ls] = le
-        rc = riv_cnt[pr]
-        riv_lo[(pr << 4) + rc] = ls
-        riv_hi[(pr << 4) + rc] = le - 1
-        riv_cnt[pr] = rc + 1
         lp_use_w[best_s] = 0
       end
     end
@@ -14151,6 +13900,19 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
   if nx.enable_loop_idiom_vec != 0 && n_loops > 0 && (scan_flags & 17) != 0
     target_pass_analyze_loop_idioms_n tp cv start_pc n_insns nl ar n_loops lp_s is_target tgt_min_src tgt_max_src def_cnt use_cnt const_seen const_val skip_const const_def_idx dead_sc 1
   end
+  sv_plan:SimdVecPlan = sc.sv
+  sv_plan.has_vec = 0
+  if nx.enable_loop_idiom_vec != 0 && n_loops > 0
+    simd_vec_analyze_fn sv_plan cv start_pc n_insns nl ar n_loops lp_s lp_e is_target def_cnt use_cnt const_seen const_val dead_sc tp.li_kind tp.has_loop_idiom
+  end
+  sv_kind:i64[] = sv_plan.kind
+  sv_op:i64[] = sv_plan.alu_op
+  sv_idx:i64[] = sv_plan.idx_slot
+  sv_end:i64[] = sv_plan.end_slot
+  sv_dst:i64[] = sv_plan.dst_slot
+  sv_s1:i64[] = sv_plan.src1_slot
+  sv_s2:i64[] = sv_plan.src2_slot
+  sv_slhs:i64[] = sv_plan.scalar_lhs
   jt_n = 0
   jt_head:i64[] = 0; jt_skip:i64[] = 0; jt_is_tgt:i64[] = 0
   jt_skip_end:vec = 0; jt_scrut_v:vec = 0; jt_min_v:vec = 0; jt_len_v:vec = 0
@@ -14463,6 +14225,172 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
           lr_i += 1
         end
         if lr_ok != 0; is_last_ret = 1; end
+      end
+    end
+
+    // SIMD auto-vectorizer pre-loop (x86-64 128-bit SSE2, scratch xmm0/xmm1 + RAX/RCX/RDX only).
+    if em_phase == 0 && sv_plan.has_vec != 0 && sv_kind[idx] != 0
+      vk = sv_kind[idx]; vop = sv_op[idx]
+      vi = sv_idx[idx]; ve = sv_end[idx]; vd = sv_dst[idx]
+      vs1 = sv_s1[idx]; vs2 = sv_s2[idx]; vslhs = sv_slhs[idx]
+      is_bin = if vk == (SV_F64_BIN) || vk == (SV_F32_BIN) || vk == (SV_I64_BIN) || vk == (SV_I32_BIN) then 1 else 0 end
+      is_red = if vk == (SV_I64_REDUCE) then 1 else 0 end
+      is_32 = if vk == (SV_F32_BIN) || vk == (SV_F32_SCALAR) || vk == (SV_I32_BIN) || vk == (SV_I32_SCALAR) then 1 else 0 end
+      // Require base pointers in allocated GPRs for compact SIB addressing [base + rcx]
+      sv_can = 0
+      if is_red != 0
+        if reg_of_slot[vs1] >= 0; sv_can = 1; end
+      elif is_bin != 0
+        if reg_of_slot[vd] >= 0 && reg_of_slot[vs1] >= 0 && reg_of_slot[vs2] >= 0; sv_can = 1; end
+      else
+        non_comm = if vop == 4 || vop == 66 || vop == 68 || vop == 80 || vop == 82 then 1 else 0 end
+        if reg_of_slot[vd] >= 0 && reg_of_slot[vs1] >= 0 && !(vslhs != 0 && non_comm != 0); sv_can = 1; end
+      end
+      if sv_can != 0
+        lanes = if is_32 != 0 then 4 else 2 end
+        esh = if is_32 != 0 then 2 else 3 end
+        // Load i -> RCX, end -> RDX; guard i >= 0 and (end - i) >= lanes
+        __nx_load_into nx (X64_RCX) vi cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        __nx_load_into nx (X64_RDX) ve (-1) const_seen const_val const_gen reg_of_slot slot_off
+        x64_test_rr code (X64_RCX) (X64_RCX)
+        j_sv_neg = x64_jcc_rel32 code (X64_CC_S) 0
+        x64_sub_rr code (X64_RDX) (X64_RCX)
+        x64_cmp_ri32 code (X64_RDX) lanes
+        j_sv_short = x64_jcc_rel32 code (X64_CC_L) 0
+        x64_and_ri32 code (X64_RDX) (if lanes == 4 then (-4) else (-2) end)
+        x64_shl_imm code (X64_RDX) esh // RDX = byte_len
+        x64_shl_imm code (X64_RCX) esh // RCX = byte_off
+        if is_red != 0
+          rs1 = reg_of_slot[vs1]
+          x64_test_rr code rs1 rs1
+          j_sv_ns1 = x64_jcc_rel32 code (X64_CC_E) 0
+          x64_add_rr code (X64_RDX) (X64_RCX) // RDX = byte_end
+          if vop == 14
+            __nx_mov_ri code (X64_RAX) (-1)
+            x64_movq_xmm_r64 code 0 (X64_RAX)
+            sv_x64_punpcklqdq code 0 0
+          else
+            x64_pxor_xmm code 0 0
+          end
+          sv_lp = bytes_len code
+          sv_x64_movdqu_load_sib code 1 rs1 (X64_RCX)
+          sv_x64_emit_vec_op code vk vop 0 1
+          x64_add_ri32 code (X64_RCX) 16
+          x64_cmp_rr code (X64_RCX) (X64_RDX)
+          j_sv_back = x64_jcc_rel32 code (X64_CC_L) 0
+          x64_patch_rel32 code j_sv_back sv_lp
+          // Horizontal combine high 64-bit lane -> low 64-bit lane
+          x64_pshufd code 1 0 0xEE
+          sv_x64_emit_vec_op code vk vop 0 1
+          x64_movq_r64_xmm code (X64_RAX) 0
+          if reg_of_slot[vd] >= 0
+            racc = reg_of_slot[vd]
+            if vop == 3; x64_add_rr code racc (X64_RAX)
+            elif vop == 14; x64_and_rr code racc (X64_RAX)
+            elif vop == 15; x64_or_rr code racc (X64_RAX)
+            else; x64_xor_rr code racc (X64_RAX)
+            end
+          else
+            x64_load_i64 code (X64_RDX) nx.fp_reg slot_off[vd]
+            if vop == 3; x64_add_rr code (X64_RDX) (X64_RAX)
+            elif vop == 14; x64_and_rr code (X64_RDX) (X64_RAX)
+            elif vop == 15; x64_or_rr code (X64_RDX) (X64_RAX)
+            else; x64_xor_rr code (X64_RDX) (X64_RAX)
+            end
+            x64_store_i64 code nx.fp_reg slot_off[vd] (X64_RDX)
+          end
+          x64_shr_imm code (X64_RCX) 3
+          if reg_of_slot[vi] >= 0; __nx_mov_rr code reg_of_slot[vi] (X64_RCX)
+          else; x64_store_i64 code nx.fp_reg slot_off[vi] (X64_RCX); end
+          sv_skip = bytes_len code
+          x64_patch_rel32 code j_sv_neg sv_skip
+          x64_patch_rel32 code j_sv_short sv_skip
+          x64_patch_rel32 code j_sv_ns1 sv_skip
+        else
+          rd_r = reg_of_slot[vd]
+          rs1 = reg_of_slot[vs1]
+          x64_test_rr code rd_r rd_r
+          j_sv_nd = x64_jcc_rel32 code (X64_CC_E) 0
+          x64_test_rr code rs1 rs1
+          j_sv_ns1 = x64_jcc_rel32 code (X64_CC_E) 0
+          j_sv_ns2 = (-1)
+          rs2 = if is_bin != 0 then reg_of_slot[vs2] else (-1) end
+          if is_bin != 0
+            x64_test_rr code rs2 rs2
+            j_sv_ns2 = x64_jcc_rel32 code (X64_CC_E) 0
+          end
+          // Partial-overlap alias checks (|rd_r - rs1| < byte_len)
+          j_sv_al1 = (-1)
+          if vd != vs1
+            x64_cmp_rr code rd_r rs1
+            j_al1_eq = x64_jcc_rel32 code (X64_CC_E) 0
+            x64_mov_rr code (X64_RAX) rd_r
+            x64_sub_rr code (X64_RAX) rs1
+            j_al1_hi = x64_jcc_rel32 code (X64_CC_A) 0
+            x64_neg_r code (X64_RAX)
+            x64_patch_rel32 code j_al1_hi (bytes_len code)
+            x64_cmp_rr code (X64_RAX) (X64_RDX)
+            j_sv_al1 = x64_jcc_rel32 code (X64_CC_B) 0
+            x64_patch_rel32 code j_al1_eq (bytes_len code)
+          end
+          j_sv_al2 = (-1)
+          if is_bin != 0 && vd != vs2 && vs2 != vs1
+            x64_cmp_rr code rd_r rs2
+            j_al2_eq = x64_jcc_rel32 code (X64_CC_E) 0
+            x64_mov_rr code (X64_RAX) rd_r
+            x64_sub_rr code (X64_RAX) rs2
+            j_al2_hi = x64_jcc_rel32 code (X64_CC_A) 0
+            x64_neg_r code (X64_RAX)
+            x64_patch_rel32 code j_al2_hi (bytes_len code)
+            x64_cmp_rr code (X64_RAX) (X64_RDX)
+            j_sv_al2 = x64_jcc_rel32 code (X64_CC_B) 0
+            x64_patch_rel32 code j_al2_eq (bytes_len code)
+          end
+          x64_add_rr code (X64_RDX) (X64_RCX) // RDX = byte_end
+          // Broadcast scalar into xmm1 if scalar op
+          if is_bin == 0
+            if vk == (SV_F64_SCALAR) && fp_reg_of_slot[vs2] >= 0
+              sv_x64_movaps code 1 fp_reg_of_slot[vs2]
+              sv_x64_punpcklqdq code 1 1
+            else
+              __nx_load_into nx (X64_RAX) vs2 (-1) const_seen const_val const_gen reg_of_slot slot_off
+              if is_32 != 0
+                x64_movd_xmm_r32 code 1 (X64_RAX)
+                x64_pshufd code 1 1 0
+              else
+                x64_movq_xmm_r64 code 1 (X64_RAX)
+                sv_x64_punpcklqdq code 1 1
+              end
+            end
+          end
+          sv_lp = bytes_len code
+          sv_x64_movdqu_load_sib code 0 rs1 (X64_RCX)
+          if is_bin != 0
+            sv_x64_movdqu_load_sib code 1 rs2 (X64_RCX)
+          end
+          sv_x64_emit_vec_op code vk vop 0 1
+          sv_x64_movdqu_store_sib code rd_r (X64_RCX) 0
+          x64_add_ri32 code (X64_RCX) 16
+          x64_cmp_rr code (X64_RCX) (X64_RDX)
+          j_sv_back = x64_jcc_rel32 code (X64_CC_L) 0
+          x64_patch_rel32 code j_sv_back sv_lp
+          x64_shr_imm code (X64_RCX) esh
+          if reg_of_slot[vi] >= 0; __nx_mov_rr code reg_of_slot[vi] (X64_RCX)
+          else; x64_store_i64 code nx.fp_reg slot_off[vi] (X64_RCX); end
+          sv_skip = bytes_len code
+          x64_patch_rel32 code j_sv_neg sv_skip
+          x64_patch_rel32 code j_sv_short sv_skip
+          x64_patch_rel32 code j_sv_nd sv_skip
+          x64_patch_rel32 code j_sv_ns1 sv_skip
+          if j_sv_ns2 >= 0; x64_patch_rel32 code j_sv_ns2 sv_skip; end
+          if j_sv_al1 >= 0; x64_patch_rel32 code j_sv_al1 sv_skip; end
+          if j_sv_al2 >= 0; x64_patch_rel32 code j_sv_al2 sv_skip; end
+        end
+        cache_slot = (-1)
+        const_gen += 1
+        const_seen[vi] = 0
+        if is_red != 0; const_seen[vd] = 0; end
+        __nx_st_clear nx
       end
     end
 
@@ -18714,6 +18642,10 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
                   end
                   pp_rb = __nx_load_op nx pp_ub (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
                   pp_rs = if pp_dr_s >= 0 && pp_rb != pp_dr_s then pp_dr_s else X64_RAX end
+                  if pp_rb == pp_rs
+                    __nx_mov_rr code (X64_RCX) pp_rb
+                    pp_rb = X64_RCX
+                  end
                   __nx_load_into nx pp_rs pp_ua cache_slot const_seen const_val const_gen reg_of_slot slot_off
                   x64_add_rr code pp_rs pp_rb
                   if pp_ujz != 0
@@ -18814,8 +18746,8 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
                     pp_rx = __nx_load_op_ro nx b (X64_RAX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
                     x64_test_ri32 code pp_rx const_val[a]
                   else
-                    pp_rm = __nx_load_op nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
-                    pp_rx = __nx_load_op_ro nx a (X64_RAX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                    pp_rm = __nx_load_op_ro nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                    pp_rx = __nx_load_op_ro nx a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
                     x64_test_rr code pp_rx pp_rm
                   end
                   pp_cc = if pp_cmp == 8 then (X64_CC_NE) else (X64_CC_E) end
@@ -20058,7 +19990,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
             av_m = 0
             if ra_fixed >= 0; av_m = av_m | (1 << ra_fixed); end
             if ub_fwd >= 0; av_m = av_m | (1 << ub_fwd); end
-            fwd_spill_reg = __nx_pick_dead_reg nx idx av_m riv_cnt riv_lo riv_hi is_ib_temp reg_of_slot first_def_idx last_use_idx nl ar n_ib_cand n_lp_promo lp_p_lo lp_p_hi lp_p_reg
+            fwd_spill_reg = __nx_pick_dead_reg nx idx av_m ra_sc n_lp_promo lp_p_lo lp_p_hi lp_p_reg
             if fwd_spill_reg >= 0
               out_reg = fwd_spill_reg
             end
@@ -20150,7 +20082,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
           if dreg >= 0
             out_reg = dreg
           elif fuse_ret == 0 && skip_slot[eff_dst] == 0 && use_cnt[eff_dst] > 0 && last_use_idx[eff_dst] > idx
-            fwd_spill_reg = __nx_pick_dead_reg nx idx 0 riv_cnt riv_lo riv_hi is_ib_temp reg_of_slot first_def_idx last_use_idx nl ar n_ib_cand n_lp_promo lp_p_lo lp_p_hi lp_p_reg
+            fwd_spill_reg = __nx_pick_dead_reg nx idx 0 ra_sc n_lp_promo lp_p_lo lp_p_hi lp_p_reg
             out_reg = if fwd_spill_reg >= 0 then fwd_spill_reg else X64_RAX end
           else
             out_reg = X64_RAX
@@ -20163,7 +20095,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
             out_reg = dreg
           elif dreg < 0 && fuse_ret == 0 && skip_slot[eff_dst] == 0 && use_cnt[eff_dst] > 0 && last_use_idx[eff_dst] > idx
             av_m = if rhs_reg >= 0 && rhs_reg < 16 then (1 << rhs_reg) else 0 end
-            fwd_spill_reg = __nx_pick_dead_reg nx idx av_m riv_cnt riv_lo riv_hi is_ib_temp reg_of_slot first_def_idx last_use_idx nl ar n_ib_cand n_lp_promo lp_p_lo lp_p_hi lp_p_reg
+            fwd_spill_reg = __nx_pick_dead_reg nx idx av_m ra_sc n_lp_promo lp_p_lo lp_p_hi lp_p_reg
             out_reg = if fwd_spill_reg >= 0 then fwd_spill_reg else X64_RAX end
           else
             out_reg = X64_RAX
@@ -22315,7 +22247,8 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   nx.data_disp = vec_new 64
   nx.data_doff = vec_new 64
   nx.rt_offs = vec_new 120
-  __nx_apply_target_desc nx (target_desc_for (if target_os != 0 then 6 else 4 end) profile_id)
+  __nx_apply_target_desc nx (target_desc_for (if target_os != 0 then 6 else 4 end) (if profile_id == (-2) then (TD_PROF_DEFAULT) else profile_id end))
+  if profile_id == (-2); nx.enable_loop_idiom_vec = 0; end
   nx.verify_opt = if is_test != 0 || u.verify_opt != 0 then 1 else 0 end
   nx.iat_disp = vec_new 64
   nx.iat_slot = vec_new 64
@@ -22916,6 +22849,9 @@ fn ultra_build_native_test_x86_64 (u:UltraEnv, out_p, out_l) effects(read,write,
   end
   exe = ultra_emit_native_x86_64_test u
   return ultra_write_native_exe exe out_p out_l
+
+fn ultra_emit_native_x86_64_no_simd (u:UltraEnv) effects(read,write,alloc,trap)
+  return __nx_emit_native_x86_64_os_profile_ex u 0 0 (-2)
 
 fn ultra_build_native_pe_x86_64 (u:UltraEnv, out_p, out_l) effects(read,write,alloc,io,trap)
   if out_p == 0 || out_l <= 0
