@@ -89,6 +89,41 @@ test scalar_check_subset_containment_xor_and_call_arg_bounds
   assert_eq sc9.skipped_count 0
 end
 
+fn _ck_build (bin:bytes, ld:bytes, wd:bytes, src:bytes, out:bytes) -> i64 effects(read,write,alloc,io,trap)
+  p = bytes_new 160
+  bytes_push p (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push p "/build_case.ultra"
+  _ = file_write (bytes_as_ptr p) (bytes_len p) (bytes_as_ptr src) (bytes_len src)
+  b = bytes_new 160
+  bytes_push b (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push b "/build_case.bin"
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_as_ptr bin) (bytes_len bin)
+  bytes_push cmd " build --native --lib-dir "
+  th_sh_quote cmd (bytes_as_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_as_ptr p) (bytes_len p)
+  bytes_push cmd " -o "
+  th_sh_quote cmd (bytes_as_ptr b) (bytes_len b)
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
+fn _ck_run_prog (bin:bytes, ld:bytes, wd:bytes, src:bytes, out:bytes) -> i64 effects(read,write,alloc,io,trap)
+  p = bytes_new 160
+  bytes_push p (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push p "/run_case.ultra"
+  _ = file_write (bytes_as_ptr p) (bytes_len p) (bytes_as_ptr src) (bytes_len src)
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_as_ptr bin) (bytes_len bin)
+  bytes_push cmd " run --native --lib-dir "
+  th_sh_quote cmd (bytes_as_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_as_ptr p) (bytes_len p)
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
 test ultrac_check_knobs_strict_exhaustive_and_coverage_parity
   uc = bytes_new 128; th_ultrac_path uc
   ld = bytes_new 128; th_lib_dir ld
@@ -314,6 +349,44 @@ test ultrac_check_knobs_strict_exhaustive_and_coverage_parity
   bytes_push m_bad_live "fn main () effects(pure)\n  live x\n  return 0\nend\n"
   assert_ne (_ck_run uc ld wd empty m_bad_live out) 0
   assert_eq (th_expect_contains out "coverage is unsupported" 23 "ultrac_bad_live" 15) 1
+
+  // 11. Issue #24: `ultrac build` and `ultrac run` enforce the same scalar_check gate
+  //     as `ultrac check` (rejecting unconstrained `x >> k` and `x % d` with fix hints,
+  //     and accepting masked/constrained/guarded forms).
+  m_sh_bad = bytes_new 256
+  bytes_push m_sh_bad "fn sh (x:i64, k:i64) -> i64 effects(pure)\n  return x >> k\nend\nio main () -> i64 effects(io)\n  println (sh 5 1)\n  return 0\nend\n"
+  assert_ne (_ck_build uc ld wd m_sh_bad out) 0
+  assert_eq (th_expect_contains out "ultrac: type error:" 19 "build_sh_te" 11) 1
+  assert_eq (th_expect_contains out "shift amount outside 0..63" 26 "build_sh_msg" 12) 1
+  assert_eq (th_expect_contains out "k & 63" 6 "build_sh_hint" 13) 1
+  assert_ne (_ck_run_prog uc ld wd m_sh_bad out) 0
+  assert_eq (th_expect_contains out "shift amount outside 0..63" 26 "run_sh_msg" 10) 1
+
+  m_rem_bad = bytes_new 256
+  bytes_push m_rem_bad "fn rm (x:i64, d:i64) -> i64 effects(trap)\n  return x % d\nend\nio main () -> i64 effects(io,trap)\n  println (rm 5 2)\n  return 0\nend\n"
+  assert_ne (_ck_build uc ld wd m_rem_bad out) 0
+  assert_eq (th_expect_contains out "ultrac: type error:" 19 "build_rem_te" 12) 1
+  assert_eq (th_expect_contains out "remainder by interval which may contain 0" 41 "build_rem_msg" 13) 1
+  assert_eq (th_expect_contains out "if d == 0 then 0 else x % d end" 31 "build_rem_hint" 14) 1
+  assert_ne (_ck_run_prog uc ld wd m_rem_bad out) 0
+  assert_eq (th_expect_contains out "remainder by interval which may contain 0" 41 "run_rem_msg" 11) 1
+
+  m_sh_rem_ok = bytes_new 640
+  bytes_push m_sh_rem_ok "fn sh_mask (x:i64, k:i64) -> i64 effects(pure)\n  return x >> (k & 63)\nend\n"
+  bytes_push m_sh_rem_ok "fn sh_rng (x:i64, k:0..63) -> i64 effects(pure)\n  return x >> k\nend\n"
+  bytes_push m_sh_rem_ok "fn sh_guard (x:i64, k:i64) -> i64 effects(pure)\n  if k < 0 || k > 63\n    return 0\n  end\n  return x >> k\nend\n"
+  bytes_push m_sh_rem_ok "fn rm_guard (x:i64, d:i64) -> i64 effects(trap)\n  if d == 0\n    return 0\n  end\n  return x % d\nend\n"
+  bytes_push m_sh_rem_ok "fn rm_ifelse (x:i64, d:i64) -> i64 effects(trap)\n  return if d == 0 then 0 else x % d end\nend\n"
+  bytes_push m_sh_rem_ok "fn rm_rng (x:i64, d:1..100) -> i64 effects(trap)\n  return x % d\nend\n"
+  bytes_push m_sh_rem_ok "io main () -> i64 effects(io,trap)\n  println ((sh_mask 8 1) + (sh_rng 8 1) + (sh_guard 8 1) + (rm_guard 7 3) + (rm_ifelse 7 3) + (rm_rng 7 3))\n  return 0\nend\n"
+  assert_eq (_ck_build uc ld wd m_sh_rem_ok out) 0
+  assert_eq (_ck_run uc ld wd empty m_sh_rem_ok out) 0
+
+  // Bogus guard (`if d == 1`) does NOT exclude 0 and must still fail closed.
+  m_rem_bad_guard = bytes_new 256
+  bytes_push m_rem_bad_guard "fn rm_bogus (x:i64, d:i64) -> i64 effects(trap)\n  if d == 1\n    return 0\n  end\n  return x % d\nend\nio main () -> i64 effects(io,trap)\n  println (rm_bogus 7 3)\n  return 0\nend\n"
+  assert_ne (_ck_build uc ld wd m_rem_bad_guard out) 0
+  assert_eq (th_expect_contains out "remainder by interval which may contain 0" 41 "build_bogus_g" 13) 1
 
   th_rm_rf wd
 end

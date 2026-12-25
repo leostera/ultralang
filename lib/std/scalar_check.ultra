@@ -427,6 +427,100 @@ fn scalar_check_error (result:ScalarFnCheck, graph:UltraChecker, fid, message:by
   return 0
 end
 
+fn scalar_check_error_hint (result:ScalarFnCheck, graph:UltraChecker, fid, message:bytes, divisor:IntInterval, hint_p, hint_l) effects(read,write,alloc)
+  scalar_check_error result graph fid message divisor
+  if hint_l > 0
+    error:bytes = result.error
+    bytes_push error " (hint: "
+    bytes_push error hint_p hint_l
+    bytes_push error ")"
+  end
+  return 0
+end
+
+fn _scalar_resolve_copy (graph:UltraChecker, start, param_cnt, slot) effects(read)
+  cur = slot
+  steps = 0
+  while cur >= param_cnt && steps < 16
+    op_i = start + (cur - param_cnt)
+    if (vec_get graph.op_kind op_i) != 2
+      break
+    end
+    cur = vec_get graph.op_a op_i
+    steps += 1
+  end
+  return cur
+end
+
+// Refine `out3` = [lo, hi, proved_nonzero] for `target_slot` assuming `cond_slot` is
+// true (`want_true == 1`) or false (`want_true == 0`). Sound over-approximation.
+fn _scalar_apply_guard (graph:UltraChecker, start, param_cnt, slots:vec, cond_slot, want_true, target_slot, out3:vec, depth) effects(read,write,alloc)
+  if depth > 12 || cond_slot < param_cnt
+    return 0
+  end
+  op_i = start + (cond_slot - param_cnt)
+  kind = vec_get graph.op_kind op_i
+  oa = vec_get graph.op_a op_i
+  ob = vec_get graph.op_b op_i
+  oc = vec_get graph.op_c op_i
+  if kind == 2
+    return _scalar_apply_guard graph start param_cnt slots oa want_true target_slot out3 (depth + 1)
+  end
+  if kind == 7 && oa == 3
+    return _scalar_apply_guard graph start param_cnt slots ob (if want_true != 0 then 0 else 1 end) target_slot out3 (depth + 1)
+  end
+  if kind == 8 && oa == 20 && want_true != 0
+    _scalar_apply_guard graph start param_cnt slots ob 1 target_slot out3 (depth + 1)
+    _scalar_apply_guard graph start param_cnt slots oc 1 target_slot out3 (depth + 1)
+    return 0
+  end
+  if kind == 8 && (oa == 16 || oa == 21) && want_true == 0
+    _scalar_apply_guard graph start param_cnt slots ob 0 target_slot out3 (depth + 1)
+    _scalar_apply_guard graph start param_cnt slots oc 0 target_slot out3 (depth + 1)
+    return 0
+  end
+  if kind == 8 && oa >= 9 && oa <= 14
+    cmp = if want_true != 0 then oa else (_scalar_invert_cmp oa) end
+    tgt_root = _scalar_resolve_copy graph start param_cnt target_slot
+    lb = _scalar_resolve_copy graph start param_cnt ob
+    rc = _scalar_resolve_copy graph start param_cnt oc
+    if lb != tgt_root && rc != tgt_root
+      return 0
+    end
+    l_iv:IntInterval = if lb == tgt_root then (interval_new (vec_get out3 0) (vec_get out3 1)) else (vec_get slots ob) end
+    r_iv:IntInterval = if rc == tgt_root then (interval_new (vec_get out3 0) (vec_get out3 1)) else (vec_get slots oc) end
+    out4 = vec_new 4
+    vec_push out4 0; vec_push out4 0; vec_push out4 0; vec_push out4 0
+    if (_scalar_refine_cmp cmp l_iv r_iv out4) != 0
+      nlo = vec_get out3 0
+      nhi = vec_get out3 1
+      if lb == tgt_root
+        nlo = max nlo (vec_get out4 0)
+        nhi = min nhi (vec_get out4 1)
+      end
+      if rc == tgt_root
+        nlo = max nlo (vec_get out4 2)
+        nhi = min nhi (vec_get out4 3)
+      end
+      if nlo <= nhi
+        vec_set out3 0 nlo
+        vec_set out3 1 nhi
+        if nlo > 0 || nhi < 0
+          vec_set out3 2 1
+        end
+      end
+    end
+    if cmp == 10
+      if lb == tgt_root && r_iv.lo == 0 && r_iv.hi == 0
+        vec_set out3 2 1
+      elif rc == tgt_root && l_iv.lo == 0 && l_iv.hi == 0
+        vec_set out3 2 1
+      end
+    end
+  end
+  return 0
+end
+
 fn scalar_check_function (result:ScalarFnCheck, graph:UltraChecker, fid) effects(read,write,alloc,trap)
   slots = vec_new 32
   offset = vec_get result.param_off fid
@@ -436,11 +530,15 @@ fn scalar_check_function (result:ScalarFnCheck, graph:UltraChecker, fid) effects
   end
   start = vec_get graph.fn_op_start fid
   count = vec_get graph.fn_op_count fid
+  fallthrough_false = vec_new 4
+  early_sel_slot = -1
   for i in start..(start + count)
     kind = vec_get graph.op_kind i
     a = vec_get graph.op_a i
     b = vec_get graph.op_b i
     c = vec_get graph.op_c i
+    d = vec_get graph.op_d i
+    cur_slot = param_cnt + (i - start)
     inferred:IntInterval = interval_full
     if kind == 1
       inferred = interval_new a a
@@ -448,30 +546,75 @@ fn scalar_check_function (result:ScalarFnCheck, graph:UltraChecker, fid) effects
       inferred = vec_get slots a
     elif kind == 6
       inferred = _scalar_eval_sel result graph start param_cnt slots a b c
+      // Recognize early-return statement guards (`if <cond>; return <v>; end`)
+      // emitted by `__chk_fn_close_blk` with a synthetic default `const 0` and
+      // trailing `copy sel_slot` before subsequent ops: fallthrough proves `!<cond>`.
+      is_synth_def = 0
+      if c == cur_slot - 1 && i > start && (vec_get graph.op_kind (i - 1)) == 1 && (vec_get graph.op_a (i - 1)) == 0
+        is_synth_def = 1
+      elif c == early_sel_slot && early_sel_slot >= 0
+        is_synth_def = 1
+      end
+      if is_synth_def != 0 && i + 2 < start + count
+        if (vec_get graph.op_kind (i + 1)) == 2 && (vec_get graph.op_a (i + 1)) == cur_slot
+          vec_push fallthrough_false a
+          early_sel_slot = -1
+        elif (vec_get graph.op_kind (i + 1)) == 6 && (vec_get graph.op_c (i + 1)) == cur_slot
+          vec_push fallthrough_false a
+          early_sel_slot = cur_slot
+        else
+          early_sel_slot = -1
+        end
+      else
+        early_sel_slot = -1
+      end
     elif kind == 7
       inferred = interval_unary a (vec_get slots b)
     elif kind == 8
       left:IntInterval = vec_get slots b
       right:IntInterval = vec_get slots c
-      if (a == 4 || a == 5) && (interval_contains_zero right) != 0
+      eff_right:IntInterval = right
+      eff_nz = if (interval_contains_zero right) == 0 then 1 else 0 end
+      if a == 4 || a == 5 || a == 6 || a == 18 || a == 19 || a == 23
+        if d > 0 || (vec_len fallthrough_false) > 0
+          out3 = vec_new 3
+          vec_push out3 right.lo
+          vec_push out3 right.hi
+          vec_push out3 eff_nz
+          if d > 0
+            _scalar_apply_guard graph start param_cnt slots (d - 1) 1 c out3 0
+          end
+          for fi in 0..(vec_len fallthrough_false)
+            _scalar_apply_guard graph start param_cnt slots (vec_get fallthrough_false fi) 0 c out3 0
+          end
+          eff_right = interval_new (vec_get out3 0) (vec_get out3 1)
+          eff_nz = vec_get out3 2
+        end
+      end
+      if (a == 4 || a == 5) && eff_nz == 0
         message = bytes_new 48
-        if a == 4; bytes_push message "division by interval which may contain 0"; else; bytes_push message "remainder by interval which may contain 0"; end
-        scalar_check_error result graph fid message right
+        if a == 4
+          bytes_push message "division by interval which may contain 0"
+          scalar_check_error_hint result graph fid message eff_right "constrain divisor to `1..N`, use `divz`, or guard `if d == 0 then 0 else ... end`" 81
+        else
+          bytes_push message "remainder by interval which may contain 0"
+          scalar_check_error_hint result graph fid message eff_right "constrain divisor to `1..N` or guard `if d == 0 then 0 else x % d end`" 70
+        end
         return 0
       end
-      if a == 6 && right.lo <= 0
+      if a == 6 && eff_right.lo <= 0
         message = bytes_new 64
         bytes_push message "modulo requires strictly positive divisor"
-        scalar_check_error result graph fid message right
+        scalar_check_error_hint result graph fid message eff_right "constrain divisor to `1..N` or guard `if d <= 0 then 0 else mod x d end`" 72
         return 0
       end
-      if (a == 18 || a == 19 || a == 23) && (right.lo < 0 || right.hi > 63)
+      if (a == 18 || a == 19 || a == 23) && (eff_right.lo < 0 || eff_right.hi > 63)
         message = bytes_new 48
         bytes_push message "shift amount outside 0..63"
-        scalar_check_error result graph fid message right
+        scalar_check_error_hint result graph fid message eff_right "mask with `k & 63` or constrain shift parameter to `0..63`" 58
         return 0
       end
-      inferred = _scalar_eval_bin_iv a left right
+      inferred = _scalar_eval_bin_iv a left eff_right
     elif kind == 24
       callee_off = vec_get result.param_off a
       for j in 0..c
