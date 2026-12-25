@@ -1,0 +1,1030 @@
+// Native CLI subcommand: `ultra doctor [--json] [--cache-dir <dir>] [--lib-dir <dir>] [--proxy <url>] [--offline] [--target <t>]`
+// Fast, pure-Ultra self-check of the local UltraLang toolchain & install.
+// Reuses `compiler/std_pin`, `pkg/cache`, `pkg/lock`, `net/resolver`, `compiler/target_desc`,
+// `cli/host`, and `std/json`. Flags-over-env — zero new environment variables, zero externs.
+
+use compiler/loader
+use compiler/std_pin
+use compiler/target_desc
+use cli/host
+use net/resolver as nres
+use std/json
+
+const DOC_STATUS_PASS = 0
+const DOC_STATUS_WARN = 1
+const DOC_STATUS_FAIL = 2
+
+const DOC_SCHEMA_VERSION = 1
+const DOC_PROXY_TIMEOUT_MS = 2000
+
+struct DoctorOptions
+  want_json: i64
+  offline: i64
+  cache_dir: i64     // bytes (flag override; empty -> pcache.pkg_cache_dir)
+  lib_dir: i64       // bytes (flag override; empty -> auto ./lib)
+  proxy: i64         // bytes (flag override; default "https://ultra.leostera.dev/pkg,direct")
+  target: i64        // bytes (flag override; empty -> host target)
+  cwd_prefix: i64    // bytes (for unit testing; empty -> ".")
+  std_h1_override: i64 // bytes (for unit testing pinned std checks; empty -> compiler pin)
+end
+
+struct DoctorCheck
+  id: i64            // bytes
+  status: i64        // 0=PASS, 1=WARN, 2=FAIL
+  summary: i64       // bytes
+end
+
+struct DoctorReport
+  version: i64       // bytes
+  host_target: i64   // bytes
+  target: i64        // bytes
+  offline: i64
+  pass_count: i64
+  warn_count: i64
+  fail_count: i64
+  elapsed_ms: i64
+  net_attempted: i64 // 1 iff proxy DNS/TCP probe executed (0 when --offline)
+  checks: i64        // vec of DoctorCheck
+end
+
+fn _doc_usage () -> i64 effects(read,io)
+  io_write 1 "usage: ultra doctor [--json] [--cache-dir <dir>] [--lib-dir <dir>] [--proxy <url>] [--offline] [--target <t>]\n"
+  return 0
+end
+
+fn _doc_usage_err (msg: ptr u8, msg_l) -> i64 effects(read,io)
+  io_write 2 "ultra doctor: "
+  io_write 2 msg msg_l
+  io_write 2 "\n"
+  return 2
+end
+
+fn _doc_bytes_from (p: ptr u8, n) -> bytes effects(read,write,alloc)
+  b = bytes_new (if n > 0 then n else 1 end)
+  if n > 0
+    bytes_push b p n
+  end
+  return b
+end
+
+fn _doc_join_path (a_p: ptr u8, a_l, b_p: ptr u8, b_l, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  if a_l > 0
+    bytes_push out a_p a_l
+    if a_p[a_l - 1] != '/'
+      bytes_push_u8 out '/'
+    end
+  end
+  if b_l > 0
+    bytes_push out b_p b_l
+  end
+  return 0
+end
+
+fn _doc_status_str (status, out:bytes) effects(read,write,alloc)
+  if status == (DOC_STATUS_PASS)
+    bytes_push out "PASS" 4
+  elif status == (DOC_STATUS_WARN)
+    bytes_push out "WARN" 4
+  else
+    bytes_push out "FAIL" 4
+  end
+  return 0
+end
+
+fn _doc_add_check (rep:DoctorReport, id_p: ptr u8, id_l, status, sum:bytes) effects(read,write,alloc)
+  c = alloc DoctorCheck
+  c.id = _doc_bytes_from id_p id_l
+  c.status = status
+  c.summary = _doc_bytes_from (bytes_as_ptr sum) (bytes_len sum)
+  cv:vec = rep.checks
+  vec_push cv c
+  if status == (DOC_STATUS_PASS)
+    rep.pass_count = rep.pass_count + 1
+  elif status == (DOC_STATUS_WARN)
+    rep.warn_count = rep.warn_count + 1
+  else
+    rep.fail_count = rep.fail_count + 1
+  end
+  return 0
+end
+
+// Searches OS `$PATH` for executable file `name` using pure `path_stat` (zero subprocess spawn).
+// Writes matched full path into `out_path` and returns file size >= 0, or -1 if not found.
+fn _doc_find_on_path (name_p: ptr u8, name_l, out_path:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out_path
+  if name_l <= 0; return -1; end
+  path_env = env_get "PATH"
+  if path_env == 0 || (bytes_len path_env) == 0
+    return -1
+  end
+  pp = bytes_as_ptr path_env
+  pl = bytes_len path_env
+  cand = bytes_new 256
+  start = 0
+  i = 0
+  while i <= pl
+    if i == pl || pp[i] == ':'
+      dl = i - start
+      if dl > 0
+        _doc_join_path (pp + start) dl name_p name_l cand
+        sz = path_stat (bytes_as_ptr cand) (bytes_len cand)
+        if sz >= 0
+          bytes_push out_path (bytes_as_ptr cand) (bytes_len cand)
+          return sz
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  return -1
+end
+
+fn ultra_doctor_target_name (tid, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  match tid
+    0 => bytes_push out "macos-arm64" 11
+    1 => bytes_push out "macos-x86_64" 12
+    2 => bytes_push out "macos-universal" 15
+    3 => bytes_push out "linux-arm64" 11
+    4 => bytes_push out "linux-x86_64" 12
+    5 => bytes_push out "linux-riscv64" 13
+    6 => bytes_push out "windows-x86_64" 14
+    7 => bytes_push out "windows-arm64" 13
+    8 => bytes_push out "wasm" 4
+    9 => bytes_push out "wasi" 4
+    10 => bytes_push out "metal" 5
+    11 => bytes_push out "ptx" 3
+    12 => bytes_push out "wgsl" 4
+    _ => bytes_push out "unknown" 7
+  end
+  return 0
+end
+
+// Parses a target triple name (e.g. "macos-arm64", "linux-x86_64", "wasm", "wasi", ...).
+// Returns target id >= 0 or -1 if unknown.
+fn ultra_doctor_parse_target (tp: ptr u8, tl) -> i64 effects(read)
+  if tl <= 0; return -1; end
+  if (str_eq tp tl "macos-arm64") != 0; return 0; end
+  if (str_eq tp tl "macos-x86_64") != 0; return 1; end
+  if (str_eq tp tl "macos-universal") != 0; return 2; end
+  if (str_eq tp tl "linux-arm64") != 0; return 3; end
+  if (str_eq tp tl "linux-x86_64") != 0; return 4; end
+  if (str_eq tp tl "linux-riscv64") != 0 || (str_eq tp tl "riscv64") != 0; return 5; end
+  if (str_eq tp tl "windows-x86_64") != 0; return 6; end
+  if (str_eq tp tl "windows-arm64") != 0; return 7; end
+  if (str_eq tp tl "wasm") != 0; return 8; end
+  if (str_eq tp tl "wasi") != 0; return 9; end
+  if (str_eq tp tl "metal") != 0; return 10; end
+  if (str_eq tp tl "ptx") != 0; return 11; end
+  if (str_eq tp tl "wgsl") != 0; return 12; end
+  return -1
+end
+
+// Extracts first proxy token from comma-separated proxy list and parses scheme/host/port.
+// Returns: 1=http, 2=https, 3=file/direct/off, 0=invalid.
+fn ultra_doctor_parse_proxy (raw_p: ptr u8, raw_l, out_url:bytes, out_host:bytes, out_port:i64[]) -> i64 effects(read,write,alloc)
+  bytes_clear out_url
+  bytes_clear out_host
+  out_port[0] = 0
+  if raw_l <= 0; return 0; end
+  end_i = 0
+  while end_i < raw_l && raw_p[end_i] != ','
+    end_i += 1
+  end
+  s = 0
+  while s < end_i && (raw_p[s] == ' ' || raw_p[s] == 9); s += 1; end
+  e = end_i
+  while e > s && (raw_p[e - 1] == ' ' || raw_p[e - 1] == 9 || raw_p[e - 1] == '/'); e -= 1; end
+  l = e - s
+  if l <= 0; return 0; end
+  p = raw_p + s
+  bytes_push out_url p l
+  if (str_eq p l "direct") != 0 || (str_eq p l "off") != 0
+    return 3
+  end
+  if l >= 7 && (mem_eq p "file://" 7) != 0
+    return 3
+  end
+  scheme = 0
+  off = 0
+  def_port = 0
+  if l > 8 && (mem_eq p "https://" 8) != 0
+    scheme = 2; off = 8; def_port = 443
+  elif l > 7 && (mem_eq p "http://" 7) != 0
+    scheme = 1; off = 7; def_port = 80
+  else
+    return 0
+  end
+  // Host runs until ':', '/', '?', or end.
+  hs = off
+  he = hs
+  while he < l && p[he] != '/' && p[he] != '?' && p[he] != ':'
+    he += 1
+  end
+  if he <= hs; return 0; end
+  bytes_push out_host (p + hs) (he - hs)
+  port = def_port
+  if he < l && p[he] == ':'
+    ps = he + 1
+    pe = ps
+    pv = 0
+    while pe < l && p[pe] >= '0' && p[pe] <= '9'
+      pv = pv * 10 + (p[pe] - '0')
+      pe += 1
+    end
+    if pe <= ps || pv <= 0 || pv > 65535
+      return 0
+    end
+    port = pv
+  end
+  out_port[0] = port
+  return scheme
+end
+
+// Recursively sums file sizes under `dir` (bounded depth <= 16, max 8192 entries) for cache sizing.
+fn _doc_dir_size_bytes (dir_p: ptr u8, dir_l, depth, count_box:i64[]) -> i64 effects(read,write,alloc,io)
+  if depth > 16 || dir_l <= 0 || count_box[0] >= 8192
+    return 0
+  end
+  listing = dir_list_typed dir_p dir_l
+  if listing == 0; return 0; end
+  lp_base = bytes_as_ptr listing
+  ll_total = bytes_len listing
+  child = bytes_new 256
+  total = 0
+  for_lines lp ll in lp_base ll_total
+    if count_box[0] >= 8192; break; end
+    if ll < 3; continue; end
+    lu = ptr_cast(u8, lp)
+    kind = lu[0]
+    if lu[1] != 9; continue; end
+    np = lp + 2
+    nl = ll - 2
+    if nl <= 0; continue; end
+    if nl == 1 && (ptr_cast(u8, np)[0]) == '.'; continue; end
+    if nl == 2 && (mem_eq np ".." 2) != 0; continue; end
+    count_box[0] = count_box[0] + 1
+    _doc_join_path dir_p dir_l (ptr_cast(u8, np)) nl child
+    if kind == 'd'
+      total += _doc_dir_size_bytes (bytes_as_ptr child) (bytes_len child) (depth + 1) count_box
+    elif kind == 'f'
+      sz = path_stat (bytes_as_ptr child) (bytes_len child)
+      if sz > 0; total += sz; end
+    end
+  end
+  return total
+end
+
+// Probes writeability of `dir` without leaving artifacts behind.
+// Returns 1 if writable, 0 if not writable, -1 if directory does not exist yet.
+fn _doc_probe_dir_writable (dir_p: ptr u8, dir_l) -> i64 effects(read,write,alloc,io)
+  if dir_l <= 0; return -1; end
+  st = path_stat dir_p dir_l
+  if st != -2; return -1; end
+  probe = bytes_new (dir_l + 32)
+  _doc_join_path dir_p dir_l (ptr_cast(u8, ".ultra-doctor-probe")) 19 probe
+  if (file_write (bytes_as_ptr probe) (bytes_len probe) "ok" 2) != 0
+    return 0
+  end
+  _ = path_remove (bytes_as_ptr probe) (bytes_len probe)
+  return 1
+end
+
+fn _doc_resolve_lib_dir (opts:DoctorOptions, out_lib:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out_lib
+  ld:bytes = opts.lib_dir
+  if ld != 0 && (bytes_len ld) > 0
+    bytes_push out_lib (bytes_as_ptr ld) (bytes_len ld)
+    return 1
+  end
+  cwd:bytes = opts.cwd_prefix
+  cand = bytes_new 128
+  if cwd != 0 && (bytes_len cwd) > 0
+    _doc_join_path (bytes_as_ptr cwd) (bytes_len cwd) (ptr_cast(u8, "lib")) 3 cand
+  else
+    bytes_push cand "lib" 3
+  end
+  if (path_stat (bytes_as_ptr cand) (bytes_len cand)) == -2
+    bytes_push out_lib (bytes_as_ptr cand) (bytes_len cand)
+    return 1
+  end
+  return 0
+end
+
+// Runs DNS (2s timeout via `lib/net/resolver`) + TCP connect probe to `host:port`.
+// Returns elapsed ms >= 0 on success, -1 on DNS resolution failure, -2 on TCP connect failure.
+fn _doc_probe_proxy_tcp (host:bytes, port) -> i64 effects(read,write,alloc,io)
+  t0 = clock_ns
+  ips = array i64 8
+  n_ips = 0
+  lit = array i64 1
+  if (nres.ipv4_parse host lit) != 0
+    ips[0] = lit[0]
+    n_ips = 1
+  else
+    hosts_p = _doc_bytes_from (ptr_cast(u8, "/etc/hosts")) 10
+    resolv_p = _doc_bytes_from (ptr_cast(u8, "/etc/resolv.conf")) 16
+    rc = nres.resolve_ipv4_with_config host hosts_p resolv_p 53 (DOC_PROXY_TIMEOUT_MS) 1 ips 8
+    if rc > 0
+      n_ips = rc
+    else
+      return -1
+    end
+  end
+  for i in 0..n_ips
+    fd = tcp_connect ips[i] port
+    if fd >= 0
+      _ = tcp_close fd
+      dt_ms = ((clock_ns) - t0) / 1000000
+      return if dt_ms < 0 then 0 else dt_ms end
+    end
+  end
+  return -2
+end
+
+fn ultra_doctor_options_default () -> DoctorOptions effects(read,write,alloc)
+  opts = alloc DoctorOptions
+  opts.want_json = 0
+  opts.offline = 0
+  opts.cache_dir = bytes_new 64
+  opts.lib_dir = bytes_new 64
+  opts.proxy = bytes_new 96
+  bytes_push opts.proxy "https://ultra.leostera.dev/pkg,direct" 37
+  opts.target = bytes_new 32
+  opts.cwd_prefix = bytes_new 16
+  opts.std_h1_override = bytes_new 1
+  return opts
+end
+
+// Resolves package cache directory (flags-over-env: `--cache-dir` overrides `uc_default_cache_dir`).
+fn _doc_resolve_cache_dir (flag_dir:bytes, out:bytes) effects(read,write,alloc,io)
+  bytes_clear out
+  if flag_dir != 0 && (bytes_len flag_dir) > 0
+    bytes_push out (bytes_as_ptr flag_dir) (bytes_len flag_dir)
+    return 0
+  end
+  _ = uc_default_cache_dir out
+  return 0
+end
+
+// Computes `<cache_dir>/src/h1/<hex64>` from a canonical `h1:` hash. Returns 1 on valid h1.
+fn _doc_cache_src_dir (cdir:bytes, h1:bytes, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  hx = bytes_new 64
+  if (uc_h1_to_hex (bytes_as_ptr h1) (bytes_len h1) hx) == 0
+    return 0
+  end
+  bytes_push out (bytes_as_ptr cdir) (bytes_len cdir)
+  if (bytes_len out) > 0 && out[(bytes_len out) - 1] != '/'
+    bytes_push_u8 out '/'
+  end
+  bytes_push out "src/h1/" 7
+  bytes_push out (bytes_as_ptr hx) (bytes_len hx)
+  return 1
+end
+
+// Validates `ultra.lock` (RFD0039 canonical JSON lockfile) and records every locked 64-hex key
+// into `keep_hex_map`. Returns entry count >= 0 on valid lockfile, or -1 on invalid lockfile
+// (writing reason into `err_out`).
+fn _doc_validate_lockfile (lock_path:bytes, keep_hex_map, err_out:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear err_out
+  raw = file_read (bytes_as_ptr lock_path) (bytes_len lock_path)
+  if raw == 0
+    bytes_push err_out "unreadable file" 15
+    return -1
+  end
+  if (json_is_valid (bytes_as_ptr raw) (bytes_len raw)) == 0
+    bytes_push err_out "malformed JSON" 14
+    return -1
+  end
+  doc:JsonDoc = json_parse (bytes_as_ptr raw) (bytes_len raw)
+  if (json_ok doc) == 0
+    bytes_push err_out "JSON parse error" 16
+    return -1
+  end
+  root = json_root doc
+  if (json_kind doc root) != (JSON_OBJ)
+    bytes_push err_out "root must be JSON object" 24
+    return -1
+  end
+  sv = json_get doc root "schema_version" 14
+  if sv < 0
+    sv = json_get doc root "version" 7
+  end
+  if sv < 0 || (json_as_i64 doc sv (-1)) != 1
+    bytes_push err_out "missing or unsupported schema_version (expected 1)" 50
+    return -1
+  end
+  mods = json_get doc root "modules" 7
+  if mods < 0
+    mods = json_get doc root "packages" 8
+  end
+  if mods < 0
+    bytes_push err_out "missing modules/packages field" 30
+    return -1
+  end
+  mk = json_kind doc mods
+  if mk != (JSON_OBJ) && mk != (JSON_ARR)
+    bytes_push err_out "modules must be object or array" 31
+    return -1
+  end
+  n = json_len doc mods
+  cstart = vec_get doc.child_start mods
+  h1_tmp = bytes_new 64
+  hx_tmp = bytes_new 64
+  for i in 0..n
+    ent = if mk == (JSON_ARR) then (json_at doc mods i) else (vec_get doc.children (cstart + i)) end
+    if (json_kind doc ent) != (JSON_OBJ)
+      bytes_push err_out "lock entry must be object" 25
+      return -1
+    end
+    h1_n = json_get doc ent "h1" 2
+    if h1_n < 0 || (json_kind doc h1_n) != (JSON_STR)
+      bytes_push err_out "lock entry missing h1 string" 28
+      return -1
+    end
+    bytes_clear h1_tmp
+    if (json_as_str doc h1_n h1_tmp) == 0
+      bytes_push err_out "invalid h1 string" 17
+      return -1
+    end
+    if (uc_h1_to_hex (bytes_as_ptr h1_tmp) (bytes_len h1_tmp) hx_tmp) == 0
+      bytes_push err_out "malformed h1 hash" 17
+      return -1
+    end
+    if keep_hex_map != 0
+      map_set_i64 keep_hex_map (bytes_as_ptr hx_tmp) (bytes_len hx_tmp) 1
+    end
+  end
+  return n
+end
+
+// Counts unreferenced cache entries under `<cache_dir>/src/h1` (read-only dry-run cache-gc count).
+fn _doc_count_gc_candidates (cdir:bytes, keep_hex_map) -> i64 effects(read,write,alloc,io)
+  if cdir == 0 || (bytes_len cdir) == 0; return 0; end
+  src_root = bytes_new ((bytes_len cdir) + 16)
+  _doc_join_path (bytes_as_ptr cdir) (bytes_len cdir) (ptr_cast(u8, "src/h1")) 6 src_root
+  if (path_stat (bytes_as_ptr src_root) (bytes_len src_root)) != -2
+    return 0
+  end
+  listing = dir_list_typed (bytes_as_ptr src_root) (bytes_len src_root)
+  if listing == 0; return 0; end
+  lp_base = bytes_as_ptr listing
+  ll_total = bytes_len listing
+  gc = 0
+  for_lines lp ll in lp_base ll_total
+    if ll < 3; continue; end
+    lu = ptr_cast(u8, lp)
+    kind = lu[0]
+    if lu[1] != 9 || kind != 'd'; continue; end
+    np = lp + 2
+    nl = ll - 2
+    if nl == 1 && (ptr_cast(u8, np)[0]) == '.'; continue; end
+    if nl == 2 && (mem_eq np ".." 2) != 0; continue; end
+    if keep_hex_map == 0 || (map_has keep_hex_map np nl) == 0
+      gc += 1
+    end
+  end
+  return gc
+end
+
+// Executes all 10 doctor checks and returns a populated `DoctorReport`.
+fn ultra_doctor_run (opts:DoctorOptions) -> DoctorReport effects(read,write,alloc,io,trap)
+  t0 = clock_ns
+  rep = alloc DoctorReport
+  rep.version = bytes_new 16
+  ultra_std_version_push rep.version
+  rep.host_target = bytes_new 32
+  rep.target = bytes_new 32
+  rep.offline = opts.offline
+  rep.pass_count = 0
+  rep.warn_count = 0
+  rep.fail_count = 0
+  rep.elapsed_ms = 0
+  rep.net_attempted = 0
+  rep.checks = vec_new 12
+
+  htid = native_host_target
+  if htid < 0; htid = 0; end
+  ultra_doctor_target_name htid rep.host_target
+
+  // 1. version_target
+  sum = bytes_new 256
+  req_t:bytes = opts.target
+  vt_status = DOC_STATUS_PASS
+  if req_t != 0 && (bytes_len req_t) > 0
+    tid = ultra_doctor_parse_target (bytes_as_ptr req_t) (bytes_len req_t)
+    bytes_push rep.target (bytes_as_ptr req_t) (bytes_len req_t)
+    if tid < 0
+      vt_status = DOC_STATUS_FAIL
+    end
+  else
+    bytes_push rep.target (bytes_as_ptr rep.host_target) (bytes_len rep.host_target)
+  end
+  bytes_push sum "ultra " 6
+  bytes_push sum (bytes_as_ptr rep.version) (bytes_len rep.version)
+  bytes_push sum " (host=" 7
+  bytes_push sum (bytes_as_ptr rep.host_target) (bytes_len rep.host_target)
+  bytes_push sum ", target=" 9
+  bytes_push sum (bytes_as_ptr rep.target) (bytes_len rep.target)
+  if vt_status == (DOC_STATUS_FAIL)
+    bytes_push sum " [unknown target])" 18
+  else
+    bytes_push_u8 sum ')'
+  end
+  _doc_add_check rep (ptr_cast(u8, "version_target")) 14 vt_status sum
+
+  // 2. binaries (ultra & ultrac presence + sizes on PATH)
+  ultra_p = bytes_new 128
+  ultrac_p = bytes_new 128
+  ultra_sz = _doc_find_on_path (ptr_cast(u8, "ultra")) 5 ultra_p
+  ultrac_sz = _doc_find_on_path (ptr_cast(u8, "ultrac")) 6 ultrac_p
+  bytes_clear sum
+  bytes_push sum "ultra=" 6
+  if ultra_sz >= 0
+    bytes_push_i64 sum ultra_sz
+    bytes_push_u8 sum 'B'
+  else
+    bytes_push sum "not on PATH" 11
+  end
+  bytes_push sum ", ultrac=" 9
+  if ultrac_sz >= 0
+    bytes_push_i64 sum ultrac_sz
+    bytes_push_u8 sum 'B'
+  else
+    bytes_push sum "not on PATH" 11
+  end
+  bin_st = if ultra_sz >= 0 && ultrac_sz >= 0 then (DOC_STATUS_PASS) else (DOC_STATUS_WARN) end
+  _doc_add_check rep (ptr_cast(u8, "binaries")) 8 bin_st sum
+
+  // Resolve cache dir & lib dir once for checks 3, 4, 5, 10.
+  cdir = bytes_new 128
+  _doc_resolve_cache_dir opts.cache_dir cdir
+  ldir = bytes_new 128
+  has_ldir = _doc_resolve_lib_dir opts ldir
+
+  // 3. std_pin (ULTRA_STD_VERSION / H1 / SHA256 + cached dir h1 verification)
+  std_ver = bytes_new 16
+  std_h1 = bytes_new 64
+  std_sha = bytes_new 80
+  ultra_std_version_push std_ver
+  if opts.std_h1_override != 0 && (bytes_len opts.std_h1_override) > 0
+    sh_ov:bytes = opts.std_h1_override
+    bytes_push std_h1 (bytes_as_ptr sh_ov) (bytes_len sh_ov)
+  else
+    ultra_std_h1_push std_h1
+  end
+  ultra_std_sha256_push std_sha
+  keep_hex_map = map_new
+  bytes_clear sum
+  bytes_push sum (bytes_as_ptr std_ver) (bytes_len std_ver)
+  std_st = DOC_STATUS_PASS
+  if (bytes_len std_h1) > 0
+    std_hx = bytes_new 64
+    if (uc_h1_to_hex (bytes_as_ptr std_h1) (bytes_len std_h1) std_hx) != 0
+      map_set_i64 keep_hex_map (bytes_as_ptr std_hx) (bytes_len std_hx) 1
+    end
+    csrc = bytes_new 256
+    if (_doc_cache_src_dir cdir std_h1 csrc) != 0 && (path_stat (bytes_as_ptr csrc) (bytes_len csrc)) == -2
+      vrc = uc_verify_dir_h1 (bytes_as_ptr csrc) (bytes_len csrc) (bytes_as_ptr std_h1) (bytes_len std_h1)
+      if vrc == 1
+        bytes_push sum " pinned (h1 verified in cache)" 30
+        std_st = DOC_STATUS_PASS
+      elif vrc == 0
+        bytes_push sum " pinned (cache h1 MISMATCH)" 27
+        std_st = DOC_STATUS_FAIL
+      else
+        bytes_push sum " pinned (cache dir unreadable/unsafe)" 37
+        std_st = DOC_STATUS_FAIL
+      end
+    else
+      bytes_push sum " pinned (not cached; run ultra setup)" 37
+      std_st = DOC_STATUS_WARN
+    end
+  else
+    bytes_push sum " dev checkout (unpinned; " 25
+    if has_ldir != 0
+      std_entry = bytes_new 160
+      _doc_join_path (bytes_as_ptr ldir) (bytes_len ldir) (ptr_cast(u8, "std/lib.ultra")) 13 std_entry
+      if (path_stat (bytes_as_ptr std_entry) (bytes_len std_entry)) >= 0
+        bytes_push sum "lib/std present)" 16
+        std_st = DOC_STATUS_PASS
+      else
+        bytes_push sum "not cached, lib/std missing)" 28
+        std_st = DOC_STATUS_WARN
+      end
+    else
+      bytes_push sum "not cached, no lib/ dir)" 24
+      std_st = DOC_STATUS_WARN
+    end
+  end
+  _doc_add_check rep (ptr_cast(u8, "std_pin")) 7 std_st sum
+
+  // 4. lockfile (`ultra.lock` presence and validity in cwd)
+  cwd:bytes = opts.cwd_prefix
+  lock_path = bytes_new 128
+  if cwd != 0 && (bytes_len cwd) > 0
+    _doc_join_path (bytes_as_ptr cwd) (bytes_len cwd) (ptr_cast(u8, "ultra.lock")) 10 lock_path
+  else
+    bytes_push lock_path "ultra.lock" 10
+  end
+  bytes_clear sum
+  lk_st = DOC_STATUS_PASS
+  if (path_stat (bytes_as_ptr lock_path) (bytes_len lock_path)) >= 0
+    lerr = bytes_new 128
+    ne = _doc_validate_lockfile lock_path keep_hex_map lerr
+    if ne < 0
+      lk_st = DOC_STATUS_FAIL
+      bytes_push sum "invalid ultra.lock: " 20
+      bytes_push sum (bytes_as_ptr lerr) (bytes_len lerr)
+    else
+      bytes_push sum "valid ultra.lock (" 18
+      bytes_push_i64 sum ne
+      bytes_push sum " entries)" 9
+    end
+  else
+    bytes_push sum "no ultra.lock in cwd" 20
+  end
+  _doc_add_check rep (ptr_cast(u8, "lockfile")) 8 lk_st sum
+
+  // 5. cache (writable, total size, cache-gc candidate count)
+  c_st = DOC_STATUS_PASS
+  c_probe = _doc_probe_dir_writable (bytes_as_ptr cdir) (bytes_len cdir)
+  c_size = 0
+  gc_cnt = 0
+  if c_probe >= 0
+    cnt_box = array i64 1
+    cnt_box[0] = 0
+    c_size = _doc_dir_size_bytes (bytes_as_ptr cdir) (bytes_len cdir) 0 cnt_box
+    gc_cnt = _doc_count_gc_candidates cdir keep_hex_map
+    if c_probe == 0
+      c_st = DOC_STATUS_FAIL
+    end
+  else
+    c_st = DOC_STATUS_WARN
+  end
+  bytes_clear sum
+  bytes_push sum (bytes_as_ptr cdir) (bytes_len cdir)
+  if c_probe == 1
+    bytes_push sum " (writable=true, size=" 21
+    bytes_push_i64 sum c_size
+    bytes_push sum "B, gc_candidates=" 17
+    bytes_push_i64 sum gc_cnt
+    bytes_push_u8 sum ')'
+  elif c_probe == 0
+    bytes_push sum " (writable=false, size=" 22
+    bytes_push_i64 sum c_size
+    bytes_push sum "B, gc_candidates=" 17
+    bytes_push_i64 sum gc_cnt
+    bytes_push_u8 sum ')'
+  else
+    bytes_push sum " (not created yet, gc_candidates=0)" 35
+  end
+  _doc_add_check rep (ptr_cast(u8, "cache")) 5 c_st sum
+
+  // 6. offline
+  bytes_clear sum
+  if opts.offline != 0
+    bytes_push sum "offline=true (network checks disabled)" 38
+  else
+    bytes_push sum "offline=false" 13
+  end
+  _doc_add_check rep (ptr_cast(u8, "offline")) 7 (DOC_STATUS_PASS) sum
+
+  // 7. proxy (DNS + TCP connect with 2s timeout unless --offline)
+  px_url = bytes_new 128
+  px_host = bytes_new 96
+  px_port_b = array i64 1
+  px_raw:bytes = opts.proxy
+  px_scheme = ultra_doctor_parse_proxy (bytes_as_ptr px_raw) (bytes_len px_raw) px_url px_host px_port_b
+  bytes_clear sum
+  px_st = DOC_STATUS_PASS
+  if opts.offline != 0
+    bytes_push sum "skipped (--offline; configured=" 31
+    if (bytes_len px_url) > 0
+      bytes_push sum (bytes_as_ptr px_url) (bytes_len px_url)
+    else
+      bytes_push sum "none" 4
+    end
+    bytes_push_u8 sum ')'
+  elif px_scheme == 0
+    px_st = DOC_STATUS_FAIL
+    bytes_push sum "invalid proxy url: " 19
+    bytes_push sum (bytes_as_ptr px_raw) (bytes_len px_raw)
+  elif px_scheme == 3
+    bytes_push sum "local/direct proxy (" 20
+    bytes_push sum (bytes_as_ptr px_url) (bytes_len px_url)
+    bytes_push_u8 sum ')'
+  else
+    rep.net_attempted = 1
+    p_ms = _doc_probe_proxy_tcp px_host px_port_b[0]
+    bytes_push sum (bytes_as_ptr px_url) (bytes_len px_url)
+    if p_ms >= 0
+      bytes_push sum " reachable (tcp:" 16
+      bytes_push_i64 sum px_port_b[0]
+      bytes_push sum ", " 2
+      bytes_push_i64 sum p_ms
+      bytes_push sum "ms)" 3
+      px_st = DOC_STATUS_PASS
+    elif p_ms == -1
+      bytes_push sum " DNS resolution failed (2000ms budget)" 38
+      px_st = DOC_STATUS_WARN
+    else
+      bytes_push sum " TCP connect failed (port " 26
+      bytes_push_i64 sum px_port_b[0]
+      bytes_push_u8 sum ')'
+      px_st = DOC_STATUS_WARN
+    end
+  end
+  _doc_add_check rep (ptr_cast(u8, "proxy")) 5 px_st sum
+
+  // 8. cf_runtime (workerd / miniflare availability — pure stat, zero spawn)
+  wd_p = bytes_new 128
+  mf_p = bytes_new 128
+  wd_sz = _doc_find_on_path (ptr_cast(u8, "workerd")) 7 wd_p
+  mf_sz = _doc_find_on_path (ptr_cast(u8, "miniflare")) 9 mf_p
+  if mf_sz < 0
+    loc_mf = bytes_new 128
+    if cwd != 0 && (bytes_len cwd) > 0
+      _doc_join_path (bytes_as_ptr cwd) (bytes_len cwd) (ptr_cast(u8, "node_modules/.bin/miniflare")) 27 loc_mf
+    else
+      bytes_push loc_mf "node_modules/.bin/miniflare" 27
+    end
+    mf_sz = path_stat (bytes_as_ptr loc_mf) (bytes_len loc_mf)
+    if mf_sz >= 0
+      bytes_push mf_p (bytes_as_ptr loc_mf) (bytes_len loc_mf)
+    end
+  end
+  bytes_clear sum
+  bytes_push sum "workerd=" 8
+  if wd_sz >= 0; bytes_push sum (bytes_as_ptr wd_p) (bytes_len wd_p); else; bytes_push sum "missing" 7; end
+  bytes_push sum ", miniflare=" 12
+  if mf_sz >= 0; bytes_push sum (bytes_as_ptr mf_p) (bytes_len mf_p); else; bytes_push sum "missing" 7; end
+  cf_rt_st = if wd_sz >= 0 || mf_sz >= 0 then (DOC_STATUS_PASS) else (DOC_STATUS_WARN) end
+  _doc_add_check rep (ptr_cast(u8, "cf_runtime")) 10 cf_rt_st sum
+
+  // 9. c_toolchain (cc / clang for optional C99 target — pure stat, zero spawn)
+  cc_p = bytes_new 128
+  cl_p = bytes_new 128
+  cc_sz = _doc_find_on_path (ptr_cast(u8, "cc")) 2 cc_p
+  cl_sz = _doc_find_on_path (ptr_cast(u8, "clang")) 5 cl_p
+  bytes_clear sum
+  bytes_push sum "cc=" 3
+  if cc_sz >= 0; bytes_push sum (bytes_as_ptr cc_p) (bytes_len cc_p); else; bytes_push sum "missing" 7; end
+  bytes_push sum ", clang=" 8
+  if cl_sz >= 0; bytes_push sum (bytes_as_ptr cl_p) (bytes_len cl_p); else; bytes_push sum "missing" 7; end
+  c_tc_st = if cc_sz >= 0 || cl_sz >= 0 then (DOC_STATUS_PASS) else (DOC_STATUS_WARN) end
+  _doc_add_check rep (ptr_cast(u8, "c_toolchain")) 11 c_tc_st sum
+
+  // 10. cf_worker_prereqs (`ultra bundle --format cf-worker` readiness)
+  has_lib_cf = 0
+  if has_ldir != 0
+    cf_entry = bytes_new 160
+    _doc_join_path (bytes_as_ptr ldir) (bytes_len ldir) (ptr_cast(u8, "cf/lib.ultra")) 12 cf_entry
+    if (path_stat (bytes_as_ptr cf_entry) (bytes_len cf_entry)) >= 0
+      has_lib_cf = 1
+    end
+  end
+  wasm_td:TargetDesc = target_desc_default 8
+  has_wasm = if wasm_td != 0 then 1 else 0 end
+  bytes_clear sum
+  if has_lib_cf != 0
+    bytes_push sum "lib/cf=present" 14
+  else
+    bytes_push sum "lib/cf=missing" 14
+  end
+  if has_wasm != 0
+    bytes_push sum ", wasm_emitter=ready" 20
+  else
+    bytes_push sum ", wasm_emitter=missing" 22
+  end
+  if wd_sz >= 0 || mf_sz >= 0
+    bytes_push sum ", local_runner=available" 24
+  else
+    bytes_push sum ", local_runner=optional(missing)" 32
+  end
+  cfw_st = if has_lib_cf != 0 && has_wasm != 0 then (DOC_STATUS_PASS) else (DOC_STATUS_WARN) end
+  _doc_add_check rep (ptr_cast(u8, "cf_worker_prereqs")) 17 cfw_st sum
+
+  dt = ((clock_ns) - t0) / 1000000
+  rep.elapsed_ms = if dt < 0 then 0 else dt end
+  return rep
+end
+
+fn ultra_doctor_format_text (rep:DoctorReport, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  cv:vec = rep.checks
+  n = vec_len cv
+  st_b = bytes_new 8
+  for i in 0..n
+    c:DoctorCheck = cv[i]
+    bytes_clear st_b
+    _doc_status_str c.status st_b
+    bytes_push out (bytes_as_ptr st_b) (bytes_len st_b)
+    bytes_push out "  " 2
+    cid:bytes = c.id
+    cl = bytes_len cid
+    bytes_push out (bytes_as_ptr cid) cl
+    pad = 19 - cl
+    if pad < 2; pad = 2; end
+    for pi in 0..pad
+      bytes_push_u8 out ' '
+    end
+    cs:bytes = c.summary
+    bytes_push out (bytes_as_ptr cs) (bytes_len cs)
+    bytes_push_u8 out 10
+  end
+  bytes_push out "doctor: " 8
+  bytes_push_i64 out rep.pass_count
+  bytes_push out " passed, " 9
+  bytes_push_i64 out rep.warn_count
+  bytes_push out " warnings, " 11
+  bytes_push_i64 out rep.fail_count
+  bytes_push out " failed (" 9
+  bytes_push_i64 out rep.elapsed_ms
+  bytes_push out "ms)\n" 4
+  return 0
+end
+
+fn ultra_doctor_format_json (rep:DoctorReport, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  ver:bytes = rep.version
+  ht:bytes = rep.host_target
+  tg:bytes = rep.target
+  bytes_push_u8 out '{'
+  json_write_kv_i64 out "schema_version" 14 (DOC_SCHEMA_VERSION) 0
+  json_write_kv_str out "version" 7 (bytes_as_ptr ver) (bytes_len ver) 1
+  json_write_kv_str out "host_target" 11 (bytes_as_ptr ht) (bytes_len ht) 1
+  json_write_kv_str out "target" 6 (bytes_as_ptr tg) (bytes_len tg) 1
+  json_write_kv_bool out "offline" 7 rep.offline 1
+  json_write_kv_bool out "ok" 2 (if rep.fail_count == 0 then 1 else 0 end) 1
+  json_write_kv_i64 out "pass_count" 10 rep.pass_count 1
+  json_write_kv_i64 out "warn_count" 10 rep.warn_count 1
+  json_write_kv_i64 out "fail_count" 10 rep.fail_count 1
+  json_write_kv_i64 out "elapsed_ms" 10 rep.elapsed_ms 1
+  bytes_push out ",\"checks\":["
+  cv:vec = rep.checks
+  n = vec_len cv
+  st_b = bytes_new 8
+  for i in 0..n
+    if i > 0; bytes_push_u8 out ','; end
+    c:DoctorCheck = cv[i]
+    cid:bytes = c.id
+    cs:bytes = c.summary
+    bytes_clear st_b
+    _doc_status_str c.status st_b
+    bytes_push_u8 out '{'
+    json_write_kv_str out "id" 2 (bytes_as_ptr cid) (bytes_len cid) 0
+    json_write_kv_str out "status" 6 (bytes_as_ptr st_b) (bytes_len st_b) 1
+    json_write_kv_str out "summary" 7 (bytes_as_ptr cs) (bytes_len cs) 1
+    bytes_push_u8 out '}'
+  end
+  bytes_push out "]}\n"
+  return 0
+end
+
+fn native_cli_doctor () -> i64 effects(read,write,alloc,io,trap)
+  opts = ultra_doctor_options_default
+  cdir:bytes = opts.cache_dir
+  ldir:bytes = opts.lib_dir
+  px:bytes = opts.proxy
+  tgt:bytes = opts.target
+
+  i = (uc_cli_arg_base) + 1
+  while i < (arg_count)
+    ap = ptr_cast(u8, arg_ptr i)
+    al = arg_len i
+    if (str_eq ap al "--help") != 0 || (str_eq ap al "-h") != 0
+      return _doc_usage
+    end
+    if (str_eq ap al "--json") != 0
+      opts.want_json = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--offline") != 0
+      opts.offline = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--cache-dir") != 0
+      if i + 1 >= (arg_count)
+        return _doc_usage_err "--cache-dir requires a directory path" 37
+      end
+      vp = ptr_cast(u8, arg_ptr (i + 1))
+      vl = arg_len (i + 1)
+      if vl == 0 || vp[0] == '-'
+        return _doc_usage_err "--cache-dir requires a nonempty path" 36
+      end
+      bytes_clear cdir
+      bytes_push cdir vp vl
+      i += 2
+      continue
+    end
+    if al > 12 && (mem_eq ap "--cache-dir=" 12) != 0
+      vp = ap + 12
+      vl = al - 12
+      if vl == 0
+        return _doc_usage_err "--cache-dir= requires a nonempty path" 37
+      end
+      bytes_clear cdir
+      bytes_push cdir vp vl
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--lib-dir") != 0 || (str_eq ap al "--std-dir") != 0
+      if i + 1 >= (arg_count)
+        return _doc_usage_err "--lib-dir requires a directory path" 35
+      end
+      vp = ptr_cast(u8, arg_ptr (i + 1))
+      vl = arg_len (i + 1)
+      if vl == 0 || vp[0] == '-'
+        return _doc_usage_err "--lib-dir requires a nonempty path" 34
+      end
+      bytes_clear ldir
+      bytes_push ldir vp vl
+      i += 2
+      continue
+    end
+    if al > 10 && ((mem_eq ap "--lib-dir=" 10) != 0 || (mem_eq ap "--std-dir=" 10) != 0)
+      vp = ap + 10
+      vl = al - 10
+      if vl == 0
+        return _doc_usage_err "--lib-dir= requires a nonempty path" 35
+      end
+      bytes_clear ldir
+      bytes_push ldir vp vl
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--proxy") != 0
+      if i + 1 >= (arg_count)
+        return _doc_usage_err "--proxy requires a URL" 22
+      end
+      vp = ptr_cast(u8, arg_ptr (i + 1))
+      vl = arg_len (i + 1)
+      if vl == 0 || vp[0] == '-'
+        return _doc_usage_err "--proxy requires a nonempty URL" 31
+      end
+      bytes_clear px
+      bytes_push px vp vl
+      i += 2
+      continue
+    end
+    if al > 8 && (mem_eq ap "--proxy=" 8) != 0
+      vp = ap + 8
+      vl = al - 8
+      if vl == 0
+        return _doc_usage_err "--proxy= requires a nonempty URL" 32
+      end
+      bytes_clear px
+      bytes_push px vp vl
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--target") != 0
+      if i + 1 >= (arg_count)
+        return _doc_usage_err "--target requires a target name" 31
+      end
+      vp = ptr_cast(u8, arg_ptr (i + 1))
+      vl = arg_len (i + 1)
+      if vl == 0 || vp[0] == '-'
+        return _doc_usage_err "--target requires a nonempty target name" 40
+      end
+      bytes_clear tgt
+      bytes_push tgt vp vl
+      i += 2
+      continue
+    end
+    if al > 9 && (mem_eq ap "--target=" 9) != 0
+      vp = ap + 9
+      vl = al - 9
+      if vl == 0
+        return _doc_usage_err "--target= requires a nonempty target name" 41
+      end
+      bytes_clear tgt
+      bytes_push tgt vp vl
+      i += 1
+      continue
+    end
+    if al > 0 && ap[0] == '-'
+      io_write 2 "ultra doctor: unknown option `"
+      io_write 2 ap al
+      io_write 2 "`\n"
+      return 2
+    end
+    return _doc_usage_err "unexpected positional argument" 30
+  end
+
+  rep = ultra_doctor_run opts
+  out = bytes_new 2048
+  if opts.want_json != 0
+    ultra_doctor_format_json rep out
+  else
+    ultra_doctor_format_text rep out
+  end
+  io_write 1 (bytes_as_ptr out) (bytes_len out)
+  return if rep.fail_count > 0 then 1 else 0 end
+end

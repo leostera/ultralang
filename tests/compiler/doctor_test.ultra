@@ -1,0 +1,287 @@
+// Tests for `ultra doctor` (`lib/cli/doctor.ultra`):
+// - Proxy URL & target parsers
+// - Deterministic PASS/WARN/FAIL verdicts for std_pin (h1 verified / tampered / uncached),
+//   lockfile (valid object-format / invalid), cache (writable + size + gc_candidates),
+//   unknown --target, invalid --proxy, and --offline zero-network guarantee
+// - Strict JSON schema v1 & text formatter validation
+// - Live --offline and online runs on host
+
+use compiler/std_pin
+use cli/doctor
+use std/json
+
+fn _dt_str_eq (doc:JsonDoc, node, exp: ptr u8, exp_l) -> i64 effects(read,write,alloc)
+  if node < 0 || (json_kind doc node) != (JSON_STR); return 0; end
+  tmp = bytes_new 128
+  if (json_as_str doc node tmp) == 0; return 0; end
+  return str_eq (bytes_as_ptr tmp) (bytes_len tmp) exp exp_l
+end
+
+fn _dt_find_check (rep:DoctorReport, id_p: ptr u8, id_l) -> DoctorCheck effects(read)
+  cv:vec = rep.checks
+  n = vec_len cv
+  for i in 0..n
+    c:DoctorCheck = cv[i]
+    cid:bytes = c.id
+    if (str_eq (bytes_as_ptr cid) (bytes_len cid) id_p id_l) != 0
+      return c
+    end
+  end
+  return 0
+end
+
+fn _dt_contains (hay:bytes, needle: ptr u8, nl) -> i64 effects(read)
+  return if (mem_find (bytes_as_ptr hay) (bytes_len hay) needle nl) >= 0 then 1 else 0 end
+end
+
+fn _dt_rm_tree (dir:bytes, depth) effects(read,write,alloc,io)
+  if depth > 8 || (bytes_len dir) == 0; return 0; end
+  st = path_stat (bytes_as_ptr dir) (bytes_len dir)
+  if st == -1; return 0; end
+  if st != -2
+    _ = path_remove (bytes_as_ptr dir) (bytes_len dir)
+    return 0
+  end
+  listing = dir_list_typed (bytes_as_ptr dir) (bytes_len dir)
+  if listing != 0
+    lp_base = bytes_as_ptr listing
+    ll_total = bytes_len listing
+    child = bytes_new 256
+    for_lines lp ll in lp_base ll_total
+      if ll < 3; continue; end
+      lu = ptr_cast(u8, lp)
+      kind = lu[0]
+      if lu[1] != 9; continue; end
+      np = lp + 2
+      nl = ll - 2
+      if nl == 1 && (ptr_cast(u8, np)[0]) == '.'; continue; end
+      if nl == 2 && (mem_eq np ".." 2) != 0; continue; end
+      bytes_clear child
+      bytes_push child (bytes_as_ptr dir) (bytes_len dir)
+      bytes_push_u8 child '/'
+      bytes_push child np nl
+      if kind == 'd'
+        _dt_rm_tree child (depth + 1)
+      else
+        _ = path_remove (bytes_as_ptr child) (bytes_len child)
+      end
+    end
+  end
+  _ = path_remove (bytes_as_ptr dir) (bytes_len dir)
+  return 0
+end
+
+test doctor_url_and_target_parsers
+  url = bytes_new 64
+  host = bytes_new 64
+  port_b = array i64 1
+
+  // Default comma-separated HTTPS proxy
+  s1 = ultra_doctor_parse_proxy (ptr_cast(u8, "https://ultra.leostera.dev/pkg,direct")) 37 url host port_b
+  assert_eq s1 2
+  assert_eq (str_eq (bytes_as_ptr host) (bytes_len host) "ultra.leostera.dev" 18) 1
+  assert_eq port_b[0] 443
+
+  // Explicit HTTP proxy + custom port + trailing slash stripped
+  s2 = ultra_doctor_parse_proxy (ptr_cast(u8, "http://127.0.0.1:8080/pkg/")) 26 url host port_b
+  assert_eq s2 1
+  assert_eq (str_eq (bytes_as_ptr host) (bytes_len host) "127.0.0.1" 9) 1
+  assert_eq port_b[0] 8080
+
+  // Local / direct / off
+  assert_eq (ultra_doctor_parse_proxy (ptr_cast(u8, "direct")) 6 url host port_b) 3
+  assert_eq (ultra_doctor_parse_proxy (ptr_cast(u8, "off")) 3 url host port_b) 3
+  assert_eq (ultra_doctor_parse_proxy (ptr_cast(u8, "file:///tmp/reg")) 15 url host port_b) 3
+
+  // Reject malformed URLs & out-of-range ports
+  assert_eq (ultra_doctor_parse_proxy (ptr_cast(u8, "ftp://bad.example")) 17 url host port_b) 0
+  assert_eq (ultra_doctor_parse_proxy (ptr_cast(u8, "https://bad.example:99999")) 25 url host port_b) 0
+  assert_eq (ultra_doctor_parse_proxy (ptr_cast(u8, "")) 0 url host port_b) 0
+
+  // Target name parser + roundtrip
+  assert_eq (ultra_doctor_parse_target (ptr_cast(u8, "macos-arm64")) 11) 0
+  assert_eq (ultra_doctor_parse_target (ptr_cast(u8, "linux-x86_64")) 12) 4
+  assert_eq (ultra_doctor_parse_target (ptr_cast(u8, "wasm")) 4) 8
+  assert_eq (ultra_doctor_parse_target (ptr_cast(u8, "not-a-target")) 12) (-1)
+  tn = bytes_new 32
+  ultra_doctor_target_name 0 tn
+  assert_eq (str_eq (bytes_as_ptr tn) (bytes_len tn) "macos-arm64" 11) 1
+end
+
+test doctor_verdicts_pinned_std_lockfile_cache_gc_and_json_schema
+  root_dir = bytes_new 96
+  bytes_push root_dir "/tmp/ultra_doctor_ut_" 21
+  bytes_push_i64 root_dir ((clock_ns) & 2147483647)
+  _dt_rm_tree root_dir 0
+  assert_eq (dir_create (bytes_as_ptr root_dir) (bytes_len root_dir)) 0
+
+  // Build synthetic workspace with lib/cf, std tree, cache with verified std + 1 gc candidate, and valid ultra.lock
+  cache_dir = bytes_new 128
+  bytes_push cache_dir (bytes_as_ptr root_dir) (bytes_len root_dir)
+  bytes_push cache_dir "/cache" 6
+  assert_eq (dir_create (bytes_as_ptr cache_dir) (bytes_len cache_dir)) 0
+
+  stage_std = bytes_new 128
+  bytes_push stage_std (bytes_as_ptr root_dir) (bytes_len root_dir)
+  bytes_push stage_std "/stage_std" 10
+  assert_eq (dir_create (bytes_as_ptr stage_std) (bytes_len stage_std)) 0
+  std_f = bytes_new 160
+  bytes_push std_f (bytes_as_ptr stage_std) (bytes_len stage_std)
+  bytes_push std_f "/lib.ultra" 10
+  assert_eq (file_write (bytes_as_ptr std_f) (bytes_len std_f) "fn ok () -> i64 effects(pure); return 1; end\n" 45) 0
+
+  h1 = bytes_new 64
+  hx = bytes_new 64
+  assert_eq (uc_dirhash_h1 (bytes_as_ptr stage_std) (bytes_len stage_std) h1 hx) 1
+
+  cached_std = bytes_new 192
+  bytes_push cached_std (bytes_as_ptr cache_dir) (bytes_len cache_dir)
+  bytes_push cached_std "/src/h1/" 8
+  bytes_push cached_std (bytes_as_ptr hx) (bytes_len hx)
+  assert_eq (dir_create (bytes_as_ptr cached_std) (bytes_len cached_std)) 0
+  cached_std_f = bytes_new 224
+  bytes_push cached_std_f (bytes_as_ptr cached_std) (bytes_len cached_std)
+  bytes_push cached_std_f "/lib.ultra" 10
+  assert_eq (file_write (bytes_as_ptr cached_std_f) (bytes_len cached_std_f) "fn ok () -> i64 effects(pure); return 1; end\n" 45) 0
+
+  // Add one unreferenced cache dir -> gc_candidates == 1
+  stale_dir = bytes_new 192
+  bytes_push stale_dir (bytes_as_ptr cache_dir) (bytes_len cache_dir)
+  bytes_push stale_dir "/src/h1/0000000000000000000000000000000000000000000000000000000000000001" 72
+  assert_eq (dir_create (bytes_as_ptr stale_dir) (bytes_len stale_dir)) 0
+
+  // Write valid object-format ultra.lock referencing the cached std h1
+  lock_p = bytes_new 160
+  bytes_push lock_p (bytes_as_ptr root_dir) (bytes_len root_dir)
+  bytes_push lock_p "/ultra.lock" 11
+  lock_body = bytes_new 256
+  bytes_push lock_body "{\"schema_version\":1,\"modules\":{\"ultra.leostera.dev/pkg/std@v0.89\":{\"h1\":\""
+  bytes_push lock_body (bytes_as_ptr h1) (bytes_len h1)
+  bytes_push lock_body "\"}}}\n"
+  assert_eq (file_write (bytes_as_ptr lock_p) (bytes_len lock_p) (bytes_as_ptr lock_body) (bytes_len lock_body)) 0
+
+  // 1. Offline run with verified pinned std + valid lockfile + writable cache + 1 gc candidate
+  opts = ultra_doctor_options_default
+  opts.offline = 1
+  bytes_clear opts.cache_dir
+  bytes_push opts.cache_dir (bytes_as_ptr cache_dir) (bytes_len cache_dir)
+  bytes_clear opts.lib_dir
+  bytes_push opts.lib_dir "lib" 3
+  bytes_clear opts.cwd_prefix
+  bytes_push opts.cwd_prefix (bytes_as_ptr root_dir) (bytes_len root_dir)
+  bytes_clear opts.std_h1_override
+  bytes_push opts.std_h1_override (bytes_as_ptr h1) (bytes_len h1)
+
+  rep = ultra_doctor_run opts
+  assert_eq rep.fail_count 0
+  assert_eq rep.net_attempted 0
+  assert_eq (rep.pass_count + rep.warn_count + rep.fail_count) 10
+
+  c_std = _dt_find_check rep (ptr_cast(u8, "std_pin")) 7
+  assert (c_std != 0)
+  assert_eq c_std.status (DOC_STATUS_PASS)
+  assert_eq (_dt_contains c_std.summary (ptr_cast(u8, "h1 verified")) 11) 1
+
+  c_lk = _dt_find_check rep (ptr_cast(u8, "lockfile")) 8
+  assert (c_lk != 0)
+  assert_eq c_lk.status (DOC_STATUS_PASS)
+  assert_eq (_dt_contains c_lk.summary (ptr_cast(u8, "1 entries")) 9) 1
+
+  c_ca = _dt_find_check rep (ptr_cast(u8, "cache")) 5
+  assert (c_ca != 0)
+  assert_eq c_ca.status (DOC_STATUS_PASS)
+  assert_eq (_dt_contains c_ca.summary (ptr_cast(u8, "writable=true")) 13) 1
+  assert_eq (_dt_contains c_ca.summary (ptr_cast(u8, "gc_candidates=1")) 15) 1
+
+  c_px = _dt_find_check rep (ptr_cast(u8, "proxy")) 5
+  assert (c_px != 0)
+  assert_eq c_px.status (DOC_STATUS_PASS)
+  assert_eq (_dt_contains c_px.summary (ptr_cast(u8, "skipped (--offline")) 18) 1
+
+  // Validate text & JSON schema v1 output strictly
+  txt = bytes_new 1024
+  ultra_doctor_format_text rep txt
+  assert_eq (_dt_contains txt (ptr_cast(u8, "PASS  version_target")) 20) 1
+  assert_eq (_dt_contains txt (ptr_cast(u8, "doctor: ")) 8) 1
+
+  jout = bytes_new 2048
+  ultra_doctor_format_json rep jout
+  assert_eq (json_is_valid (bytes_as_ptr jout) (bytes_len jout)) 1
+  doc:JsonDoc = json_parse (bytes_as_ptr jout) (bytes_len jout)
+  assert_eq (json_ok doc) 1
+  jroot = json_root doc
+  assert_eq (json_as_i64 doc (json_get doc jroot "schema_version" 14) 0) 1
+  assert_eq (json_as_bool doc (json_get doc jroot "offline" 7)) 1
+  assert_eq (json_as_bool doc (json_get doc jroot "ok" 2)) 1
+  assert_eq (json_as_i64 doc (json_get doc jroot "fail_count" 10) (-1)) 0
+  jchecks = json_get doc jroot "checks" 6
+  assert_eq (json_len doc jchecks) 10
+  j0 = json_at doc jchecks 0
+  assert_eq (_dt_str_eq doc (json_get doc j0 "id" 2) (ptr_cast(u8, "version_target")) 14) 1
+  assert_eq (_dt_str_eq doc (json_get doc j0 "status" 6) (ptr_cast(u8, "PASS")) 4) 1
+  assert ((json_get doc j0 "summary" 7) >= 0)
+
+  // 2. Tamper cached std -> std_pin MUST FAIL and fail_count == 1
+  assert_eq (file_write (bytes_as_ptr cached_std_f) (bytes_len cached_std_f) "tampered\n" 9) 0
+  rep_tamp = ultra_doctor_run opts
+  c_std_t = _dt_find_check rep_tamp (ptr_cast(u8, "std_pin")) 7
+  assert_eq c_std_t.status (DOC_STATUS_FAIL)
+  assert_eq rep_tamp.fail_count 1
+
+  // 3. Malformed ultra.lock -> lockfile MUST FAIL
+  assert_eq (file_write (bytes_as_ptr lock_p) (bytes_len lock_p) "{bad json" 9) 0
+  rep_badlk = ultra_doctor_run opts
+  c_lk_b = _dt_find_check rep_badlk (ptr_cast(u8, "lockfile")) 8
+  assert_eq c_lk_b.status (DOC_STATUS_FAIL)
+  assert (rep_badlk.fail_count >= 2)
+
+  // 4. Unknown --target -> version_target MUST FAIL
+  bytes_clear opts.target
+  bytes_push opts.target "bogus-target" 12
+  rep_badt = ultra_doctor_run opts
+  c_vt_b = _dt_find_check rep_badt (ptr_cast(u8, "version_target")) 14
+  assert_eq c_vt_b.status (DOC_STATUS_FAIL)
+
+  // 5. Invalid --proxy when online -> proxy MUST FAIL without network call
+  opts.offline = 0
+  bytes_clear opts.target
+  bytes_clear opts.proxy
+  bytes_push opts.proxy "ftp://bad.example" 17
+  rep_badpx = ultra_doctor_run opts
+  c_px_b = _dt_find_check rep_badpx (ptr_cast(u8, "proxy")) 5
+  assert_eq c_px_b.status (DOC_STATUS_FAIL)
+  assert_eq rep_badpx.net_attempted 0
+
+  _dt_rm_tree root_dir 0
+end
+
+test doctor_live_offline_and_online_host_runs
+  // Offline live run: must exit cleanly (0 failures) and never attempt network I/O.
+  opts_off = ultra_doctor_options_default
+  opts_off.offline = 1
+  bytes_clear opts_off.lib_dir
+  bytes_push opts_off.lib_dir "lib" 3
+  rep_off = ultra_doctor_run opts_off
+  assert_eq rep_off.fail_count 0
+  assert_eq rep_off.net_attempted 0
+  assert_eq (rep_off.pass_count + rep_off.warn_count + rep_off.fail_count) 10
+  assert (rep_off.elapsed_ms < 300)
+
+  // Online live run: attempts proxy DNS+TCP (2s budget), never fails hard on transient network warn.
+  opts_on = ultra_doctor_options_default
+  opts_on.offline = 0
+  bytes_clear opts_on.lib_dir
+  bytes_push opts_on.lib_dir "lib" 3
+  rep_on = ultra_doctor_run opts_on
+  assert_eq rep_on.fail_count 0
+  assert_eq rep_on.net_attempted 1
+  assert_eq (rep_on.pass_count + rep_on.warn_count + rep_on.fail_count) 10
+
+  // Verify online JSON output parses cleanly.
+  jout = bytes_new 2048
+  ultra_doctor_format_json rep_on jout
+  assert_eq (json_is_valid (bytes_as_ptr jout) (bytes_len jout)) 1
+  doc:JsonDoc = json_parse (bytes_as_ptr jout) (bytes_len jout)
+  assert_eq (json_ok doc) 1
+  assert_eq (json_as_bool doc (json_get doc (json_root doc) "offline" 7)) 0
+end
