@@ -466,9 +466,11 @@ fn _pc_tar_parse_octal (tar: bytes, off: i64, width: i64, out_val: i64[]) -> i64
     out_val[0] = 0
     return 1
   end
-  // Support GNU base-256 binary size encoding (high bit set).
+  // Support positive GNU base-256 binary size encoding (high bit 0x80 set, sign bit 0x40 clear).
+  // Reject negative two's-complement base-256 sizes (bit 0x40 set).
   if (tar[off + i] & 128) != 0
-    acc = tar[off + i] & 127
+    if (tar[off + i] & 64) != 0; return 0; end
+    acc = tar[off + i] & 63
     i += 1
     while i < width
       if acc > 36028797018963967; return 0; end
@@ -490,6 +492,12 @@ fn _pc_tar_parse_octal (tar: bytes, off: i64, width: i64, out_val: i64[]) -> i64
     i += 1
   end
   if digits == 0; return 0; end
+  // Reject trailing non-NUL/non-space garbage after octal value.
+  while i < width
+    c = tar[off + i]
+    if c != 0 && c != ' '; return 0; end
+    i += 1
+  end
   out_val[0] = acc
   return 1
 end
@@ -519,9 +527,51 @@ fn _pc_tar_read_cstr (tar: bytes, off: i64, maxlen: i64, out: bytes) -> i64 effe
   return bytes_len out
 end
 
+// Strict RFC 3629 UTF-8 validator: rejects invalid lead/continuation bytes,
+// overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), codepoints > U+10FFFF,
+// and ASCII control characters (< 0x20 or 0x7F).
+fn _pc_valid_utf8_path (s: bytes) -> i64 effects(read)
+  n = bytes_len s
+  i = 0
+  while i < n
+    b0 = s[i] & 255
+    if b0 < 0x80
+      if b0 < 32 || b0 == 127; return 0; end
+      i += 1
+    elif b0 >= 0xC2 && b0 <= 0xDF
+      if i + 1 >= n; return 0; end
+      b1 = s[i + 1] & 255
+      if (b1 & 0xC0) != 0x80; return 0; end
+      i += 2
+    elif b0 >= 0xE0 && b0 <= 0xEF
+      if i + 2 >= n; return 0; end
+      b1 = s[i + 1] & 255
+      b2 = s[i + 2] & 255
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80; return 0; end
+      if b0 == 0xE0 && b1 < 0xA0; return 0; end
+      if b0 == 0xED && b1 >= 0xA0; return 0; end
+      i += 3
+    elif b0 >= 0xF0 && b0 <= 0xF4
+      if i + 3 >= n; return 0; end
+      b1 = s[i + 1] & 255
+      b2 = s[i + 2] & 255
+      b3 = s[i + 3] & 255
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80; return 0; end
+      if b0 == 0xF0 && b1 < 0x90; return 0; end
+      if b0 == 0xF4 && b1 >= 0x90; return 0; end
+      i += 4
+    else
+      return 0
+    end
+  end
+  return 1
+end
+
 // Validates and normalizes an archive member path. Rejects absolute paths, Windows drives,
-// backslashes, NUL bytes, and any `..` traversal segment. Strips leading `./` and trailing `/`.
-// Returns empty `bytes` if path is invalid (`ok_out[0] = 0`) or root `.` (`ok_out[0] = 1`).
+// backslashes, NUL/control bytes, invalid UTF-8, and any `..` traversal segment.
+// `strip_top >= 1` strips `strip_top` leading path components (e.g. `1` for `repo-v1/`,
+// `2` for `ultralang/cf@v0.90/`, `3` for `github.com/owner/repo@v1.0.0/`).
+// Returns empty `bytes` if path is invalid (`ok_out[0] = 0`) or skipped prefix dir (`ok_out[0] = 1`).
 fn _pc_sanitize_tar_path (raw: bytes, strip_top: i64, ok_out: i64[], err_out: bytes) -> bytes effects(read,write,alloc)
   ok_out[0] = 0
   if raw == 0 || (bytes_len raw) == 0
@@ -530,6 +580,11 @@ fn _pc_sanitize_tar_path (raw: bytes, strip_top: i64, ok_out: i64[], err_out: by
     return bytes_new 1
   end
   n = bytes_len raw
+  if n > 4096
+    bytes_clear err_out
+    bytes_push err_out (fmt "archive path exceeds 4096 bytes")
+    return bytes_new 1
+  end
   if raw[0] == '/'
     bytes_clear err_out
     bytes_push err_out (fmt "absolute path rejected in archive: {raw}")
@@ -544,9 +599,14 @@ fn _pc_sanitize_tar_path (raw: bytes, strip_top: i64, ok_out: i64[], err_out: by
     c = raw[i]
     if c == '\\' || c == 0
       bytes_clear err_out
-      bytes_push err_out (fmt "unsafe character in archive path: {raw}")
+      bytes_push err_out (fmt "unsafe character in archive path")
       return bytes_new 1
     end
+  end
+  if (_pc_valid_utf8_path raw) == 0
+    bytes_clear err_out
+    bytes_push err_out (fmt "invalid UTF-8 or control byte rejected in archive path")
+    return bytes_new 1
   end
 
   // Strip leading "./" pairs and trailing "/".
@@ -566,7 +626,7 @@ fn _pc_sanitize_tar_path (raw: bytes, strip_top: i64, ok_out: i64[], err_out: by
   // Validate every segment before optional strip_top so `foo/../bar` is ALWAYS rejected!
   seg_s = start
   seg_cnt = 0
-  first_slash = -1
+  strip_cut = -1
   for i in start..(end_i + 1)
     if i == end_i || raw[i] == '/'
       sl = i - seg_s
@@ -585,22 +645,22 @@ fn _pc_sanitize_tar_path (raw: bytes, strip_top: i64, ok_out: i64[], err_out: by
         bytes_push err_out (fmt "non-canonical '.' segment rejected in archive: {raw}")
         return bytes_new 1
       end
-      if seg_cnt == 0 && i < end_i
-        first_slash = i
-      end
       seg_cnt += 1
+      if strip_top > 0 && seg_cnt == strip_top && i < end_i
+        strip_cut = i
+      end
       seg_s = i + 1
     end
   end
 
   eff_start = start
-  if strip_top != 0
-    if first_slash < 0
-      // Top-level single directory entry itself; skip cleanly.
+  if strip_top > 0
+    if strip_cut < 0
+      // Directory entry within the stripped prefix itself; skip cleanly.
       ok_out[0] = 1
       return bytes_new 1
     end
-    eff_start = first_slash + 1
+    eff_start = strip_cut + 1
   end
 
   out = bytes_new (end_i - eff_start + 1)
@@ -611,34 +671,111 @@ fn _pc_sanitize_tar_path (raw: bytes, strip_top: i64, ok_out: i64[], err_out: by
   return out
 end
 
-// Parses PAX extended header (`<len> <key>=<val>\n`) for `path=` override.
-fn _pc_pax_extract_path (tar: bytes, data_off: i64, data_len: i64) -> bytes effects(read,write,alloc)
+// Strictly parses PAX extended header (`<len> <key>=<val>\n`) for `path=` override.
+// Sets `ok_out[0] = 0` on any malformed/overflowing/truncated PAX record or negative/huge `size=`.
+fn _pc_pax_extract_path (tar: bytes, data_off: i64, data_len: i64, ok_out: i64[], err_out: bytes) -> bytes effects(read,write,alloc)
+  ok_out[0] = 0
+  out_path = bytes_new 1
+  if data_len <= 0 || data_len > 65536
+    bytes_clear err_out
+    bytes_push err_out (fmt "PAX header size out of bounds ({data_len} bytes)")
+    return out_path
+  end
   pos = 0
   while pos < data_len
     sp = pos
     while sp < data_len && tar[data_off + sp] >= '0' && tar[data_off + sp] <= '9'
       sp += 1
     end
-    if sp == pos || sp >= data_len || tar[data_off + sp] != ' '; break; end
+    if sp == pos || sp >= data_len || tar[data_off + sp] != ' '
+      bytes_clear err_out
+      bytes_push err_out (fmt "malformed PAX record length at offset {pos}")
+      return bytes_new 1
+    end
     rec_len = 0
     for k in pos..sp
+      if rec_len > 100000
+        bytes_clear err_out
+        bytes_push err_out (fmt "PAX record length overflow")
+        return bytes_new 1
+      end
       rec_len = rec_len * 10 + (tar[data_off + k] - '0')
     end
-    if rec_len <= 0 || pos + rec_len > data_len; break; end
-    ks = sp + 1
+    min_rec = (sp - pos) + 3
+    if rec_len < min_rec || pos + rec_len > data_len
+      bytes_clear err_out
+      bytes_push err_out (fmt "PAX record length out of range ({rec_len})")
+      return bytes_new 1
+    end
     ke = pos + rec_len
-    if ke > ks && tar[data_off + ke - 1] == 10; ke -= 1; end
-    // Check "path="
-    if ke - ks > 5 && tar[data_off + ks] == 'p' && tar[data_off + ks + 1] == 'a' && tar[data_off + ks + 2] == 't' && tar[data_off + ks + 3] == 'h' && tar[data_off + ks + 4] == '='
-      out = bytes_new (ke - ks)
-      for k in (ks + 5)..ke
-        bytes_push_u8 out tar[data_off + k]
+    if tar[data_off + ke - 1] != 10
+      bytes_clear err_out
+      bytes_push err_out (fmt "PAX record missing trailing newline")
+      return bytes_new 1
+    end
+    ks = sp + 1
+    kv_end = ke - 1
+    // Require '=' separating key and value.
+    eq_i = -1
+    for k in ks..kv_end
+      if tar[data_off + k] == '='; eq_i = k; break; end
+    end
+    if eq_i <= ks
+      bytes_clear err_out
+      bytes_push err_out (fmt "PAX record missing key=value separator")
+      return bytes_new 1
+    end
+    klen = eq_i - ks
+    if klen == 4 && tar[data_off + ks] == 'p' && tar[data_off + ks + 1] == 'a' && tar[data_off + ks + 2] == 't' && tar[data_off + ks + 3] == 'h'
+      plen = kv_end - (eq_i + 1)
+      if plen <= 0 || plen > 4096
+        bytes_clear err_out
+        bytes_push err_out (fmt "PAX path length out of bounds")
+        return bytes_new 1
       end
-      return out
+      bytes_clear out_path
+      for k in (eq_i + 1)..kv_end
+        c = tar[data_off + k]
+        if c == 0
+          bytes_clear err_out
+          bytes_push err_out (fmt "NUL byte rejected in PAX path")
+          return bytes_new 1
+        end
+        bytes_push_u8 out_path c
+      end
+    elif klen == 4 && tar[data_off + ks] == 's' && tar[data_off + ks + 1] == 'i' && tar[data_off + ks + 2] == 'z' && tar[data_off + ks + 3] == 'e'
+      // Reject invalid/negative/oversized PAX `size=` overrides.
+      vs = eq_i + 1
+      if vs >= kv_end
+        bytes_clear err_out
+        bytes_push err_out (fmt "empty PAX size override")
+        return bytes_new 1
+      end
+      psize = 0
+      for k in vs..kv_end
+        c = tar[data_off + k]
+        if c < '0' || c > '9'
+          bytes_clear err_out
+          bytes_push err_out (fmt "invalid PAX size override")
+          return bytes_new 1
+        end
+        if psize > PKG_MAX_UNPACKED
+          bytes_clear err_out
+          bytes_push err_out (fmt "PAX size exceeds 64 MiB limit")
+          return bytes_new 1
+        end
+        psize = psize * 10 + (c - '0')
+      end
+      if psize > PKG_MAX_UNPACKED
+        bytes_clear err_out
+        bytes_push err_out (fmt "PAX size exceeds 64 MiB limit")
+        return bytes_new 1
+      end
     end
     pos += rec_len
   end
-  return bytes_new 1
+  ok_out[0] = 1
+  return out_path
 end
 
 fn _pc_mkdir_p (path: bytes) -> i64 effects(read,write,alloc,io)
@@ -730,22 +867,37 @@ fn pkg_cache_unpack_tar (cache_dir: bytes, tar_data: bytes, archive_sha256: byte
     tf = tar_data[pos + 156]
     // GNU LongName ('L')
     if tf == 'L'
-      if esize > 4096
+      if esize <= 0 || esize > 4096
         pkg_rm_rf staging
-        return _pc_unpack_fail (fmt "GNU longname exceeds 4096 bytes")
+        return _pc_unpack_fail (fmt "GNU longname size out of bounds ({esize} bytes)")
       end
       bytes_clear next_long_name
+      seen_nul = 0
       for k in 0..esize
         c = tar_data[data_off + k]
-        if c == 0; break; end
-        bytes_push_u8 next_long_name c
+        if c == 0
+          seen_nul = 1
+        elif seen_nul != 0
+          pkg_rm_rf staging
+          return _pc_unpack_fail (fmt "embedded NUL byte rejected in GNU longname")
+        else
+          bytes_push_u8 next_long_name c
+        end
+      end
+      if (bytes_len next_long_name) == 0
+        pkg_rm_rf staging
+        return _pc_unpack_fail (fmt "empty GNU longname rejected")
       end
       pos = data_off + padded
       continue
     end
     // PAX extended header ('x') / global PAX ('g')
     if tf == 'x'
-      pax_p = _pc_pax_extract_path tar_data data_off esize
+      pax_p = _pc_pax_extract_path tar_data data_off esize path_ok err_b
+      if path_ok[0] == 0
+        pkg_rm_rf staging
+        return _pc_unpack_fail err_b
+      end
       if (bytes_len pax_p) > 0
         next_long_name = pax_p
       end
@@ -753,6 +905,10 @@ fn pkg_cache_unpack_tar (cache_dir: bytes, tar_data: bytes, archive_sha256: byte
       continue
     end
     if tf == 'g'
+      if esize > 65536
+        pkg_rm_rf staging
+        return _pc_unpack_fail (fmt "global PAX header exceeds 65536 bytes")
+      end
       pos = data_off + padded
       continue
     end
@@ -839,6 +995,11 @@ fn pkg_cache_unpack_tar (cache_dir: bytes, tar_data: bytes, archive_sha256: byte
     pos = data_off + padded
   end
 
+  if (bytes_len next_long_name) > 0
+    pkg_rm_rf staging
+    return _pc_unpack_fail (fmt "dangling PAX/GNU longname header at end of archive")
+  end
+
   // Compute Go-compatible h1: dirhash over the extracted staging tree.
   dh = pkg_dirhash_dir staging
   if dh.ok == 0
@@ -914,6 +1075,10 @@ fn pkg_cache_unpack_targz (cache_dir: bytes, gz_data: bytes, expected_sha256: by
   if (gzip_decompress (bytes_as_ptr gz_data) gz_len tar_buf) == 0
     bytes_free tar_buf
     return _pc_unpack_fail (fmt "gzip decompression failed")
+  end
+  if (bytes_len tar_buf) > PKG_MAX_UNPACKED
+    bytes_free tar_buf
+    return _pc_unpack_fail (fmt "decompressed tar exceeds 64 MiB limit")
   end
   res = pkg_cache_unpack_tar cache_dir tar_buf arc_sha expected_h1 strip_top
   bytes_free tar_buf

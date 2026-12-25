@@ -1,0 +1,209 @@
+// Conformance test suite for Go-compatible `h1:` dirhash (RFD 0039 §3.5):
+// Verifies byte-for-byte agreement between `pkg_dirhash_dir`, `pkg_dirhash_mem`,
+// `uc_dirhash_h1` (lib/compiler/std_pin.ultra), and golden digests produced by
+// Go `dirhash.Hash1`, `tools/pkg/archive.mjs`, and `tools/release/build-pkgs.mjs`.
+
+use pkg/cache
+use compiler/std_pin
+
+fn _hc_eq (a: bytes, lit) -> i64 effects(read)
+  if a == 0; return 0; end
+  return str_eq (bytes_as_ptr a) (bytes_len a) lit (str_len lit)
+end
+
+fn _hc_b (lit) -> bytes effects(read,write,alloc)
+  b = bytes_new ((str_len lit) + 1)
+  bytes_push b lit (str_len lit)
+  return b
+end
+
+fn _hc_mkdir_p (path: bytes) -> i64 effects(read,write,alloc,io)
+  n = bytes_len path
+  for i in 1..n
+    if path[i] == '/'
+      if (path_stat (bytes_as_ptr path) i) != -2
+        _ = dir_create (bytes_as_ptr path) i
+      end
+    end
+  end
+  return dir_create (bytes_as_ptr path) n
+end
+
+fn _hc_write_file (root: bytes, rel: bytes, content: bytes) -> i64 effects(read,write,alloc,io)
+  full = fmt "{root}/{rel}"
+  // Ensure parent dir exists
+  n = bytes_len full
+  last = -1
+  for i in 0..n
+    if full[i] == '/'; last = i; end
+  end
+  if last > 0
+    par = bytes_new (last + 1)
+    for i in 0..last; bytes_push_u8 par full[i]; end
+    _ = _hc_mkdir_p par
+  end
+  return file_write (bytes_as_ptr full) (bytes_len full) (bytes_as_ptr content) (bytes_len content)
+end
+
+fn _hc_mktemp (tag: bytes) -> bytes effects(read,write,alloc,io)
+  ts = clock_ns
+  d = fmt "/tmp/ultra_pkg_h1_{tag}_{ts}"
+  pkg_rm_rf d
+  _ = dir_create (bytes_as_ptr d) (bytes_len d)
+  return d
+end
+
+// Verifies both `pkg_dirhash_dir` and `uc_dirhash_h1` match exact golden digest `want_h1`.
+fn _hc_assert_both (dir: bytes, want_h1) -> i64 effects(read,write,alloc,io,trap)
+  dh = pkg_dirhash_dir dir
+  assert_eq dh.ok 1
+  assert (_hc_eq dh.h1 want_h1)
+
+  uc_h1 = bytes_new 64
+  uc_hex = bytes_new 64
+  assert_eq (uc_dirhash_h1 (bytes_as_ptr dir) (bytes_len dir) uc_h1 uc_hex) 1
+  assert (_hc_eq uc_h1 want_h1)
+  assert_eq (bytes_len dh.hex) (bytes_len uc_hex)
+  assert_eq (mem_eq (bytes_as_ptr dh.hex) (bytes_as_ptr uc_hex) (bytes_len dh.hex)) 1
+  return 1
+end
+
+test pkg_h1_conformance_basic_unicode_empty_and_nested
+  // 01: empty directory
+  d1 = _hc_mktemp (fmt "01")
+  defer pkg_rm_rf d1
+  _hc_assert_both d1 "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+
+  // 02: single file
+  d2 = _hc_mktemp (fmt "02")
+  defer pkg_rm_rf d2
+  assert_eq (_hc_write_file d2 (fmt "lib.ultra") (fmt "fn hi() effects(pure); 42\n")) 0
+  _hc_assert_both d2 "h1:VGKsio1iZ53ukkedrLzMhdhage/gmWBx5NmmGpKIYE4="
+
+  // 03: nested dirs (verify pkg_dirhash_mem matches too)
+  d3 = _hc_mktemp (fmt "03")
+  defer pkg_rm_rf d3
+  c_u = _hc_b "{\"name\":\"github.com/acme/nest\",\"version\":\"1.0.0\"}\n"
+  c_c = fmt "fn c() effects(pure); 3\n"
+  c_a = fmt "fn a() effects(pure); 1\n"
+  c_w = fmt "fn w() effects(pure); 9\n"
+  assert_eq (_hc_write_file d3 (fmt "ultra.json") c_u) 0
+  assert_eq (_hc_write_file d3 (fmt "a/b/c.ultra") c_c) 0
+  assert_eq (_hc_write_file d3 (fmt "a/a.ultra") c_a) 0
+  assert_eq (_hc_write_file d3 (fmt "z/y/x/w.ultra") c_w) 0
+  _hc_assert_both d3 "h1:y/Xqk2Yatmhbn2mdd0rzJiyaUg7s+JHgv+/nw7Ymd/I="
+
+  ps = vec_new 4; cs = vec_new 4
+  vec_push ps (fmt "z/y/x/w.ultra"); vec_push cs c_w
+  vec_push ps (fmt "ultra.json"); vec_push cs c_u
+  vec_push ps (fmt "a/b/c.ultra"); vec_push cs c_c
+  vec_push ps (fmt "a/a.ultra"); vec_push cs c_a
+  dhm = pkg_dirhash_mem ps cs
+  assert_eq dhm.ok 1
+  assert (_hc_eq dhm.h1 "h1:y/Xqk2Yatmhbn2mdd0rzJiyaUg7s+JHgv+/nw7Ymd/I=")
+
+  // 04: unicode (UTF-8 café & 日本語) + '!' names + ASCII case sort ('!' < 'Z' < 'a' < UTF-8 >= 0xC3)
+  d4 = _hc_mktemp (fmt "04")
+  defer pkg_rm_rf d4
+  assert_eq (_hc_write_file d4 (fmt "!bang.ultra") (fmt "fn bang() effects(pure); 1\n")) 0
+  assert_eq (_hc_write_file d4 (fmt "foo!bar/baz.ultra") (fmt "fn fb() effects(pure); 2\n")) 0
+  p_cafe = bytes_new 24
+  bytes_push p_cafe "caf" 3; bytes_push_u8 p_cafe 0xC3; bytes_push_u8 p_cafe 0xA9; bytes_push p_cafe "/mod.ultra" 10
+  assert_eq (_hc_write_file d4 p_cafe (fmt "fn cafe() effects(pure); 3\n")) 0
+  p_jp = bytes_new 24
+  // 日本語 = E6 97 A5 E6 9C AC E8 AA 9E
+  bytes_push_u8 p_jp 0xE6; bytes_push_u8 p_jp 0x97; bytes_push_u8 p_jp 0xA5
+  bytes_push_u8 p_jp 0xE6; bytes_push_u8 p_jp 0x9C; bytes_push_u8 p_jp 0xAC
+  bytes_push_u8 p_jp 0xE8; bytes_push_u8 p_jp 0xAA; bytes_push_u8 p_jp 0x9E
+  bytes_push p_jp "/hello.ultra" 12
+  assert_eq (_hc_write_file d4 p_jp (fmt "fn jp() effects(pure); 4\n")) 0
+  assert_eq (_hc_write_file d4 (fmt "Z_upper.ultra") (fmt "fn z() effects(pure); 5\n")) 0
+  assert_eq (_hc_write_file d4 (fmt "a_lower.ultra") (fmt "fn a() effects(pure); 6\n")) 0
+  _hc_assert_both d4 "h1:iuLslPkcRwX80zP8GkWWxSjVyv0Z2A32TUMRX24EuXE="
+
+  // 05: empty files (0 bytes each)
+  d5 = _hc_mktemp (fmt "05")
+  defer pkg_rm_rf d5
+  empty_b = bytes_new 1
+  assert_eq (_hc_write_file d5 (fmt "a.ultra") empty_b) 0
+  assert_eq (_hc_write_file d5 (fmt "sub/b.ultra") empty_b) 0
+  assert_eq (_hc_write_file d5 (fmt "sub/c.ultra") empty_b) 0
+  _hc_assert_both d5 "h1:Ywbo0dtvkgCaYwE+AzuSPGPu9HozZe+b7wSn2HY5ckE="
+end
+
+test pkg_h1_conformance_1000_files_deep_paths_large_file_and_symlink
+  // 06: 1,000-file tree across 10 directories
+  d6 = _hc_mktemp (fmt "06")
+  defer pkg_rm_rf d6
+  for g in 0..10
+    gd = fmt "{d6}/g{g}"
+    _ = dir_create (bytes_as_ptr gd) (bytes_len gd)
+  end
+  for i in 0..1000
+    g = i / 100
+    fp = fmt "{d6}/g{g}/f_{i}.ultra"
+    body = fmt "fn f{i}() effects(pure); {i}\n"
+    assert_eq (file_write (bytes_as_ptr fp) (bytes_len fp) (bytes_as_ptr body) (bytes_len body)) 0
+  end
+  _hc_assert_both d6 "h1:54UZqvjssCrl4u0tFyFWU19HrAkfXDa7YQtFtcDuqCY="
+
+  // 07: 16-level deep paths
+  d7 = _hc_mktemp (fmt "07")
+  defer pkg_rm_rf d7
+  assert_eq (_hc_write_file d7 (fmt "d01/d02/d03/d04/d05/d06/d07/d08/d09/d10/d11/d12/d13/d14/d15/d16/leaf.ultra") (fmt "fn deep() effects(pure); 16\n")) 0
+  assert_eq (_hc_write_file d7 (fmt "d01/d02/d03/mid.ultra") (fmt "fn mid() effects(pure); 3\n")) 0
+  _hc_assert_both d7 "h1:JqG73u6LiCfvHrFvyBco9SAsFdoDIjsTBVd08hptPc4="
+
+  // 08: large 1 MiB deterministic binary file + index.ultra
+  d8 = _hc_mktemp (fmt "08")
+  defer pkg_rm_rf d8
+  big = bytes_new 1048576
+  for i in 0..1048576
+    bytes_push_u8 big ((i * 31 + 17) & 255)
+  end
+  assert_eq (_hc_write_file d8 (fmt "data.bin") big) 0
+  bytes_free big
+  assert_eq (_hc_write_file d8 (fmt "index.ultra") (fmt "fn idx() effects(pure); 0\n")) 0
+  _hc_assert_both d8 "h1:0sWRwjhNST12CREsKoICIWhtBAG0vQkujXuKzCO6/nM="
+
+  // 09: symlink rejection parity between pkg_dirhash_dir and uc_dirhash_h1
+  d9 = _hc_mktemp (fmt "09")
+  defer pkg_rm_rf d9
+  assert_eq (_hc_write_file d9 (fmt "real.ultra") (fmt "fn r() effects(pure); 1\n")) 0
+  ln_cmd = fmt "ln -s real.ultra {d9}/link.ultra"
+  if (proc_exec ln_cmd) == 0
+    dh9 = pkg_dirhash_dir d9
+    assert_eq dh9.ok 0
+    uc_h1 = bytes_new 64
+    assert_eq (uc_dirhash_h1 (bytes_as_ptr d9) (bytes_len d9) uc_h1 0) 0
+  end
+end
+
+test pkg_h1_conformance_multi_segment_strip_top_tarballs
+  // Verify multi-segment proxy/release prefixes strip accurately and reproduce exact Go golden h1:
+  //   - 2-segment prefix: `ultralang/cf@v0.90/...` (strip_top = 2)
+  //   - 3-segment prefix: `github.com/acme/nest@v1.0.0/...` (strip_top = 3)
+  cdir = _hc_mktemp (fmt "strip")
+  defer pkg_rm_rf cdir
+
+  tar2 = bytes_new 4096
+  pkg_tar_append_entry tar2 (fmt "ultralang/") '5' 0 0
+  pkg_tar_append_entry tar2 (fmt "ultralang/cf@v0.90/") '5' 0 0
+  pkg_tar_append_entry tar2 (fmt "ultralang/cf@v0.90/lib.ultra") '0' (fmt "fn hi() effects(pure); 42\n") 0
+  pkg_tar_finish tar2
+  gz2 = pkg_targz_compress tar2
+  u2 = pkg_cache_unpack_targz cdir gz2 (fmt "") (fmt "h1:VGKsio1iZ53ukkedrLzMhdhage/gmWBx5NmmGpKIYE4=") 2
+  assert_eq u2.ok 1
+  assert (_hc_eq u2.h1 "h1:VGKsio1iZ53ukkedrLzMhdhage/gmWBx5NmmGpKIYE4=")
+
+  tar3 = bytes_new 4096
+  pkg_tar_append_entry tar3 (fmt "github.com/acme/nest@v1.0.0/ultra.json") '0' (_hc_b "{\"name\":\"github.com/acme/nest\",\"version\":\"1.0.0\"}\n") 0
+  pkg_tar_append_entry tar3 (fmt "github.com/acme/nest@v1.0.0/a/b/c.ultra") '0' (fmt "fn c() effects(pure); 3\n") 0
+  pkg_tar_append_entry tar3 (fmt "github.com/acme/nest@v1.0.0/a/a.ultra") '0' (fmt "fn a() effects(pure); 1\n") 0
+  pkg_tar_append_entry tar3 (fmt "github.com/acme/nest@v1.0.0/z/y/x/w.ultra") '0' (fmt "fn w() effects(pure); 9\n") 0
+  pkg_tar_finish tar3
+  gz3 = pkg_targz_compress tar3
+  u3 = pkg_cache_unpack_targz cdir gz3 (fmt "") (fmt "h1:y/Xqk2Yatmhbn2mdd0rzJiyaUg7s+JHgv+/nw7Ymd/I=") 3
+  assert_eq u3.ok 1
+  assert (_hc_eq u3.h1 "h1:y/Xqk2Yatmhbn2mdd0rzJiyaUg7s+JHgv+/nw7Ymd/I=")
+end

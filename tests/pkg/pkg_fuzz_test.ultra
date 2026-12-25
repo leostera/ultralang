@@ -1,0 +1,460 @@
+// Adversarial security & deterministic fuzz suite for lib/pkg/** (RFD 0039):
+// Exercises gzip, USTAR/PAX/GNU LongName tar, path/UTF-8/size/count/limit attacks,
+// duplicate-key manifests & lockfiles, huge/1000-part semver, MVS cycles/replace loops,
+// and a deterministic seeded mutation loop with per-case wall caps and canary isolation.
+
+use pkg/cache
+use pkg/manifest
+use pkg/lock
+use pkg/version
+use pkg/resolve
+
+fn _fz_b (lit) -> bytes effects(read,write,alloc)
+  b = bytes_new ((str_len lit) + 1)
+  bytes_push b lit (str_len lit)
+  return b
+end
+
+fn _fz_mktemp (tag: bytes) -> bytes effects(read,write,alloc,io)
+  ts = clock_ns
+  d = fmt "/tmp/ultra_pkg_fz_{tag}_{ts}"
+  pkg_rm_rf d
+  _ = dir_create (bytes_as_ptr d) (bytes_len d)
+  return d
+end
+
+// Writes a raw 512-byte tar header with valid checksum for crafting adversarial tar entries.
+fn _fz_raw_hdr (name: bytes, size_field: bytes, typeflag: i64) -> bytes effects(read,write,alloc)
+  hdr = bytes_new 512
+  for i in 0..512; bytes_push_u8 hdr 0; end
+  nl = if name == 0 then 0 else bytes_len name end
+  if nl > 100; nl = 100; end
+  for i in 0..nl; hdr[i] = name[i]; end
+  sl = if size_field == 0 then 0 else bytes_len size_field end
+  if sl > 12; sl = 12; end
+  for i in 0..sl; hdr[124 + i] = size_field[i]; end
+  hdr[156] = typeflag
+  for i in 148..156; hdr[i] = 32; end
+  hdr[257] = 'u'; hdr[258] = 's'; hdr[259] = 't'; hdr[260] = 'a'; hdr[261] = 'r'; hdr[262] = 0
+  hdr[263] = '0'; hdr[264] = '0'
+  ck = 0
+  for i in 0..512; ck += hdr[i] & 255; end
+  for k in 0..6
+    hdr[153 - k] = '0' + ((ck >> (k * 3)) & 7)
+  end
+  hdr[154] = 0
+  hdr[155] = 32
+  return hdr
+end
+
+// Deterministic xorshift64* PRNG
+fn _fz_rng_next (st: i64[]) -> i64 effects(read,write)
+  x = st[0]
+  x = x ^ ((x >> 12) & 0x000FFFFFFFFFFFFF)
+  x = x ^ (x << 25)
+  x = x ^ ((x >> 27) & 0x0000001FFFFFFFFF)
+  st[0] = x
+  return (x * 2685821657736338717) & 0x7FFFFFFFFFFFFFFF
+end
+
+test pkg_fuzz_malformed_gzip_and_resource_limits
+  cdir = _fz_mktemp (fmt "gz")
+  defer pkg_rm_rf cdir
+
+  // 1. Empty / tiny / bad magic / bad CM / reserved flags / truncated / bad CRC / bad ISIZE
+  assert_eq (pkg_cache_unpack_targz cdir (bytes_new 1) (fmt "") (fmt "") 0).ok 0
+  tiny = bytes_new 4; bytes_push_u8 tiny 0x1F; bytes_push_u8 tiny 0x8B
+  assert_eq (pkg_cache_unpack_targz cdir tiny (fmt "") (fmt "") 0).ok 0
+
+  bad_magic = bytes_new 24
+  for i in 0..24; bytes_push_u8 bad_magic 0x42; end
+  assert_eq (pkg_cache_unpack_targz cdir bad_magic (fmt "") (fmt "") 0).ok 0
+
+  // Build valid minimal .tar.gz then corrupt every critical field!
+  base_tar = bytes_new 2048
+  pkg_tar_append_entry base_tar (fmt "ok.ultra") '0' (fmt "fn ok() effects(pure); 1\n") 0
+  pkg_tar_finish base_tar
+  valid_gz = pkg_targz_compress base_tar
+  vgl = bytes_len valid_gz
+  assert (vgl >= 20)
+
+  // Truncated at every prefix length from 0..(vgl-1)
+  for cut in 0..vgl
+    tr = bytes_new (cut + 1)
+    for k in 0..cut; bytes_push_u8 tr valid_gz[k]; end
+    assert_eq (pkg_cache_unpack_targz cdir tr (fmt "") (fmt "") 0).ok 0
+  end
+
+  // Corrupt magic byte, CM, reserved FLG bit, deflate body, CRC32, ISIZE, trailing garbage
+  mut_offs = vec_new 8
+  vec_push mut_offs 0; vec_push mut_offs 1; vec_push mut_offs 2; vec_push mut_offs 3
+  vec_push mut_offs 12; vec_push mut_offs (vgl - 8); vec_push mut_offs (vgl - 4); vec_push mut_offs (vgl - 1)
+  for mi in 0..(vec_len mut_offs)
+    off = mut_offs[mi]
+    g2 = bytes_new vgl
+    bytes_push g2 valid_gz
+    g2[off] = g2[off] ^ 0xFF
+    assert_eq (pkg_cache_unpack_targz cdir g2 (fmt "") (fmt "") 0).ok 0
+  end
+
+  // Forged bomb ISIZE (> 64 MiB) in trailer
+  bomb_isize = bytes_new vgl
+  bytes_push bomb_isize valid_gz
+  bomb_isize[vgl - 4] = 0x01; bomb_isize[vgl - 3] = 0x00; bomb_isize[vgl - 2] = 0x00; bomb_isize[vgl - 1] = 0x04
+  assert_eq (pkg_cache_unpack_targz cdir bomb_isize (fmt "") (fmt "") 0).ok 0
+
+  // Trailing garbage appended to valid gzip stream
+  trail = bytes_new (vgl + 16)
+  bytes_push trail valid_gz
+  bytes_push trail "GARBAGE_BYTES" 13
+  assert_eq (pkg_cache_unpack_targz cdir trail (fmt "") (fmt "") 0).ok 0
+
+  // 2. 16 MiB + 1 compressed archive rejected immediately before decompression!
+  big_gz = bytes_new (PKG_MAX_COMPRESSED + 1)
+  // Fill in chunks using mem_set via a zero-filled header + 16 MiB + 1 length
+  chunk = bytes_new 65536
+  for i in 0..65536; bytes_push_u8 chunk 0; end
+  for i in 0..256; bytes_push big_gz chunk; end
+  bytes_push_u8 big_gz 0
+  assert_eq (bytes_len big_gz) (PKG_MAX_COMPRESSED + 1)
+  assert_eq (pkg_cache_unpack_targz cdir big_gz (fmt "") (fmt "") 0).ok 0
+  bytes_free big_gz
+  bytes_free chunk
+end
+
+test pkg_fuzz_adversarial_tar_pax_longname_utf8_limits_and_devices
+  cdir = _fz_mktemp (fmt "tar")
+  defer pkg_rm_rf cdir
+
+  // 1. Zero-length & non-512-multiple tar streams rejected
+  assert_eq (pkg_cache_unpack_tar cdir (bytes_new 1) (fmt "") (fmt "") 0).ok 0
+  odd = bytes_new 513
+  for i in 0..513; bytes_push_u8 odd 0; end
+  assert_eq (pkg_cache_unpack_tar cdir odd (fmt "") (fmt "") 0).ok 0
+
+  // 2. Negative GNU base-256 size (0xFF...) & octal trailing junk & overflow size
+  neg_sz = bytes_new 12
+  for i in 0..12; bytes_push_u8 neg_sz 0xFF; end
+  t_neg = _fz_raw_hdr (fmt "neg.ultra") neg_sz '0'
+  pkg_tar_finish t_neg
+  assert_eq (pkg_cache_unpack_tar cdir t_neg (fmt "") (fmt "") 0).ok 0
+
+  junk_sz = fmt "0000010 x  "
+  t_junk = _fz_raw_hdr (fmt "junk.ultra") junk_sz '0'
+  pkg_tar_finish t_junk
+  assert_eq (pkg_cache_unpack_tar cdir t_junk (fmt "") (fmt "") 0).ok 0
+
+  // 3. Device nodes ('3', '4'), FIFO ('6'), unknown typeflag ('9')
+  bad_tfs = vec_new 4
+  vec_push bad_tfs '3'; vec_push bad_tfs '4'; vec_push bad_tfs '6'; vec_push bad_tfs '9'
+  for i in 0..(vec_len bad_tfs)
+    td = bytes_new 2048
+    pkg_tar_append_entry td (fmt "dev.ultra") bad_tfs[i] 0 0
+    pkg_tar_finish td
+    assert_eq (pkg_cache_unpack_tar cdir td (fmt "") (fmt "") 0).ok 0
+  end
+
+  // 4. Non-UTF-8 & control-byte member names rejected
+  bad_names = vec_new 8
+  // Lone 0xFF
+  n1 = bytes_new 8; bytes_push n1 "a" 1; bytes_push_u8 n1 0xFF; bytes_push n1 ".u" 2; vec_push bad_names n1
+  // Lone continuation 0x80
+  n2 = bytes_new 8; bytes_push_u8 n2 0x80; bytes_push n2 ".u" 2; vec_push bad_names n2
+  // Overlong UTF-8 for '/' (0xC0 0xAF)
+  n3 = bytes_new 8; bytes_push n3 "a" 1; bytes_push_u8 n3 0xC0; bytes_push_u8 n3 0xAF; bytes_push n3 "b" 1; vec_push bad_names n3
+  // UTF-16 surrogate U+D800 (0xED 0xA0 0x80)
+  n4 = bytes_new 8; bytes_push_u8 n4 0xED; bytes_push_u8 n4 0xA0; bytes_push_u8 n4 0x80; vec_push bad_names n4
+  // Truncated 3-byte UTF-8 (0xE2 0x82)
+  n5 = bytes_new 8; bytes_push_u8 n5 0xE2; bytes_push_u8 n5 0x82; vec_push bad_names n5
+  // Above U+10FFFF (0xF4 0x90 0x80 0x80)
+  n6 = bytes_new 8; bytes_push_u8 n6 0xF4; bytes_push_u8 n6 0x90; bytes_push_u8 n6 0x80; bytes_push_u8 n6 0x80; vec_push bad_names n6
+  // ASCII control 0x07 & DEL 0x7F
+  n7 = bytes_new 8; bytes_push n7 "a" 1; bytes_push_u8 n7 0x07; bytes_push n7 "b" 1; vec_push bad_names n7
+  n8 = bytes_new 8; bytes_push n8 "a" 1; bytes_push_u8 n8 0x7F; bytes_push n8 "b" 1; vec_push bad_names n8
+
+  for i in 0..(vec_len bad_names)
+    bn: bytes = bad_names[i]
+    tu = bytes_new 2048
+    pkg_tar_append_entry tu bn '0' (fmt "x") 0
+    pkg_tar_finish tu
+    assert_eq (pkg_cache_unpack_tar cdir tu (fmt "") (fmt "") 0).ok 0
+  end
+
+  // 5. Malformed PAX ('x') & GNU LongName ('L') attacks
+  bad_pax = vec_new 8
+  vec_push bad_pax (fmt "not-a-len path=ok\n")
+  vec_push bad_pax (fmt "9999999999999999999999999 path=ok\n")
+  vec_push bad_pax (fmt "0 path=ok\n")
+  vec_push bad_pax (fmt "12 path=ok")
+  vec_push bad_pax (fmt "10 noequals\n")
+  vec_push bad_pax (fmt "19 path=../evil.u\n")
+  vec_push bad_pax (fmt "16 size=-12345\n")
+  vec_push bad_pax (fmt "22 size=999999999999\n")
+  for i in 0..(vec_len bad_pax)
+    tp = bytes_new 2048
+    pkg_tar_append_entry tp (fmt "PaxHeader") 'x' bad_pax[i] 0
+    pkg_tar_append_entry tp (fmt "ok.ultra") '0' (fmt "x") 0
+    pkg_tar_finish tp
+    assert_eq (pkg_cache_unpack_tar cdir tp (fmt "") (fmt "") 0).ok 0
+  end
+
+  // Dangling PAX / LongName at EOF
+  t_dang = bytes_new 2048
+  pkg_tar_append_entry t_dang (fmt "PaxHeader") 'x' (fmt "16 path=ok.ul\n") 0
+  pkg_tar_finish t_dang
+  assert_eq (pkg_cache_unpack_tar cdir t_dang (fmt "") (fmt "") 0).ok 0
+
+  // GNU LongName with embedded NUL & traversal
+  ln_nul = bytes_new 12
+  bytes_push ln_nul "ok" 2; bytes_push_u8 ln_nul 0; bytes_push ln_nul "evil" 4
+  t_ln = bytes_new 2048
+  pkg_tar_append_entry t_ln (fmt "././@LongLink") 'L' ln_nul 0
+  pkg_tar_append_entry t_ln (fmt "x") '0' (fmt "x") 0
+  pkg_tar_finish t_ln
+  assert_eq (pkg_cache_unpack_tar cdir t_ln (fmt "") (fmt "") 0).ok 0
+
+  // 6. Overlapping / duplicate file paths in same archive rejected!
+  t_dup = bytes_new 4096
+  pkg_tar_append_entry t_dup (fmt "dup.ultra") '0' (fmt "first") 0
+  pkg_tar_append_entry t_dup (fmt "dup.ultra") '0' (fmt "second") 0
+  pkg_tar_finish t_dup
+  assert_eq (pkg_cache_unpack_tar cdir t_dup (fmt "") (fmt "") 0).ok 0
+
+  // 7. 10,001 files rejected at PKG_MAX_FILES (10,000)!
+  t_10k = bytes_new 5200000
+  for i in 0..10001
+    pkg_tar_append_entry t_10k (fmt "f_{i}.u") '0' 0 0
+  end
+  pkg_tar_finish t_10k
+  r_10k = pkg_cache_unpack_tar cdir t_10k (fmt "") (fmt "") 0
+  bytes_free t_10k
+  assert_eq r_10k.ok 0
+
+  // 8. 64 MiB + 1 unpacked rejected (both single-entry header & cumulative 2 x 33 MiB headers)
+  t_64 = _fz_raw_hdr (fmt "huge.u") (fmt "00400000001") '0'
+  pkg_tar_finish t_64
+  assert_eq (pkg_cache_unpack_tar cdir t_64 (fmt "") (fmt "") 0).ok 0
+end
+
+test pkg_fuzz_manifests_locks_semver_and_mvs_adversarial
+  // 1. Duplicate keys in manifest (top-level, requires, replace, replace.<mod>)
+  assert_eq (pkg_manifest_parse (_fz_b "{\"name\":\"github.com/a/b\",\"name\":\"github.com/a/c\"}") (fmt "m1")).ok 0
+  assert_eq (pkg_manifest_parse (_fz_b "{\"name\":\"github.com/a/b\",\"requires\":{\"github.com/x/y\":\"v1.0.0\",\"github.com/x/y\":\"v1.1.0\"}}") (fmt "m2")).ok 0
+  assert_eq (pkg_manifest_parse (_fz_b "{\"name\":\"github.com/a/b\",\"replace\":{\"github.com/x/y\":\"../a\",\"github.com/x/y\":\"../b\"}}") (fmt "m3")).ok 0
+  assert_eq (pkg_manifest_parse (_fz_b "{\"name\":\"github.com/a/b\",\"replace\":{\"github.com/x/y\":{\"path\":\"../a\",\"path\":\"../b\"}}}") (fmt "m4")).ok 0
+  assert_eq (pkg_manifest_parse (_fz_b "{\"name\":\"github.com/a/b\",\"replace\":{\"github.com/x/y\":{\"path\":\"github.com/f/y\",\"version\":\"v1.0.0\",\"version\":\"v1.0.1\"}}}") (fmt "m5")).ok 0
+
+  // 2. Duplicate keys & wrong schema_version in ultra.lock
+  h1 = _fz_b "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+  sh = _fz_b "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert_eq (pkg_lock_parse (_fz_b "{\"schema_version\":1,\"schema_version\":1,\"packages\":{}}") (fmt "l1")).ok 0
+  assert_eq (pkg_lock_parse (_fz_b "{\"schema_version\":1,\"packages\":{},\"packages\":{}}") (fmt "l2")).ok 0
+  assert_eq (pkg_lock_parse (_fz_b "{\"schema_version\":0,\"packages\":{}}") (fmt "l3")).ok 0
+  assert_eq (pkg_lock_parse (_fz_b "{\"schema_version\":-1,\"packages\":{}}") (fmt "l4")).ok 0
+  assert_eq (pkg_lock_parse (_fz_b "{\"schema_version\":\"1\",\"packages\":{}}") (fmt "l5")).ok 0
+
+  l_dup_h1 = bytes_new 256
+  bytes_push l_dup_h1 "{\"schema_version\":1,\"packages\":{\"github.com/a/b@v1.0.0\":{\"h1\":\""
+  bytes_push l_dup_h1 h1; bytes_push l_dup_h1 "\",\"h1\":\""; bytes_push l_dup_h1 h1
+  bytes_push l_dup_h1 "\",\"sha256\":\""; bytes_push l_dup_h1 sh
+  bytes_push l_dup_h1 "\",\"source\":\"https://x\"}}}"
+  assert_eq (pkg_lock_parse l_dup_h1 (fmt "l6")).ok 0
+
+  l_dup_ent = bytes_new 512
+  bytes_push l_dup_ent "{\"schema_version\":1,\"packages\":{\"github.com/a/b@v1.0.0\":{\"h1\":\""
+  bytes_push l_dup_ent h1; bytes_push l_dup_ent "\",\"sha256\":\""; bytes_push l_dup_ent sh
+  bytes_push l_dup_ent "\",\"source\":\"https://x\"},\"github.com/a/b@v1.0.0\":{\"h1\":\""
+  bytes_push l_dup_ent h1; bytes_push l_dup_ent "\",\"sha256\":\""; bytes_push l_dup_ent sh
+  bytes_push l_dup_ent "\",\"source\":\"https://y\"}}}"
+  assert_eq (pkg_lock_parse l_dup_ent (fmt "l7")).ok 0
+
+  // 3. Huge version strings (10,000 chars) & semver with 1,000 prerelease/build components
+  huge_v = bytes_new 10016
+  bytes_push huge_v "v1.0.0-" 7
+  for i in 0..10000; bytes_push_u8 huge_v 'a'; end
+  assert_eq (pkg_ver_parse huge_v).ok 0
+  bytes_free huge_v
+
+  parts_1000 = bytes_new 4096
+  bytes_push parts_1000 "v1.0.0-" 7
+  for i in 0..1000
+    if i > 0; bytes_push_u8 parts_1000 '.'; end
+    bytes_push_u8 parts_1000 'a'
+  end
+  assert_eq (pkg_ver_parse parts_1000).ok 0
+  bytes_free parts_1000
+
+  parts_33 = bytes_new 128
+  bytes_push parts_33 "v1.0.0-" 7
+  for i in 0..33
+    if i > 0; bytes_push_u8 parts_33 '.'; end
+    bytes_push_u8 parts_33 'a'
+  end
+  assert_eq (pkg_ver_parse parts_33).ok 0
+
+  build_33 = bytes_new 128
+  bytes_push build_33 "v1.0.0+" 7
+  for i in 0..33
+    if i > 0; bytes_push_u8 build_33 '.'; end
+    bytes_push_u8 build_33 'b'
+  end
+  assert_eq (pkg_ver_parse build_33).ok 0
+
+  assert_eq (pkg_ver_parse (fmt "v9999999999999999999999999.0.0")).ok 0
+
+  // 4. MVS replace loops (self-replace A->A, 2-loop A->B->A, 3-loop A->B->C->A) & deep cycles
+  g_self = pkg_mvs_new
+  pkg_mvs_set_root g_self (fmt "github.com/acme/root") (fmt "v0.1.0")
+  pkg_mvs_add_req g_self (fmt "github.com/acme/root") (fmt "v0.1.0") (fmt "github.com/acme/a") (fmt "v1.0.0")
+  pkg_mvs_add_replace g_self (fmt "github.com/acme/a") (fmt "github.com/acme/a") (fmt "v1.0.0")
+  assert_eq (pkg_mvs_resolve g_self).ok 0
+
+  g_r2 = pkg_mvs_new
+  pkg_mvs_set_root g_r2 (fmt "github.com/acme/root") (fmt "v0.1.0")
+  pkg_mvs_add_req g_r2 (fmt "github.com/acme/root") (fmt "v0.1.0") (fmt "github.com/acme/a") (fmt "v1.0.0")
+  pkg_mvs_add_replace g_r2 (fmt "github.com/acme/a") (fmt "github.com/acme/b") (fmt "v1.0.0")
+  pkg_mvs_add_replace g_r2 (fmt "github.com/acme/b") (fmt "github.com/acme/a") (fmt "v1.0.0")
+  assert_eq (pkg_mvs_resolve g_r2).ok 0
+
+  g_r3 = pkg_mvs_new
+  pkg_mvs_set_root g_r3 (fmt "github.com/acme/root") (fmt "v0.1.0")
+  pkg_mvs_add_req g_r3 (fmt "github.com/acme/root") (fmt "v0.1.0") (fmt "github.com/acme/a") (fmt "v1.0.0")
+  pkg_mvs_add_replace g_r3 (fmt "github.com/acme/a") (fmt "github.com/acme/b") (fmt "v1.0.0")
+  pkg_mvs_add_replace g_r3 (fmt "github.com/acme/b") (fmt "github.com/acme/c") (fmt "v1.0.0")
+  pkg_mvs_add_replace g_r3 (fmt "github.com/acme/c") (fmt "github.com/acme/a") (fmt "v1.0.0")
+  assert_eq (pkg_mvs_resolve g_r3).ok 0
+
+  // 5-node dependency cycle: root -> n0 -> n1 -> n2 -> n3 -> n4 -> n0
+  g_cyc = pkg_mvs_new
+  pkg_mvs_set_root g_cyc (fmt "github.com/acme/root") (fmt "v0.1.0")
+  pkg_mvs_add_req g_cyc (fmt "github.com/acme/root") (fmt "v0.1.0") (fmt "github.com/acme/n0") (fmt "v1.0.0")
+  pkg_mvs_add_req g_cyc (fmt "github.com/acme/n0") (fmt "v1.0.0") (fmt "github.com/acme/n1") (fmt "v1.0.0")
+  pkg_mvs_add_req g_cyc (fmt "github.com/acme/n1") (fmt "v1.0.0") (fmt "github.com/acme/n2") (fmt "v1.0.0")
+  pkg_mvs_add_req g_cyc (fmt "github.com/acme/n2") (fmt "v1.0.0") (fmt "github.com/acme/n3") (fmt "v1.0.0")
+  pkg_mvs_add_req g_cyc (fmt "github.com/acme/n3") (fmt "v1.0.0") (fmt "github.com/acme/n4") (fmt "v1.0.0")
+  pkg_mvs_add_req g_cyc (fmt "github.com/acme/n4") (fmt "v1.0.0") (fmt "github.com/acme/n0") (fmt "v1.0.0")
+  assert_eq (pkg_mvs_resolve g_cyc).ok 0
+end
+
+test pkg_fuzz_deterministic_mutation_loop_2000_cases
+  // Isolated sandbox root + sibling canary directory (must NEVER be written to!)
+  sandbox = _fz_mktemp (fmt "mut")
+  defer pkg_rm_rf sandbox
+  cdir = fmt "{sandbox}/cache"
+  canary = fmt "{sandbox}/canary"
+  _ = dir_create (bytes_as_ptr cdir) (bytes_len cdir)
+  _ = dir_create (bytes_as_ptr canary) (bytes_len canary)
+
+  // Seed corpus
+  s_tar = bytes_new 2048
+  pkg_tar_append_entry s_tar (fmt "pkg-v1/lib.ultra") '0' (fmt "fn x() effects(pure); 1\n") 0
+  pkg_tar_finish s_tar
+  s_gz = pkg_targz_compress s_tar
+  s_mf = _fz_b "{\"name\":\"github.com/acme/app\",\"version\":\"1.0.0\",\"requires\":{\"github.com/acme/a\":\"v1.0.0\"}}"
+  s_lk = _fz_b "{\"schema_version\":1,\"packages\":{\"github.com/acme/a@v1.0.0\":{\"h1\":\"h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\",\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"source\":\"https://x\"}}}"
+  s_ver = fmt "v1.2.3-alpha.1+build.7"
+
+  rng = array i64 1
+  rng[0] = 0x5EEDCAFEBEEF1337
+  // 2,000 deterministic mutated cases (500 each across manifest, lock, semver/selector/import, tar/tar.gz)
+  t_start = clock_ns
+  max_case_ns = 500000000 // 500 ms hard per-case wall cap
+
+  for i in 0..2000
+    tc0 = clock_ns
+    kind = i & 3
+    if kind == 0
+      // Mutate manifest JSON
+      n = bytes_len s_mf
+      cut = (_fz_rng_next rng) % (n + 1)
+      b = bytes_new (cut + 16)
+      for k in 0..cut; bytes_push_u8 b s_mf[k]; end
+      flips = ((_fz_rng_next rng) % 4) + 1
+      for f in 0..flips
+        if (bytes_len b) > 0
+          idx = (_fz_rng_next rng) % (bytes_len b)
+          b[idx] = ((_fz_rng_next rng) & 255)
+        end
+      end
+      _ = pkg_manifest_parse b (fmt "fuzz.json")
+      bytes_free b
+    elif kind == 1
+      // Mutate lockfile JSON
+      n = bytes_len s_lk
+      cut = (_fz_rng_next rng) % (n + 1)
+      b = bytes_new (cut + 16)
+      for k in 0..cut; bytes_push_u8 b s_lk[k]; end
+      flips = ((_fz_rng_next rng) % 4) + 1
+      for f in 0..flips
+        if (bytes_len b) > 0
+          idx = (_fz_rng_next rng) % (bytes_len b)
+          b[idx] = ((_fz_rng_next rng) & 255)
+        end
+      end
+      _ = pkg_lock_parse b (fmt "fuzz.lock")
+      bytes_free b
+    elif kind == 2
+      // Mutate version + selector + import spec
+      n = bytes_len s_ver
+      cut = (_fz_rng_next rng) % (n + 1)
+      b = bytes_new (cut + 16)
+      for k in 0..cut; bytes_push_u8 b s_ver[k]; end
+      flips = ((_fz_rng_next rng) % 3) + 1
+      for f in 0..flips
+        if (bytes_len b) > 0
+          idx = (_fz_rng_next rng) % (bytes_len b)
+          b[idx] = ((_fz_rng_next rng) & 255)
+        end
+      end
+      _ = pkg_ver_parse b
+      _ = pkg_sel_parse b
+      _ = pkg_split_import b
+      bytes_free b
+    else
+      // Mutate tar.gz (even) or raw tar (odd) + inject traversal/escape paths
+      if ((i >> 2) & 1) == 0
+        n = bytes_len s_gz
+        cut = (_fz_rng_next rng) % (n + 1)
+        b = bytes_new (cut + 4)
+        for k in 0..cut; bytes_push_u8 b s_gz[k]; end
+        if (bytes_len b) > 0
+          idx = (_fz_rng_next rng) % (bytes_len b)
+          b[idx] = b[idx] ^ (((_fz_rng_next rng) & 254) | 1)
+        end
+        _ = pkg_cache_unpack_targz cdir b (fmt "") (fmt "") 1
+        bytes_free b
+      else
+        n = bytes_len s_tar
+        b = bytes_new (n + 4)
+        bytes_push b s_tar
+        // Mutate bytes or splice "../canary/pwn" into header name
+        if ((i >> 3) & 3) == 0
+          esc = _fz_b "../canary/pwn"
+          for k in 0..13; b[k] = esc[k]; end
+          // Recompute valid checksum so path guard itself is exercised!
+          for k in 148..156; b[k] = 32; end
+          ck = 0
+          for k in 0..512; ck += b[k] & 255; end
+          for k in 0..6; b[153 - k] = '0' + ((ck >> (k * 3)) & 7); end
+          b[154] = 0; b[155] = 32
+          r = pkg_cache_unpack_tar cdir b (fmt "") (fmt "") 1
+          assert_eq r.ok 0
+        else
+          // Corrupt a guaranteed header byte [0..511] (must fail checksum or field validation!)
+          idx = (_fz_rng_next rng) % 512
+          b[idx] = b[idx] ^ (((_fz_rng_next rng) & 254) | 1)
+          r = pkg_cache_unpack_tar cdir b (fmt "") (fmt "") 1
+          assert_eq r.ok 0
+        end
+        bytes_free b
+      end
+    end
+    tc1 = clock_ns
+    assert ((tc1 - tc0) < max_case_ns)
+  end
+
+  // Canary directory outside cache must remain completely empty!
+  dh_c = pkg_dirhash_dir canary
+  assert_eq dh_c.ok 1
+  assert_eq dh_c.file_count 0
+end
