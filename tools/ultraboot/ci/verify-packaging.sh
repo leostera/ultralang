@@ -231,4 +231,51 @@ EOF
   '
 )
 
-printf 'packaging: clean-prefix install.sh smoke test PASS (%s: ultrac + ultra + stdlib auto-discovery)\n' "$HOST"
+# Verify install.sh CLI flag handling (--version, --version=, --help, fail-closed errors)
+sh "$INSTALLER" --help | grep -F -- "--version" >/dev/null || {
+  printf 'error: install.sh --help missing --version\n' >&2
+  exit 1
+}
+if sh "$INSTALLER" --version >/dev/null 2>&1; then
+  printf 'error: install.sh accepted --version with missing argument\n' >&2
+  exit 1
+fi
+if sh "$INSTALLER" --unknown-flag >/dev/null 2>&1; then
+  printf 'error: install.sh accepted unknown flag\n' >&2
+  exit 1
+fi
+PREFIX_BIN2="${TMP_WORK}/prefix2/bin"
+ULTRA_ARCHIVE="$HOST_ARCHIVE" \
+ULTRA_SHA256SUMS="$SUMS_FILE" \
+ULTRA_INSTALL_DIR="$PREFIX_BIN2" \
+  sh "$INSTALLER" --version v0.89 > "${TMP_WORK}/install_ver.log" 2>&1 || {
+    cat "${TMP_WORK}/install_ver.log" >&2
+    exit 1
+  }
+PREFIX_BIN3="${TMP_WORK}/prefix3/bin"
+ULTRA_ARCHIVE="$HOST_ARCHIVE" \
+ULTRA_SHA256SUMS="$SUMS_FILE" \
+ULTRA_INSTALL_DIR="$PREFIX_BIN3" \
+  sh "$INSTALLER" --version=0.89 > "${TMP_WORK}/install_ver_eq.log" 2>&1 || {
+    cat "${TMP_WORK}/install_ver_eq.log" >&2
+    exit 1
+  }
+# Verify --version / --version= / ULTRA_VERSION resolve releases/download/<tag> (never latest)
+sed 's/^main "\$@"$/parse_args "$@"; release_base_url/' "$INSTALLER" > "${TMP_WORK}/install_probe.sh"
+BASE_V="$(sh "${TMP_WORK}/install_probe.sh" --version v0.89)"
+[ "$BASE_V" = "https://github.com/leostera/ultralang/releases/download/v0.89" ] || {
+  printf 'error: install.sh --version v0.89 resolved unexpected URL: %s\n' "$BASE_V" >&2
+  exit 1
+}
+BASE_V2="$(sh "${TMP_WORK}/install_probe.sh" --version=0.89)"
+[ "$BASE_V2" = "https://github.com/leostera/ultralang/releases/download/v0.89" ] || {
+  printf 'error: install.sh --version=0.89 resolved unexpected URL: %s\n' "$BASE_V2" >&2
+  exit 1
+}
+BASE_ENV="$(ULTRA_VERSION=v0.89 sh "${TMP_WORK}/install_probe.sh")"
+[ "$BASE_ENV" = "https://github.com/leostera/ultralang/releases/download/v0.89" ] || {
+  printf 'error: ULTRA_VERSION=v0.89 resolved unexpected URL: %s\n' "$BASE_ENV" >&2
+  exit 1
+}
+
+printf 'packaging: clean-prefix install.sh smoke test PASS (%s: ultrac + ultra + stdlib auto-discovery + --version)\n' "$HOST"

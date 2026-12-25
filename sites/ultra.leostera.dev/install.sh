@@ -2,6 +2,7 @@
 # UltraLang installer — installs `ultra` and `ultrac` from GitHub Releases.
 # Usage:
 #   curl -fsSL https://ultra.leostera.dev/install.sh | sh
+#   curl -fsSL https://ultra.leostera.dev/install.sh | sh -s -- --version v0.89
 #
 # Optional environment variables:
 #   ULTRA_INSTALL_DIR  Destination bin directory (default: $HOME/.local/bin)
@@ -314,7 +315,50 @@ EOF
   mv -f "$tmp_dst" "$dst"
 }
 
+usage() {
+  say "Usage: install.sh [--version <tag>] [--help]"
+  say ""
+  say "Options:"
+  say "  --version <tag>   Release tag to install, e.g. v0.89 or 0.89 (default: latest)"
+  say "  -h, --help        Show this help message"
+  say ""
+  say "Environment variables:"
+  say "  ULTRA_VERSION, ULTRA_INSTALL_DIR, ULTRA_SHARE_DIR, ULTRA_LIBC, ULTRA_REPO"
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --version)
+        [ "$#" -ge 2 ] || err "missing value for --version"
+        [ -n "$2" ] || err "empty value for --version"
+        VERSION="$2"
+        shift 2
+        ;;
+      --version=*)
+        val="${1#--version=}"
+        [ -n "$val" ] || err "empty value for --version"
+        VERSION="$val"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        [ "$#" -eq 0 ] || err "unexpected positional argument: $1"
+        ;;
+      *)
+        err "unknown option: $1 (try --help)"
+        ;;
+    esac
+  done
+}
+
 main() {
+  parse_args "$@"
+
   need_cmd tar
   need_cmd awk
   need_cmd sed
