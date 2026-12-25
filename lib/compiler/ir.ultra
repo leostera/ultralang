@@ -1328,6 +1328,7 @@ fn __u_tok_opens_operand (c:__UComp, idx) effects(read,write,alloc)
 
 // `true` and `false` are the integers 1 and 0. `and` and `or` after a value are the
 // operators && and ||; before their operands they stay the bitwise builtins (`and x 1`).
+// `is` after a value tests it against a pattern.
 fn __u_word_token (c:__UComp, idx) effects(read,write,alloc)
   c.tcnt = idx + 1
   prev = if idx > 0 then c.tkind[idx - 1] else 5 end
@@ -1341,9 +1342,10 @@ fn __u_word_token (c:__UComp, idx) effects(read,write,alloc)
   end
   if prev == 3 || prev == 5 || prev == 6; return 0; end
   if prev == 1 && (__u_tok_opens_operand c (idx - 1)) != 0; return 0; end
+  c.tkind[idx] = 5
+  if (__u_tok_eq c idx "is" 2) != 0; return 0; end
   c.toff[idx] = if l == 3 then "&&" else "||" end
   c.tlen[idx] = 2
-  c.tkind[idx] = 5
   return 0
 
 fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
@@ -1385,7 +1387,7 @@ fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
       ot = tcnt
       to[ot] = (p + s); tl[ot] = (i - s); tk[ot] = 1; tv[ot] = 0; ta[ot] = adj
       wl = i - s
-      if wl < 6 && ((ch == 'a' && wl == 3 && (mem_eq (p + s) "and" 3) != 0) || (ch == 'o' && wl == 2 && (_p_u8[s + 1]) == 'r') || (ch == 't' && wl == 4 && (mem_eq (p + s) "true" 4) != 0) || (ch == 'f' && wl == 5 && (mem_eq (p + s) "false" 5) != 0))
+      if wl < 6 && ((ch == 'a' && wl == 3 && (mem_eq (p + s) "and" 3) != 0) || (ch == 'o' && wl == 2 && (_p_u8[s + 1]) == 'r') || (ch == 'i' && wl == 2 && (_p_u8[s + 1]) == 's') || (ch == 't' && wl == 4 && (mem_eq (p + s) "true" 4) != 0) || (ch == 'f' && wl == 5 && (mem_eq (p + s) "false" 5) != 0))
         __u_word_token c ot
       end
       adj = 1; tcnt += 1
@@ -1742,6 +1744,7 @@ fn __u_infix_info (c:__UComp, idx) effects(read)
       if c0 == '!'; return (6 << 8) | 9; end
       if c0 == '<'; return (6 << 8) | 11; end
       if c0 == '>'; return (6 << 8) | 13; end
+    elif c0 == 'i' && c1 == 's'; return (6 << 8) | 21
     elif c0 == '&' && c1 == '&'; return (2 << 8) | 19
     elif c0 == '|' && c1 == '|'; return (1 << 8) | 20
     elif c0 == '<' && c1 == '<'; return (7 << 8) | 17
@@ -9179,6 +9182,12 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
       return 0
     end
     lhs_is_rel = is_rel
+    if op == 21
+      c.tpos = c.tpos + 1
+      lhs = __u_parse_is c lhs c.last_expr_kind c.last_str_id end_pos
+      if c.had_err != 0; return 0; end
+      continue
+    end
     if op == 19
       op_pos_sc = c.tpos
       c.tpos = op_pos_sc + 1
@@ -10020,6 +10029,521 @@ fn __u_open_if (c:__UComp, start_i, assign_slot, do_ret) effects(read,write,allo
   cfl_if[d_if - 1] = if pol_if < 0 then ((vec_len cfp_if) - off_if) else 0 end
   return 0
 
+// ---- Patterns, shared by `match` arms and `x is ..` ----
+
+fn __u_pat_ident (c:__UComp, idx, stop) effects(read)
+  return if idx < stop && (__u_tok_kind c idx) == 1 then 1 else 0 end
+
+fn __u_pat_op (c:__UComp, idx, stop, op:str) effects(read)
+  return if idx < stop && (__u_tok_kind c idx) == 5 && (__u_tok_eq c idx op (str_len op)) != 0 then 1 else 0 end
+
+// 1 when a constant can start at token idx, so `10..` before anything else is an open range.
+fn __u_pat_starts_const (c:__UComp, idx, stop) effects(read,write,alloc)
+  if idx >= stop; return 0; end
+  if (__u_tok_kind c idx) == 2; return 1; end
+  if (__u_pat_op c idx stop "-") != 0; return if idx + 1 < stop && (__u_tok_kind c (idx + 1)) == 2 then 1 else 0 end; end
+  if (__u_tok_kind c idx) != 1; return 0; end
+  p = __u_tok_ptr c idx; l = __u_tok_len c idx
+  if (map_has c.ct_var_map p l) != 0 || (__u_sym_has c c.sconst_map p l) != 0; return 1; end
+  if (__u_pat_op c (idx + 1) stop ".") == 0; return 0; end
+  if (__u_sym_get c c.enum_map p l -1) >= 0; return 1; end
+  return if (__u_resolve_alias c p l) > 0 then 1 else 0 end
+
+// Reads one constant of an integer or enum pattern: a number, a constant, or a variant of enum
+// `eid` (-1 when unknown). out = value, next token, enum id or -1, variant index.
+fn __u_pat_const (c:__UComp, pi, stop, eid, out:i64[]) effects(read,write,alloc)
+  out[2] = -1; out[3] = -1
+  if pi < stop && (__u_tok_kind c pi) == 2
+    out[0] = __u_tok_val c pi; out[1] = pi + 1
+    return 1
+  end
+  if (__u_pat_op c pi stop "-") != 0 && pi + 1 < stop && (__u_tok_kind c (pi + 1)) == 2
+    out[0] = 0 - (__u_tok_val c (pi + 1)); out[1] = pi + 2
+    return 1
+  end
+  if (__u_pat_ident c pi stop) == 0
+    __u_err_tok c "match arm on an integer expects a number, a range a..b, or a constant" 69 pi
+    return 0
+  end
+  pp = __u_tok_ptr c pi; pl = __u_tok_len c pi
+  ceid = -1; vpos = -1
+  if (__u_pat_op c (pi + 1) stop ".") != 0 && (__u_pat_ident c (pi + 2) stop) != 0
+    mid = __u_resolve_alias c pp pl
+    if mid > 0
+      sp = __u_tok_ptr c (pi + 2); sl = __u_tok_len c (pi + 2)
+      if (__u_check_alias_vis c mid sp sl) == 0; return 0; end
+      ceid = __u_alias_sym_get c mid c.enum_map sp sl -1
+      if ceid >= 0 && (__u_pat_op c (pi + 3) stop ".") != 0 && (__u_pat_ident c (pi + 4) stop) != 0
+        vpos = pi + 4
+      elif (__u_alias_sym_has c mid c.sconst_map sp sl) != 0
+        out[0] = __u_alias_sym_get c mid c.sconst_map sp sl 0; out[1] = pi + 3
+        return 1
+      else
+        __u_err c "unknown aliased symbol in match arm" 35
+        return 0
+      end
+    end
+  end
+  if vpos < 0
+    ceid = __u_sym_get c c.enum_map pp pl -1
+    if ceid >= 0
+      if (__u_pat_op c (pi + 1) stop ".") != 0 && (__u_pat_ident c (pi + 2) stop) != 0; vpos = pi + 2
+      elif (__u_pat_op c (pi + 1) stop ":") != 0 && (__u_pat_op c (pi + 2) stop ":") != 0 && (__u_pat_ident c (pi + 3) stop) != 0; vpos = pi + 3
+      else
+        __u_err c "match arm enum expects Enum.Variant" 35
+        return 0
+      end
+    elif eid >= 0
+      ceid = eid; vpos = pi
+    end
+  end
+  if vpos >= 0
+    ek = bytes_new 48
+    bytes_push_i64 ek ceid; bytes_push_u8 ek ':'
+    bytes_push ek (__u_tok_ptr c vpos) (__u_tok_len c vpos)
+    vid = map_get_i64 c.evar_map (bytes_as_ptr ek) (bytes_len ek) -1
+    if vid >= 0
+      vals:vec = c.evar_vals
+      out[0] = ptr_read_i64 (vec_ptr vals) (vid << 3); out[1] = vpos + 1; out[2] = ceid; out[3] = vid
+      return 1
+    end
+    if vpos != pi || ((map_has c.ct_var_map pp pl) == 0 && (__u_sym_has c c.sconst_map pp pl) == 0)
+      __u_err c "unknown enum variant in match arm" 33
+      return 0
+    end
+  end
+  out[1] = pi + 1
+  if (map_has c.ct_var_map pp pl) != 0; out[0] = map_get_i64 c.ct_var_map pp pl 0; return 1; end
+  if (__u_sym_has c c.sconst_map pp pl) != 0; out[0] = __u_sym_get c c.sconst_map pp pl 0; return 1; end
+  __u_err_tok c "unknown constant or variant in match arm (the default arm is _ =>)" 66 pi
+  return 0
+
+// Reads one integer or enum alternative: a constant, `a..b`, `a..=b`, `a..`, `..b` or `..=b`.
+// out[0]..out[3] as __u_pat_const, out[4] = last value included.
+fn __u_pat_int (c:__UComp, pi, stop, eid, out:i64[]) effects(read,write,alloc)
+  lo = 1 << 63
+  hi = 0 - 1 - lo
+  if (__u_pat_op c pi stop "..") != 0
+    out[1] = pi; out[2] = -1; out[3] = -1
+  else
+    if (__u_pat_const c pi stop eid out) == 0; return 0; end
+    out[4] = out[0]
+    if out[2] >= 0 || (__u_pat_op c out[1] stop "..") == 0; return 1; end
+    lo = out[0]
+  end
+  pi = out[1] + 1
+  incl = __u_pat_op c pi stop "="
+  pi += incl
+  if (__u_pat_starts_const c pi stop) != 0
+    if (__u_pat_const c pi stop -1 out) == 0; return 0; end
+    hi = out[0]
+    if hi < lo || (hi == lo && incl == 0)
+      __u_err c "range in match arm is empty" 27
+      return 0
+    end
+    if incl == 0; hi -= 1; end
+  elif incl != 0 || out[1] + 1 != pi || lo == (1 << 63)
+    __u_err c "range pattern is a..b, a..=b, a.. or ..b" 40
+    return 0
+  else
+    out[1] = pi
+  end
+  out[0] = lo; out[4] = hi
+  return 1
+
+// 1 when x is in lo..=hi.
+fn __u_emit_in_range (c:__UComp, x, lo, hi) effects(read,write,alloc)
+  lo_s = __u_alloc_tmp c; __u_emit c 1 lo_s lo 0
+  if lo == hi
+    eq = __u_alloc_tmp c; __u_emit c 8 eq x lo_s
+    return eq
+  end
+  ge = __u_alloc_tmp c; __u_emit c 13 ge x lo_s
+  if hi == 0 - 1 - (1 << 63); return ge; end
+  hi_s = __u_alloc_tmp c; __u_emit c 1 hi_s hi 0
+  le = __u_alloc_tmp c; __u_emit c 11 le x hi_s
+  if lo == (1 << 63); return le; end
+  both = __u_alloc_tmp c; __u_emit c 14 both ge le
+  return both
+
+// Sorts the ranges lo[i]..=hi[i] and joins the ones that touch.
+fn __u_ranges_join (lo:vec, hi:vec) effects(read,write,alloc)
+  lp = ptr_cast(i64, vec_ptr lo); hp = ptr_cast(i64, vec_ptr hi)
+  n = vec_len lo
+  for i in 1..n
+    l = lp[i]; h = hp[i]; j = i
+    while j > 0 && lp[j - 1] > l; lp[j] = lp[j - 1]; hp[j] = hp[j - 1]; j -= 1; end
+    lp[j] = l; hp[j] = h
+  end
+  k = 0
+  for i in 1..n
+    if hp[k] + 1 >= lp[i] || hp[k] == 0 - 1 - (1 << 63)
+      if hp[i] > hp[k]; hp[k] = hp[i]; end
+    else
+      k += 1
+      lp[k] = lp[i]; hp[k] = hp[i]
+    end
+  end
+  if n > 0; vec_trunc lo (k + 1); vec_trunc hi (k + 1); end
+  return 0
+
+// 1 when the lo, hi pairs together take in every integer.
+fn __u_ranges_cover_all (pairs:vec) effects(read,write,alloc)
+  lo = vec_new 8; hi = vec_new 8
+  for i in 0..((vec_len pairs) >> 1)
+    vec_push lo (ptr_read_i64 (vec_ptr pairs) (i << 4)); vec_push hi (ptr_read_i64 (vec_ptr pairs) ((i << 4) + 8))
+  end
+  __u_ranges_join lo hi
+  if (vec_len lo) != 1; return 0; end
+  return if (ptr_read_i64 (vec_ptr lo) 0) == (1 << 63) && (ptr_read_i64 (vec_ptr hi) 0) == 0 - 1 - (1 << 63) then 1 else 0 end
+
+// 1 when x is in any of the ranges. Three or more within 64 values share one bit mask.
+fn __u_emit_in_set (c:__UComp, x, lo:vec, hi:vec) effects(read,write,alloc)
+  __u_ranges_join lo hi
+  lp = ptr_cast(i64, vec_ptr lo); hp = ptr_cast(i64, vec_ptr hi)
+  n = vec_len lo
+  acc = -1
+  i = 0
+  while i < n
+    j = i
+    if lp[i] != (1 << 63)
+      while j + 1 < n && hp[j + 1] < lp[i] + 64 && hp[j + 1] > lp[i]; j += 1; end
+    end
+    one = -1
+    if j - i < 2 || c.cur_fn_is_kernel != 0
+      j = i
+      one = __u_emit_in_range c x lp[i] hp[i]
+    else
+      base = if lp[i] >= 0 && hp[j] < 64 then 0 else lp[i] end
+      mask = 0
+      for r in i..(j + 1)
+        for v in (lp[r] - base)..(hp[r] - base + 1); mask |= 1 << v; end
+      end
+      off = x
+      if base != 0
+        b_s = __u_alloc_tmp c; __u_emit c 1 b_s base 0
+        off = __u_alloc_tmp c; __u_emit c 4 off x b_s
+      end
+      c63 = __u_alloc_tmp c; __u_emit c 1 c63 63 0
+      sh = __u_alloc_tmp c; __u_emit c 14 sh off c63
+      m_s = __u_alloc_tmp c; __u_emit c 1 m_s mask 0
+      bits = __u_alloc_tmp c; __u_emit c 18 bits m_s sh
+      in_r = __u_emit_in_range c x lp[i] hp[j]
+      one = __u_alloc_tmp c; __u_emit c 14 one bits in_r
+    end
+    if acc < 0; acc = one
+    else
+      or_s = __u_alloc_tmp c; __u_emit c 15 or_s acc one
+      acc = or_s
+    end
+    i = j + 1
+  end
+  return acc
+
+fn __u_emit_text_eq (c:__UComp, p1, l1, p2, l2) effects(read,write,alloc)
+  __u_emit c 28 0 p1 0; __u_emit c 28 1 l1 0
+  __u_emit c 28 2 p2 0; __u_emit c 28 3 l2 0
+  eq = __u_alloc_tmp c; __u_emit c 45 eq 61 4
+  return eq
+
+// 1 when literal sid is a template such as "/kv/{key}".
+fn __u_pat_has_hole (c:__UComp, sid) effects(read)
+  p = ptr_cast(u8, (bytes_as_ptr c.str_data) + (ptr_read_i64 (vec_ptr c.str_off) (sid << 3)))
+  n = ptr_read_i64 (vec_ptr c.str_len) (sid << 3)
+  i = 0
+  while i < n
+    if p[i] == '{'
+      j = i + 1
+      if j < n && p[j] == '{'; i += 2; continue; end
+      while j < n && ((p[j] >= 'a' && p[j] <= 'z') || (p[j] >= 'A' && p[j] <= 'Z') || p[j] == '_' || (j > i + 1 && p[j] >= '0' && p[j] <= '9')); j += 1; end
+      if j > i + 1 && j < n && p[j] == '}'; return 1; end
+    end
+    i += 1
+  end
+  return 0
+
+// Declares name as a slice local at ptr_s, len_s.
+fn __u_pat_bind_slice (c:__UComp, np, nl, ptr_s, len_s) effects(read,write,alloc)
+  if nl == 1 && (mem_eq np "_" 1) != 0; return 0; end
+  slot = map_get_i64 c.loc_map np nl -1
+  if slot < 0
+    slot = __u_alloc_tmp c
+    map_set_i64 c.loc_map np nl slot
+  end
+  map_set_i64 c.loc_kind np nl 0
+  __u_emit c 2 slot (__u_bind_text c np nl slot ptr_s 0 (0 - 1000 - len_s)) 0
+  return 0
+
+// Matches the text at ptr_s, len_s against template sid. Each hole takes the text up to the
+// first occurrence of what follows it, the last one what is left. Returns a slot holding 1 on a
+// match; the holes are then slices of the text.
+fn __u_emit_pat_template (c:__UComp, ptr_s, len_s, sid) effects(read,write,alloc)
+  cv:vec = c.code
+  n = ptr_read_i64 (vec_ptr c.str_len) (sid << 3)
+  t = bytes_new (n + 1)
+  bytes_push t ((bytes_as_ptr c.str_data) + (ptr_read_i64 (vec_ptr c.str_off) (sid << 3))) n
+  lit = bytes_new (n + 1)
+  fails = vec_new 8
+  ok = __u_alloc_tmp c; __u_emit c 1 ok 0 0
+  pos = __u_alloc_tmp c; __u_emit c 1 pos 0 0
+  hole_p = 0; hole_l = -1
+  i = 0
+  p = ptr_cast(u8, bytes_as_ptr t)
+  while 1
+    // Literal piece up to the next hole or the end.
+    bytes_clear lit
+    while i < n && !(p[i] == '{' && (i + 1 >= n || p[i + 1] != '{'))
+      bytes_push_u8 lit p[i]
+      i += if (p[i] == '{' || p[i] == '}') && i + 1 < n && p[i + 1] == p[i] then 2 else 1 end
+    end
+    ll = bytes_len lit
+    rest_p = __u_alloc_tmp c; __u_emit c 3 rest_p ptr_s pos
+    rest_l = __u_alloc_tmp c; __u_emit c 4 rest_l len_s pos
+    if hole_l >= 0 && ll == 0 && i < n
+      __u_err c "two holes in a text pattern need text between them" 50
+      return 0
+    end
+    lp_s = 0; ll_s = 0
+    if ll > 0
+      lp_s = __u_alloc_tmp c; __u_emit c 34 lp_s (__u_intern_str c (bytes_as_ptr lit) ll) 0
+      ll_s = __u_alloc_tmp c; __u_emit c 1 ll_s ll 0
+    end
+    if ll > 0 && hole_l >= 0 && i < n
+      __u_emit c 28 0 rest_p 0; __u_emit c 28 1 rest_l 0
+      __u_emit c 28 2 lp_s 0; __u_emit c 28 3 ll_s 0
+      at = __u_alloc_tmp c; __u_emit c 45 at 86 4
+      z = __u_alloc_tmp c; __u_emit c 1 z 0 0
+      found = __u_alloc_tmp c; __u_emit c 13 found at z
+      vec_push fails (__u_emit c 27 found 0 0)
+      __u_pat_bind_slice c hole_p hole_l rest_p at
+      past = __u_alloc_tmp c; __u_emit c 3 past at ll_s
+      __u_emit c 3 pos pos past
+    elif ll > 0
+      fits = __u_alloc_tmp c; __u_emit c (if hole_l < 0 && i >= n then 8 else 13 end) fits rest_l ll_s
+      vec_push fails (__u_emit c 27 fits 0 0)
+      at = 0
+      if hole_l >= 0
+        at = __u_alloc_tmp c; __u_emit c 4 at rest_l ll_s
+        tail = __u_alloc_tmp c; __u_emit c 3 tail rest_p at
+        vec_push fails (__u_emit c 27 (__u_emit_text_eq c tail ll_s lp_s ll_s) 0 0)
+        __u_pat_bind_slice c hole_p hole_l rest_p at
+      else
+        vec_push fails (__u_emit c 27 (__u_emit_text_eq c rest_p ll_s lp_s ll_s) 0 0)
+        __u_emit c 2 pos ll_s 0
+      end
+    elif hole_l >= 0
+      __u_pat_bind_slice c hole_p hole_l rest_p rest_l
+    end
+    if i >= n; break; end
+    hole_p = bytes_new 16
+    i += 1
+    while i < n && p[i] != '}'
+      if !((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= 'A' && p[i] <= 'Z') || p[i] == '_' || (p[i] >= '0' && p[i] <= '9'))
+        __u_err c "a hole in a text pattern is a name: \"/kv/{key}\"" 47
+        return 0
+      end
+      bytes_push_u8 hole_p p[i]
+      i += 1
+    end
+    hole_l = bytes_len hole_p
+    hole_p = bytes_as_ptr hole_p
+    if i >= n || hole_l == 0
+      __u_err c "a hole in a text pattern is a name: \"/kv/{key}\"" 47
+      return 0
+    end
+    i += 1
+  end
+  __u_emit c 1 ok 1 0
+  for fi in 0..(vec_len fails); __u_patch_jmp c (ptr_read_i64 (vec_ptr fails) (fi << 3)) (vec_len cv); end
+  return ok
+
+// Reads text alternatives from c.tpos up to the first token that is not part of them.
+fn __u_pat_text (c:__UComp, ptr_s, len_s, stop) effects(read,write,alloc)
+  acc = -1
+  first = c.tpos
+  while 1
+    if c.tpos >= stop || (__u_tok_kind c c.tpos) != 8
+      __u_err_tok c "a text pattern is a string literal" 34 c.tpos
+      return 0
+    end
+    sid = __u_tok_val c c.tpos
+    c.tpos = c.tpos + 1
+    more = __u_pat_op c c.tpos stop "|"
+    one = -1
+    if (__u_pat_has_hole c sid) != 0
+      if more != 0 || c.tpos != first + 1
+        __u_err c "a text pattern with holes cannot be one of several alternatives" 63
+        return 0
+      end
+      one = __u_emit_pat_template c ptr_s len_s sid
+      if c.had_err != 0; return 0; end
+    else
+      lp_s = __u_alloc_tmp c; __u_emit c 34 lp_s sid 0
+      ll_s = __u_alloc_tmp c; __u_emit c 1 ll_s (ptr_read_i64 (vec_ptr c.str_len) (sid << 3)) 0
+      one = __u_emit_text_eq c ptr_s len_s lp_s ll_s
+    end
+    if acc < 0; acc = one
+    else
+      or_s = __u_alloc_tmp c; __u_emit c 15 or_s acc one
+      acc = or_s
+    end
+    if more == 0; return acc; end
+    c.tpos = c.tpos + 1
+  end
+  return acc
+
+// `x is PATTERN` is 1 when x matches, `x is not PATTERN` when it does not. Names in the pattern
+// become locals that are set on a match. c.tpos is at the token after `is`.
+fn __u_parse_is (c:__UComp, lhs, k, sid, end_pos) effects(read,write,alloc,trap)
+  neg = 0
+  if (__u_pat_ident c c.tpos end_pos) != 0 && (__u_tok_eq c c.tpos "not" 3) != 0; neg = 1; c.tpos = c.tpos + 1; end
+  out = array i64 5
+  lo = vec_new 8; hi = vec_new 8
+  res = -1
+  binds = 0
+  is_ro = if (__u_is_result_kind k) != 0 then 1 elif (__u_is_option_kind k) != 0 then 2 else 0 end
+  if k == 1 || k == 19 || (k == 0 && sid != -1)
+    pair = array i64 2
+    __u_expand_slice c lhs (__u_text_sid c lhs k sid) pair
+    if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 8; binds = __u_pat_has_hole c (__u_tok_val c c.tpos); end
+    res = __u_pat_text c pair[0] pair[1] end_pos
+    if c.had_err != 0; return 0; end
+  elif is_ro != 0 || (__u_is_payload_enum_kind c k) != 0
+    eid = if is_ro != 0 then -1 else 0 - (k + 1000) end
+    tag = __u_alloc_tmp c; __u_emit c 43 tag lhs 0
+    names = vec_new 4
+    vid = -1
+    alts = 0
+    while 1
+      at = c.tpos
+      if is_ro != 0
+        want = -1
+        if (__u_pat_ident c at end_pos) != 0
+          if (__u_tok_eq c at (if is_ro == 1 then "Ok" else "Some" end) (if is_ro == 1 then 2 else 4 end)) != 0; want = 0
+          elif (__u_tok_eq c at (if is_ro == 1 then "Err" else "None" end) (if is_ro == 1 then 3 else 4 end)) != 0; want = 1
+          end
+        end
+        if want < 0
+          __u_err_tok c (if is_ro == 1 then "expected Ok or Err after 'is'" else "expected Some or None after 'is'" end) (if is_ro == 1 then 29 else 32 end) at
+          return 0
+        end
+        out[0] = want; out[1] = at + 1
+      else
+        if (__u_pat_const c at end_pos eid out) == 0; return 0; end
+        if out[2] != eid; __u_err c "match arm uses variant from different enum" 42; return 0; end
+        vid = out[3]
+      end
+      vec_push lo out[0]; vec_push hi out[0]
+      alts += 1
+      c.tpos = out[1]
+      if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 3 && (__u_tok_adj c c.tpos) != 0
+        cp = __u_find_matching c c.tpos end_pos 3 4
+        if cp < 0; __u_err c "unclosed '(' in match pattern" 29; return 0; end
+        for ti in (c.tpos + 1)..cp
+          if (__u_tok_kind c ti) == 1; vec_push names ti
+          elif (__u_tok_eq c ti "," 1) == 0
+            __u_err_tok c "match pattern binding must be an identifier or '_'" 50 ti
+            return 0
+          end
+        end
+        c.tpos = cp + 1
+        want_n = 1
+        if is_ro == 2 && out[0] == 1; want_n = 0; end
+        if is_ro == 0; want_n = ptr_read_i64 (vec_ptr c.evar_f_cnt) (vid << 3); end
+        if (vec_len names) != want_n * alts
+          __u_err c "wrong number of names in pattern" 32
+          return 0
+        end
+        for ni in 0..(vec_len names)
+          if (__u_tok_eq c (ptr_read_i64 (vec_ptr names) (ni << 3)) "_" 1) == 0; binds += 1; end
+        end
+      end
+      if (__u_pat_op c c.tpos end_pos "|") == 0; break; end
+      c.tpos = c.tpos + 1
+    end
+    res = __u_emit_in_set c tag lo hi
+    if binds != 0
+      if alts > 1
+        __u_err c "a pattern with '|' cannot bind names; use '_'" 45
+        return 0
+      end
+      ok = __u_alloc_tmp c
+      __u_emit c 2 ok res 0
+      jz = __u_emit c 27 res 0 0
+      for ni in 0..(vec_len names)
+        ti = ptr_read_i64 (vec_ptr names) (ni << 3)
+        if (__u_tok_eq c ti "_" 1) != 0; continue; end
+        bk = 0
+        if is_ro == 1; bk = if out[0] == 0 then (__u_result_ok_kind c k) else (__u_result_err_kind c k) end
+        elif is_ro == 2; bk = __u_option_some_kind c k
+        else; bk = ptr_read_i64 (vec_ptr c.efield_kind) (((ptr_read_i64 (vec_ptr c.evar_f_off) (vid << 3)) + ni) << 3)
+        end
+        if (__u_is_linear_kind c bk) != 0
+          __u_err c "'is' cannot bind a value that must be consumed; use match" 57
+          return 0
+        end
+        np = __u_tok_ptr c ti; nl = __u_tok_len c ti
+        slot = map_get_i64 c.loc_map np nl -1
+        if slot < 0
+          slot = __u_alloc_tmp c
+          map_set_i64 c.loc_map np nl slot
+        end
+        map_set_i64 c.loc_kind np nl bk
+        __u_emit c 43 slot lhs (8 + ni * 8)
+        if (__u_is_narrow_int_kind bk) != 0
+          __u_set_slot_narrow c slot bk
+          __u_emit c 2 slot (__u_emit_narrow c slot bk) 0
+        end
+      end
+      cv:vec = c.code
+      __u_patch_jmp c jz (vec_len cv)
+      res = ok
+    end
+  elif k == 0 || k == 23 || k <= -1000 || (__u_is_narrow_int_kind k) != 0
+    eid = if k <= -1000 then 0 - (k + 1000) else -1 end
+    while 1
+      if (__u_pat_int c c.tpos end_pos eid out) == 0; return 0; end
+      if out[2] >= 0 && eid >= 0 && out[2] != eid; __u_err c "match arm uses variant from different enum" 42; return 0; end
+      vec_push lo out[0]; vec_push hi out[4]
+      c.tpos = out[1]
+      if (__u_pat_op c c.tpos end_pos "|") == 0; break; end
+      c.tpos = c.tpos + 1
+    end
+    res = __u_emit_in_set c lhs lo hi
+  else
+    em = bytes_new 96
+    bytes_push em "'is' tests integers, text, enums, Option and Result, not "
+    __u_append_kind_name c em k
+    __u_err_bytes c em
+    return 0
+  end
+  if binds != 0
+    for ti in 0..c.tcnt
+      if neg != 0 || (__u_pat_op c ti c.tcnt "||") != 0
+        __u_err c "a pattern that binds names must hold for the names to be set: no 'is not', no ||" 80
+        return 0
+      end
+    end
+  end
+  if neg != 0
+    z = __u_alloc_tmp c; __u_emit c 1 z 0 0
+    nr = __u_alloc_tmp c; __u_emit c 8 nr res z
+    res = nr
+  end
+  c.last_expr_kind = 23; c.last_str_id = -1
+  return res
+
+// 1 when token idx alone is an arm that takes anything: `_`, or a lowercase name that is not a
+// constant and stands for the matched integer or text.
+fn __u_pat_is_name (c:__UComp, idx, mk) effects(read,write,alloc)
+  if (__u_tok_kind c idx) != 1; return 0; end
+  if (__u_tok_eq c idx "_" 1) != 0; return 1; end
+  p = __u_tok_ptr c idx; l = __u_tok_len c idx
+  ch = ptr_cast(u8, p)[0]
+  if (mk != 0 && mk != 2) || !((ch >= 'a' && ch <= 'z') || ch == '_'); return 0; end
+  if (map_has c.ct_var_map p l) != 0 || (__u_sym_has c c.sconst_map p l) != 0; return 0; end
+  return if (l == 4 && (mem_eq p "else" 4) != 0) || (l == 7 && (mem_eq p "default" 7) != 0) then 0 else 1 end
+
 fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,trap)
   cfk:vec = c.cf_kind
   cfj:vec = c.cf_jpc
@@ -10574,9 +11098,28 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_lin_cf_branch_start c
       end
       cfa[m_depth - 1] = 1
-      if arrow_pos == 1 && (__u_tok_kind c 0) == 1 && (__u_tok_eq c 0 "_" 1) != 0
-        mwild_v[midx] = 1
+      full_arrow = arrow_pos
+      guard_pos = -1
+      guard_s = -1
+      for gi in 1..arrow_pos
+        if (__u_tok_kind c gi) == 1 && (__u_tok_eq c gi "if" 2) != 0; guard_pos = gi; break; end
+      end
+      if guard_pos >= 0
+        guard_s = __u_alloc_tmp c
+        __u_emit c 1 guard_s 0 0
+        arrow_pos = guard_pos
+      end
+      if arrow_pos == 1 && (__u_pat_is_name c 0 mk) != 0
+        if guard_pos < 0; mwild_v[midx] = 1; end
         cfj[m_depth - 1] = -1
+        if (__u_tok_eq c 0 "_" 1) == 0
+          np_n = __u_tok_ptr c 0; nl_n = __u_tok_len c 0
+          ns_n = __u_alloc_tmp c
+          __u_mb_push c m_depth np_n nl_n ns_n 0
+          rhs_n = cfv[m_depth - 1]
+          if mk == 2; rhs_n = __u_bind_text c np_n nl_n ns_n rhs_n 0 (0 - 1000 - mlen_v[midx]); end
+          __u_emit c 2 ns_n rhs_n 0
+        end
       elif mk == 3 || mk == 4
         mrs_v:vec = c.m_res_slot
         mrk_v:vec = c.m_res_kind
@@ -10608,7 +11151,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_err c "duplicate arm in Result/Option match" 36
           return 0
         end
-        sb_ro[want_tag] = 1
+        if guard_pos < 0; sb_ro[want_tag] = 1; end
         wt_s = __u_alloc_tmp c; __u_emit c 1 wt_s want_tag 0
         eq_s = __u_alloc_tmp c; __u_emit c 8 eq_s cfv[m_depth - 1] wt_s
         cfj[m_depth - 1] = __u_emit c 27 eq_s 0 0
@@ -10725,7 +11268,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             __u_err c "duplicate enum variant in match arm" 35
             return 0
           end
-          sb_pe[rel_pe] = 1
+          if guard_pos < 0; sb_pe[rel_pe] = 1; end
           want_ar = evfc_pe[vidx_pe]
           got_ar = 0
           if pi < arrow_pos && (__u_tok_kind c pi) == 3
@@ -10838,174 +11381,27 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           end
         end
       elif mk == 2
-        pi = 0
-        acc_eq = -1
-        slv_m:vec = c.str_len
-        while pi < arrow_pos
-          if (__u_tok_kind c pi) != 8
-            __u_err c "string match arm expects string literal before '=>'" 51
-            return 0
-          end
-          msid = __u_tok_val c pi
-          sp_s = __u_alloc_tmp c
-          __u_emit c 34 sp_s msid 0
-          sl_s = __u_alloc_tmp c
-          __u_emit c 1 sl_s slv_m[msid] 0
-          __u_emit c 28 0 cfv[m_depth - 1] 0
-          __u_emit c 28 1 mlen_v[midx] 0
-          __u_emit c 28 2 sp_s 0
-          __u_emit c 28 3 sl_s 0
-          eq_s = __u_alloc_tmp c
-          __u_emit c 45 eq_s 61 4
-          if acc_eq < 0
-            acc_eq = eq_s
-          else
-            or_s = __u_alloc_tmp c
-            __u_emit c 15 or_s acc_eq eq_s
-            acc_eq = or_s
-          end
-          pi += 1
-          if pi < arrow_pos
-            if (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "|" 1) != 0
-              pi += 1
-            else
-              __u_err c "string match arm expects '|' or '=>' after literal" 50
-              return 0
-            end
-          end
+        c.tpos = 0
+        acc_eq = __u_pat_text c cfv[m_depth - 1] mlen_v[midx] arrow_pos
+        if c.had_err != 0; return 0; end
+        if c.tpos != arrow_pos
+          __u_err_tok c "text match arm expects '|' or '=>' after the literal" 52 c.tpos
+          return 0
         end
         cfj[m_depth - 1] = __u_emit c 27 acc_eq 0 0
       else
         pi = 0
         acc_eq = -1
+        pout = array i64 5
         while pi < arrow_pos
-          pv = 0
-          got_ev = 0
-          ev_eid = -1
-          ev_idx = -1
-          if (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "-" 1) != 0 && pi + 1 < arrow_pos && (__u_tok_kind c (pi + 1)) == 2
-            pv = 0 - (__u_tok_val c (pi + 1))
-            pi += 2
-          elif (__u_tok_kind c pi) == 2
-            pv = __u_tok_val c pi
-            pi += 1
-          elif (__u_tok_kind c pi) == 1
-            pp = __u_tok_ptr c pi
-            pl = __u_tok_len c pi
-            alias_matched = 0
-            if pi + 2 < arrow_pos && (__u_tok_kind c (pi + 1)) == 5 && (__u_tok_eq c (pi + 1) "." 1) != 0 && (__u_tok_kind c (pi + 2)) == 1
-              t_mid_ma = __u_resolve_alias c pp pl
-              if t_mid_ma > 0
-                sp_ma = __u_tok_ptr c (pi + 2); sl_ma = __u_tok_len c (pi + 2)
-                if (__u_check_alias_vis c t_mid_ma sp_ma sl_ma) == 0; return 0; end
-                aceid = __u_alias_sym_get c t_mid_ma c.enum_map sp_ma sl_ma -1
-                if aceid >= 0 && pi + 4 < arrow_pos && (__u_tok_kind c (pi + 3)) == 5 && (__u_tok_eq c (pi + 3) "." 1) != 0 && (__u_tok_kind c (pi + 4)) == 1
-                  aek_m = bytes_new 48
-                  bytes_push_i64 aek_m aceid; bytes_push_u8 aek_m ':'; bytes_push aek_m (__u_tok_ptr c (pi + 4)) (__u_tok_len c (pi + 4))
-                  ev_idx = map_get_i64 c.evar_map (bytes_as_ptr aek_m) (bytes_len aek_m) -1
-                  if ev_idx < 0; __u_err c "unknown enum variant in match arm" 33; return 0; end
-                  evv_ma:vec = c.evar_vals; pv = evv_ma[ev_idx]; ev_eid = aceid; got_ev = 1; pi += 5; alias_matched = 1
-                elif (__u_alias_sym_has c t_mid_ma c.sconst_map sp_ma sl_ma) != 0
-                  pv = __u_alias_sym_get c t_mid_ma c.sconst_map sp_ma sl_ma 0; pi += 3; alias_matched = 1
-                else
-                  __u_err c "unknown aliased symbol in match arm" 35; return 0
-                end
-              end
-            end
-            if alias_matched == 0
-            ceid = __u_sym_get c c.enum_map pp pl -1
-            if ceid >= 0
-              vpos = -1
-              if pi + 2 < arrow_pos && (__u_tok_kind c (pi + 1)) == 5 && (__u_tok_eq c (pi + 1) "." 1) != 0 && (__u_tok_kind c (pi + 2)) == 1
-                vpos = pi + 2
-              elif pi + 3 < arrow_pos && (__u_tok_kind c (pi + 1)) == 5 && (__u_tok_eq c (pi + 1) ":" 1) != 0 && (__u_tok_kind c (pi + 2)) == 5 && (__u_tok_eq c (pi + 2) ":" 1) != 0 && (__u_tok_kind c (pi + 3)) == 1
-                vpos = pi + 3
-              end
-              if vpos < 0
-                __u_err c "match arm enum expects Enum.Variant" 35
-                return 0
-              end
-              ek = bytes_new 48
-              bytes_push_i64 ek ceid
-              bytes_push_u8 ek ':'
-              bytes_push ek (__u_tok_ptr c vpos) (__u_tok_len c vpos)
-              ev_idx = map_get_i64 c.evar_map (bytes_as_ptr ek) (bytes_len ek) -1
-              if ev_idx < 0
-                __u_err c "unknown enum variant in match arm" 33
-                return 0
-              end
-              evv_m:vec = c.evar_vals
-              pv = evv_m[ev_idx]
-              ev_eid = ceid
-              got_ev = 1
-              pi = vpos + 1
-            elif mk == 1 && meid_v[midx] >= 0
-              ceid = meid_v[midx]
-              ek = bytes_new 48
-              bytes_push_i64 ek ceid
-              bytes_push_u8 ek ':'
-              bytes_push ek pp pl
-              ev_idx = map_get_i64 c.evar_map (bytes_as_ptr ek) (bytes_len ek) -1
-              if ev_idx >= 0
-                evv_m:vec = c.evar_vals
-                pv = evv_m[ev_idx]
-                ev_eid = ceid
-                got_ev = 1
-                pi += 1
-              elif (map_has c.ct_var_map pp pl) != 0
-                pv = map_get_i64 c.ct_var_map pp pl 0
-                pi += 1
-              elif (__u_sym_has c c.sconst_map pp pl) != 0
-                pv = __u_sym_get c c.sconst_map pp pl 0
-                pi += 1
-              else
-                __u_err c "unknown enum variant in match arm" 33
-                return 0
-              end
-            elif (map_has c.ct_var_map pp pl) != 0
-              pv = map_get_i64 c.ct_var_map pp pl 0
-              pi += 1
-            elif (__u_sym_has c c.sconst_map pp pl) != 0
-              pv = __u_sym_get c c.sconst_map pp pl 0
-              pi += 1
-            else
-              __u_err_tok c "unknown constant or variant in match arm (the default arm is _ =>)" 66 pi
-              return 0
-            end
-            end
-          else
-            __u_err_tok c "match arm on an integer expects a number, a range a..b, or a constant" 69 pi
-            return 0
-          end
-          if got_ev == 0 && pi < arrow_pos && (__u_tok_eq c pi ".." 2) != 0
-            incl = if pi + 1 < arrow_pos && (__u_tok_eq c (pi + 1) "=" 1) != 0 then 1 else 0 end
-            pi += 1 + incl
-            sign = 1
-            if pi < arrow_pos && (__u_tok_eq c pi "-" 1) != 0; sign = -1; pi += 1; end
-            hi = pv
-            if pi < arrow_pos && (__u_tok_kind c pi) == 2
-              hi = sign * (__u_tok_val c pi)
-            elif pi < arrow_pos && (__u_tok_kind c pi) == 1 && (__u_sym_has c c.sconst_map (__u_tok_ptr c pi) (__u_tok_len c pi)) != 0
-              hi = sign * (__u_sym_get c c.sconst_map (__u_tok_ptr c pi) (__u_tok_len c pi) 0)
-            else
-              __u_err c "range in match arm expects an end: a..b or a..=b" 48
-              return 0
-            end
-            pi += 1
-            if hi < pv || (hi == pv && incl == 0)
-              __u_err c "range in match arm is empty" 27
-              return 0
-            end
-            lo_s = __u_alloc_tmp c; __u_emit c 1 lo_s pv 0
-            hi_s = __u_alloc_tmp c; __u_emit c 1 hi_s hi 0
-            ge_s = __u_alloc_tmp c; __u_emit c 13 ge_s cfv[m_depth - 1] lo_s
-            lt_s = __u_alloc_tmp c; __u_emit c (10 + incl) lt_s cfv[m_depth - 1] hi_s
-            eq_s = __u_alloc_tmp c; __u_emit c 14 eq_s ge_s lt_s
-          else
-            pv_s = __u_alloc_tmp c
-            __u_emit c 1 pv_s pv 0
-            eq_s = __u_alloc_tmp c
-            __u_emit c 8 eq_s cfv[m_depth - 1] pv_s
+          if (__u_pat_int c pi arrow_pos (if mk == 1 then meid_v[midx] else -1 end) pout) == 0; return 0; end
+          pi = pout[1]
+          ev_eid = pout[2]; ev_idx = pout[3]
+          got_ev = if ev_eid >= 0 then 1 else 0 end
+          eq_s = __u_emit_in_range c cfv[m_depth - 1] pout[0] pout[4]
+          if mk == 0 && guard_pos < 0
+            if mseen_v[midx] == 0; mseen_v[midx] = vec_new 8; end
+            vec_push mseen_v[midx] pout[0]; vec_push mseen_v[midx] pout[4]
           end
           if got_ev != 0
             if mk == 0
@@ -11028,7 +11424,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
               __u_err c "duplicate enum variant in match arm" 35
               return 0
             end
-            sb_cur[rel_v] = 1
+            if guard_pos < 0; sb_cur[rel_v] = 1; end
           end
           if acc_eq < 0
             acc_eq = eq_s
@@ -11037,13 +11433,30 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             __u_emit c 15 or_s acc_eq eq_s
             acc_eq = or_s
           end
-          if pi < arrow_pos && (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "|" 1) != 0
+          if pi < arrow_pos
+            if (__u_pat_op c pi arrow_pos "|") == 0
+              __u_err_tok c "match arm expects '|' or '=>' after a value" 43 pi
+              return 0
+            end
             pi += 1
           end
         end
         cfj[m_depth - 1] = __u_emit c 27 acc_eq 0 0
       end
-      __u_compile_stmt_tail c (arrow_pos + 1)
+      if guard_pos >= 0
+        // The arm runs when the pattern holds and then the condition does.
+        c.tpos = guard_pos + 1
+        g_s = __u_parse_expr c full_arrow 1
+        if c.had_err != 0; return 0; end
+        if c.tpos != full_arrow
+          __u_err_tok c "unexpected trailing tokens in match arm condition" 49 c.tpos
+          return 0
+        end
+        __u_emit c 2 guard_s g_s 0
+        if cfj[m_depth - 1] >= 0; __u_patch_jmp c cfj[m_depth - 1] (vec_len cv); end
+        cfj[m_depth - 1] = __u_emit c 27 guard_s 0 0
+      end
+      __u_compile_stmt_tail c (full_arrow + 1)
       return 0
     end
   end
@@ -12102,7 +12515,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       mk = vec_pop mk_v
       meid = vec_pop meid_v
       mwild = vec_pop mwild_v
-      mseen:bytes = vec_pop mseen_v
+      mseen_raw = vec_pop mseen_v
+      mseen:bytes = mseen_raw
       _mlen = vec_pop mlen_v
       mret = vec_pop mret_v
       _mrs = vec_pop mrs_v
@@ -12170,6 +12584,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         end
       end
       cfs_m:vec = c.cf_stmt
+      if mk == 0 && mwild == 0 && mseen_raw != 0; mwild = __u_ranges_cover_all mseen_raw; end
       if (mk == 0 || mk == 2) && mwild == 0 && depth <= (vec_len cfs_m) && cfs_m[depth - 1] == 0
         __u_err c "match used as a value needs a default arm: _ => value" 53
         return 0
