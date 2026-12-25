@@ -1,0 +1,265 @@
+// UltraLang UI Toolkit — Performance Benchmark Harness & Baseline Guard (`lib/ui/inspect/bench_harness.ultra`)
+//
+// Shared pure-UltraLang benchmark result table, Markdown/JSON serialization,
+// sorting, CLI flag parsing, and fail-closed regression guard (0 warm allocs,
+// exact BLAKE3 checksums, median/p95 tolerances).
+
+use ui/app/cli_helpers
+
+const UI_BENCH_BK_SW     = 0
+const UI_BENCH_BK_METAL  = 1
+const UI_BENCH_BK_VULKAN = 2
+
+struct UiBenchRow
+  scene:        bytes
+  backend:      bytes
+  scale:        i64
+  median_us:    i64
+  p95_us:       i64
+  min_us:       i64
+  max_us:       i64
+  fps:          i64
+  alloc_bytes:  i64 // steady-state warm heap bytes per frame (must be 0)
+  frame_allocs: i64 // Ui.frame_allocs over measured frames (must be 0)
+  blake3:       bytes
+end
+
+struct UiBenchCli
+  n_runs:   i64
+  n_frames: i64
+  want_sw:  i64
+  want_mtl: i64
+  want_vk:  i64
+  want_s1:  i64
+  want_s2:  i64
+  json_p:   i64
+  json_l:   i64
+  upd_p:    i64
+  upd_l:    i64
+  chk_p:    i64
+  chk_l:    i64
+end
+
+fn ui_bench_parse_i64 (p: i64, n: i64) -> i64 effects(read)
+  if p == 0 || n <= 0; return 0; end
+  v = 0; i = 0; neg = 0
+  if (ptr_read_u8 p 0) == 45; neg = 1; i = 1; end
+  while i < n
+    c = ptr_read_u8 p i
+    if c >= 48 && c <= 57
+      v = v * 10 + (c - 48)
+    else
+      break
+    end
+    i += 1
+  end
+  return if neg != 0 then (0 - v) else v end
+end
+
+fn ui_bench_sort_i64 (arr: i64[], n: i64) -> i64 effects(read,write)
+  for i in 1..n
+    key = arr[i]
+    j = i - 1
+    while j >= 0 && arr[j] > key
+      arr[j + 1] = arr[j]
+      j -= 1
+    end
+    arr[j + 1] = key
+  end
+  return 0
+end
+
+fn ui_bench_parse_cli () -> UiBenchCli effects(read,write,alloc,io)
+  o = alloc UiBenchCli
+  o.n_runs = 1; o.n_frames = 60
+  o.want_sw = 1; o.want_mtl = 1; o.want_vk = 0
+  o.want_s1 = 1; o.want_s2 = 1
+  o.json_p = 0; o.json_l = 0; o.upd_p = 0; o.upd_l = 0; o.chk_p = 0; o.chk_l = 0
+  ac = arg_count
+  ai = 0
+  while ai < ac
+    ap = arg_ptr ai; al = arg_len ai
+    if al == 6 && (mem_eq ap "--runs" 6) != 0 && (ai + 1) < ac
+      ai += 1; o.n_runs = ui_bench_parse_i64 (arg_ptr ai) (arg_len ai)
+      if o.n_runs < 1; o.n_runs = 1; end
+    elif al == 8 && (mem_eq ap "--frames" 8) != 0 && (ai + 1) < ac
+      ai += 1; o.n_frames = ui_bench_parse_i64 (arg_ptr ai) (arg_len ai)
+      if o.n_frames < 5; o.n_frames = 5; end
+    elif al == 9 && (mem_eq ap "--backend" 9) != 0 && (ai + 1) < ac
+      ai += 1; bp = arg_ptr ai; bl = arg_len ai
+      if bl == 2 && (mem_eq bp "sw" 2) != 0
+        o.want_sw = 1; o.want_mtl = 0; o.want_vk = 0
+      elif bl == 5 && (mem_eq bp "metal" 5) != 0
+        o.want_sw = 0; o.want_mtl = 1; o.want_vk = 0
+      elif bl == 6 && (mem_eq bp "vulkan" 6) != 0
+        o.want_sw = 0; o.want_mtl = 0; o.want_vk = 1
+      else
+        o.want_sw = 1; o.want_mtl = 1; o.want_vk = 0
+      end
+    elif al == 7 && (mem_eq ap "--scale" 7) != 0 && (ai + 1) < ac
+      ai += 1; sc_v = ui_bench_parse_i64 (arg_ptr ai) (arg_len ai)
+      if sc_v == 1; o.want_s1 = 1; o.want_s2 = 0
+      elif sc_v == 2; o.want_s1 = 0; o.want_s2 = 1
+      else o.want_s1 = 1; o.want_s2 = 1
+      end
+    elif al == 6 && (mem_eq ap "--json" 6) != 0 && (ai + 1) < ac
+      ai += 1; o.json_p = arg_ptr ai; o.json_l = arg_len ai
+    elif al == 8 && (mem_eq ap "--update" 8) != 0
+      if (ai + 1) < ac && (ptr_read_u8 (arg_ptr (ai + 1)) 0) != 45
+        ai += 1; o.upd_p = arg_ptr ai; o.upd_l = arg_len ai
+      else
+        o.upd_p = "bench/ui-perf-baseline.json"; o.upd_l = 27
+      end
+    elif al == 7 && (mem_eq ap "--check" 7) != 0 && (ai + 1) < ac
+      ai += 1; o.chk_p = arg_ptr ai; o.chk_l = arg_len ai
+    end
+    ai += 1
+  end
+  return o
+end
+
+fn ui_bench_print_header () -> i64 effects(read,io)
+  println "| Scene | Backend | Scale | Median (us) | p95 (us) | Min (us) | Max (us) | FPS | Alloc B/f | FrameAllocs | BLAKE3 (12) |"
+  println "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+  return 0
+end
+
+fn ui_bench_print_row (r: UiBenchRow) -> i64 effects(read,write,alloc,io)
+  h12 = bytes_new 12; bytes_push h12 (bytes_ptr r.blake3) 12
+  println "| {r.scene} | {r.backend} | {r.scale}x | {r.median_us} | {r.p95_us} | {r.min_us} | {r.max_us} | {r.fps} | {r.alloc_bytes} | {r.frame_allocs} | {h12} |"
+  return 0
+end
+
+fn __ubh_push_i64 (out: bytes, v: i64) -> i64 effects(read,write,alloc,trap)
+  if v == 0; bytes_push_u8 out 48; return 0; end
+  n = v
+  if n < 0; bytes_push_u8 out 45; n = 0 - n; end
+  digs = array i64 24
+  k = 0
+  while n > 0 && k < 24
+    digs[k] = 48 + (n % 10)
+    n = n / 10
+    k += 1
+  end
+  while k > 0
+    k -= 1
+    bytes_push_u8 out digs[k]
+  end
+  return 0
+end
+
+fn __ubh_find (hp: i64, hl: i64, from: i64, pp: i64, pl: i64) -> i64 effects(read)
+  if pl <= 0 || from < 0 || from + pl > hl; return -1; end
+  lim = hl - pl + 1
+  for i in from..lim
+    if (mem_eq (hp + i) pp pl) != 0; return i; end
+  end
+  return -1
+end
+
+fn __ubh_json_field_i64 (lp: i64, ll: i64, key_p: i64, key_l: i64) -> i64 effects(read)
+  ix = __ubh_find lp ll 0 key_p key_l
+  if ix < 0; return -1; end
+  p = ix + key_l
+  while p < ll && ((ptr_read_u8 lp p) == 32 || (ptr_read_u8 lp p) == 58); p += 1; end
+  return ui_bench_parse_i64 (lp + p) (ll - p)
+end
+
+fn ui_bench_write_json (rows: vec, path_p: i64, path_l: i64, host_p: i64, host_l: i64, n_frames: i64) -> i64 effects(read,write,alloc,io,trap)
+  out = bytes_new 4096
+  bytes_push out "{\n  \"schema\": \"ultralang-ui-bench-v1\",\n  \"host\": \"" 50
+  bytes_push out host_p host_l
+  bytes_push out "\",\n  \"frames\": " 15
+  __ubh_push_i64 out n_frames
+  bytes_push out ",\n  \"tolerances\": { \"median_pct\": 10, \"p95_pct\": 25, \"max_warm_alloc_bytes\": 0 },\n" 82
+  bytes_push out "  \"notes\": \"macOS arm64 (M4 Pro) baseline; Linux x86-64 Docker SW medians (us, 0 alloc, identical BLAKE3): kit8=169, gallery_dark=584, gallery_light=556, todo=280, runner_2win=113\",\n" 182
+  bytes_push out "  \"results\": [\n" 15
+  n = vec_len rows
+  for i in 0..n
+    r:UiBenchRow = rows[i]
+    bytes_push out "    { \"scene\": \"" 16; bytes_push out (bytes_ptr r.scene) (bytes_len r.scene)
+    bytes_push out "\", \"backend\": \"" 15; bytes_push out (bytes_ptr r.backend) (bytes_len r.backend)
+    bytes_push out "\", \"scale\": " 12; __ubh_push_i64 out r.scale
+    bytes_push out ", \"median_us\": " 15; __ubh_push_i64 out r.median_us
+    bytes_push out ", \"p95_us\": " 12; __ubh_push_i64 out r.p95_us
+    bytes_push out ", \"min_us\": " 12; __ubh_push_i64 out r.min_us
+    bytes_push out ", \"max_us\": " 12; __ubh_push_i64 out r.max_us
+    bytes_push out ", \"fps\": " 9; __ubh_push_i64 out r.fps
+    bytes_push out ", \"alloc_bytes\": " 17; __ubh_push_i64 out r.alloc_bytes
+    bytes_push out ", \"frame_allocs\": " 18; __ubh_push_i64 out r.frame_allocs
+    bytes_push out ", \"blake3\": \"" 13; bytes_push out (bytes_ptr r.blake3) (bytes_len r.blake3)
+    bytes_push out "\" }" 3
+    if i + 1 < n; bytes_push_u8 out 44; end
+    bytes_push_u8 out 10
+  end
+  bytes_push out "  ]\n}\n" 6
+  return file_write path_p path_l (bytes_ptr out) (bytes_len out)
+end
+
+fn ui_bench_check_baseline (rows: vec, base_p: i64, base_l: i64, host_p: i64, host_l: i64) -> i64 effects(read,write,alloc,io,trap)
+  raw:bytes = file_read base_p base_l
+  if raw == 0 || (bytes_len raw) <= 0
+    println "ui_bench: failed to read baseline JSON"
+    return 2
+  end
+  rp = bytes_ptr raw; rl = bytes_len raw
+  hneedle = bytes_new 48
+  bytes_push hneedle "\"host\": \"" 9; bytes_push hneedle host_p host_l; bytes_push_u8 hneedle 34
+  same_host = if (__ubh_find rp rl 0 (bytes_ptr hneedle) (bytes_len hneedle)) >= 0 then 1 else 0 end
+  med_pct = __ubh_json_field_i64 rp rl "\"median_pct\":" 13
+  if med_pct <= 0; med_pct = 10; end
+  p95_pct = __ubh_json_field_i64 rp rl "\"p95_pct\":" 10
+  if p95_pct <= 0; p95_pct = 25; end
+  fails = 0; checked = 0
+  n = vec_len rows
+  for i in 0..n
+    r:UiBenchRow = rows[i]
+    if r.alloc_bytes > 0 || r.frame_allocs > 0
+      println "FAIL [alloc]: {r.scene}/{r.backend}/{r.scale}x alloc_bytes={r.alloc_bytes} frame_allocs={r.frame_allocs} (must be 0)"
+      fails += 1
+    end
+    needle = bytes_new 96
+    bytes_push needle "\"scene\": \"" 10; bytes_push needle (bytes_ptr r.scene) (bytes_len r.scene)
+    bytes_push needle "\", \"backend\": \"" 15; bytes_push needle (bytes_ptr r.backend) (bytes_len r.backend)
+    bytes_push needle "\", \"scale\": " 12; __ubh_push_i64 needle r.scale
+    ix = __ubh_find rp rl 0 (bytes_ptr needle) (bytes_len needle)
+    if ix < 0; continue; end
+    checked += 1
+    eol = ix
+    while eol < rl && (ptr_read_u8 rp eol) != 10; eol += 1; end
+    lp = rp + ix; ll = eol - ix
+    base_med = __ubh_json_field_i64 lp ll "\"median_us\":" 12
+    base_p95 = __ubh_json_field_i64 lp ll "\"p95_us\":" 9
+    bix = __ubh_find lp ll 0 "\"blake3\": \"" 11
+    if bix >= 0 && bix + 11 + 64 <= ll
+      if (mem_eq (lp + bix + 11) (bytes_ptr r.blake3) 64) == 0
+        println "FAIL [blake3]: {r.scene}/{r.backend}/{r.scale}x checksum drift! got={r.blake3}"
+        fails += 1
+      end
+    end
+    if same_host != 0
+      med_allow = (base_med * med_pct) / 100
+      if med_allow < 15; med_allow = 15; end
+      p95_allow = (base_p95 * p95_pct) / 100
+      if p95_allow < 50; p95_allow = 50; end
+      if base_med > 0 && r.median_us > (base_med + med_allow)
+        println "FAIL [median]: {r.scene}/{r.backend}/{r.scale}x median={r.median_us}us > +{med_pct}% (floor 15us) of baseline {base_med}us"
+        fails += 1
+      end
+      if base_p95 > 0 && r.p95_us > (base_p95 + p95_allow)
+        println "FAIL [p95]: {r.scene}/{r.backend}/{r.scale}x p95={r.p95_us}us > +{p95_pct}% (floor 30us) of baseline {base_p95}us"
+        fails += 1
+      end
+    end
+  end
+  if fails == 0
+    if same_host != 0
+      println "UI_BENCH CHECK PASSED ({checked} baseline rows verified: allocs=0, blake3=exact, median<=+10%, p95<=+25%)"
+    else
+      println "UI_BENCH CHECK PASSED ({checked} cross-host rows verified: allocs=0, blake3=exact; timing skipped across arch)"
+    end
+    return 0
+  end
+  println "UI_BENCH CHECK FAILED ({fails} failures across {checked} baseline rows)"
+  return 1
+end

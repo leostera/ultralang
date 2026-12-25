@@ -20,64 +20,12 @@ use std/gpu/metal
 use ui/facade
 use ui/sem
 use ui/app/runner
+use ui/inspect/bench_harness
 use ui/platform/macos
 use ui/render/metal
 use ui/render/scene_metal
 use ui/render/vulkan
 use ui/render/scene_vulkan
-
-const _BK_SW     = 0
-const _BK_METAL  = 1
-const _BK_VULKAN = 2
-
-struct BenchRow
-  scene:        bytes
-  backend:      bytes
-  scale:        i64
-  median_us:    i64
-  p95_us:       i64
-  min_us:       i64
-  max_us:       i64
-  fps:          i64
-  alloc_bytes:  i64 // steady-state warm heap bytes per frame (must be 0)
-  frame_allocs: i64 // Ui.frame_allocs over measured frames (must be 0)
-  blake3:       bytes
-end
-
-fn __ub_str (p:i64, n:i64) -> bytes effects(read,write,alloc)
-  b = bytes_new (if n > 0 then n else 4 end)
-  if p != 0 && n > 0; bytes_push b p n; end
-  return b
-end
-
-fn __ub_parse_i64 (p:i64, n:i64) -> i64 effects(read)
-  if p == 0 || n <= 0; return 0; end
-  v = 0; i = 0; neg = 0
-  if (ptr_read_u8 p 0) == 45; neg = 1; i = 1; end
-  while i < n
-    c = ptr_read_u8 p i
-    if c >= 48 && c <= 57
-      v = v * 10 + (c - 48)
-    else
-      break
-    end
-    i += 1
-  end
-  return if neg != 0 then (0 - v) else v end
-end
-
-fn __ub_sort_i64 (arr:i64[], n:i64) -> i64 effects(read,write)
-  for i in 1..n
-    key = arr[i]
-    j = i - 1
-    while j >= 0 && arr[j] > key
-      arr[j + 1] = arr[j]
-      j -= 1
-    end
-    arr[j + 1] = key
-  end
-  return 0
-end
 
 // =============================================================================
 // 1. Deterministic Benchmark Scene Builders (Zero Warm-Frame Allocations)
@@ -319,15 +267,15 @@ end
 
 // Probe bump-allocator byte delta around a warm loop:
 // Measures `stride = probe_b - probe_a` for an empty interval, then `delta = (after - before) - stride`.
-fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames:i64, mac_p:UiMacPlatform, mr:UiMetalRenderer, vk:UiVulkanCtx) -> BenchRow effects(read,write,alloc,io,trap)
-  row = alloc BenchRow
-  if scene_id == 0;     row.scene = __ub_str "kit8" 4
-  elif scene_id == 1;   row.scene = __ub_str "gallery_dark" 12
-  elif scene_id == 2;   row.scene = __ub_str "gallery_light" 13
-  elif scene_id == 3;   row.scene = __ub_str "todo" 4
-  else                  row.scene = __ub_str "runner_2win" 11
+fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames:i64, mac_p:UiMacPlatform, mr:UiMetalRenderer, vk:UiVulkanCtx) -> UiBenchRow effects(read,write,alloc,io,trap)
+  row = alloc UiBenchRow
+  if scene_id == 0;     row.scene = sc_bytes "kit8"
+  elif scene_id == 1;   row.scene = sc_bytes "gallery_dark"
+  elif scene_id == 2;   row.scene = sc_bytes "gallery_light"
+  elif scene_id == 3;   row.scene = sc_bytes "todo"
+  else                  row.scene = sc_bytes "runner_2win"
   end
-  row.backend = if backend_id == _BK_METAL then (__ub_str "metal" 5) elif backend_id == _BK_VULKAN then (__ub_str "vulkan" 6) else (__ub_str "sw" 2) end
+  row.backend = if backend_id == UI_BENCH_BK_METAL then (sc_bytes "metal") elif backend_id == UI_BENCH_BK_VULKAN then (sc_bytes "vulkan") else (sc_bytes "sw") end
   row.scale   = scale
 
   // Setup persistent scene state once
@@ -352,18 +300,18 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
   br:UiSceneMetalBridge = 0
   vbr:UiSceneVulkanBridge = 0
   mtl_fb:UiFramebuffer = 0
-  if backend_id == _BK_METAL
+  if backend_id == UI_BENCH_BK_METAL
     // Give each independent benchmark row a clean glyph atlas slice (no cross-scene atlas leakage)
     mr.atlas_x = 1; mr.atlas_y = 1; mr.atlas_row_h = 0
     br = ui_scene_metal_open mac_p mr UI_SCENE_METAL_TEXT_CORETEXT (f32_from_i64 scale)
     mtl_fb = ui_fb_new 1 1
-  elif backend_id == _BK_VULKAN
+  elif backend_id == UI_BENCH_BK_VULKAN
     vbr = ui_scene_vk_open vk UI_SCENE_VK_TEXT_BITMAP (f32_from_i64 scale)
     mtl_fb = ui_fb_new 1 1
   end
 
   // Build scene once + warm up (10 frames SW/Vulkan; 20 frames Metal to settle GPU P-state, atlas & buffer ring)
-  n_warm = if backend_id == _BK_METAL then 20 else 10 end
+  n_warm = if backend_id == UI_BENCH_BK_METAL then 20 else 10 end
   for w in 0..n_warm
     if scene_id == 0;             __build_kit8 sc1 st_k
     elif scene_id == 1;           __build_gallery sc1 st_g 0
@@ -371,14 +319,14 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
     elif scene_id == 3;           __build_todo sc1 st_t
     else                          __build_runner_pair sc1 sc2
     end
-    if backend_id == _BK_METAL
+    if backend_id == UI_BENCH_BK_METAL
       ui_scene_metal_encode br sc1
       ui_metal_render_gpu_only mr br.fl
       if sc2 != 0
         ui_scene_metal_encode br sc2
         ui_metal_render_gpu_only mr br.fl
       end
-    elif backend_id == _BK_VULKAN
+    elif backend_id == UI_BENCH_BK_VULKAN
       ui_scene_vk_render_gpu_only vbr sc1
       if sc2 != 0
         ui_scene_vk_render_gpu_only vbr sc2
@@ -412,14 +360,14 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
       elif scene_id == 3;           __build_todo sc1 st_t
       else                          __build_runner_pair sc1 sc2
       end
-      if backend_id == _BK_METAL
+      if backend_id == UI_BENCH_BK_METAL
         ui_scene_metal_encode br sc1
         ui_metal_render_gpu_only mr br.fl
         if sc2 != 0
           ui_scene_metal_encode br sc2
           ui_metal_render_gpu_only mr br.fl
         end
-      elif backend_id == _BK_VULKAN
+      elif backend_id == UI_BENCH_BK_VULKAN
         ui_scene_vk_render_gpu_only vbr sc1
         if sc2 != 0
           ui_scene_vk_render_gpu_only vbr sc2
@@ -433,14 +381,14 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
       fa_acc += sc1.ui.frame_allocs
       if sc2 != 0; fa_acc += sc2.ui.frame_allocs; end
     end
-    if backend_id == _BK_METAL; ui_metal_wait_idle mr; end
+    if backend_id == UI_BENCH_BK_METAL; ui_metal_wait_idle mr; end
     p1 = buf_alloc 8
     raw_b = (p1 - p0) - probe_stride
     if raw_b < 0; raw_b = 0; end
     if r == 0 || raw_b < warm_alloc_bytes; warm_alloc_bytes = raw_b; end
     tot_frame_allocs = fa_acc
 
-    __ub_sort_i64 times n_frames
+    ui_bench_sort_i64 times n_frames
     med = times[n_frames >> 1]
     p95_ix = (n_frames * 95) / 100
     if p95_ix >= n_frames; p95_ix = n_frames - 1; end
@@ -452,12 +400,12 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
     end
   end
 
-  // Deterministic BLAKE3 golden of final rendered frame (for runner_2win: combine W1+W2!)
-  if backend_id == _BK_METAL
+  // Deterministic BLAKE3 golden of final rendered frame
+  if backend_id == UI_BENCH_BK_METAL
     ui_scene_metal_render_offscreen br sc1 mtl_fb
     row.blake3 = blake3_bytes_hex mtl_fb.pixels
     ui_scene_metal_close br
-  elif backend_id == _BK_VULKAN
+  elif backend_id == UI_BENCH_BK_VULKAN
     ui_scene_vk_render_offscreen vbr sc1 mtl_fb
     row.blake3 = blake3_bytes_hex mtl_fb.pixels
     ui_scene_vk_close vbr
@@ -475,213 +423,10 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
   return row
 end
 
-// =============================================================================
-// 3. Pure-UltraLang JSON Writer & Baseline Regression Checker
-// =============================================================================
-
-fn __ub_push_i64 (out:bytes, v:i64) -> i64 effects(read,write,alloc,trap)
-  if v == 0; bytes_push_u8 out 48; return 0; end
-  n = v
-  if n < 0; bytes_push_u8 out 45; n = 0 - n; end
-  digs = array i64 24
-  k = 0
-  while n > 0 && k < 24
-    digs[k] = 48 + (n % 10)
-    n = n / 10
-    k += 1
-  end
-  while k > 0
-    k -= 1
-    bytes_push_u8 out digs[k]
-  end
-  return 0
-end
-
-fn __ub_write_json (rows:vec, path_p:i64, path_l:i64, host_p:i64, host_l:i64, n_frames:i64) -> i64 effects(read,write,alloc,io,trap)
-  out = bytes_new 4096
-  bytes_push out "{\n  \"schema\": \"ultralang-ui-bench-v1\",\n  \"host\": \"" 50
-  bytes_push out host_p host_l
-  bytes_push out "\",\n  \"frames\": " 15
-  __ub_push_i64 out n_frames
-  bytes_push out ",\n  \"tolerances\": { \"median_pct\": 10, \"p95_pct\": 25, \"max_warm_alloc_bytes\": 0 },\n" 82
-  bytes_push out "  \"notes\": \"macOS arm64 (M4 Pro) baseline; Linux x86-64 Docker SW medians (us, 0 alloc, identical BLAKE3): kit8=169, gallery_dark=584, gallery_light=556, todo=280, runner_2win=113\",\n" 182
-  bytes_push out "  \"results\": [\n" 15
-  n = vec_len rows
-  for i in 0..n
-    r:BenchRow = rows[i]
-    bytes_push out "    { \"scene\": \"" 16; bytes_push out (bytes_ptr r.scene) (bytes_len r.scene)
-    bytes_push out "\", \"backend\": \"" 15; bytes_push out (bytes_ptr r.backend) (bytes_len r.backend)
-    bytes_push out "\", \"scale\": " 12; __ub_push_i64 out r.scale
-    bytes_push out ", \"median_us\": " 15; __ub_push_i64 out r.median_us
-    bytes_push out ", \"p95_us\": " 12; __ub_push_i64 out r.p95_us
-    bytes_push out ", \"min_us\": " 12; __ub_push_i64 out r.min_us
-    bytes_push out ", \"max_us\": " 12; __ub_push_i64 out r.max_us
-    bytes_push out ", \"fps\": " 9; __ub_push_i64 out r.fps
-    bytes_push out ", \"alloc_bytes\": " 17; __ub_push_i64 out r.alloc_bytes
-    bytes_push out ", \"frame_allocs\": " 18; __ub_push_i64 out r.frame_allocs
-    bytes_push out ", \"blake3\": \"" 13; bytes_push out (bytes_ptr r.blake3) (bytes_len r.blake3)
-    bytes_push out "\" }" 3
-    if i + 1 < n; bytes_push_u8 out 44; end
-    bytes_push_u8 out 10
-  end
-  bytes_push out "  ]\n}\n" 6
-  return file_write path_p path_l (bytes_ptr out) (bytes_len out)
-end
-
-// Find substring `pat` in `hay[from..hay_len]`; returns index or -1.
-fn __ub_find (hp:i64, hl:i64, from:i64, pp:i64, pl:i64) -> i64 effects(read)
-  if pl <= 0 || from < 0 || from + pl > hl; return -1; end
-  lim = hl - pl + 1
-  for i in from..lim
-    if (mem_eq (hp + i) pp pl) != 0; return i; end
-  end
-  return -1
-end
-
-fn __ub_json_field_i64 (lp:i64, ll:i64, key_p:i64, key_l:i64) -> i64 effects(read)
-  ix = __ub_find lp ll 0 key_p key_l
-  if ix < 0; return -1; end
-  p = ix + key_l
-  while p < ll && ((ptr_read_u8 lp p) == 32 || (ptr_read_u8 lp p) == 58); p += 1; end
-  return __ub_parse_i64 (lp + p) (ll - p)
-end
-
-// Check every measured row against `base_path`:
-//   - Hard fail on warm alloc_bytes > 0 or frame_allocs > 0
-//   - Hard fail on BLAKE3 drift
-//   - Hard fail on median > baseline * 1.10 (or p95 > baseline * 1.25)
-fn __ub_check_baseline (rows:vec, base_p:i64, base_l:i64, host_p:i64, host_l:i64) -> i64 effects(read,write,alloc,io,trap)
-  raw:bytes = file_read base_p base_l
-  if raw == 0 || (bytes_len raw) <= 0
-    println "ui_bench: failed to read baseline JSON"
-    return 2
-  end
-  rp = bytes_ptr raw; rl = bytes_len raw
-  // Only enforce strict timing tolerances (+10% median, +25% p95) on the same host architecture;
-  // always enforce allocs == 0 and exact BLAKE3 checksums on every platform!
-  hneedle = bytes_new 48
-  bytes_push hneedle "\"host\": \"" 9; bytes_push hneedle host_p host_l; bytes_push_u8 hneedle 34
-  same_host = if (__ub_find rp rl 0 (bytes_ptr hneedle) (bytes_len hneedle)) >= 0 then 1 else 0 end
-  // Read tolerances from baseline JSON (defaults: +10% median, +25% p95)
-  med_pct = __ub_json_field_i64 rp rl "\"median_pct\":" 13
-  if med_pct <= 0; med_pct = 10; end
-  p95_pct = __ub_json_field_i64 rp rl "\"p95_pct\":" 10
-  if p95_pct <= 0; p95_pct = 25; end
-  fails = 0
-  checked = 0
-  n = vec_len rows
-  for i in 0..n
-    r:BenchRow = rows[i]
-    if r.alloc_bytes > 0 || r.frame_allocs > 0
-      println "FAIL [alloc]: {r.scene}/{r.backend}/{r.scale}x alloc_bytes={r.alloc_bytes} frame_allocs={r.frame_allocs} (must be 0)"
-      fails += 1
-    end
-    // Locate matching JSON line: `"scene": "<scene>", "backend": "<backend>", "scale": <scale>`
-    needle = bytes_new 96
-    bytes_push needle "\"scene\": \"" 10; bytes_push needle (bytes_ptr r.scene) (bytes_len r.scene)
-    bytes_push needle "\", \"backend\": \"" 15; bytes_push needle (bytes_ptr r.backend) (bytes_len r.backend)
-    bytes_push needle "\", \"scale\": " 12; __ub_push_i64 needle r.scale
-    ix = __ub_find rp rl 0 (bytes_ptr needle) (bytes_len needle)
-    if ix < 0; continue; end
-    checked += 1
-    // Find end of this JSON object line
-    eol = ix
-    while eol < rl && (ptr_read_u8 rp eol) != 10; eol += 1; end
-    lp = rp + ix; ll = eol - ix
-
-    base_med = __ub_json_field_i64 lp ll "\"median_us\":" 12
-    base_p95 = __ub_json_field_i64 lp ll "\"p95_us\":" 9
-    // BLAKE3 exact match
-    bix = __ub_find lp ll 0 "\"blake3\": \"" 11
-    if bix >= 0 && bix + 11 + 64 <= ll
-      if (mem_eq (lp + bix + 11) (bytes_ptr r.blake3) 64) == 0
-        println "FAIL [blake3]: {r.scene}/{r.backend}/{r.scale}x checksum drift! got={r.blake3}"
-        fails += 1
-      end
-    end
-    // Median (+median_pct tolerance, min 15us floor for sub-150us GPU frames) & p95 (+p95_pct, min 30us floor) on matching host
-    if same_host != 0
-      med_allow = (base_med * med_pct) / 100
-      if med_allow < 15; med_allow = 15; end
-      p95_allow = (base_p95 * p95_pct) / 100
-      if p95_allow < 50; p95_allow = 50; end
-      if base_med > 0 && r.median_us > (base_med + med_allow)
-        println "FAIL [median]: {r.scene}/{r.backend}/{r.scale}x median={r.median_us}us > +{med_pct}% (floor 15us) of baseline {base_med}us"
-        fails += 1
-      end
-      if base_p95 > 0 && r.p95_us > (base_p95 + p95_allow)
-        println "FAIL [p95]: {r.scene}/{r.backend}/{r.scale}x p95={r.p95_us}us > +{p95_pct}% (floor 30us) of baseline {base_p95}us"
-        fails += 1
-      end
-    end
-  end
-  if fails == 0
-    if same_host != 0
-      println "UI_BENCH CHECK PASSED ({checked} baseline rows verified: allocs=0, blake3=exact, median<=+10%, p95<=+25%)"
-    else
-      println "UI_BENCH CHECK PASSED ({checked} cross-host rows verified: allocs=0, blake3=exact; timing skipped across arch)"
-    end
-    return 0
-  end
-  println "UI_BENCH CHECK FAILED ({fails} failures across {checked} baseline rows)"
-  return 1
-end
-
 fn main () -> i64 effects(read,write,alloc,io,trap)
-  n_runs   = 1
-  n_frames = 60
-  want_sw  = 1
-  want_mtl = 1
-  want_vk  = 0
-  want_s1  = 1
-  want_s2  = 1
-  json_p   = 0; json_l   = 0
-  upd_p    = 0; upd_l    = 0
-  chk_p    = 0; chk_l    = 0
+  o:UiBenchCli = ui_bench_parse_cli
 
-  ac = arg_count
-  ai = 0
-  while ai < ac
-    ap = arg_ptr ai; al = arg_len ai
-    if al == 6 && (mem_eq ap "--runs" 6) != 0 && (ai + 1) < ac
-      ai += 1; n_runs = __ub_parse_i64 (arg_ptr ai) (arg_len ai)
-      if n_runs < 1; n_runs = 1; end
-    elif al == 8 && (mem_eq ap "--frames" 8) != 0 && (ai + 1) < ac
-      ai += 1; n_frames = __ub_parse_i64 (arg_ptr ai) (arg_len ai)
-      if n_frames < 5; n_frames = 5; end
-    elif al == 9 && (mem_eq ap "--backend" 9) != 0 && (ai + 1) < ac
-      ai += 1; bp = arg_ptr ai; bl = arg_len ai
-      if bl == 2 && (mem_eq bp "sw" 2) != 0
-        want_sw = 1; want_mtl = 0; want_vk = 0
-      elif bl == 5 && (mem_eq bp "metal" 5) != 0
-        want_sw = 0; want_mtl = 1; want_vk = 0
-      elif bl == 6 && (mem_eq bp "vulkan" 6) != 0
-        want_sw = 0; want_mtl = 0; want_vk = 1
-      else
-        want_sw = 1; want_mtl = 1; want_vk = 0
-      end
-    elif al == 7 && (mem_eq ap "--scale" 7) != 0 && (ai + 1) < ac
-      ai += 1; sp = arg_ptr ai; sl = arg_len ai
-      sc_v = __ub_parse_i64 sp sl
-      if sc_v == 1; want_s1 = 1; want_s2 = 0
-      elif sc_v == 2; want_s1 = 0; want_s2 = 1
-      else want_s1 = 1; want_s2 = 1
-      end
-    elif al == 6 && (mem_eq ap "--json" 6) != 0 && (ai + 1) < ac
-      ai += 1; json_p = arg_ptr ai; json_l = arg_len ai
-    elif al == 8 && (mem_eq ap "--update" 8) != 0
-      if (ai + 1) < ac && (ptr_read_u8 (arg_ptr (ai + 1)) 0) != 45
-        ai += 1; upd_p = arg_ptr ai; upd_l = arg_len ai
-      else
-        upd_p = "bench/ui-perf-baseline.json"; upd_l = 27
-      end
-    elif al == 7 && (mem_eq ap "--check" 7) != 0 && (ai + 1) < ac
-      ai += 1; chk_p = arg_ptr ai; chk_l = arg_len ai
-    end
-    ai += 1
-  end
-
-  has_mtl = if want_mtl != 0 && (ui_macos_available) != 0 && (metal_available) != 0 then 1 else 0 end
+  has_mtl = if o.want_mtl != 0 && (ui_macos_available) != 0 && (metal_available) != 0 then 1 else 0 end
   mac_p:UiMacPlatform = 0
   mr:UiMetalRenderer = 0
   if has_mtl != 0
@@ -690,54 +435,43 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
     if mac_p == 0 || mr == 0; has_mtl = 0; end
   end
 
-  has_vk = if want_vk != 0 && (ui_scene_vk_available) != 0 then 1 else 0 end
+  has_vk = if o.want_vk != 0 && (ui_scene_vk_available) != 0 then 1 else 0 end
   vk_ctx:UiVulkanCtx = 0
   if has_vk != 0
     vk_ctx = ui_vk_open
     if vk_ctx == 0; has_vk = 0; end
   end
-  if want_vk != 0 && has_vk == 0
+  if o.want_vk != 0 && has_vk == 0
     println "ui_bench: vulkan backend unavailable on this host (libvulkan.so.1 / ICD missing)"
     return 0
   end
 
   rows = vec_new 16
-  println "| Scene | Backend | Scale | Median (us) | p95 (us) | Min (us) | Max (us) | FPS | Alloc B/f | FrameAllocs | BLAKE3 (12) |"
-  println "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+  ui_bench_print_header
 
   for sid in 0..5
-    if want_sw != 0 && want_s1 != 0
-      r:BenchRow = __bench_single sid _BK_SW 1 n_runs n_frames 0 0 0
-      vec_push rows r
-      h12 = bytes_new 12; bytes_push h12 (bytes_ptr r.blake3) 12
-      println "| {r.scene} | {r.backend} | {r.scale}x | {r.median_us} | {r.p95_us} | {r.min_us} | {r.max_us} | {r.fps} | {r.alloc_bytes} | {r.frame_allocs} | {h12} |"
+    if o.want_sw != 0 && o.want_s1 != 0
+      r:UiBenchRow = __bench_single sid UI_BENCH_BK_SW 1 o.n_runs o.n_frames 0 0 0
+      vec_push rows r; ui_bench_print_row r
     end
     if has_mtl != 0
-      if want_s1 != 0
-        r1:BenchRow = __bench_single sid _BK_METAL 1 n_runs n_frames mac_p mr 0
-        vec_push rows r1
-        h12 = bytes_new 12; bytes_push h12 (bytes_ptr r1.blake3) 12
-        println "| {r1.scene} | {r1.backend} | {r1.scale}x | {r1.median_us} | {r1.p95_us} | {r1.min_us} | {r1.max_us} | {r1.fps} | {r1.alloc_bytes} | {r1.frame_allocs} | {h12} |"
+      if o.want_s1 != 0
+        r1:UiBenchRow = __bench_single sid UI_BENCH_BK_METAL 1 o.n_runs o.n_frames mac_p mr 0
+        vec_push rows r1; ui_bench_print_row r1
       end
-      if want_s2 != 0
-        r2:BenchRow = __bench_single sid _BK_METAL 2 n_runs n_frames mac_p mr 0
-        vec_push rows r2
-        h12 = bytes_new 12; bytes_push h12 (bytes_ptr r2.blake3) 12
-        println "| {r2.scene} | {r2.backend} | {r2.scale}x | {r2.median_us} | {r2.p95_us} | {r2.min_us} | {r2.max_us} | {r2.fps} | {r2.alloc_bytes} | {r2.frame_allocs} | {h12} |"
+      if o.want_s2 != 0
+        r2:UiBenchRow = __bench_single sid UI_BENCH_BK_METAL 2 o.n_runs o.n_frames mac_p mr 0
+        vec_push rows r2; ui_bench_print_row r2
       end
     end
     if has_vk != 0
-      if want_s1 != 0
-        rv1:BenchRow = __bench_single sid _BK_VULKAN 1 n_runs n_frames 0 0 vk_ctx
-        vec_push rows rv1
-        h12 = bytes_new 12; bytes_push h12 (bytes_ptr rv1.blake3) 12
-        println "| {rv1.scene} | {rv1.backend} | {rv1.scale}x | {rv1.median_us} | {rv1.p95_us} | {rv1.min_us} | {rv1.max_us} | {rv1.fps} | {rv1.alloc_bytes} | {rv1.frame_allocs} | {h12} |"
+      if o.want_s1 != 0
+        rv1:UiBenchRow = __bench_single sid UI_BENCH_BK_VULKAN 1 o.n_runs o.n_frames 0 0 vk_ctx
+        vec_push rows rv1; ui_bench_print_row rv1
       end
-      if want_s2 != 0
-        rv2:BenchRow = __bench_single sid _BK_VULKAN 2 n_runs n_frames 0 0 vk_ctx
-        vec_push rows rv2
-        h12 = bytes_new 12; bytes_push h12 (bytes_ptr rv2.blake3) 12
-        println "| {rv2.scene} | {rv2.backend} | {rv2.scale}x | {rv2.median_us} | {rv2.p95_us} | {rv2.min_us} | {rv2.max_us} | {rv2.fps} | {rv2.alloc_bytes} | {rv2.frame_allocs} | {h12} |"
+      if o.want_s2 != 0
+        rv2:UiBenchRow = __bench_single sid UI_BENCH_BK_VULKAN 2 o.n_runs o.n_frames 0 0 vk_ctx
+        vec_push rows rv2; ui_bench_print_row rv2
       end
     end
   end
@@ -749,15 +483,15 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
   host_p = if (ui_macos_available) != 0 then "macos-arm64" else "linux-x86_64" end
   host_l = if (ui_macos_available) != 0 then 11 else 12 end
 
-  if json_p != 0 && json_l > 0
-    __ub_write_json rows json_p json_l host_p host_l n_frames
+  if o.json_p != 0 && o.json_l > 0
+    ui_bench_write_json rows o.json_p o.json_l host_p host_l o.n_frames
   end
-  if upd_p != 0 && upd_l > 0
-    __ub_write_json rows upd_p upd_l host_p host_l n_frames
+  if o.upd_p != 0 && o.upd_l > 0
+    ui_bench_write_json rows o.upd_p o.upd_l host_p host_l o.n_frames
     println "Wrote baseline JSON."
   end
-  if chk_p != 0 && chk_l > 0
-    return __ub_check_baseline rows chk_p chk_l host_p host_l
+  if o.chk_p != 0 && o.chk_l > 0
+    return ui_bench_check_baseline rows o.chk_p o.chk_l host_p host_l
   end
   return 0
 end
