@@ -33,6 +33,15 @@ const UI_VK_ERR_UNAVAILABLE = -1
 const UI_VK_ERR_INIT        = -2
 const UI_VK_ERR_RENDER      = -3
 const UI_VK_ERR_INVALID_ARG = -4
+const UI_VK_ERR_TIMEOUT     = -5
+
+// Bounded Vulkan wait timeouts (nanoseconds): prevent headless/Session-0 deadlocks on UINT64_MAX
+const _VK_TIMEOUT_ACQUIRE_NS = 250000000
+const _VK_TIMEOUT_FENCE_NS   = 2500000000
+const _VK_RES_SUCCESS        = 0
+const _VK_RES_NOT_READY      = 1
+const _VK_RES_TIMEOUT        = 2
+const _VK_RES_SUBOPTIMAL_KHR = 1000001003
 
 // Render backend selection id (`gpu_abi` defines `UI_RENDER_BACKEND_VTABLE = 0` and `UI_RENDER_BACKEND_METAL = 1`)
 const UI_RENDER_BACKEND_SW     = 0
@@ -364,6 +373,27 @@ struct UiVulkanCtx
   fn_get_swp_images:    i64
   fn_acquire_next_img:  i64
   fn_queue_present:     i64
+  // Bounded presentation wait timeout & timeout diagnostics
+  present_timeout_ns:   i64
+  present_timeouts:     i64
+end
+
+// Sign-extend a 32-bit VkResult returned in a 64-bit FFI register.
+fn ui_vk_result_i32 (v:i64) -> i64 effects(pure)
+  r = v & 0xFFFFFFFF
+  return if (r & 0x80000000) != 0 then (r - 4294967296) else r end
+end
+
+fn ui_vk_set_present_timeout_ns (c:UiVulkanCtx, timeout_ns:i64) -> i64 effects(read,write)
+  if c == 0; return 0; end
+  if timeout_ns <= 0
+    c.present_timeout_ns = _VK_TIMEOUT_ACQUIRE_NS
+  elif timeout_ns < 1000000
+    c.present_timeout_ns = 1000000
+  else
+    c.present_timeout_ns = timeout_ns
+  end
+  return c.present_timeout_ns
 end
 
 // --- Low-level LP64 buffer helpers ---
@@ -610,11 +640,15 @@ fn __uvk_submit_and_wait (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
   __uvk_w32 sp 0 _VK_STYPE_SUBMIT_INFO
   __uvk_w32 sp 40 1
   __uvk_w64 sp 48 cb_arr
-  if (ffi_call(c.fn_queue_submit, c.queue, 1, sp, c.fence)) != 0
+  if (ui_vk_result_i32 (ffi_call(c.fn_queue_submit, c.queue, 1, sp, c.fence))) != _VK_RES_SUCCESS
     return UI_VK_ERR_RENDER
   end
-  ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, (-1))
-  return UI_VK_OK
+  wrc = ui_vk_result_i32 (ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, _VK_TIMEOUT_FENCE_NS))
+  if wrc == _VK_RES_TIMEOUT
+    c.present_timeouts = c.present_timeouts + 1
+    return UI_VK_ERR_TIMEOUT
+  end
+  return if wrc == _VK_RES_SUCCESS then UI_VK_OK else UI_VK_ERR_RENDER end
 end
 
 fn __uvk_upload_texture_rgba (c:UiVulkanCtx, pixels_p:ptr? u8, w:i64, h:i64) -> UiVulkanTexture effects(read,write,alloc,io)
@@ -895,6 +929,8 @@ fn ui_vk_open_with_ops (ops:UiVulkanMockOps) -> UiVulkanCtx effects(read,write,a
   c.has_win32_ext     = 1
   c.has_swapchain_ext = 1
   c.mock_ops          = ops
+  c.present_timeout_ns = _VK_TIMEOUT_ACQUIRE_NS
+  c.present_timeouts   = 0
   c.ext_texs          = vec_new 64
   c.desc_sets         = vec_new 8
   return c
@@ -908,6 +944,8 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
 
   c = alloc UiVulkanCtx
   c.h_vk = h
+  c.present_timeout_ns = _VK_TIMEOUT_ACQUIRE_NS
+  c.present_timeouts   = 0
   c.scr           = __uvk_z 1280
   c.scr_bmark     = array i64 512
   c.scr_blist     = array i64 512
@@ -1652,7 +1690,10 @@ fn __uvk_ring_acquire (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
   if c.ring_in_flight[slot] != 0
     f_arr = ptr_add (bytes_as_ptr c.scr) 736
     __uvk_w64 f_arr 0 c.ring_fences[slot]
-    ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, (-1))
+    wrc = ui_vk_result_i32 (ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, _VK_TIMEOUT_FENCE_NS))
+    if wrc == _VK_RES_TIMEOUT
+      c.present_timeouts = c.present_timeouts + 1
+    end
     c.ring_in_flight[slot] = 0
   end
   return slot
@@ -2300,8 +2341,13 @@ fn ui_vk_render_offscreen (c:UiVulkanCtx, fl:UiFrameBuffers, out_fb:UiFramebuffe
     // Sync ONLY when reading pixels back to CPU `UiFramebuffer`
     f_arr = ptr_add base 736
     __uvk_w64 f_arr 0 c.ring_fences[slot]
-    ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, (-1))
+    wrc = ui_vk_result_i32 (ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, _VK_TIMEOUT_FENCE_NS))
     c.ring_in_flight[slot] = 0
+    if wrc == _VK_RES_TIMEOUT
+      c.present_timeouts = c.present_timeouts + 1
+      return UI_VK_ERR_TIMEOUT
+    end
+    if wrc != _VK_RES_SUCCESS; return UI_VK_ERR_RENDER; end
     mem_copy (bytes_as_ptr out_fb.pixels) c.pool_stg_ptr[ps] nbytes
     c.offscreen_renders = c.offscreen_renders + 1
   end
@@ -2506,14 +2552,20 @@ end
 fn ui_vk_present_frame (c:UiVulkanCtx, sw:UiVulkanSwapchain, fl:UiFrameBuffers) -> i64 effects(read,write,alloc,io)
   if c == 0 || sw == 0 || fl == 0; return UI_VK_ERR_INVALID_ARG; end
   if c.mock_ops != 0
-    sw.presents = sw.presents + 1
     if c.mock_ops.fn_present_swapchain != 0
-      return call_ind c.mock_ops.fn_present_swapchain c.mock_ops.ctx sw.mock_surf_id fl
+      mrc = call_ind c.mock_ops.fn_present_swapchain c.mock_ops.ctx sw.mock_surf_id fl
+      if mrc == UI_VK_ERR_TIMEOUT
+        c.present_timeouts = c.present_timeouts + 1
+      elif mrc == UI_VK_OK
+        sw.presents = sw.presents + 1
+      end
+      return mrc
     end
+    sw.presents = sw.presents + 1
     return UI_VK_OK
   end
 
-  // Async 6-deep semaphore-pipelined swapchain present (never stalls on the current submit!)
+  // Async 6-deep semaphore-pipelined swapchain present with bounded acquire timeout
   slot   = __uvk_ring_acquire c
   cmd    = c.ring_cmds[slot]
   fen    = c.ring_fences[slot]
@@ -2522,8 +2574,15 @@ fn ui_vk_present_frame (c:UiVulkanCtx, sw:UiVulkanSwapchain, fl:UiFrameBuffers) 
   base   = bytes_as_ptr c.scr
   idx_b  = ptr_add base 720
   __uvk_w32 idx_b 0 0
-  arc = ffi_call(c.fn_acquire_next_img, c.device, sw.swapchain, (-1), s_acq, 0, idx_b)
-  if arc < 0; return UI_VK_ERR_RENDER; end
+  to_ns  = if c.present_timeout_ns > 0 then c.present_timeout_ns else _VK_TIMEOUT_ACQUIRE_NS end
+  arc    = ui_vk_result_i32 (ffi_call(c.fn_acquire_next_img, c.device, sw.swapchain, to_ns, s_acq, 0, idx_b))
+  if arc == _VK_RES_TIMEOUT || arc == _VK_RES_NOT_READY
+    c.present_timeouts = c.present_timeouts + 1
+    return UI_VK_ERR_TIMEOUT
+  end
+  if arc < 0 || (arc != _VK_RES_SUCCESS && arc != _VK_RES_SUBOPTIMAL_KHR)
+    return UI_VK_ERR_RENDER
+  end
   img_idx = __uvk_r32 idx_b 0
   if img_idx < 0 || img_idx >= sw.img_count; return UI_VK_ERR_RENDER; end
 
@@ -2580,7 +2639,7 @@ fn ui_vk_present_frame (c:UiVulkanCtx, sw:UiVulkanSwapchain, fl:UiFrameBuffers) 
   __uvk_w32 pi 32 1
   __uvk_w64 pi 40 sw_arr
   __uvk_w64 pi 48 idx_b
-  prc = ffi_call(c.fn_queue_present, c.queue, pi)
+  prc = ui_vk_result_i32 (ffi_call(c.fn_queue_present, c.queue, pi))
   if prc < 0; return UI_VK_ERR_RENDER; end
   sw.presents = sw.presents + 1
   return UI_VK_OK

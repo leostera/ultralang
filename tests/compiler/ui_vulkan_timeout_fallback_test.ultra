@@ -1,0 +1,170 @@
+// Bounded Vulkan presentation timeout + VkResult 32-bit sign-extension + automatic SW fallback
+// Verifies that headless / Session-0 swapchain stalls (`UI_VK_ERR_TIMEOUT`) never deadlock,
+// increment `present_timeouts`, and latch `use_vulkan = 0` to fall back cleanly to SW on both
+// `UiWinRunner` and `UiLinuxRunner`.
+
+use ui/core
+use ui/gpu_abi
+use ui/render/vulkan
+use ui/render/scene_vulkan
+use ui/platform/windows
+use ui/platform/linux
+use ui/app/runner
+use ui/app/driver_windows
+use ui/app/driver_linux
+
+struct VkTimeoutProbe
+  present_calls: i64
+  mode:          i64   // 0 = return UI_VK_ERR_TIMEOUT, 1 = return UI_VK_OK
+  win_presents:  i64
+  x11_presents:  i64
+end
+
+fn __vtp_create_dev (_ctx:VkTimeoutProbe) -> i64 effects(pure)
+  return 1
+end
+
+fn __vtp_create_surf (_ctx:VkTimeoutProbe, _kind:i64, _a:i64, _b:i64) -> i64 effects(pure)
+  return 77
+end
+
+fn __vtp_present_swp (ctx:VkTimeoutProbe, _surf_id:i64, _fl:i64) -> i64 effects(read,write)
+  ctx.present_calls = ctx.present_calls + 1
+  return if ctx.mode == 0 then UI_VK_ERR_TIMEOUT else UI_VK_OK end
+end
+
+fn __vtp_win_create (_ctx:VkTimeoutProbe, _t_p:i64, _t_l:i64, _w:i64, _h:i64) -> i64 effects(pure)
+  return 501
+end
+
+fn __vtp_win_present (ctx:VkTimeoutProbe, _hwnd:i64, _fb:i64) -> i64 effects(read,write)
+  ctx.win_presents = ctx.win_presents + 1
+  return 0
+end
+
+fn __vtp_x11_open (_ctx:VkTimeoutProbe) -> i64 effects(pure)
+  return 601
+end
+
+fn __vtp_x11_create (_ctx:VkTimeoutProbe, _w:i64, _h:i64, _title:i64) -> i64 effects(pure)
+  return 602
+end
+
+fn __vtp_x11_put_image (ctx:VkTimeoutProbe, _xwin:i64, _w:i64, _h:i64) -> i64 effects(read,write)
+  ctx.x11_presents = ctx.x11_presents + 1
+  return 0
+end
+
+test ui_vk_result_i32_and_timeout_config
+  // 32-bit unsigned VkResult values returned in 64-bit registers sign-extend properly
+  assert_eq (ui_vk_result_i32 0) 0
+  assert_eq (ui_vk_result_i32 1) 1
+  assert_eq (ui_vk_result_i32 2) 2
+  assert_eq (ui_vk_result_i32 1000001003) 1000001003
+  // VK_ERROR_DEVICE_LOST (-4) as zero-extended u32 0xFFFFFFFC
+  assert_eq (ui_vk_result_i32 4294967292) (-4)
+  // VK_ERROR_OUT_OF_DATE_KHR (-1000001004) as zero-extended u32 0xC46535FC
+  assert_eq (ui_vk_result_i32 3294966292) (-1000001004)
+
+  pr = alloc VkTimeoutProbe
+  pr.present_calls = 0; pr.mode = 0
+  ops = alloc UiVulkanMockOps
+  ops.ctx = pr
+  ops.fn_create_device = fn_ref __vtp_create_dev
+  ops.fn_create_surface = fn_ref __vtp_create_surf
+  ops.fn_present_swapchain = fn_ref __vtp_present_swp
+
+  vk = ui_vk_open_with_ops ops
+  assert_ne vk 0
+  assert_eq vk.present_timeout_ns 250000000
+  assert_eq vk.present_timeouts 0
+
+  // Clamping & reset behavior
+  assert_eq (ui_vk_set_present_timeout_ns vk 500) 1000000
+  assert_eq (ui_vk_set_present_timeout_ns vk 50000000) 50000000
+  assert_eq (ui_vk_set_present_timeout_ns vk 0) 250000000
+
+  // Swapchain present timeout increments present_timeouts and does not bump sw.presents
+  surf = ui_vk_surface_create_win32 vk 1 2
+  swp = ui_vk_swapchain_create vk surf 64 48
+  assert_ne swp 0
+  fl = ui_frame_buffers_new 64 48
+  assert_eq (ui_vk_present_frame vk swp fl) UI_VK_ERR_TIMEOUT
+  assert_eq vk.present_timeouts 1
+  assert_eq swp.presents 0
+
+  // Success path bumps sw.presents and leaves present_timeouts unchanged
+  pr.mode = 1
+  assert_eq (ui_vk_present_frame vk swp fl) UI_VK_OK
+  assert_eq vk.present_timeouts 1
+  assert_eq swp.presents 1
+end
+
+test ui_win_and_linux_runners_latch_sw_fallback_on_vk_timeout
+  // 1. Windows runner latches use_vulkan = 0 and falls back to SW on UI_VK_ERR_TIMEOUT
+  pr = alloc VkTimeoutProbe
+  pr.present_calls = 0; pr.mode = 0; pr.win_presents = 0; pr.x11_presents = 0
+
+  vops = alloc UiVulkanMockOps
+  vops.ctx = pr
+  vops.fn_create_device = fn_ref __vtp_create_dev
+  vops.fn_create_surface = fn_ref __vtp_create_surf
+  vops.fn_present_swapchain = fn_ref __vtp_present_swp
+
+  wr = ui_win_runner_new_with_vk_ops vops
+  assert_ne wr 0
+  assert_eq wr.use_vulkan 1
+  wid = ui_win_runner_add_window_mock wr "WinFallback" 11 160 120
+  assert (wid > 0)
+  // Attach mock UiWinWindow + framebuffer + Vulkan swapchain to slot 0
+  ww = alloc UiWinWindow
+  ww.width = 160; ww.height = 120; ww.scale = 1.0; ww.dirty = 1
+  wsurf = ui_vk_surface_create_win32 wr.vk_ctx 1 2
+  wswp = ui_vk_swapchain_create wr.vk_ctx wsurf 160 120
+  whs:vec = wr.win_handles; wfbs:vec = wr.win_fbs; wswps:vec = wr.vk_swps
+  whs[0] = ww; wfbs[0] = ui_fb_new 160 120; wswps[0] = wswp
+
+  // Frame 1: Vulkan times out -> latches use_vulkan = 0 and presents via SW
+  assert_eq (ui_win_runner_step wr 0 0 0) 1
+  assert_eq pr.present_calls 1
+  assert_eq wr.use_vulkan 0
+  assert_eq wr.gpu_presents_cnt 0
+  assert_eq wr.sw_presents_cnt 1
+
+  // Frame 2: Goes directly to SW without re-invoking Vulkan swapchain
+  slot = ui_runner_find_window wr.runner wid
+  slot.dirty = 1
+  assert_eq (ui_win_runner_step wr 0 0 0) 1
+  assert_eq pr.present_calls 1
+  assert_eq wr.sw_presents_cnt 2
+  _ = ui_win_runner_close wr
+
+  // 2. Linux X11 runner latches use_vulkan = 0 and falls back to SW on UI_VK_ERR_TIMEOUT
+  pr.present_calls = 0; pr.mode = 0
+  xops = alloc UiX11MockOps
+  xops.ctx = pr
+  xops.fn_open_display = fn_ref __vtp_x11_open
+  xops.fn_create_window = fn_ref __vtp_x11_create
+  xops.fn_put_image = fn_ref __vtp_x11_put_image
+
+  lr = ui_linux_runner_new_with_vk_ops xops vops UI_LINUX_RENDERER_AUTO
+  assert_ne lr 0
+  assert_eq lr.use_vulkan 1
+  lwid = ui_linux_runner_open_window lr "LinFallback" 11 160 120 1
+  assert (lwid > 0)
+
+  assert_eq (ui_linux_runner_present_all lr) 1
+  assert_eq pr.present_calls 1
+  assert_eq lr.use_vulkan 0
+  assert_eq lr.gpu_presents_cnt 0
+  assert_eq lr.sw_presents_cnt 1
+  assert_eq pr.x11_presents 1
+
+  lslot = ui_runner_find_window lr.runner lwid
+  lslot.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr) 1
+  assert_eq pr.present_calls 1
+  assert_eq lr.sw_presents_cnt 2
+  assert_eq pr.x11_presents 2
+  _ = ui_linux_runner_free lr
+end
