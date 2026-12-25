@@ -25,8 +25,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$ROOT" ] && [ -n "$SEED" ] && [ -n "$OUT" ] && [ -n "$VERIFIED" ] || usage
 case "$(/usr/bin/uname -sm)" in
-  'Linux aarch64') HOST=3; LIB=/usr/lib/aarch64-linux-gnu; LOADER=$LIB/ld-linux-aarch64.so.1; PIN=5b0a3d6008ad9a31329413af59821541761b7dd4178555d7cdc480dcad011e85; TARGET=linux-arm64 ;;
-  'Linux x86_64') HOST=4; LIB=/usr/lib/x86_64-linux-gnu; LOADER=$LIB/ld-linux-x86-64.so.2; PIN=9ca8a02eb040202811ccba2cbb112cee3261f823265a2fc129e5600a5120b87b; TARGET=linux-x86_64 ;;
+  'Linux aarch64') HOST=3; LIB=/usr/lib/aarch64-linux-gnu; LOADER=$LIB/ld-linux-aarch64.so.1; PIN=f6d92abe87f8bf4830140ff0b81e5ee83b29271586600a83eb2142a1196ebb29; TARGET=linux-arm64 ;;
+  'Linux x86_64') HOST=4; LIB=/usr/lib/x86_64-linux-gnu; LOADER=$LIB/ld-linux-x86-64.so.2; PIN=60edb988762d5ce5f499a69a4a4f7a5f448957fdaf15080a10d3436a3d6bc2a5; TARGET=linux-x86_64 ;;
   *) fail 'native Linux ARM64/x86_64 only' ;;
 esac
 [ "$VERIFIED" = "$PIN" ] || fail 'operator-verified seed pin does not match this native host'

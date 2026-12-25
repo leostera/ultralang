@@ -6,8 +6,8 @@ ROOT=$1 SEED=$2 WORK=$3
 umask 077
 /usr/bin/mkdir -m 700 -- "$WORK"
 case "$(/usr/bin/uname -m)" in
-  aarch64) PIN=5b0a3d6008ad9a31329413af59821541761b7dd4178555d7cdc480dcad011e85 ;;
-  x86_64) PIN=9ca8a02eb040202811ccba2cbb112cee3261f823265a2fc129e5600a5120b87b ;;
+  aarch64) PIN=f6d92abe87f8bf4830140ff0b81e5ee83b29271586600a83eb2142a1196ebb29 ;;
+  x86_64) PIN=60edb988762d5ce5f499a69a4a4f7a5f448957fdaf15080a10d3436a3d6bc2a5 ;;
   *) exit 2 ;;
 esac
 reject() {
