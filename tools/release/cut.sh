@@ -57,6 +57,12 @@ Options:
   --repo <owner/name>     GitHub repository (default: leostera/ultralang)
   -h, --help              Show this help and exit
 
+Release Notes Style (durable):
+  - Write for humans in a narrative voice (short prose, what changed for the user,
+    why it matters, concrete examples & numbers; no commit SHAs or CI run IDs).
+  - Prefer CLI flags over environment variables in docs and examples
+    (e.g. `curl -fsSL https://ultra.leostera.dev/install.sh | sh -s -- --version v0.89`).
+
 Examples:
   # Read-only dry-run against current main (zero network/git mutations)
   tools/release/cut.sh --tag v0.89
