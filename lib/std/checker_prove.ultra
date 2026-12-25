@@ -1,0 +1,1716 @@
+// UltraLang Pure Standard Library: std/checker_prove
+// Pure-Ultra (`ext:0`) SMT-LIB2 1-induction proof emitter + bounded-BFS CTI triage
+// for UltraLang `state` / `reg` / `tbl` / `rel` / `queue` / `fn` / `tx` / `inv` /
+// `inductive` / `step_inv` specifications.
+//
+// Verification Conditions emitted (SMT-LIB2, compatible with Z3 and cvc5):
+//   (a) Init => Ind                       (initiation)
+//   (b) Ind ∧ Bounds ∧ Tx => RangeSafe    (register range safety per tx)
+//       Ind ∧ Bounds ∧ Tx => Ind'         (consecution per tx, bounded params)
+//   (c) Ind ∧ Bounds => Inv               (safety implication per inv)
+//   (d) Ind ∧ Bounds ∧ Tx => StepInv      (two-state step invariants per tx)
+//
+// CTI triage: when any VC is `sat`, queries exact pre-state values via `(get-value ...)`
+// and runs bounded BFS (`checker_run`) to classify whether the CTI is:
+//   - PROVE_REAL_BUG       (reachable counterexample with shortest BFS trace), or
+//   - PROVE_STRENGTHEN_INV (unreachable in BFS => inductive invariant needs strengthening).
+
+use std/checker
+
+const PROVE_ERR            = -1
+const PROVE_OK             = 1
+const PROVE_STRENGTHEN_INV = 2
+const PROVE_REAL_BUG       = 3
+const PROVE_UNKNOWN        = 4
+
+const PROVE_VC_SAT     = 0
+const PROVE_VC_UNSAT   = 1
+const PROVE_VC_UNKNOWN = 2
+
+struct ProveVcResult
+  name: bytes
+  status: i64
+  model: bytes
+end
+
+struct ProveResult
+  status: i64
+  vc_count: i64
+  proved_count: i64
+  cti_count: i64
+  unknown_count: i64
+  wall_ms_x10: i64
+  bfs_states: i64
+  bfs_exhaustive: i64
+  vcs: vec
+  smt2: bytes
+  cti_summary: bytes
+  bfs_trace: bytes
+  err: bytes
+end
+
+struct _CpPreproc
+  ok: i64
+  checker_src: bytes
+  bfs_src: bytes
+  has_inductive: i64
+  has_step_inv: i64
+  err: bytes
+end
+
+struct _CpCtx
+  ch: UltraChecker
+  out: bytes
+  has_inductive: i64
+  has_step_inv: i64
+  real_reg_count: i64
+  old_reg_map: vec     // real_reg_idx -> ghost_old_reg_idx (-1 if none)
+  unsupported: i64
+  unsupported_msg: bytes
+end
+
+// =============================================================================
+// Small byte / string helpers
+// =============================================================================
+
+fn _cp_clone (s: bytes) -> bytes effects(read,write,alloc)
+  if s == 0; return bytes_new 1; end
+  n = bytes_len s
+  out = bytes_new (n + 1)
+  if n > 0; bytes_push out s; end
+  return out
+end
+
+fn _cp_starts_with (s: bytes, off: i64, end_i: i64, lit) -> i64 effects(read)
+  ll = str_len lit
+  if end_i - off < ll; return 0; end
+  return mem_eq ((bytes_as_ptr s) + off) lit ll
+end
+
+fn _cp_is_ident_char (c: i64) -> i64 effects(pure)
+  if c >= 'a' && c <= 'z'; return 1; end
+  if c >= 'A' && c <= 'Z'; return 1; end
+  if c >= '0' && c <= '9'; return 1; end
+  if c == '_'; return 1; end
+  return 0
+end
+
+fn _cp_reg_name (ch: UltraChecker, ridx: i64) -> bytes effects(read,write,alloc)
+  nb: bytes = ch.reg_name_buf
+  off = vec_get ch.reg_name_off ridx
+  ln = vec_get ch.reg_name_len ridx
+  out = bytes_new (ln + 1)
+  for i in 0..ln
+    bytes_push_u8 out nb[off + i]
+  end
+  return out
+end
+
+fn _cp_tx_name (ch: UltraChecker, tidx: i64) -> bytes effects(read,write,alloc)
+  nb: bytes = ch.tx_name_buf
+  off = vec_get ch.tx_name_off tidx
+  ln = vec_get ch.tx_name_len tidx
+  out = bytes_new (ln + 1)
+  for i in 0..ln
+    bytes_push_u8 out nb[off + i]
+  end
+  return out
+end
+
+fn _cp_inv_name (ch: UltraChecker, iidx: i64) -> bytes effects(read,write,alloc)
+  nb: bytes = ch.inv_name_buf
+  off = vec_get ch.inv_name_off iidx
+  ln = vec_get ch.inv_name_len iidx
+  out = bytes_new (ln + 1)
+  for i in 0..ln
+    bytes_push_u8 out nb[off + i]
+  end
+  return out
+end
+
+// Classifies `inv` name prefix from our preprocessor:
+//   0 = normal `inv`, 1 = `inductive` (`__ind_`), 2 = `step_inv` (`__step_`).
+fn _cp_inv_role (name: bytes) -> i64 effects(read)
+  n = bytes_len name
+  if n > 6 && (mem_eq (bytes_as_ptr name) "__ind_" 6) != 0; return 1; end
+  if n > 7 && (mem_eq (bytes_as_ptr name) "__step_" 7) != 0; return 2; end
+  return 0
+end
+
+fn _cp_strip_prefix (name: bytes, pfx_len: i64) -> bytes effects(read,write,alloc)
+  n = bytes_len name
+  out = bytes_new (n - pfx_len + 1)
+  for i in pfx_len..n
+    bytes_push_u8 out name[i]
+  end
+  return out
+end
+
+fn _cp_smt_int (out: bytes, v: i64) -> i64 effects(read,write,alloc)
+  if v < 0
+    // Handle INT64_MIN safely without signed negation overflow.
+    if v == (-9223372036854775807 - 1)
+      bytes_push out "(- 9223372036854775808)"
+    else
+      bytes_push out (fmt "(- {0 - v})")
+    end
+  else
+    bytes_push out (fmt "{v}")
+  end
+  return 0
+end
+
+// =============================================================================
+// Preprocessor for `inductive <name> <expr>` and `step_inv <name> <expr>`
+// Rewrites them into `inv __ind_<name> ...` / `inv __step_<name> ...` (with
+// `old(r)` -> `__old_<r>` ghost regs) so unmodified `std/checker.checker_parse`
+// parses them into the exact same SSA op pool.
+// =============================================================================
+
+fn _cp_rewrite_old_refs (src: bytes, start: i64, end_i: i64, out: bytes) -> i64 effects(read,write,alloc)
+  i = start
+  while i < end_i
+    // Match `old(<ident>)` not preceded by an identifier char.
+    prev_ok = if i == start then 1 else (if (_cp_is_ident_char src[i - 1]) == 0 then 1 else 0 end) end
+    if prev_ok != 0 && i + 5 <= end_i && (mem_eq ((bytes_as_ptr src) + i) "old(" 4) != 0
+      j = i + 4
+      while j < end_i && (src[j] == ' ' || src[j] == '\t'); j += 1; end
+      is0 = j
+      while j < end_i && (_cp_is_ident_char src[j]) != 0; j += 1; end
+      ie0 = j
+      while j < end_i && (src[j] == ' ' || src[j] == '\t'); j += 1; end
+      if ie0 > is0 && j < end_i && src[j] == ')'
+        bytes_push out "__old_"
+        for k in is0..ie0; bytes_push_u8 out src[k]; end
+        i = j + 1
+        continue
+      end
+    end
+    bytes_push_u8 out src[i]
+    i += 1
+  end
+  return 0
+end
+
+fn _cp_has_inv_kw (src: bytes, s: i64, nl: i64) -> i64 effects(read)
+  k = s
+  while k < nl && (src[k] == ' ' || src[k] == '\t'); k += 1; end
+  if (_cp_starts_with src k nl "expr ") != 0 || (_cp_starts_with src k nl "reg_bound ") != 0 || (_cp_starts_with src k nl "no_dangling ") != 0 || (_cp_starts_with src k nl "col_implies_no_rel ") != 0 || (_cp_starts_with src k nl "count_eq ") != 0 || (_cp_starts_with src k nl "count_bound ") != 0
+    return 1
+  end
+  return 0
+end
+
+fn _cp_preprocess_src (src: bytes) -> _CpPreproc effects(read,write,alloc,trap)
+  pp = alloc _CpPreproc
+  pp.ok = 0
+  pp.checker_src = bytes_new ((bytes_len src) + 256)
+  pp.bfs_src = bytes_new ((bytes_len src) + 64)
+  pp.has_inductive = 0
+  pp.has_step_inv = 0
+  pp.err = bytes_new 1
+
+  n = bytes_len src
+  // First pass: extract `inductive` and `step_inv` lines; keep pure spec in `bfs_src`.
+  step_lines = bytes_new 128
+  ind_lines = bytes_new 128
+  pos = 0
+  while pos < n
+    nl = pos
+    while nl < n && src[nl] != 10; nl += 1; end
+    s = pos
+    while s < nl && (src[s] == ' ' || src[s] == '\t'); s += 1; end
+
+    if (_cp_starts_with src s nl "inductive ") != 0 || (_cp_starts_with src s nl "inductive\t") != 0
+      pp.has_inductive = 1
+      k = s + 9
+      while k < nl && (src[k] == ' ' || src[k] == '\t'); k += 1; end
+      ns0 = k
+      while k < nl && (_cp_is_ident_char src[k]) != 0; k += 1; end
+      ne0 = k
+      if ne0 <= ns0
+        pp.err = fmt "inductive declaration missing invariant name"
+        return pp
+      end
+      bytes_push ind_lines "inv __ind_"
+      for q in ns0..ne0; bytes_push_u8 ind_lines src[q]; end
+      if (_cp_has_inv_kw src ne0 nl) == 0
+        bytes_push ind_lines " expr"
+      end
+      for q in ne0..nl; bytes_push_u8 ind_lines src[q]; end
+      bytes_push_u8 ind_lines 10
+    elif (_cp_starts_with src s nl "step_inv ") != 0 || (_cp_starts_with src s nl "step_inv\t") != 0
+      pp.has_step_inv = 1
+      k = s + 8
+      while k < nl && (src[k] == ' ' || src[k] == '\t'); k += 1; end
+      ns0 = k
+      while k < nl && (_cp_is_ident_char src[k]) != 0; k += 1; end
+      ne0 = k
+      if ne0 <= ns0
+        pp.err = fmt "step_inv declaration missing invariant name"
+        return pp
+      end
+      bytes_push step_lines "inv __step_"
+      for q in ns0..ne0; bytes_push_u8 step_lines src[q]; end
+      if (_cp_has_inv_kw src ne0 nl) == 0
+        bytes_push step_lines " expr"
+      end
+      _cp_rewrite_old_refs src ne0 nl step_lines
+      bytes_push_u8 step_lines 10
+    else
+      for q in pos..nl; bytes_push_u8 pp.bfs_src src[q]; end
+      bytes_push_u8 pp.bfs_src 10
+    end
+    pos = if nl < n then (nl + 1) else n end
+  end
+
+  // Build `checker_src`: base source + ghost `reg __old_<reg>` (if `step_inv` present) + rewritten invs.
+  bytes_push pp.checker_src pp.bfs_src
+  if pp.has_step_inv != 0
+    base_ch: UltraChecker = checker_parse (bytes_as_ptr pp.bfs_src) (bytes_len pp.bfs_src)
+    if base_ch.status == -1
+      err_b = bytes_new 128
+      checker_err base_ch err_b
+      pp.err = err_b
+      return pp
+    end
+    if base_ch.reg_count > 0
+      bytes_push pp.checker_src "\n"
+      for ri in 0..(base_ch.reg_count)
+        rn = _cp_reg_name base_ch ri
+        lo = vec_get base_ch.reg_lo ri
+        hi = vec_get base_ch.reg_hi ri
+        iv = vec_get base_ch.reg_init ri
+        bytes_push pp.checker_src (fmt "reg __old_{rn} {lo}..{hi} {iv}\n")
+      end
+    end
+  end
+  if (bytes_len ind_lines) > 0
+    bytes_push pp.checker_src "\n"
+    bytes_push pp.checker_src ind_lines
+  end
+  if (bytes_len step_lines) > 0
+    bytes_push pp.checker_src "\n"
+    bytes_push pp.checker_src step_lines
+  end
+  pp.ok = 1
+  return pp
+end
+
+// =============================================================================
+// SMT-LIB2 Type, Signature, and Expression Lowering
+// =============================================================================
+
+fn _cp_rel_arr_sort (out: bytes, arity: i64) -> i64 effects(read,write,alloc)
+  for i in 0..arity
+    bytes_push out "(Array Int "
+  end
+  bytes_push out "Bool"
+  for i in 0..arity
+    bytes_push_u8 out ')'
+  end
+  return 0
+end
+
+fn _cp_rel_const_false (out: bytes, arity: i64) -> i64 effects(read,write,alloc)
+  for i in 0..arity
+    bytes_push out "((as const "
+    _cp_rel_arr_sort out (arity - i)
+    bytes_push out ") "
+  end
+  bytes_push out "false"
+  for i in 0..arity
+    bytes_push_u8 out ')'
+  end
+  return 0
+end
+
+// Emits nested `(select ... (select arr a0) a1 ... a_{ar-1})`
+fn _cp_rel_select (out: bytes, arr_name: bytes, args: vec) -> i64 effects(read,write,alloc)
+  ar = vec_len args
+  for i in 0..ar; bytes_push out "(select "; end
+  bytes_push out arr_name
+  for i in 0..ar
+    a: bytes = args[i]
+    bytes_push_u8 out ' '
+    bytes_push out a
+    bytes_push_u8 out ')'
+  end
+  return 0
+end
+
+// Emits nested functional `(store arr a0 (store (select arr a0) a1 ... val))`
+fn _cp_rel_store_rec (out: bytes, arr_expr: bytes, args: vec, idx: i64, val_lit) -> i64 effects(read,write,alloc)
+  ar = vec_len args
+  a: bytes = args[idx]
+  bytes_push out "(store "
+  bytes_push out arr_expr
+  bytes_push_u8 out ' '
+  bytes_push out a
+  bytes_push_u8 out ' '
+  if idx + 1 == ar
+    bytes_push out val_lit (str_len val_lit)
+  else
+    sub = bytes_new ((bytes_len arr_expr) + (bytes_len a) + 12)
+    bytes_push sub "(select "
+    bytes_push sub arr_expr
+    bytes_push_u8 sub ' '
+    bytes_push sub a
+    bytes_push_u8 sub ')'
+    _cp_rel_store_rec out sub args (idx + 1) val_lit
+  end
+  bytes_push_u8 out ')'
+  return 0
+end
+
+// Emits state parameter declarations `(var Sort)` for a state suffix (e.g. `""` or `"_p"`).
+fn _cp_emit_state_params (ctx: _CpCtx, suffix: bytes) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  for r in 0..(ctx.real_reg_count)
+    bytes_push out (fmt " (r{r}{suffix} Int)")
+  end
+  for t in 0..(ch.tbl_count)
+    bytes_push out (fmt " (t{t}_has{suffix} (Array Int Bool)) (t{t}_len{suffix} Int)")
+    nc = vec_get ch.tbl_ncols t
+    for c in 0..nc
+      bytes_push out (fmt " (t{t}_c{c}{suffix} (Array Int Int))")
+    end
+  end
+  for r in 0..(ch.rel_count)
+    ar = vec_get ch.rel_arity r
+    bytes_push out (fmt " (rel{r}_has{suffix} ")
+    _cp_rel_arr_sort out ar
+    bytes_push out (fmt ") (rel{r}_len{suffix} Int)")
+  end
+  for q in 0..(ch.q_count)
+    bytes_push out (fmt " (q{q}_buf{suffix} (Array Int Int)) (q{q}_head{suffix} Int) (q{q}_len{suffix} Int)")
+  end
+  return 0
+end
+
+// Emits state argument names for calling a state predicate with a suffix.
+fn _cp_emit_state_args (ctx: _CpCtx, suffix: bytes) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  for r in 0..(ctx.real_reg_count)
+    bytes_push out (fmt " r{r}{suffix}")
+  end
+  for t in 0..(ch.tbl_count)
+    bytes_push out (fmt " t{t}_has{suffix} t{t}_len{suffix}")
+    nc = vec_get ch.tbl_ncols t
+    for c in 0..nc
+      bytes_push out (fmt " t{t}_c{c}{suffix}")
+    end
+  end
+  for r in 0..(ch.rel_count)
+    bytes_push out (fmt " rel{r}_has{suffix} rel{r}_len{suffix}")
+  end
+  for q in 0..(ch.q_count)
+    bytes_push out (fmt " q{q}_buf{suffix} q{q}_head{suffix} q{q}_len{suffix}")
+  end
+  return 0
+end
+
+fn _cp_emit_cmp (out: bytes, cmp: i64, lhs: bytes, rhs: bytes) -> i64 effects(read,write,alloc)
+  if cmp == 9; bytes_push out (fmt "(= {lhs} {rhs})")
+  elif cmp == 10; bytes_push out (fmt "(not (= {lhs} {rhs}))")
+  elif cmp == 11; bytes_push out (fmt "(< {lhs} {rhs})")
+  elif cmp == 12; bytes_push out (fmt "(<= {lhs} {rhs})")
+  elif cmp == 13; bytes_push out (fmt "(> {lhs} {rhs})")
+  elif cmp == 14; bytes_push out (fmt "(>= {lhs} {rhs})")
+  else; bytes_push out "false"
+  end
+  return 0
+end
+
+fn _cp_emit_un_expr (ctx: _CpCtx, uop: i64, arg_s: bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new 48
+  if uop == 1
+    bytes_push out (fmt "(- {arg_s})")
+  elif uop == 2
+    bytes_push out (fmt "(ite (< {arg_s} 0) (- {arg_s}) {arg_s})")
+  elif uop == 3
+    bytes_push out (fmt "(ite (= {arg_s} 0) 1 0)")
+  elif uop == 4
+    bytes_push out (fmt "(- (- 1) {arg_s})")
+  else
+    ctx.unsupported = 1
+    ctx.unsupported_msg = fmt "unsupported unary op {uop} in SMT-LIB2 Int theory"
+    bytes_push out "0"
+  end
+  return out
+end
+
+fn _cp_emit_bin_expr (ctx: _CpCtx, bop: i64, lhs: bytes, rhs: bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new 64
+  if bop == 1; bytes_push out (fmt "(+ {lhs} {rhs})")
+  elif bop == 2; bytes_push out (fmt "(- {lhs} {rhs})")
+  elif bop == 3; bytes_push out (fmt "(* {lhs} {rhs})")
+  elif bop == 4 || bop == 28; bytes_push out (fmt "(_u_div {lhs} {rhs})")
+  elif bop == 5; bytes_push out (fmt "(_u_rem {lhs} {rhs})")
+  elif bop == 6; bytes_push out (fmt "(_u_mod {lhs} {rhs})")
+  elif bop == 7; bytes_push out (fmt "(ite (< {lhs} {rhs}) {lhs} {rhs})")
+  elif bop == 8; bytes_push out (fmt "(ite (> {lhs} {rhs}) {lhs} {rhs})")
+  elif bop >= 9 && bop <= 14
+    bytes_push out "(ite "
+    _cp_emit_cmp out bop lhs rhs
+    bytes_push out " 1 0)"
+  elif bop == 20
+    bytes_push out (fmt "(ite (and (not (= {lhs} 0)) (not (= {rhs} 0))) 1 0)")
+  elif bop == 21
+    bytes_push out (fmt "(ite (or (not (= {lhs} 0)) (not (= {rhs} 0))) 1 0)")
+  elif bop == 22
+    bytes_push out (fmt "(ite (or (= {lhs} 0) (not (= {rhs} 0))) 1 0)")
+  else
+    // Bitwise/unsigned-64 ops (15..19, 23..27, 29..30): mark unsupported honestly (never claim unsound proof!)
+    ctx.unsupported = 1
+    ctx.unsupported_msg = fmt "unsupported bitwise/shift op {bop} in SMT-LIB2 Int theory"
+    bytes_push out "0"
+  end
+  return out
+end
+
+// Emits a constant array LUT lookup `(ite (= idx 0) v0 (ite (= idx 1) v1 ... 0))`.
+fn _cp_emit_const_arr (ch: UltraChecker, cid: i64, idx_s: bytes) -> bytes effects(read,write,alloc)
+  cl = vec_get ch.const_arr_len cid
+  co = vec_get ch.const_arr_off cid
+  out = bytes_new (cl * 20 + 16)
+  for j in 0..cl
+    v = vec_get ch.const_arr_vals (co + j)
+    bytes_push out (fmt "(ite (= {idx_s} {j}) ")
+    _cp_smt_int out v
+    bytes_push_u8 out ' '
+  end
+  bytes_push_u8 out '0'
+  for j in 0..cl; bytes_push_u8 out ')'; end
+  return out
+end
+
+// Emits pure helper functions `fn` (`_u_fn_<id>`).
+fn _cp_emit_helper_fns (ctx: _CpCtx) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  for fid in 0..(ch.fn_count)
+    if (vec_get ch.fn_valid fid) == 0; continue; end
+    pcnt = vec_get ch.fn_param_cnt fid
+    op_st = vec_get ch.fn_op_start fid
+    op_cnt = vec_get ch.fn_op_count fid
+    bytes_push out (fmt "(define-fun _u_fn_{fid} (")
+    for p in 0..pcnt
+      if p > 0; bytes_push_u8 out ' '; end
+      bytes_push out (fmt "(s{p} Int)")
+    end
+    bytes_push out ") Int\n"
+    if op_cnt == 0
+      bytes_push out "  0)\n"
+      continue
+    end
+    for i in 0..op_cnt
+      idx = op_st + i
+      k = vec_get ch.op_kind idx
+      a = vec_get ch.op_a idx
+      b = vec_get ch.op_b idx
+      c = vec_get ch.op_c idx
+      slot = pcnt + i
+      bytes_push out (fmt "  (let ((s{slot} ")
+      if k == 1
+        _cp_smt_int out a
+      elif k == 2
+        bytes_push out (fmt "s{a}")
+      elif k == 6
+        bytes_push out (fmt "(ite (not (= s{a} 0)) s{b} s{c})")
+      elif k == 7
+        ue = _cp_emit_un_expr ctx a (fmt "s{b}")
+        bytes_push out ue
+      elif k == 8
+        be = _cp_emit_bin_expr ctx a (fmt "s{b}") (fmt "s{c}")
+        bytes_push out be
+      elif k == 50
+        ca = _cp_emit_const_arr ch a (fmt "s{b}")
+        bytes_push out ca
+      elif k == 24
+        bytes_push out (fmt "(_u_fn_{a}")
+        for j in 0..c
+          aslot = vec_get ch.op_args (b + j)
+          bytes_push out (fmt " s{aslot}")
+        end
+        bytes_push_u8 out ')'
+      else
+        ctx.unsupported = 1
+        ctx.unsupported_msg = fmt "unsupported fn op_kind {k} in helper fn {fid}"
+        bytes_push_u8 out '0'
+      end
+      bytes_push out "))\n"
+    end
+    last_slot = pcnt + op_cnt - 1
+    bytes_push out (fmt "  s{last_slot}")
+    for i in 0..op_cnt; bytes_push_u8 out ')'; end
+    bytes_push out ")\n"
+  end
+  return 0
+end
+
+// Emits a single invariant expression (returns Bool) over state suffix `suf`
+// (and optional `old_suf` for `step_inv` ghost `__old_<r>` references!).
+fn _cp_emit_inv_body (ctx: _CpCtx, inv_idx: i64, suf: bytes, old_suf: bytes) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  ik = vec_get ch.inv_kind inv_idx
+  if ik == 1
+    r = vec_get ch.inv_reg inv_idx
+    cmp = vec_get ch.inv_cmp inv_idx
+    rhs = vec_get ch.inv_rhs inv_idx
+    rb = bytes_new 24
+    _cp_smt_int rb rhs
+    _cp_emit_cmp out cmp (fmt "r{r}{suf}") rb
+    return 0
+  elif ik == 2
+    r1 = vec_get ch.inv_reg inv_idx
+    cmp = vec_get ch.inv_cmp inv_idx
+    r2 = vec_get ch.inv_rhs inv_idx
+    _cp_emit_cmp out cmp (fmt "r{r1}{suf}") (fmt "r{r2}{suf}")
+    return 0
+  elif ik == 4
+    // no_dangling(rel_idx, rel_col, tbl_idx)
+    rid = vec_get ch.inv_reg inv_idx
+    rcol = vec_get ch.inv_cmp inv_idx
+    tid = vec_get ch.inv_rhs inv_idx
+    ar = vec_get ch.rel_arity rid
+    bytes_push out "(forall ("
+    qv = vec_new ar
+    for j in 0..ar
+      if j > 0; bytes_push_u8 out ' '; end
+      bytes_push out (fmt "(x{j} Int)")
+      vec_push qv (fmt "x{j}")
+    end
+    bytes_push out ") (=> "
+    _cp_rel_select out (fmt "rel{rid}_has{suf}") qv
+    bytes_push out (fmt " (select t{tid}_has{suf} x{rcol})))")
+    return 0
+  elif ik == 5
+    // col_implies_no_rel(tbl_idx, tbl_col, eq_val, rel_idx, rel_col)
+    tid = vec_get ch.inv_reg inv_idx
+    tcol = vec_get ch.inv_cmp inv_idx
+    eq_v = vec_get ch.inv_rhs inv_idx
+    rid = vec_get ch.inv_d inv_idx
+    rcol = vec_get ch.inv_e inv_idx
+    ar = vec_get ch.rel_arity rid
+    bytes_push out "(forall ("
+    qv = vec_new ar
+    for j in 0..ar
+      if j > 0; bytes_push_u8 out ' '; end
+      bytes_push out (fmt "(x{j} Int)")
+      vec_push qv (fmt "x{j}")
+    end
+    bytes_push out (fmt ") (=> (and (select t{tid}_has{suf} x{rcol}) (= (select t{tid}_c{tcol}{suf} x{rcol}) ")
+    _cp_smt_int out eq_v
+    bytes_push out ")) (not "
+    _cp_rel_select out (fmt "rel{rid}_has{suf}") qv
+    bytes_push out ")))"
+    return 0
+  elif ik == 6
+    // count_eq(reg_idx, target_kind, target_idx)
+    ridx = vec_get ch.inv_reg inv_idx
+    tkind = vec_get ch.inv_cmp inv_idx
+    tidx = vec_get ch.inv_rhs inv_idx
+    tname = if tkind == 0 then (fmt "t{tidx}_len{suf}") elif tkind == 1 then (fmt "rel{tidx}_len{suf}") else (fmt "q{tidx}_len{suf}") end
+    bytes_push out (fmt "(= r{ridx}{suf} {tname})")
+    return 0
+  elif ik == 7
+    // count_bound(target_idx, cmp, bound, target_kind)
+    tidx = vec_get ch.inv_reg inv_idx
+    cmp = vec_get ch.inv_cmp inv_idx
+    bnd = vec_get ch.inv_rhs inv_idx
+    tkind = vec_get ch.inv_d inv_idx
+    tname = if tkind == 0 then (fmt "t{tidx}_len{suf}") elif tkind == 1 then (fmt "rel{tidx}_len{suf}") else (fmt "q{tidx}_len{suf}") end
+    bb = bytes_new 24
+    _cp_smt_int bb bnd
+    _cp_emit_cmp out cmp tname bb
+    return 0
+  end
+
+  // ik == 3: SSA expression
+  op_st = vec_get ch.inv_op_start inv_idx
+  op_cnt = vec_get ch.inv_op_count inv_idx
+  if op_cnt == 0
+    bytes_push out "true"
+    return 0
+  end
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    a = vec_get ch.op_a idx
+    b = vec_get ch.op_b idx
+    c = vec_get ch.op_c idx
+    bytes_push out (fmt "(let ((s{i} ")
+    if k == 1
+      _cp_smt_int out a
+    elif k == 2
+      bytes_push out (fmt "s{a}")
+    elif k == 3
+      // If `a` is a ghost `__old_<r>` register (index >= real_reg_count), read pre-state `old_suf`!
+      if a >= ctx.real_reg_count
+        real_r = a - ctx.real_reg_count
+        bytes_push out (fmt "r{real_r}{old_suf}")
+      else
+        bytes_push out (fmt "r{a}{suf}")
+      end
+    elif k == 6
+      bytes_push out (fmt "(ite (not (= s{a} 0)) s{b} s{c})")
+    elif k == 7
+      bytes_push out (_cp_emit_un_expr ctx a (fmt "s{b}"))
+    elif k == 8
+      bytes_push out (_cp_emit_bin_expr ctx a (fmt "s{b}") (fmt "s{c}"))
+    elif k == 50
+      bytes_push out (_cp_emit_const_arr ch a (fmt "s{b}"))
+    elif k == 9
+      bytes_push out (fmt "(ite (select t{a}_has{suf} s{b}) 1 0)")
+    elif k == 10
+      bytes_push out (fmt "(ite (select t{a}_has{suf} s{b}) (select t{a}_c{c}{suf} s{b}) 0)")
+    elif k == 13
+      bytes_push out (fmt "t{a}_len{suf}")
+    elif k == 14
+      ar = vec_get ch.rel_arity a
+      av = vec_new ar
+      for j in 0..ar
+        vec_push av (fmt "s{vec_get ch.op_args (b + j)}")
+      end
+      bytes_push out "(ite "
+      _cp_rel_select out (fmt "rel{a}_has{suf}") av
+      bytes_push out " 1 0)"
+    elif k == 18
+      bytes_push out (fmt "rel{a}_len{suf}")
+    elif k == 19
+      bytes_push out (fmt "q{a}_len{suf}")
+    elif k == 20
+      qcap = vec_get ch.q_cap a
+      bytes_push out (fmt "(ite (>= q{a}_len{suf} {qcap}) 1 0)")
+    elif k == 22
+      bytes_push out (fmt "(ite (> q{a}_len{suf} 0) (select q{a}_buf{suf} q{a}_head{suf}) 0)")
+    elif k == 24
+      bytes_push out (fmt "(_u_fn_{a}")
+      for j in 0..c
+        aslot = vec_get ch.op_args (b + j)
+        bytes_push out (fmt " s{aslot}")
+      end
+      bytes_push_u8 out ')'
+    else
+      ctx.unsupported = 1
+      ctx.unsupported_msg = fmt "unsupported inv op_kind {k}"
+      bytes_push_u8 out '0'
+    end
+    bytes_push out ")) "
+  end
+  last_i = op_cnt - 1
+  bytes_push out (fmt "(not (= s{last_i} 0))")
+  for i in 0..op_cnt; bytes_push_u8 out ')'; end
+  return 0
+end
+
+// Emits a transaction transition relation `_u_tx_<tidx>` AND optional range-safety
+// predicate `_u_tx_rsafe_<tidx>` using SSA versioning of every mutated state element.
+// Mode `check_rsafe == 0`: emits transition relation `(and param_bounds g_ok post_state_eqs)`.
+// Mode `check_rsafe == 1`: emits range-safety predicate `(and param_bounds (not all_writes_in_range))` (unsat => range-safe!).
+fn _cp_emit_tx_fun (ctx: _CpCtx, tidx: i64, check_rsafe: i64) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  pcnt = vec_get ch.tx_param_count tidx
+  pstart = vec_get ch.tx_param_start tidx
+  op_st = vec_get ch.tx_op_start tidx
+  op_cnt = vec_get ch.tx_op_count tidx
+
+  if check_rsafe == 0
+    bytes_push out (fmt "(define-fun _u_tx_{tidx} (")
+  else
+    bytes_push out (fmt "(define-fun _u_tx_rsafe_{tidx} (")
+  end
+  _cp_emit_state_params ctx (fmt "")
+  if check_rsafe == 0
+    _cp_emit_state_params ctx (fmt "_p")
+  end
+  for p in 0..pcnt
+    bytes_push out (fmt " (s{p} Int)")
+  end
+  bytes_push out ") Bool\n"
+
+  // Track current SSA version counter for every register, table, relation, queue, guard, and rsafe.
+  nr = ctx.real_reg_count
+  nt = ch.tbl_count
+  nrel = ch.rel_count
+  nq = ch.q_count
+
+  r_ver = vec_new (nr + 1)
+  for r in 0..nr; vec_push r_ver 0; end
+  t_ver = vec_new (nt + 1)
+  for t in 0..nt; vec_push t_ver 0; end
+  rel_ver = vec_new (nrel + 1)
+  for r in 0..nrel; vec_push rel_ver 0; end
+  q_ver = vec_new (nq + 1)
+  for q in 0..nq; vec_push q_ver 0; end
+
+  g_ver = 0
+  rs_ver = 0
+  let_depth = 0
+
+  bytes_push out "  (let ((g0 true) (rs0 true))\n"
+  let_depth += 1
+
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ch.op_kind idx
+    a = vec_get ch.op_a idx
+    b = vec_get ch.op_b idx
+    c = vec_get ch.op_c idx
+    d = vec_get ch.op_d idx
+    slot = pcnt + i
+
+    if k == 1
+      bytes_push out (fmt "  (let ((s{slot} ")
+      _cp_smt_int out a
+      bytes_push out "))\n"
+      let_depth += 1
+    elif k == 2
+      bytes_push out (fmt "  (let ((s{slot} s{a}))\n")
+      let_depth += 1
+    elif k == 3
+      rv = r_ver[a]
+      rname = if rv == 0 then (fmt "r{a}") else (fmt "r{a}_v{rv}") end
+      bytes_push out (fmt "  (let ((s{slot} {rname}))\n")
+      let_depth += 1
+    elif k == 4
+      // REG_SET(a=reg_idx, b=val_slot, c=cond_slot_plus1)
+      rv = r_ver[a]
+      old_rn = if rv == 0 then (fmt "r{a}") else (fmt "r{a}_v{rv}") end
+      nv = rv + 1
+      r_ver[a] = nv
+      new_rn = fmt "r{a}_v{nv}"
+      lo = vec_get ch.reg_lo a
+      hi = vec_get ch.reg_hi a
+      cond_e = if c > 0 then (fmt "(not (= s{c - 1} 0))") else (fmt "true") end
+      n_rs = rs_ver + 1
+      bytes_push out (fmt "  (let ((s{slot} 1) ({new_rn} (ite {cond_e} s{b} {old_rn})) (rs{n_rs} (and rs{rs_ver} (=> (and g{g_ver} {cond_e}) (and (>= s{b} ")
+      _cp_smt_int out lo
+      bytes_push out (fmt ") (<= s{b} ")
+      _cp_smt_int out hi
+      bytes_push out "))))))\n"
+      rs_ver = n_rs
+      let_depth += 1
+    elif k == 5
+      // GUARD(a=cond_slot, b=gate_slot_plus1)
+      ng = g_ver + 1
+      gate_e = if b > 0 then (fmt "(not (= s{b - 1} 0))") else (fmt "true") end
+      bytes_push out (fmt "  (let ((s{slot} 1) (g{ng} (and g{g_ver} (=> {gate_e} (not (= s{a} 0))))))\n")
+      g_ver = ng
+      let_depth += 1
+    elif k == 6
+      bytes_push out (fmt "  (let ((s{slot} (ite (not (= s{a} 0)) s{b} s{c})))\n")
+      let_depth += 1
+    elif k == 7
+      ue = _cp_emit_un_expr ctx a (fmt "s{b}")
+      bytes_push out (fmt "  (let ((s{slot} {ue}))\n")
+      let_depth += 1
+    elif k == 8
+      be = _cp_emit_bin_expr ctx a (fmt "s{b}") (fmt "s{c}")
+      bytes_push out (fmt "  (let ((s{slot} {be}))\n")
+      let_depth += 1
+    elif k == 50
+      ca = _cp_emit_const_arr ch a (fmt "s{b}")
+      bytes_push out (fmt "  (let ((s{slot} {ca}))\n")
+      let_depth += 1
+    elif k == 9
+      tv = t_ver[a]
+      th = if tv == 0 then (fmt "t{a}_has") else (fmt "t{a}_has_v{tv}") end
+      bytes_push out (fmt "  (let ((s{slot} (ite (select {th} s{b}) 1 0)))\n")
+      let_depth += 1
+    elif k == 10
+      tv = t_ver[a]
+      th = if tv == 0 then (fmt "t{a}_has") else (fmt "t{a}_has_v{tv}") end
+      tc = if tv == 0 then (fmt "t{a}_c{c}") else (fmt "t{a}_c{c}_v{tv}") end
+      bytes_push out (fmt "  (let ((s{slot} (ite (select {th} s{b}) (select {tc} s{b}) 0)))\n")
+      let_depth += 1
+    elif k == 11
+      // TBL_PUT(a=tid, b=id_slot, c=arg_start, d=cond_slot_plus1)
+      tv = t_ver[a]
+      nv = tv + 1
+      t_ver[a] = nv
+      oh = if tv == 0 then (fmt "t{a}_has") else (fmt "t{a}_has_v{tv}") end
+      ol = if tv == 0 then (fmt "t{a}_len") else (fmt "t{a}_len_v{tv}") end
+      cap = vec_get ch.tbl_cap a
+      cond_e = if d > 0 then (fmt "(not (= s{d - 1} 0))") else (fmt "true") end
+      can_put = fmt "(and {cond_e} (or (select {oh} s{b}) (< {ol} {cap})))"
+      bytes_push out (fmt "  (let ((s{slot} (ite {can_put} 1 0)) (t{a}_has_v{nv} (ite {can_put} (store {oh} s{b} true) {oh})) (t{a}_len_v{nv} (ite (and {cond_e} (not (select {oh} s{b})) (< {ol} {cap})) (+ {ol} 1) {ol}))")
+      nc = vec_get ch.tbl_ncols a
+      for col in 0..nc
+        oc = if tv == 0 then (fmt "t{a}_c{col}") else (fmt "t{a}_c{col}_v{tv}") end
+        vslot = vec_get ch.op_args (c + col)
+        bytes_push out (fmt " (t{a}_c{col}_v{nv} (ite {can_put} (store {oc} s{b} s{vslot}) {oc}))")
+      end
+      bytes_push out ")\n"
+      let_depth += 1
+    elif k == 12
+      // TBL_DEL(a=tid, b=id_slot, c=cond_slot_plus1)
+      tv = t_ver[a]
+      nv = tv + 1
+      t_ver[a] = nv
+      oh = if tv == 0 then (fmt "t{a}_has") else (fmt "t{a}_has_v{tv}") end
+      ol = if tv == 0 then (fmt "t{a}_len") else (fmt "t{a}_len_v{tv}") end
+      cond_e = if c > 0 then (fmt "(not (= s{c - 1} 0))") else (fmt "true") end
+      can_del = fmt "(and {cond_e} (select {oh} s{b}))"
+      bytes_push out (fmt "  (let ((s{slot} (ite {can_del} 1 0)) (t{a}_has_v{nv} (ite {can_del} (store {oh} s{b} false) {oh})) (t{a}_len_v{nv} (ite {can_del} (- {ol} 1) {ol}))")
+      nc = vec_get ch.tbl_ncols a
+      for col in 0..nc
+        oc = if tv == 0 then (fmt "t{a}_c{col}") else (fmt "t{a}_c{col}_v{tv}") end
+        bytes_push out (fmt " (t{a}_c{col}_v{nv} {oc})")
+      end
+      bytes_push out ")\n"
+      let_depth += 1
+    elif k == 13
+      tv = t_ver[a]
+      ol = if tv == 0 then (fmt "t{a}_len") else (fmt "t{a}_len_v{tv}") end
+      bytes_push out (fmt "  (let ((s{slot} {ol}))\n")
+      let_depth += 1
+    elif k == 14
+      rv = rel_ver[a]
+      rh = if rv == 0 then (fmt "rel{a}_has") else (fmt "rel{a}_has_v{rv}") end
+      ar = vec_get ch.rel_arity a
+      av = vec_new ar
+      for j in 0..ar; vec_push av (fmt "s{vec_get ch.op_args (b + j)}"); end
+      bytes_push out (fmt "  (let ((s{slot} (ite ")
+      _cp_rel_select out rh av
+      bytes_push out " 1 0)))\n"
+      let_depth += 1
+    elif k == 15
+      // REL_ADD(a=rid, b=arg_start, c=cond_slot_plus1)
+      rv = rel_ver[a]
+      nv = rv + 1
+      rel_ver[a] = nv
+      oh = if rv == 0 then (fmt "rel{a}_has") else (fmt "rel{a}_has_v{rv}") end
+      ol = if rv == 0 then (fmt "rel{a}_len") else (fmt "rel{a}_len_v{rv}") end
+      cap = vec_get ch.rel_cap a
+      ar = vec_get ch.rel_arity a
+      av = vec_new ar
+      for j in 0..ar; vec_push av (fmt "s{vec_get ch.op_args (b + j)}"); end
+      sel_b = bytes_new 48
+      _cp_rel_select sel_b oh av
+      st_b = bytes_new 64
+      _cp_rel_store_rec st_b oh av 0 "true"
+      cond_e = if c > 0 then (fmt "(not (= s{c - 1} 0))") else (fmt "true") end
+      can_add = fmt "(and {cond_e} (or {sel_b} (< {ol} {cap})))"
+      bytes_push out (fmt "  (let ((s{slot} (ite {can_add} 1 0)) (rel{a}_has_v{nv} (ite {can_add} {st_b} {oh})) (rel{a}_len_v{nv} (ite (and {cond_e} (not {sel_b}) (< {ol} {cap})) (+ {ol} 1) {ol})))\n")
+      let_depth += 1
+    elif k == 16
+      // REL_DEL(a=rid, b=arg_start, c=cond_slot_plus1)
+      rv = rel_ver[a]
+      nv = rv + 1
+      rel_ver[a] = nv
+      oh = if rv == 0 then (fmt "rel{a}_has") else (fmt "rel{a}_has_v{rv}") end
+      ol = if rv == 0 then (fmt "rel{a}_len") else (fmt "rel{a}_len_v{rv}") end
+      ar = vec_get ch.rel_arity a
+      av = vec_new ar
+      for j in 0..ar; vec_push av (fmt "s{vec_get ch.op_args (b + j)}"); end
+      sel_b = bytes_new 48
+      _cp_rel_select sel_b oh av
+      st_b = bytes_new 64
+      _cp_rel_store_rec st_b oh av 0 "false"
+      cond_e = if c > 0 then (fmt "(not (= s{c - 1} 0))") else (fmt "true") end
+      can_del = fmt "(and {cond_e} {sel_b})"
+      bytes_push out (fmt "  (let ((s{slot} (ite {can_del} 1 0)) (rel{a}_has_v{nv} (ite {can_del} {st_b} {oh})) (rel{a}_len_v{nv} (ite {can_del} (- {ol} 1) {ol})))\n")
+      let_depth += 1
+    elif k == 17
+      // REL_DEL_WHERE: exact for arity 1; otherwise mark unsupported honestly.
+      ar = vec_get ch.rel_arity a
+      if ar == 1
+        rv = rel_ver[a]
+        nv = rv + 1
+        rel_ver[a] = nv
+        oh = if rv == 0 then (fmt "rel{a}_has") else (fmt "rel{a}_has_v{rv}") end
+        ol = if rv == 0 then (fmt "rel{a}_len") else (fmt "rel{a}_len_v{rv}") end
+        cond_e = if d > 0 then (fmt "(not (= s{d - 1} 0))") else (fmt "true") end
+        can_del = fmt "(and {cond_e} (select {oh} s{c}))"
+        bytes_push out (fmt "  (let ((s{slot} (ite {can_del} 1 0)) (rel{a}_has_v{nv} (ite {can_del} (store {oh} s{c} false) {oh})) (rel{a}_len_v{nv} (ite {can_del} (- {ol} 1) {ol})))\n")
+        let_depth += 1
+      else
+        ctx.unsupported = 1
+        ctx.unsupported_msg = fmt "rel_del_where on arity-{ar} relation not yet exact in SMT"
+        bytes_push out (fmt "  (let ((s{slot} 0))\n")
+        let_depth += 1
+      end
+    elif k == 18
+      rv = rel_ver[a]
+      ol = if rv == 0 then (fmt "rel{a}_len") else (fmt "rel{a}_len_v{rv}") end
+      bytes_push out (fmt "  (let ((s{slot} {ol}))\n")
+      let_depth += 1
+    elif k == 19
+      qv = q_ver[a]
+      ql = if qv == 0 then (fmt "q{a}_len") else (fmt "q{a}_len_v{qv}") end
+      bytes_push out (fmt "  (let ((s{slot} {ql}))\n")
+      let_depth += 1
+    elif k == 20
+      qv = q_ver[a]
+      ql = if qv == 0 then (fmt "q{a}_len") else (fmt "q{a}_len_v{qv}") end
+      qcap = vec_get ch.q_cap a
+      bytes_push out (fmt "  (let ((s{slot} (ite (>= {ql} {qcap}) 1 0)))\n")
+      let_depth += 1
+    elif k == 21
+      // Q_PUSH(a=qid, b=val_slot, c=cond_slot_plus1)
+      qv = q_ver[a]
+      nv = qv + 1
+      q_ver[a] = nv
+      ob = if qv == 0 then (fmt "q{a}_buf") else (fmt "q{a}_buf_v{qv}") end
+      oh = if qv == 0 then (fmt "q{a}_head") else (fmt "q{a}_head_v{qv}") end
+      ol = if qv == 0 then (fmt "q{a}_len") else (fmt "q{a}_len_v{qv}") end
+      qcap = vec_get ch.q_cap a
+      cond_e = if c > 0 then (fmt "(not (= s{c - 1} 0))") else (fmt "true") end
+      can_p = fmt "(and {cond_e} (< {ol} {qcap}))"
+      bytes_push out (fmt "  (let ((s{slot} (ite {can_p} 1 0)) (q{a}_buf_v{nv} (ite {can_p} (store {ob} (+ {oh} {ol}) s{b}) {ob})) (q{a}_head_v{nv} {oh}) (q{a}_len_v{nv} (ite {can_p} (+ {ol} 1) {ol})))\n")
+      let_depth += 1
+    elif k == 22
+      qv = q_ver[a]
+      ob = if qv == 0 then (fmt "q{a}_buf") else (fmt "q{a}_buf_v{qv}") end
+      oh = if qv == 0 then (fmt "q{a}_head") else (fmt "q{a}_head_v{qv}") end
+      ol = if qv == 0 then (fmt "q{a}_len") else (fmt "q{a}_len_v{qv}") end
+      bytes_push out (fmt "  (let ((s{slot} (ite (> {ol} 0) (select {ob} {oh}) 0)))\n")
+      let_depth += 1
+    elif k == 23
+      // Q_POP(a=qid, b=cond_slot_plus1)
+      qv = q_ver[a]
+      nv = qv + 1
+      q_ver[a] = nv
+      ob = if qv == 0 then (fmt "q{a}_buf") else (fmt "q{a}_buf_v{qv}") end
+      oh = if qv == 0 then (fmt "q{a}_head") else (fmt "q{a}_head_v{qv}") end
+      ol = if qv == 0 then (fmt "q{a}_len") else (fmt "q{a}_len_v{qv}") end
+      cond_e = if b > 0 then (fmt "(not (= s{b - 1} 0))") else (fmt "true") end
+      can_pop = fmt "(and {cond_e} (> {ol} 0))"
+      bytes_push out (fmt "  (let ((s{slot} (ite {can_pop} (select {ob} {oh}) 0)) (q{a}_buf_v{nv} {ob}) (q{a}_head_v{nv} (ite {can_pop} (+ {oh} 1) {oh})) (q{a}_len_v{nv} (ite {can_pop} (- {ol} 1) {ol})))\n")
+      let_depth += 1
+    elif k == 24
+      bytes_push out (fmt "  (let ((s{slot} (_u_fn_{a}")
+      for j in 0..c
+        aslot = vec_get ch.op_args (b + j)
+        bytes_push out (fmt " s{aslot}")
+      end
+      bytes_push out ")))\n"
+      let_depth += 1
+    else
+      // EMIT (25)
+      bytes_push out (fmt "  (let ((s{slot} 1))\n")
+      let_depth += 1
+    end
+  end
+
+  // Emit final body of `_u_tx_<tidx>` or `_u_tx_rsafe_<tidx>`.
+  bytes_push out "  (and true"
+  for p in 0..pcnt
+    plo = vec_get ch.param_lo (pstart + p)
+    phi = vec_get ch.param_hi (pstart + p)
+    bytes_push out (fmt " (>= s{p} ")
+    _cp_smt_int out plo
+    bytes_push out (fmt ") (<= s{p} ")
+    _cp_smt_int out phi
+    bytes_push_u8 out ')'
+  end
+  if check_rsafe != 0
+    bytes_push out (fmt " (not rs{rs_ver}))")
+  else
+    bytes_push out (fmt " g{g_ver} rs{rs_ver}")
+    for r in 0..nr
+      rv = r_ver[r]
+      fin = if rv == 0 then (fmt "r{r}") else (fmt "r{r}_v{rv}") end
+      bytes_push out (fmt " (= r{r}_p {fin})")
+    end
+    for t in 0..nt
+      tv = t_ver[t]
+      fh = if tv == 0 then (fmt "t{t}_has") else (fmt "t{t}_has_v{tv}") end
+      fl = if tv == 0 then (fmt "t{t}_len") else (fmt "t{t}_len_v{tv}") end
+      bytes_push out (fmt " (= t{t}_has_p {fh}) (= t{t}_len_p {fl})")
+      nc = vec_get ch.tbl_ncols t
+      for col in 0..nc
+        fc = if tv == 0 then (fmt "t{t}_c{col}") else (fmt "t{t}_c{col}_v{tv}") end
+        bytes_push out (fmt " (= t{t}_c{col}_p {fc})")
+      end
+    end
+    for r in 0..nrel
+      rv = rel_ver[r]
+      fh = if rv == 0 then (fmt "rel{r}_has") else (fmt "rel{r}_has_v{rv}") end
+      fl = if rv == 0 then (fmt "rel{r}_len") else (fmt "rel{r}_len_v{rv}") end
+      bytes_push out (fmt " (= rel{r}_has_p {fh}) (= rel{r}_len_p {fl})")
+    end
+    for q in 0..nq
+      qv = q_ver[q]
+      fb = if qv == 0 then (fmt "q{q}_buf") else (fmt "q{q}_buf_v{qv}") end
+      fh = if qv == 0 then (fmt "q{q}_head") else (fmt "q{q}_head_v{qv}") end
+      fl = if qv == 0 then (fmt "q{q}_len") else (fmt "q{q}_len_v{qv}") end
+      bytes_push out (fmt " (= q{q}_buf_p {fb}) (= q{q}_head_p {fh}) (= q{q}_len_p {fl})")
+    end
+    bytes_push_u8 out ')'
+  end
+  for i in 0..let_depth; bytes_push_u8 out ')'; end
+  bytes_push out ")\n"
+  return 0
+end
+
+// Emits the shared SMT-LIB2 header, definitions, and state declarations into `ctx.out`.
+// Returns 1 on success, 0 on error.
+fn _cp_emit_preamble (ctx: _CpCtx) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  bytes_push out "; UltraLang SMT-LIB2 1-Induction Proof Obligations (std/checker_prove)\n"
+  bytes_push out "(set-logic ALL)\n"
+  bytes_push out "(set-option :produce-models true)\n\n"
+
+  // Truncating division/remainder + Euclidean mod helpers matching `checker.ultra` exactly.
+  bytes_push out "(define-fun _u_div ((a Int) (b Int)) Int\n"
+  bytes_push out "  (ite (= b 0) 0\n"
+  bytes_push out "    (ite (>= a 0)\n"
+  bytes_push out "      (ite (> b 0) (div a b) (- (div a (- b))))\n"
+  bytes_push out "      (ite (> b 0) (- (div (- a) b)) (div (- a) (- b))))))\n"
+  bytes_push out "(define-fun _u_rem ((a Int) (b Int)) Int\n"
+  bytes_push out "  (ite (= b 0) 0 (- a (* (_u_div a b) b))))\n"
+  bytes_push out "(define-fun _u_mod ((a Int) (b Int)) Int\n"
+  bytes_push out "  (ite (= b 0) 0 (mod a b)))\n\n"
+
+  // Helper pure functions.
+  _cp_emit_helper_fns ctx
+
+  // Declare symbolic pre-state `_pre` and post-state `_post`.
+  bytes_push out "; Symbolic pre-state and post-state\n"
+  for r in 0..(ctx.real_reg_count)
+    rn = _cp_reg_name ch r
+    bytes_push out (fmt "; reg r{r} = {rn}\n")
+    bytes_push out (fmt "(declare-const r{r}_pre Int)\n")
+    bytes_push out (fmt "(declare-const r{r}_post Int)\n")
+  end
+  for t in 0..(ch.tbl_count)
+    bytes_push out (fmt "(declare-const t{t}_has_pre (Array Int Bool))\n(declare-const t{t}_has_post (Array Int Bool))\n")
+    bytes_push out (fmt "(declare-const t{t}_len_pre Int)\n(declare-const t{t}_len_post Int)\n")
+    nc = vec_get ch.tbl_ncols t
+    for col in 0..nc
+      bytes_push out (fmt "(declare-const t{t}_c{col}_pre (Array Int Int))\n(declare-const t{t}_c{col}_post (Array Int Int))\n")
+    end
+  end
+  for r in 0..(ch.rel_count)
+    ar = vec_get ch.rel_arity r
+    bytes_push out (fmt "(declare-const rel{r}_has_pre ")
+    _cp_rel_arr_sort out ar
+    bytes_push out (fmt ")\n(declare-const rel{r}_has_post ")
+    _cp_rel_arr_sort out ar
+    bytes_push out (fmt ")\n(declare-const rel{r}_len_pre Int)\n(declare-const rel{r}_len_post Int)\n")
+  end
+  for q in 0..(ch.q_count)
+    bytes_push out (fmt "(declare-const q{q}_buf_pre (Array Int Int))\n(declare-const q{q}_buf_post (Array Int Int))\n")
+    bytes_push out (fmt "(declare-const q{q}_head_pre Int)\n(declare-const q{q}_head_post Int)\n")
+    bytes_push out (fmt "(declare-const q{q}_len_pre Int)\n(declare-const q{q}_len_post Int)\n")
+  end
+  bytes_push_u8 out 10
+
+  // `_u_bounds`: structural register ranges + non-negative bounded collection lengths.
+  bytes_push out "(define-fun _u_bounds ("
+  _cp_emit_state_params ctx (fmt "")
+  bytes_push out ") Bool\n  (and true"
+  for r in 0..(ctx.real_reg_count)
+    lo = vec_get ch.reg_lo r
+    hi = vec_get ch.reg_hi r
+    bytes_push out (fmt " (>= r{r} ")
+    _cp_smt_int out lo
+    bytes_push out (fmt ") (<= r{r} ")
+    _cp_smt_int out hi
+    bytes_push_u8 out ')'
+  end
+  for t in 0..(ch.tbl_count)
+    cap = vec_get ch.tbl_cap t
+    bytes_push out (fmt " (>= t{t}_len 0) (<= t{t}_len {cap})")
+  end
+  for r in 0..(ch.rel_count)
+    cap = vec_get ch.rel_cap r
+    bytes_push out (fmt " (>= rel{r}_len 0) (<= rel{r}_len {cap})")
+  end
+  for q in 0..(ch.q_count)
+    cap = vec_get ch.q_cap q
+    bytes_push out (fmt " (>= q{q}_head 0) (>= q{q}_len 0) (<= q{q}_len {cap})")
+  end
+  bytes_push out "))\n\n"
+
+  // `_u_init`: exact initial state.
+  bytes_push out "(define-fun _u_init ("
+  _cp_emit_state_params ctx (fmt "")
+  bytes_push out ") Bool\n  (and true"
+  for r in 0..(ctx.real_reg_count)
+    iv = vec_get ch.reg_init r
+    bytes_push out (fmt " (= r{r} ")
+    _cp_smt_int out iv
+    bytes_push_u8 out ')'
+  end
+  for t in 0..(ch.tbl_count)
+    bytes_push out (fmt " (= t{t}_has ((as const (Array Int Bool)) false)) (= t{t}_len 0)")
+    nc = vec_get ch.tbl_ncols t
+    for col in 0..nc
+      bytes_push out (fmt " (= t{t}_c{col} ((as const (Array Int Int)) 0))")
+    end
+  end
+  for r in 0..(ch.rel_count)
+    ar = vec_get ch.rel_arity r
+    bytes_push out (fmt " (= rel{r}_has ")
+    _cp_rel_const_false out ar
+    bytes_push out (fmt ") (= rel{r}_len 0)")
+  end
+  for q in 0..(ch.q_count)
+    bytes_push out (fmt " (= q{q}_buf ((as const (Array Int Int)) 0)) (= q{q}_head 0) (= q{q}_len 0)")
+  end
+  bytes_push out "))\n\n"
+
+  // Individual invariants `_u_inv_<idx>` and `_u_step_inv_<idx>`.
+  for i in 0..(ch.inv_count)
+    nm = _cp_inv_name ch i
+    role = _cp_inv_role nm
+    if role == 2
+      bytes_push out (fmt "(define-fun _u_step_inv_{i} (")
+      _cp_emit_state_params ctx (fmt "_old")
+      _cp_emit_state_params ctx (fmt "")
+      bytes_push out ") Bool\n  "
+      _cp_emit_inv_body ctx i (fmt "") (fmt "_old")
+      bytes_push out ")\n"
+    else
+      bytes_push out (fmt "(define-fun _u_inv_{i} (")
+      _cp_emit_state_params ctx (fmt "")
+      bytes_push out ") Bool\n  "
+      _cp_emit_inv_body ctx i (fmt "") (fmt "")
+      bytes_push out ")\n"
+    end
+  end
+  bytes_push_u8 out 10
+
+  // `_u_ind`: conjunction of all `inductive` declarations (or all `inv` if no `inductive` given).
+  bytes_push out "(define-fun _u_ind ("
+  _cp_emit_state_params ctx (fmt "")
+  bytes_push out ") Bool\n  (and true"
+  for i in 0..(ch.inv_count)
+    nm = _cp_inv_name ch i
+    role = _cp_inv_role nm
+    include = 0
+    if ctx.has_inductive != 0
+      if role == 1; include = 1; end
+    else
+      if role == 0; include = 1; end
+    end
+    if include != 0
+      bytes_push out (fmt " (_u_inv_{i}")
+      _cp_emit_state_args ctx (fmt "")
+      bytes_push_u8 out ')'
+    end
+  end
+  bytes_push out "))\n\n"
+
+  // Transaction transition relations + range safety predicates.
+  for t in 0..(ch.tx_count)
+    _cp_emit_tx_fun ctx t 0
+    _cp_emit_tx_fun ctx t 1
+  end
+  bytes_push_u8 out 10
+  return 1
+end
+
+fn _cp_emit_vc_block (ctx: _CpCtx, vc_name: bytes, vc_kind: i64, a: i64, b: i64, emit_get_values: i64) -> i64 effects(read,write,alloc)
+  // vc_kind: 1=init, 2=range(tx=a), 3=step(tx=a), 4=safety(inv=a), 5=step_inv(sinv=a, tx=b)
+  ch = ctx.ch
+  out = ctx.out
+  bytes_push out (fmt "(push 1)\n(echo \"VC:{vc_name}\")\n")
+  if vc_kind == 1
+    bytes_push out "(assert (and (_u_init"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out ") (not (_u_ind"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out "))))\n"
+  elif vc_kind == 2
+    pcnt = vec_get ch.tx_param_count a
+    for p in 0..pcnt
+      bytes_push out (fmt "(declare-const p{p} Int)\n")
+    end
+    bytes_push out "(assert (and (_u_bounds"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out ") (_u_ind"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out (fmt ") (_u_tx_rsafe_{a}")
+    _cp_emit_state_args ctx (fmt "_pre")
+    for p in 0..pcnt; bytes_push out (fmt " p{p}"); end
+    bytes_push out ")))\n"
+  elif vc_kind == 3
+    pcnt = vec_get ch.tx_param_count a
+    for p in 0..pcnt
+      bytes_push out (fmt "(declare-const p{p} Int)\n")
+    end
+    bytes_push out "(assert (and (_u_bounds"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out ") (_u_ind"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out (fmt ") (_u_tx_{a}")
+    _cp_emit_state_args ctx (fmt "_pre")
+    _cp_emit_state_args ctx (fmt "_post")
+    for p in 0..pcnt; bytes_push out (fmt " p{p}"); end
+    bytes_push out ") (not (_u_ind"
+    _cp_emit_state_args ctx (fmt "_post")
+    bytes_push out "))))\n"
+  elif vc_kind == 4
+    bytes_push out "(assert (and (_u_bounds"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out ") (_u_ind"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out (fmt ") (not (_u_inv_{a}")
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out "))))\n"
+  elif vc_kind == 5
+    pcnt = vec_get ch.tx_param_count b
+    for p in 0..pcnt
+      bytes_push out (fmt "(declare-const p{p} Int)\n")
+    end
+    bytes_push out "(assert (and (_u_bounds"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out ") (_u_ind"
+    _cp_emit_state_args ctx (fmt "_pre")
+    bytes_push out (fmt ") (_u_tx_{b}")
+    _cp_emit_state_args ctx (fmt "_pre")
+    _cp_emit_state_args ctx (fmt "_post")
+    for p in 0..pcnt; bytes_push out (fmt " p{p}"); end
+    bytes_push out (fmt ") (not (_u_step_inv_{a}")
+    _cp_emit_state_args ctx (fmt "_pre")
+    _cp_emit_state_args ctx (fmt "_post")
+    bytes_push out "))))\n"
+  end
+  bytes_push out "(check-sat)\n"
+  if emit_get_values != 0 && ctx.real_reg_count > 0
+    bytes_push out "(get-value ("
+    for r in 0..(ctx.real_reg_count)
+      if r > 0; bytes_push_u8 out ' '; end
+      bytes_push out (fmt "r{r}_pre")
+    end
+    bytes_push out "))\n"
+  end
+  bytes_push out "(pop 1)\n"
+  return 0
+end
+
+// Emits a complete standalone SMT-LIB2 proof script (all VCs: init, range, step, safety, step_inv)
+// into `out_smt2`. Returns 1 on success, 0 on error (populates `err_out`).
+fn checker_prove_emit_smt2 (src: bytes, out_smt2: bytes, err_out: bytes) -> i64 effects(read,write,alloc,trap)
+  bytes_clear out_smt2
+  bytes_clear err_out
+  if src == 0 || (bytes_len src) == 0
+    bytes_push err_out "empty specification source"
+    return 0
+  end
+  pp = _cp_preprocess_src src
+  if pp.ok == 0
+    bytes_push err_out pp.err
+    return 0
+  end
+  ch: UltraChecker = checker_parse (bytes_as_ptr pp.checker_src) (bytes_len pp.checker_src)
+  if ch.status == -1
+    checker_err ch err_out
+    return 0
+  end
+
+  ctx = alloc _CpCtx
+  ctx.ch = ch
+  ctx.out = out_smt2
+  ctx.has_inductive = pp.has_inductive
+  ctx.has_step_inv = pp.has_step_inv
+  ctx.real_reg_count = if pp.has_step_inv != 0 then (ch.reg_count / 2) else ch.reg_count end
+  ctx.old_reg_map = vec_new 1
+  ctx.unsupported = 0
+  ctx.unsupported_msg = bytes_new 1
+
+  _cp_emit_preamble ctx
+
+  // (a) Initiation: Init => Ind
+  _cp_emit_vc_block ctx (fmt "init") 1 0 0 0
+
+  // (b) Range safety + Consecution per tx
+  for t in 0..(ch.tx_count)
+    tn = _cp_tx_name ch t
+    _cp_emit_vc_block ctx (fmt "range:{tn}") 2 t 0 0
+    _cp_emit_vc_block ctx (fmt "step:{tn}") 3 t 0 0
+  end
+
+  // (c) Safety: Ind => Inv (for every normal `inv`)
+  if pp.has_inductive != 0
+    for i in 0..(ch.inv_count)
+      nm = _cp_inv_name ch i
+      if (_cp_inv_role nm) == 0
+        _cp_emit_vc_block ctx (fmt "safety:{nm}") 4 i 0 0
+      end
+    end
+  end
+
+  // (d) Step invariants: Ind ∧ Tx => StepInv (for every `step_inv` x `tx`)
+  if pp.has_step_inv != 0
+    for i in 0..(ch.inv_count)
+      nm = _cp_inv_name ch i
+      if (_cp_inv_role nm) == 2
+        sn = _cp_strip_prefix nm 7
+        for t in 0..(ch.tx_count)
+          tn = _cp_tx_name ch t
+          _cp_emit_vc_block ctx (fmt "step_inv:{sn}:{tn}") 5 i t 0
+        end
+      end
+    end
+  end
+
+  if ctx.unsupported != 0
+    bytes_push err_out ctx.unsupported_msg
+    return 0
+  end
+  return 1
+end
+
+// =============================================================================
+// Solver Runner & Bounded-BFS CTI Reachability Triage
+// =============================================================================
+
+fn _cp_parse_int_from (s: bytes, start: i64, end_i: i64, ok_out: i64[]) -> i64 effects(read,write)
+  ok_out[0] = 0
+  i = start
+  while i < end_i && (s[i] == ' ' || s[i] == '\t' || s[i] == 10 || s[i] == 13); i += 1; end
+  if i >= end_i; return 0; end
+  neg = 0
+  if s[i] == '('
+    i += 1
+    while i < end_i && s[i] == ' '; i += 1; end
+    if i < end_i && s[i] == '-'
+      neg = 1
+      i += 1
+      while i < end_i && s[i] == ' '; i += 1; end
+    end
+  elif s[i] == '-'
+    neg = 1
+    i += 1
+  end
+  if i >= end_i || s[i] < '0' || s[i] > '9'; return 0; end
+  acc = 0
+  while i < end_i && s[i] >= '0' && s[i] <= '9'
+    acc = acc * 10 + (s[i] - '0')
+    i += 1
+  end
+  ok_out[0] = 1
+  return if neg != 0 then (0 - acc) else acc end
+end
+
+// Parses `(get-value (r0_pre r1_pre ...))` output into `vals` (`vec<i64>` of length `nr`).
+fn _cp_parse_get_value (raw: bytes, nr: i64, vals: vec) -> i64 effects(read,write,alloc)
+  vec_clear vals
+  if raw == 0 || (bytes_len raw) == 0 || nr <= 0; return 0; end
+  n = bytes_len raw
+  ok_tmp = array i64 1
+  for r in 0..nr
+    needle = fmt "(r{r}_pre "
+    idx = mem_find (bytes_as_ptr raw) n (bytes_as_ptr needle) (bytes_len needle)
+    if idx < 0; return 0; end
+    vs = idx + (bytes_len needle)
+    v = _cp_parse_int_from raw vs n ok_tmp
+    if ok_tmp[0] == 0; return 0; end
+    vec_push vals v
+  end
+  return 1
+end
+
+fn _cp_run_solver_file (solver_cmd: bytes, smt_path: bytes, out_path: bytes) -> bytes effects(read,write,alloc,io)
+  sc = if solver_cmd != 0 && (bytes_len solver_cmd) > 0 then solver_cmd else fmt "z3" end
+  cmd = bytes_new 256
+  if (str_eq (bytes_as_ptr sc) (bytes_len sc) "cvc5" 4) != 0
+    bytes_push cmd (fmt "cvc5 --incremental {smt_path} > {out_path} 2>&1")
+  else
+    bytes_push cmd (fmt "{sc} {smt_path} > {out_path} 2>&1")
+  end
+  _ = proc_exec cmd
+  raw = file_read (bytes_as_ptr out_path) (bytes_len out_path)
+  return if raw != 0 then raw else bytes_new 1 end
+end
+
+// Runs full SMT-LIB2 1-induction proof via `solver_cmd` (default `"z3"`, also supports `"cvc5"`)
+// and performs bounded-BFS CTI reachability triage via `checker_run` whenever any VC is `sat`.
+fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> ProveResult effects(read,write,alloc,io,trap)
+  res = alloc ProveResult
+  res.status = PROVE_ERR
+  res.vc_count = 0
+  res.proved_count = 0
+  res.cti_count = 0
+  res.unknown_count = 0
+  res.wall_ms_x10 = 0
+  res.bfs_states = 0
+  res.bfs_exhaustive = 0
+  res.vcs = vec_new 16
+  res.smt2 = bytes_new 2048
+  res.cti_summary = bytes_new 1
+  res.bfs_trace = bytes_new 1
+  res.err = bytes_new 1
+
+  pp = _cp_preprocess_src src
+  if pp.ok == 0
+    res.err = pp.err
+    return res
+  end
+  ch: UltraChecker = checker_parse (bytes_as_ptr pp.checker_src) (bytes_len pp.checker_src)
+  if ch.status == -1
+    checker_err ch res.err
+    return res
+  end
+
+  ctx = alloc _CpCtx
+  ctx.ch = ch
+  ctx.out = res.smt2
+  ctx.has_inductive = pp.has_inductive
+  ctx.has_step_inv = pp.has_step_inv
+  ctx.real_reg_count = if pp.has_step_inv != 0 then (ch.reg_count / 2) else ch.reg_count end
+  ctx.old_reg_map = vec_new 1
+  ctx.unsupported = 0
+  ctx.unsupported_msg = bytes_new 1
+
+  _cp_emit_preamble ctx
+  preamble_len = bytes_len res.smt2
+
+  // Record VC metadata so we can re-query any `sat` VC with `(get-value ...)` cleanly.
+  vc_names = vec_new 16
+  vc_kinds = vec_new 16
+  vc_a = vec_new 16
+  vc_b = vec_new 16
+
+  vec_push vc_names (fmt "init"); vec_push vc_kinds 1; vec_push vc_a 0; vec_push vc_b 0
+  _cp_emit_vc_block ctx (fmt "init") 1 0 0 0
+
+  for t in 0..(ch.tx_count)
+    tn = _cp_tx_name ch t
+    rn = fmt "range:{tn}"
+    sn = fmt "step:{tn}"
+    vec_push vc_names rn; vec_push vc_kinds 2; vec_push vc_a t; vec_push vc_b 0
+    _cp_emit_vc_block ctx rn 2 t 0 0
+    vec_push vc_names sn; vec_push vc_kinds 3; vec_push vc_a t; vec_push vc_b 0
+    _cp_emit_vc_block ctx sn 3 t 0 0
+  end
+
+  if pp.has_inductive != 0
+    for i in 0..(ch.inv_count)
+      nm = _cp_inv_name ch i
+      if (_cp_inv_role nm) == 0
+        sn = fmt "safety:{nm}"
+        vec_push vc_names sn; vec_push vc_kinds 4; vec_push vc_a i; vec_push vc_b 0
+        _cp_emit_vc_block ctx sn 4 i 0 0
+      end
+    end
+  end
+
+  if pp.has_step_inv != 0
+    for i in 0..(ch.inv_count)
+      nm = _cp_inv_name ch i
+      if (_cp_inv_role nm) == 2
+        sn0 = _cp_strip_prefix nm 7
+        for t in 0..(ch.tx_count)
+          tn = _cp_tx_name ch t
+          sn = fmt "step_inv:{sn0}:{tn}"
+          vec_push vc_names sn; vec_push vc_kinds 5; vec_push vc_a i; vec_push vc_b t
+          _cp_emit_vc_block ctx sn 5 i t 0
+        end
+      end
+    end
+  end
+
+  if ctx.unsupported != 0
+    res.status = PROVE_UNKNOWN
+    res.err = ctx.unsupported_msg
+    return res
+  end
+
+  ts = clock_ns
+  smt_path = fmt "/tmp/ultra_prove_{ts}.smt2"
+  out_path = fmt "/tmp/ultra_prove_{ts}.out"
+  defer path_remove (bytes_as_ptr smt_path) (bytes_len smt_path)
+  defer path_remove (bytes_as_ptr out_path) (bytes_len out_path)
+
+  if (file_write (bytes_as_ptr smt_path) (bytes_len smt_path) (bytes_as_ptr res.smt2) (bytes_len res.smt2)) != 0
+    res.err = fmt "failed to write temp SMT-LIB2 file"
+    return res
+  end
+
+  t0 = clock_ns
+  raw = _cp_run_solver_file solver_cmd smt_path out_path
+  t1 = clock_ns
+  res.wall_ms_x10 = ((t1 - t0) / 100000)
+
+  // Parse `VC:<name>` + `unsat`/`sat`/`unknown` lines from solver output.
+  n_vc = vec_len vc_names
+  res.vc_count = n_vc
+  first_sat_idx = -1
+
+  rl = bytes_len raw
+  pos = 0
+  cur_vc = -1
+  parsed_vcs = 0
+  while pos < rl
+    nl = pos
+    while nl < rl && raw[nl] != 10; nl += 1; end
+    le = nl
+    if le > pos && raw[le - 1] == 13; le -= 1; end
+    // Strip optional quotes from `(echo "VC:...")`
+    s = pos
+    if s < le && raw[s] == '"'; s += 1; end
+    if le > s && raw[le - 1] == '"'; le -= 1; end
+
+    if (_cp_starts_with raw s le "VC:") != 0
+      cur_vc += 1
+    elif cur_vc >= 0 && cur_vc < n_vc
+      if (str_eq ((bytes_as_ptr raw) + s) (le - s) "unsat" 5) != 0
+        vcr = alloc ProveVcResult
+        vcr.name = vc_names[cur_vc]
+        vcr.status = PROVE_VC_UNSAT
+        vcr.model = bytes_new 1
+        vec_push res.vcs vcr
+        res.proved_count += 1
+        parsed_vcs += 1
+      elif (str_eq ((bytes_as_ptr raw) + s) (le - s) "sat" 3) != 0
+        vcr = alloc ProveVcResult
+        vcr.name = vc_names[cur_vc]
+        vcr.status = PROVE_VC_SAT
+        vcr.model = bytes_new 1
+        vec_push res.vcs vcr
+        res.cti_count += 1
+        if first_sat_idx < 0; first_sat_idx = cur_vc; end
+        parsed_vcs += 1
+      elif (str_eq ((bytes_as_ptr raw) + s) (le - s) "unknown" 7) != 0
+        vcr = alloc ProveVcResult
+        vcr.name = vc_names[cur_vc]
+        vcr.status = PROVE_VC_UNKNOWN
+        vcr.model = bytes_new 1
+        vec_push res.vcs vcr
+        res.unknown_count += 1
+        parsed_vcs += 1
+      end
+    end
+    pos = if nl < rl then (nl + 1) else rl end
+  end
+
+  if parsed_vcs < n_vc
+    res.status = PROVE_ERR
+    res.err = fmt "solver failed or truncated output ({parsed_vcs}/{n_vc} VCs parsed): {raw}"
+    return res
+  end
+
+  if res.cti_count == 0 && res.unknown_count == 0
+    res.status = PROVE_OK
+    return res
+  end
+  if res.cti_count == 0
+    res.status = PROVE_UNKNOWN
+    return res
+  end
+
+  // CTI Triage: query exact pre-state register values for `first_sat_idx` via `(get-value ...)`.
+  cti_smt = bytes_new (preamble_len + 512)
+  bytes_push cti_smt (bytes_as_ptr res.smt2) preamble_len
+  qctx = alloc _CpCtx
+  qctx.ch = ch
+  qctx.out = cti_smt
+  qctx.has_inductive = pp.has_inductive
+  qctx.has_step_inv = pp.has_step_inv
+  qctx.real_reg_count = ctx.real_reg_count
+  qctx.old_reg_map = vec_new 1
+  qctx.unsupported = 0
+  qctx.unsupported_msg = bytes_new 1
+  sat_name: bytes = vc_names[first_sat_idx]
+  _cp_emit_vc_block qctx sat_name vc_kinds[first_sat_idx] vc_a[first_sat_idx] vc_b[first_sat_idx] 1
+
+  _ = file_write (bytes_as_ptr smt_path) (bytes_len smt_path) (bytes_as_ptr cti_smt) (bytes_len cti_smt)
+  mraw = _cp_run_solver_file solver_cmd smt_path out_path
+
+  sat_vcr: ProveVcResult = res.vcs[first_sat_idx]
+  sat_vcr.model = _cp_clone mraw
+
+  cti_vals = vec_new (ctx.real_reg_count + 1)
+  got_vals = _cp_parse_get_value mraw ctx.real_reg_count cti_vals
+
+  // Format human-readable CTI pre-state.
+  cti_state_str = bytes_new 128
+  if got_vals != 0
+    for r in 0..(ctx.real_reg_count)
+      if r > 0; bytes_push cti_state_str ", "; end
+      rn = _cp_reg_name ch r
+      bytes_push cti_state_str (fmt "{rn}={cti_vals[r]}")
+    end
+  else
+    bytes_push cti_state_str "(model unavailable)"
+  end
+
+  // Step 1 of BFS CTI triage: run bounded BFS on the original spec (`pp.bfs_src`).
+  bfs_lim = if max_bfs_states > 0 then max_bfs_states else 50000 end
+  bch: UltraChecker = checker_parse (bytes_as_ptr pp.bfs_src) (bytes_len pp.bfs_src)
+  if bch.status != -1
+    _ = checker_run bch bfs_lim
+    res.bfs_states = checker_states bch
+    res.bfs_exhaustive = checker_exhaustive bch
+    if (checker_ok bch) == 0
+      // Original spec itself fails BFS => REAL BUG with shortest counterexample trace!
+      res.status = PROVE_REAL_BUG
+      viol_b = bytes_new 64
+      checker_violated_inv bch viol_b
+      checker_trace bch res.bfs_trace
+      res.cti_summary = fmt "REAL_BUG: VC '{sat_name}' sat ({cti_state_str}); BFS confirmed reachable violation of '{viol_b}' ({res.bfs_states} states)"
+      return res
+    end
+  end
+
+  // Step 2 of BFS CTI triage: probe whether the exact CTI pre-state is reachable in BFS!
+  if got_vals != 0 && ctx.real_reg_count > 0
+    probe_src = bytes_new ((bytes_len pp.bfs_src) + 256)
+    bytes_push probe_src pp.bfs_src
+    bytes_push probe_src "\ninv __cti_probe expr !("
+    for r in 0..(ctx.real_reg_count)
+      if r > 0; bytes_push probe_src " && "; end
+      rn = _cp_reg_name ch r
+      bytes_push probe_src (fmt "{rn} == {cti_vals[r]}")
+    end
+    bytes_push probe_src ")\n"
+
+    pch: UltraChecker = checker_parse (bytes_as_ptr probe_src) (bytes_len probe_src)
+    if pch.status != -1
+      _ = checker_run pch bfs_lim
+      res.bfs_states = checker_states pch
+      res.bfs_exhaustive = checker_exhaustive pch
+      if (checker_ok pch) == 0
+        // Exact CTI pre-state IS reachable from init!
+        res.status = PROVE_REAL_BUG
+        checker_trace pch res.bfs_trace
+        res.cti_summary = fmt "REAL_BUG: VC '{sat_name}' CTI ({cti_state_str}) is REACHABLE in BFS ({res.bfs_states} states)"
+        return res
+      end
+    end
+  end
+
+  // CTI was not reached by BFS => inductive invariant is too weak (needs strengthening)!
+  res.status = PROVE_STRENGTHEN_INV
+  ex_s = if res.bfs_exhaustive != 0 then fmt "exhaustive" else fmt "bounded" end
+  res.cti_summary = fmt "STRENGTHEN_INV: VC '{sat_name}' CTI ({cti_state_str}) is unreachable in BFS ({res.bfs_states} states, {ex_s}); strengthen inductive invariant"
+  return res
+end
+
+// Formats a concise human-readable report for a `ProveResult`.
+fn checker_prove_format_report (r: ProveResult) -> bytes effects(read,write,alloc)
+  out = bytes_new 256
+  st = fmt "ERROR"
+  if r.status == PROVE_OK
+    st = fmt "PROVED"
+  elif r.status == PROVE_STRENGTHEN_INV
+    st = fmt "STRENGTHEN_INV"
+  elif r.status == PROVE_REAL_BUG
+    st = fmt "REAL_BUG"
+  elif r.status == PROVE_UNKNOWN
+    st = fmt "UNKNOWN"
+  end
+  bytes_push out (fmt "{st}: {r.proved_count}/{r.vc_count} VCs unsat (sat={r.cti_count}, unknown={r.unknown_count}) in {r.wall_ms_x10 / 10}.{r.wall_ms_x10 % 10}ms\n")
+  if (bytes_len r.cti_summary) > 0
+    bytes_push out (fmt "  {r.cti_summary}\n")
+  end
+  if (bytes_len r.bfs_trace) > 0
+    bytes_push out (fmt "  trace: {r.bfs_trace}\n")
+  end
+  if (bytes_len r.err) > 0
+    bytes_push out (fmt "  err: {r.err}\n")
+  end
+  return out
+end
