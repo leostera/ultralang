@@ -180,6 +180,9 @@ struct UiMacPlatform
   iargs:                i64[]
   fargs:                i64[]
   fout:                 i64[]
+  // In-process FIFO queue of retained sibling-window NSEvent* deferred by filtered polling
+  // (avoids async round-tripping through [NSApp postEvent:atStart:NO] / WindowServer).
+  deferred_evts:        vec
 end
 
 struct UiMacWindow
@@ -416,11 +419,20 @@ fn ui_macos_open () -> UiMacPlatform effects(read,write,alloc,io)
   p.iargs       = array i64 12
   p.fargs       = array i64 8
   p.fout        = array i64 4
+  p.deferred_evts = vec_new 16
   return p
 end
 
 fn ui_macos_close (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
   if p == 0; return 0; end
+  if p.deferred_evts != 0 && p.fn_msg_send != 0 && p.sel_release != 0
+    nd = vec_len p.deferred_evts
+    for i in 0..nd
+      de = p.deferred_evts[i]
+      if de != 0; ffi_call(p.fn_msg_send, de, p.sel_release); end
+    end
+    vec_clear p.deferred_evts
+  end
   if p.wake_evt != 0 && p.fn_msg_send != 0 && p.sel_release != 0
     ffi_call(p.fn_msg_send, p.wake_evt, p.sel_release)
     p.wake_evt = 0
@@ -700,6 +712,12 @@ fn __uim_ensure_app (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
   ffi_call(p.fn_msg_send, app, p.sel_set_act_policy, _NS_ACT_POLICY_REGULAR)
   ffi_call(p.fn_msg_send, app, p.sel_finish_launch)
   ffi_call(p.fn_msg_send, app, p.sel_activate_ign, 1)
+  // Prime AppKit's event queue once so the very first [NSApp postEvent:atStart:NO] is immediately
+  // visible to nextEventMatchingMask:untilDate:[NSDate distantPast] without dropping a runloop tick.
+  dp = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_past)
+  if dp != 0 && p.sel_next_event != 0 && p.sym_default_mode != 0
+    ffi_call(p.fn_msg_send, app, p.sel_next_event, 0, dp, p.sym_default_mode, 0)
+  end
   p.ns_app    = app
   p.app_ready = 1
   ffi_call(p.fn_pool_pop, pool)
@@ -1224,13 +1242,38 @@ fn ui_macos_poll_events_window (win:UiMacWindow, queue:UiEventQueue, filter_ns_w
 
   sel_win  = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "window") else 0 end
   sel_wn   = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "windowNumber") else 0 end
-  sel_post = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "postEvent:atStart:") else 0 end
-  sel_ret  = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "retain") else 0 end
   target_wn = if filter_ns_window != 0 then ffi_call(p.fn_msg_send, filter_ns_window, sel_wn) else 0 end
-  deferred = stack_array i64 128
-  n_def = 0
 
   until_date = first_date
+
+  // 1. Drain any matching events previously deferred for sibling windows (exact FIFO, zero AppKit re-post).
+  if p.deferred_evts != 0 && (vec_len p.deferred_evts) > 0
+    old_n = vec_len p.deferred_evts
+    keep = vec_new old_n
+    for di in 0..old_n
+      de = p.deferred_evts[di]
+      if de == 0; continue; end
+      if filter_ns_window != 0 && (__uim_evt_matches_window p de sel_win sel_wn filter_ns_window target_wn) == 0
+        vec_push keep de
+      else
+        until_date = distant_past
+        ev:UiEvent = ui_macos_translate_nsevent p de win.height
+        if ev != 0
+          ui_event_queue_push queue ev
+          pushed += 1
+          if ev.kind == UI_EVT_KEY_DOWN && (ev.modifiers & UI_MOD_META) != 0 && ev.key == UI_KEY_Q
+            ui_event_queue_push queue (ui_event_new UI_EVT_QUIT)
+            pushed += 1
+          end
+        end
+        ffi_call(p.fn_msg_send, p.ns_app, p.sel_send_event, de)
+        if p.sel_release != 0; ffi_call(p.fn_msg_send, de, p.sel_release); end
+      end
+    end
+    p.deferred_evts = keep
+  end
+
+  // 2. Drain live NSApp queue; retain and defer sibling-window events into p.deferred_evts.
   iter = 0
   while iter < 128
     ns_evt = ffi_call(p.fn_msg_send, p.ns_app, p.sel_next_event, (-1), until_date, p.sym_default_mode, 1)
@@ -1238,10 +1281,9 @@ fn ui_macos_poll_events_window (win:UiMacWindow, queue:UiEventQueue, filter_ns_w
     until_date = distant_past
 
     if filter_ns_window != 0 && (__uim_evt_matches_window p ns_evt sel_win sel_wn filter_ns_window target_wn) == 0
-      if n_def < 128
-        if sel_ret != 0; ffi_call(p.fn_msg_send, ns_evt, sel_ret); end
-        deferred[n_def] = ns_evt
-        n_def += 1
+      if p.deferred_evts != 0 && (vec_len p.deferred_evts) < 128
+        if p.sel_retain != 0; ffi_call(p.fn_msg_send, ns_evt, p.sel_retain); end
+        vec_push p.deferred_evts ns_evt
       end
       iter += 1
       continue
@@ -1259,14 +1301,6 @@ fn ui_macos_poll_events_window (win:UiMacWindow, queue:UiEventQueue, filter_ns_w
 
     ffi_call(p.fn_msg_send, p.ns_app, p.sel_send_event, ns_evt)
     iter += 1
-  end
-
-  // Re-post deferred sibling-window events in original FIFO order
-  if n_def > 0 && sel_post != 0
-    for di in 0..n_def
-      ffi_call(p.fn_msg_send, p.ns_app, sel_post, deferred[di], 0)
-      if sel_ret != 0; ffi_call(p.fn_msg_send, deferred[di], p.sel_release); end
-    end
   end
 
   ffi_call(p.fn_msg_send, p.ns_app, p.sel_update_windows)
@@ -1312,6 +1346,50 @@ fn ui_macos_dispatch_events_multi (p:UiMacPlatform, wins:UiMacWindow[], queues:U
   end
 
   until_date = first_date
+
+  // 1. Dispatch any deferred sibling-window events in FIFO order first.
+  if p.deferred_evts != 0 && (vec_len p.deferred_evts) > 0
+    old_n = vec_len p.deferred_evts
+    for di in 0..old_n
+      de = p.deferred_evts[di]
+      if de == 0; continue; end
+      until_date = distant_past
+      ev_win = ffi_call(p.fn_msg_send, de, sel_win)
+      ev_wn  = if ev_win == 0 then ffi_call(p.fn_msg_send, de, sel_wn) else 0 end
+      target_idx = -1
+      for i in 0..n_wins
+        w:UiMacWindow = wins[i]
+        if w == 0 || w.ns_window == 0; continue; end
+        if (ev_win != 0 && ev_win == w.ns_window) || (ev_win == 0 && ev_wn != 0 && ev_wn == wns[i])
+          target_idx = i
+          break
+        end
+      end
+      if target_idx < 0 && ev_win == 0 && ev_wn == 0
+        target_idx = 0
+      end
+      if target_idx >= 0
+        tw:UiMacWindow = wins[target_idx]
+        tq:UiEventQueue = queues[target_idx]
+        if tw != 0 && tq != 0
+          ev:UiEvent = ui_macos_translate_nsevent p de tw.height
+          if ev != 0
+            ui_event_queue_push tq ev
+            pushed += 1
+            if ev.kind == UI_EVT_KEY_DOWN && (ev.modifiers & UI_MOD_META) != 0 && ev.key == UI_KEY_Q
+              ui_event_queue_push tq (ui_event_new UI_EVT_QUIT)
+              pushed += 1
+            end
+          end
+        end
+      end
+      ffi_call(p.fn_msg_send, p.ns_app, p.sel_send_event, de)
+      if p.sel_release != 0; ffi_call(p.fn_msg_send, de, p.sel_release); end
+    end
+    vec_clear p.deferred_evts
+  end
+
+  // 2. Drain live NSApp queue.
   iter = 0
   while iter < 128
     ns_evt = ffi_call(p.fn_msg_send, p.ns_app, p.sel_next_event, (-1), until_date, p.sym_default_mode, 1)
