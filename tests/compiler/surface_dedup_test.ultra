@@ -1,0 +1,113 @@
+// Regression tests for CLI & language surface deduplication.
+
+use cli/flags
+use compiler/ir
+use std/checker
+
+fn _sd_err_has (u:UltraEnv, needle:ptr u8, nl:i64) -> i64 effects(read)
+  return if (mem_find (ultra_err_ptr u) (ultra_err_len u) needle nl) >= 0 then 1 else 0 end
+end
+
+test cli_common_flags_shared_parser_and_removed_aliases
+  f:CliCommonFlags = cli_common_flags_new
+  mask = (CLI_F_LIB_DIR) | (CLI_F_TEMP_DIR) | (CLI_F_PKG) | (CLI_F_PKG_TLS) | (CLI_F_VERIFY) | (CLI_F_DENY_LEGACY_PTRS) | (CLI_F_NO_DUP_PATHS) | (CLI_F_REJECT_DASH_VAL)
+
+  // Canonical global flags parse cleanly
+  assert_eq (cli_parse_common_flag_at f "--lib-dir" 9 1 "lib" 3 mask) 2
+  assert_eq (str_eq (bytes_as_ptr f.lib_dir) (bytes_len f.lib_dir) "lib") 1
+  // Duplicate --lib-dir rejected when CLI_F_NO_DUP_PATHS is set
+  assert_eq (cli_parse_common_flag_at f "--lib-dir=other" 15 0 (ptr_cast(u8, 0)) 0 mask) -1
+  assert_eq f.err_status 2
+
+  assert_eq (cli_parse_common_flag_at f "--temp-dir=/tmp/u" 17 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq (str_eq (bytes_as_ptr f.temp_dir) (bytes_len f.temp_dir) "/tmp/u") 1
+  assert_eq (cli_parse_common_flag_at f "--cache-dir" 11 1 "/tmp/c" 6 mask) 2
+  assert_eq (str_eq (bytes_as_ptr f.cache_dir) (bytes_len f.cache_dir) "/tmp/c") 1
+  assert_eq (cli_parse_common_flag_at f "--offline" 9 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq (cli_parse_common_flag_at f "--frozen" 8 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq (cli_parse_common_flag_at f "--vendor" 8 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq (cli_parse_common_flag_at f "--verify-opt" 12 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq (cli_parse_common_flag_at f "--verify-ir" 11 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq (cli_parse_common_flag_at f "--verify-regalloc" 17 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq (cli_parse_common_flag_at f "--deny-legacy-ptrs" 18 0 (ptr_cast(u8, 0)) 0 mask) 1
+  assert_eq f.offline 1
+  assert_eq f.frozen 1
+  assert_eq f.vendor 1
+  assert_eq f.verify_opt 1
+  assert_eq f.verify_ir 1
+  assert_eq f.verify_regalloc 1
+  assert_eq f.deny_legacy_ptrs 1
+
+  // Removed duplicate aliases are NOT matched by the shared parser
+  assert_eq (cli_parse_common_flag_at f "--std-dir" 9 1 "lib" 3 mask) 0
+  assert_eq (cli_parse_common_flag_at f "--std-dir=lib" 13 0 (ptr_cast(u8, 0)) 0 mask) 0
+  assert_eq (cli_parse_common_flag_at f "--stack-budget" 14 1 "1024" 4 mask) 0
+  assert_eq (cli_parse_common_flag_at f "--no-capsule" 12 0 (ptr_cast(u8, 0)) 0 mask) 0
+  assert_eq (cli_parse_common_flag_at f "--print-boards" 14 0 (ptr_cast(u8, 0)) 0 mask) 0
+
+  // Allow mask gating keeps per-command acceptance exact
+  f2:CliCommonFlags = cli_common_flags_new
+  assert_eq (cli_parse_common_flag_at f2 "--verify-ir" 11 0 (ptr_cast(u8, 0)) 0 (CLI_F_VERIFY_OPT_ONLY)) 0
+  assert_eq (cli_parse_common_flag_at f2 "--verify-opt" 12 0 (ptr_cast(u8, 0)) 0 (CLI_F_VERIFY_OPT_ONLY)) 1
+  assert_eq (cli_parse_common_flag_at f2 "--frozen" 8 0 (ptr_cast(u8, 0)) 0 (CLI_F_DOCTOR_PKG)) 0
+  assert_eq (cli_parse_common_flag_at f2 "--offline" 9 0 (ptr_cast(u8, 0)) 0 (CLI_F_DOCTOR_PKG)) 1
+end
+
+test removed_language_aliases_fail_closed_with_hints
+  u:UltraEnv = ultra_new
+
+  // 1. `io` fn keyword removed (`effects(io)` remains valid)
+  s_io = "io bad () -> i64 effects(pure)\n  return 1\nend\n"
+  assert_eq (ultra_compile u s_io (str_len s_io)) 0
+  assert_eq (_sd_err_has u "use `fn`" 8) 1
+  s_io_eff = "fn ok () -> i64 effects(io)\n  return 1\nend\n"
+  assert_eq (ultra_compile u s_io_eff (str_len s_io_eff)) 1
+
+  // 2. `io_call` removed (`call` remains valid)
+  s_ic = "fn h (x) -> i64 effects(pure)\n  return x\nend\nfn f () -> i64 effects(pure)\n  return io_call h 5\nend\n"
+  assert_eq (ultra_compile u s_ic (str_len s_ic)) 0
+  assert_eq (_sd_err_has u "use `call`" 10) 1
+
+  // 3. `#` comments removed (`//` and line-1 `#!` shebang remain valid)
+  s_hash = "# old comment\nfn f () -> i64 effects(pure)\n  return 1\nend\n"
+  assert_eq (ultra_compile u s_hash (str_len s_hash)) 0
+  assert_eq (_sd_err_has u "use `//`" 8) 1
+  s_shebang = "#!/usr/bin/env ultra\n// valid comment\nfn f () -> i64 effects(pure)\n  return 7\nend\n"
+  assert_eq (ultra_compile u s_shebang (str_len s_shebang)) 1
+  assert_eq (ultra_call0 u "f" 1) 7
+
+  // 4. `@effects(...)` comment removed (`effects(...)` remains valid)
+  s_ae = "fn f () -> i64 // @effects(pure)\n  return 1\nend\n"
+  assert_eq (ultra_compile u s_ae (str_len s_ae)) 0
+  assert_eq (_sd_err_has u "effects(...)" 12) 1
+
+  // 5. `table` model keyword removed (`tbl` remains valid)
+  s_tbl_bad = "state S\ntable items cap 4 (v)\n"
+  assert_eq (ultra_compile u s_tbl_bad (str_len s_tbl_bad)) 0
+  assert_eq (_sd_err_has u "use `tbl`" 9) 1
+  ch_bad:UltraChecker = checker_parse s_tbl_bad (str_len s_tbl_bad)
+  assert_eq ch_bad.status -1
+  s_tbl_ok = "state S\ntbl items cap 4 (v)\n"
+  ch_ok:UltraChecker = checker_parse s_tbl_ok (str_len s_tbl_ok)
+  assert_ne ch_ok.status -1
+  assert_eq (checker_tbl_count ch_ok) 1
+
+  // 6. Removed duplicate type aliases `b1`, `Bytes`, `Str`, `usize`, `isize`
+  s_b1 = "fn f (x:b1) -> i64 effects(pure)\n  return x\nend\n"
+  assert_eq (ultra_compile u s_b1 (str_len s_b1)) 0
+  assert_eq (_sd_err_has u "use `bool`" 10) 1
+  s_bool = "fn f (x:bool) -> bool effects(pure)\n  return x\nend\n"
+  assert_eq (ultra_compile u s_bool (str_len s_bool)) 1
+
+  s_cap_b = "fn f (b:Bytes) -> i64 effects(read)\n  return bytes_len b\nend\n"
+  assert_eq (ultra_compile u s_cap_b (str_len s_cap_b)) 0
+  assert_eq (_sd_err_has u "use `bytes`" 11) 1
+
+  s_cap_s = "fn f (s:Str) -> i64 effects(read)\n  return str_len s\nend\n"
+  assert_eq (ultra_compile u s_cap_s (str_len s_cap_s)) 0
+  assert_eq (_sd_err_has u "use `str`" 9) 1
+
+  s_usize = "fn f (x:usize) -> i64 effects(pure)\n  return x\nend\n"
+  assert_eq (ultra_compile u s_usize (str_len s_usize)) 0
+  assert_eq (_sd_err_has u "use `u64`/`i64`" 15) 1
+end
