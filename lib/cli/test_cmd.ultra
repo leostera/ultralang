@@ -2,6 +2,7 @@
 // cli/test_run owns execution; the CLI verifies each target before any workspace.
 use compiler/loader
 use compiler/ir
+use compiler/targets
 use fmt
 
 // kind: 0=usage error, 1=parsed run request, 2=help. Backend: 1=native default,
@@ -13,6 +14,7 @@ struct NativeTestOptions
   raw_paths: i64
   filter: i64
   backend: i64
+  target: i64
   lib_dir: i64
   temp_dir: i64
   verify_opt: i64
@@ -56,6 +58,7 @@ fn native_test_options_new () effects(read,write,alloc)
   options.raw_paths = vec_new 4
   options.filter = bytes_new 32
   options.backend = 1
+  options.target = -1
   options.lib_dir = bytes_new 64
   options.temp_dir = bytes_new 64
   options.verify_opt = 0
@@ -68,8 +71,53 @@ fn native_test_options_new () effects(read,write,alloc)
   return options
 end
 
+// Parses a `--target <id>` value for `ultra test`.
+// Returns target id `0..7` (runnable native CPU targets: macos-arm64=0, macos-x86_64=1,
+// linux-arm64=3, linux-x86_64=4, linux-riscv64=5, windows-x86_64=6, windows-arm64=7),
+// -2 if known build-only/non-test target (e.g. wasm, metal, all), or -1 if unknown.
+fn native_test_parse_target (p, n) effects(read,write,alloc)
+  id = native_target_parse p n
+  if id < 0; return -1; end
+  if id == 0 || id == 1 || (id >= 3 && id <= 7)
+    return id
+  end
+  return -2
+end
+
+// Scans OS argv starting at `start` for `--target <id>` / `--target=<id>`.
+// Returns target id `0..7` if explicitly passed and valid, or `-1` for host default.
+fn native_test_argv_target (start) effects(read,write,alloc,io)
+  count = arg_count
+  i = start
+  sel = -1
+  while i < count
+    p = arg_ptr i
+    n = arg_len i
+    if (str_eq p n "--target") != 0
+      if i + 1 < count && (arg_len (i + 1)) > 0
+        t = native_test_parse_target (arg_ptr (i + 1)) (arg_len (i + 1))
+        if t >= 0; sel = t; end
+      end
+      i += 2
+      continue
+    end
+    if n > 9 && (mem_eq p "--target=" 9) != 0
+      t = native_test_parse_target (p + 9) (n - 9)
+      if t >= 0; sel = t; end
+      i += 1
+      continue
+    end
+    if (str_eq p n "--lib-dir") != 0 || (str_eq p n "--std-dir") != 0 || (str_eq p n "--temp-dir") != 0 || (str_eq p n "--filter") != 0 || (str_eq p n "-f") != 0 || (str_eq p n "--cache-dir") != 0 || (str_eq p n "--ca-bundle") != 0 || (str_eq p n "--auth-file") != 0
+      i += 2
+      continue
+    end
+    i += 1
+  end
+  return sel
+end
+
 fn native_test_usage (out:bytes) effects(read,write,alloc)
-  bytes_push out "usage: ultra test <path...> [--filter <pat>] [--aot] [--lib-dir <dir>] [--temp-dir <dir>] [--verify-opt] [--verify-ir] [--verify-regalloc]\n"
+  bytes_push out "usage: ultra test <path...> [--filter <pat>] [--target <id>] [--aot] [--lib-dir <dir>] [--temp-dir <dir>] [--verify-opt] [--verify-ir] [--verify-regalloc]\n"
   return 0
 end
 
@@ -86,7 +134,7 @@ fn native_test_help (options:NativeTestOptions) effects(read,write,alloc)
   options.kind = 2
   diagnostic:bytes = options.diagnostic
   native_test_usage diagnostic
-  bytes_push diagnostic "\noptions:\n  --filter <pat>    Run only tests whose name contains <pat>\n  --aot             Compile and execute tests as a native AOT binary\n  --lib-dir <dir>   Select library search root (deprecated alias: --std-dir)\n  --temp-dir <dir>  Scratch parent directory for native test binaries\n  --verify-opt      Run fail-closed optimizer, IR, and regalloc verification\n  --verify-ir       Run fail-closed structural IR verifier after each pass\n  --verify-regalloc Run fail-closed post-regalloc, frame, and stack-budget verifier\n"
+  bytes_push diagnostic "\noptions:\n  --filter <pat>    Run only tests whose name contains <pat>\n  --target <id>     Compile & run tests for target (e.g. macos-x86_64 via Rosetta on arm64)\n  --aot             Compile and execute tests as a native AOT binary\n  --lib-dir <dir>   Select library search root (deprecated alias: --std-dir)\n  --temp-dir <dir>  Scratch parent directory for native test binaries\n  --verify-opt      Run fail-closed optimizer, IR, and regalloc verification\n  --verify-ir       Run fail-closed structural IR verifier after each pass\n  --verify-regalloc Run fail-closed post-regalloc, frame, and stack-budget verifier\n"
   return options
 end
 
@@ -104,6 +152,50 @@ fn native_test_parse_args (start) effects(read,write,alloc,io,trap)
     n = arg_len i
     if (str_eq p n "--help") != 0 || (str_eq p n "-h") != 0
       return native_test_help options
+    end
+    if (str_eq p n "--target") != 0
+      if i + 1 >= count || (arg_len (i + 1)) == 0
+        message = bytes_new 64
+        bytes_push message "ERR `--target` requires a target id (e.g. macos-x86_64)\n"
+        return native_test_usage_error options (bytes_as_ptr message) (bytes_len message)
+      end
+      tp = arg_ptr (i + 1)
+      tl = arg_len (i + 1)
+      tid = native_test_parse_target tp tl
+      if tid < 0
+        message = bytes_new 128
+        if tid == -2
+          fmt_into2 message "ERR `--target {S}` is not a runnable native test target\n" tp tl
+        else
+          fmt_into2 message "ERR unknown `--target` value `{S}`\n" tp tl
+        end
+        return native_test_usage_error options (bytes_as_ptr message) (bytes_len message)
+      end
+      options.target = tid
+      i += 2
+      continue
+    end
+    if n >= 9 && (mem_eq p "--target=" 9) != 0
+      if n == 9
+        message = bytes_new 64
+        bytes_push message "ERR `--target` requires a target id (e.g. macos-x86_64)\n"
+        return native_test_usage_error options (bytes_as_ptr message) (bytes_len message)
+      end
+      tp = p + 9
+      tl = n - 9
+      tid = native_test_parse_target tp tl
+      if tid < 0
+        message = bytes_new 128
+        if tid == -2
+          fmt_into2 message "ERR `--target {S}` is not a runnable native test target\n" tp tl
+        else
+          fmt_into2 message "ERR unknown `--target` value `{S}`\n" tp tl
+        end
+        return native_test_usage_error options (bytes_as_ptr message) (bytes_len message)
+      end
+      options.target = tid
+      i += 1
+      continue
     end
     if (str_eq p n "--aot") != 0
       options.backend = 2
