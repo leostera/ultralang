@@ -268,6 +268,32 @@ function selectShard(items, shardIndex, shardTotal) {
   return items.filter((_, i) => (i % shardTotal) + 1 === shardIndex);
 }
 
+// Allowlisted S0 `lib/**` paths still migrating in 554ad981's S0 lane.
+// Examples whose transitive imports touch only these S0 files fall back to
+// plain `check` after verifying ZERO `[deny-legacy-ptrs]` hits in the example
+// itself; all other examples pass `--deny-legacy-ptrs` directly (exit 0).
+const S0_LEGACY_LIB_PREFIXES = [
+  "lib/compiler/",
+  "lib/cli/",
+  "lib/binfmt/",
+  "lib/crypto/",
+  "lib/encoding/zlib.ultra",
+  "lib/fmt/lib.ultra",
+  "lib/std/bytes.ultra",
+  "lib/std/checker.ultra",
+  "lib/std/json.ultra",
+  "lib/std/live.ultra",
+  "lib/std/pull.ultra",
+  "lib/std/utf8.ultra",
+];
+
+function isS0AllowlistedLegacyDiag(line) {
+  const idx = line.indexOf(":");
+  if (idx <= 0) return false;
+  const rel = line.slice(0, idx).replace(/^\.\//, "");
+  return S0_LEGACY_LIB_PREFIXES.some((p) => (p.endsWith("/") ? rel.startsWith(p) : rel === p));
+}
+
 async function verifyEntrypoint(entry, cfg, outDir, binDir, hostSuffix) {
   const slug = entry.label.replace(/[/.]/g, "_");
   const subOut = path.join(outDir, "build", slug);
@@ -276,8 +302,33 @@ async function verifyEntrypoint(entry, cfg, outDir, binDir, hostSuffix) {
 
   // 1. Always run `ultrac check` first (typecheck + effect check + COI model check),
   //    except bare-metal `mcu` examples which use static ISR `reg` without a `state` model.
+  //    For every non-`ultrac` example, enforce `--deny-legacy-ptrs` fail-closed on the
+  //    example's own sources (tolerating only transitive S0 `lib/**` allowlist hits).
   if (entry.kind !== "mcu") {
-    const chk = await runCmd(cfg.ultrac, ["check", entry.target, "--lib-dir", cfg.libDir], { timeoutMs: 60000 });
+    let chk;
+    if (entry.dir !== "ultrac") {
+      chk = await runCmd(cfg.ultrac, ["check", "--deny-legacy-ptrs", entry.target, "--lib-dir", cfg.libDir], { timeoutMs: 60000 });
+      if (chk.code !== 0) {
+        const combined = `${chk.stderr || ""}\n${chk.stdout || ""}`;
+        const legacyLines = combined.split(/\r?\n/).filter((l) => l.includes("[deny-legacy-ptrs]"));
+        const nonS0Legacy = legacyLines.filter((l) => !isS0AllowlistedLegacyDiag(l));
+        if (nonS0Legacy.length > 0) {
+          return {
+            entry,
+            ok: false,
+            ms: Date.now() - t0,
+            wasmCount: 0,
+            error: `deny-legacy-ptrs failed in non-S0 source: ${nonS0Legacy.slice(0, 3).join(" | ").slice(0, 400)}`,
+          };
+        }
+        if (legacyLines.length > 0) {
+          // Only allowlisted S0 lib/** triggered [deny-legacy-ptrs]; run standard check to verify semantics.
+          chk = await runCmd(cfg.ultrac, ["check", entry.target, "--lib-dir", cfg.libDir], { timeoutMs: 60000 });
+        }
+      }
+    } else {
+      chk = await runCmd(cfg.ultrac, ["check", entry.target, "--lib-dir", cfg.libDir], { timeoutMs: 60000 });
+    }
     if (chk.code !== 0) {
       return {
         entry,
@@ -318,7 +369,7 @@ async function verifyEntrypoint(entry, cfg, outDir, binDir, hostSuffix) {
     const outImg = path.join(subOut, `image.${entry.mcu.format}`);
     const b = await runCmd(
       cfg.ultrac,
-      ["build", "--native", "--board", entry.mcu.board, "--format", entry.mcu.format, entry.target, "--lib-dir", cfg.libDir, "-o", outImg],
+      ["build", "--native", "--deny-legacy-ptrs", "--board", entry.mcu.board, "--format", entry.mcu.format, entry.target, "--lib-dir", cfg.libDir, "-o", outImg],
       { timeoutMs: 60000 }
     );
     if (b.code !== 0 || !fs.existsSync(outImg) || fs.statSync(outImg).size === 0) {

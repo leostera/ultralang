@@ -535,7 +535,7 @@ export function runSafetyAudit(ultrac, libDir, suitePath, scratchDir) {
   const unsafeKw = (src.match(/\bunsafe\b/g) || []).length;
   const explicitEffectKernels = (src.match(/^fn q\d+ [^\n]*effects\([^)]+\)/gm) || []).length;
 
-  const chk = spawnSync(ultrac, ["check", "--lib-dir", libDir, suitePath], {
+  const chk = spawnSync(ultrac, ["check", "--deny-legacy-ptrs", "--lib-dir", libDir, suitePath], {
     encoding: "utf8",
     maxBuffer: 8 * 1024 * 1024,
   });
@@ -544,7 +544,7 @@ export function runSafetyAudit(ultrac, libDir, suitePath, scratchDir) {
   const voptBin = path.join(scratchDir, "suite-verify-opt");
   const vopt = spawnSync(
     ultrac,
-    ["build", "--native", "--verify-opt", suitePath, "--lib-dir", libDir, "-o", voptBin],
+    ["build", "--native", "--verify-opt", "--deny-legacy-ptrs", suitePath, "--lib-dir", libDir, "-o", voptBin],
     { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }
   );
   const verifyOptOk = vopt.status === 0;

@@ -5,10 +5,20 @@ set -euo pipefail
 # compiler as the site build. Keep all outputs until every module has compiled.
 site="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$site/../.." && pwd)"
-lib="${ULTRA_LIB_DIR:-${ULTRA_LIB_PATH:-$repo/lib}}"
-compiler="${ULTRAC_BIN:-${ULTRAC:-$(command -v ultrac || true)}}"
+compiler_arg=""
+lib_arg=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ultrac)  compiler_arg="${2:-}"; shift 2 ;;
+    --lib-dir) lib_arg="${2:-}"; shift 2 ;;
+    -h|--help) echo "Usage: bash sites/ultra.leostera.dev/build-tools.sh [--ultrac <path>] [--lib-dir <dir>]"; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+lib="${lib_arg:-${ULTRA_LIB_DIR:-${ULTRA_LIB_PATH:-$repo/lib}}}"
+compiler="${compiler_arg:-${ULTRAC_BIN:-${ULTRAC:-$(command -v ultrac || true)}}}"
 if [[ ! -x "$compiler" || ! -d "$lib" ]]; then
-  echo 'Set ULTRAC_BIN to a verified ultrac and ULTRA_LIB_DIR to lib/.' >&2
+  echo 'Pass --ultrac <path> and --lib-dir <dir> (or set ULTRAC_BIN / ULTRA_LIB_DIR).' >&2
   exit 1
 fi
 

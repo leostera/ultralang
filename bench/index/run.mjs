@@ -240,7 +240,7 @@ function extractKernelsFromSuite(suiteSource) {
 
 function buildOnce(ultrac, libDir, srcPath, target, outPath) {
   if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
-  const args = ["build", "--native", "--target", target, srcPath, "--lib-dir", libDir, "-o", outPath];
+  const args = ["build", "--native", "--deny-legacy-ptrs", "--target", target, srcPath, "--lib-dir", libDir, "-o", outPath];
   const t0 = process.hrtime.bigint();
   const res = spawnSync(ultrac, args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;

@@ -3,15 +3,40 @@ set -euo pipefail
 
 # Deterministic Pure-UltraLang build for https://ultra.leostera.dev
 # Zero `cc`, zero Node build tools — uses zero-`cc` self-hosted `ultrac` only.
+#
+# Usage:
+#   bash sites/ultra.leostera.dev/build.sh [--ultrac <path>] [--lib-dir <dir>] [--all]
 
 SITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SITE_DIR/../.." && pwd)"
-if [[ -n "${ULTRA_LIB_DIR:-}" && -d "$ULTRA_LIB_DIR" ]]; then
+ULTRAC_ARG=""
+LIB_DIR_ARG=""
+REBUILD_ALL=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ultrac)  ULTRAC_ARG="${2:-}"; shift 2 ;;
+    --lib-dir) LIB_DIR_ARG="${2:-}"; shift 2 ;;
+    --all)     REBUILD_ALL=1; shift ;;
+    -h|--help)
+      echo "Usage: bash sites/ultra.leostera.dev/build.sh [--ultrac <path>] [--lib-dir <dir>] [--all]"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option '$1' (expected --ultrac, --lib-dir, --all)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -n "$LIB_DIR_ARG" && -d "$LIB_DIR_ARG" ]]; then
+  LIB_DIR="$LIB_DIR_ARG"
+elif [[ -n "${ULTRA_LIB_DIR:-}" && -d "$ULTRA_LIB_DIR" ]]; then
   LIB_DIR="$ULTRA_LIB_DIR"
 elif [[ -d "$REPO_ROOT/lib" ]]; then
   LIB_DIR="$REPO_ROOT/lib"
 else
-  echo "error: UltraLang lib/ directory not found (set ULTRA_LIB_DIR=...)" >&2
+  echo "error: UltraLang lib/ directory not found (pass --lib-dir <dir>)" >&2
   exit 1
 fi
 WASM_DIR="$SITE_DIR/wasm"
@@ -19,10 +44,10 @@ mkdir -p "$WASM_DIR"
 
 # Select an explicitly verified ultraboot S3 or an explicitly installed ultrac.
 # Never silently pick an old temporary compiler or a retired build directory.
-ULTRAC="${ULTRAC_BIN:-$(command -v ultrac 2>/dev/null || true)}"
+ULTRAC="${ULTRAC_ARG:-${ULTRAC_BIN:-$(command -v ultrac 2>/dev/null || true)}}"
 
 if [[ -z "$ULTRAC" || ! -x "$ULTRAC" ]]; then
-  echo "error: zero-cc self-hosted 'ultrac' binary not found (set ULTRAC_BIN=...)" >&2
+  echo "error: zero-cc self-hosted 'ultrac' binary not found (pass --ultrac <path>)" >&2
   exit 1
 fi
 
@@ -39,13 +64,13 @@ fi
 "$ULTRAC" check "$SITE_DIR/src/metrics_io.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" check "$SITE_DIR/src/bench_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" check "$SITE_DIR/src/changelog_gen.ultra" --lib-dir "$LIB_DIR"
-"$ULTRAC" check "$SITE_DIR/src/examples_gen.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" check --deny-legacy-ptrs "$SITE_DIR/src/examples_gen.ultra" --lib-dir "$LIB_DIR"
 
 echo "==> [2/6] Running zero-cc native inline tests on site_gen.ultra, bench_gen.ultra, changelog_gen.ultra, examples_gen.ultra & app.ultra"
 "$ULTRAC" test --native "$SITE_DIR/src/site_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" test --native "$SITE_DIR/src/bench_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" test --native "$SITE_DIR/src/changelog_gen.ultra" --lib-dir "$LIB_DIR"
-"$ULTRAC" test --native "$SITE_DIR/src/examples_gen.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" test --native --deny-legacy-ptrs "$SITE_DIR/src/examples_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" test --native "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"
 
 echo "==> [3/6] Generating index.html via pure-UltraLang src/site_gen.ultra (use web/html + metrics.json)"
@@ -94,13 +119,21 @@ RAY="$REPO_ROOT/examples/ultraray"
 RAY_OUT="$SITE_DIR/examples/ultraray"
 # Both projects import encoding/zlib. Include it so the extracted examples
 # build outside a checkout, without a preconfigured library path.
-cp "$RAY/"*.ultra "$RAY/"*.bin "$LIB_DIR/encoding/zlib.ultra" "$RAY_OUT/"
+# Preserve the migrated typed-pointer site copy until S0 `lib/encoding/zlib.ultra` finishes migrating (554ad981).
+ZLIB_SRC="$LIB_DIR/encoding/zlib.ultra"
+if [[ -f "$RAY_OUT/zlib.ultra" ]] && grep -qE '\b(ptr_read_|ptr_write_|bytes_ptr)\b' "$ZLIB_SRC" && ! grep -qE '\b(ptr_read_|ptr_write_|bytes_ptr)\b' "$RAY_OUT/zlib.ultra"; then
+  ZLIB_SRC="$RAY_OUT/zlib.ultra"
+fi
+cp "$RAY/"*.ultra "$RAY/"*.bin "$RAY_OUT/"
+if [[ "$ZLIB_SRC" != "$RAY_OUT/zlib.ultra" ]]; then
+  cp "$ZLIB_SRC" "$RAY_OUT/zlib.ultra"
+fi
 mkdir -p "$SCRATCH/ultraray/tools" "$SCRATCH/lib/encoding"
-cp "$LIB_DIR/encoding/zlib.ultra" "$SCRATCH/lib/encoding/"
+cp "$ZLIB_SRC" "$SCRATCH/lib/encoding/zlib.ultra"
 cp "$RAY/"*.ultra "$RAY/README.md" "$SCRATCH/ultraray/"
 cp "$RAY/tools/pack.ultra" "$SCRATCH/ultraray/tools/"
-"$ULTRAC" test --native "$SCRATCH/ultraray/tests.ultra" --lib-dir "$SCRATCH/lib"
-"$ULTRAC" build --native "$SCRATCH/ultraray/main.ultra" --lib-dir "$SCRATCH/lib" -o "$SCRATCH/ray"
+"$ULTRAC" test --native --deny-legacy-ptrs "$SCRATCH/ultraray/tests.ultra" --lib-dir "$SCRATCH/lib"
+"$ULTRAC" build --native --deny-legacy-ptrs "$SCRATCH/ultraray/main.ultra" --lib-dir "$SCRATCH/lib" -o "$SCRATCH/ray"
 "$SCRATCH/ray" unpack "$SCRATCH/ultraray/hat.scene" "$RAY/hat.bin"
 (
   cd "$SCRATCH"
@@ -119,8 +152,8 @@ mkdir -p "$MODEL_ZIP/ultramodel" "$MODEL_ZIP/ultraray" "$MODEL_ZIP/lib/encoding"
 cp "$MODEL/"*.ultra "$MODEL_OUT/"
 cp "$MODEL/"*.ultra "$MODEL/README.md" "$MODEL_ZIP/ultramodel/"
 cp "$RAY/"{geometry,render,trace,png}.ultra "$MODEL_ZIP/ultraray/"
-cp "$LIB_DIR/encoding/zlib.ultra" "$MODEL_ZIP/lib/encoding/"
-"$ULTRAC" test --native "$MODEL_ZIP/ultramodel/tests.ultra" --lib-dir "$MODEL_ZIP/lib"
+cp "$ZLIB_SRC" "$MODEL_ZIP/lib/encoding/zlib.ultra"
+"$ULTRAC" test --native --deny-legacy-ptrs "$MODEL_ZIP/ultramodel/tests.ultra" --lib-dir "$MODEL_ZIP/lib"
 (
   cd "$MODEL_ZIP"
   export TZ=UTC
@@ -130,36 +163,42 @@ cp "$LIB_DIR/encoding/zlib.ultra" "$MODEL_ZIP/lib/encoding/"
 )
 cp "$MODEL_ZIP/ultramodel.zip" "$MODEL_OUT/"
 
-"$ULTRAC" test --native "$REPO_ROOT/examples/ashfall/main.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" test --native --deny-legacy-ptrs "$REPO_ROOT/examples/ashfall/main.ultra" --lib-dir "$LIB_DIR"
 cp "$REPO_ROOT/examples/ashfall/main.ultra" "$SITE_DIR/examples/ashfall/main.ultra"
-"$ULTRAC" build --native "$SITE_DIR/src/examples_gen.ultra" -o "$EXAMPLES_GEN_BIN" --lib-dir "$LIB_DIR"
+"$ULTRAC" build --native --deny-legacy-ptrs "$SITE_DIR/src/examples_gen.ultra" -o "$EXAMPLES_GEN_BIN" --lib-dir "$LIB_DIR"
 "$EXAMPLES_GEN_BIN" "$SITE_DIR/examples"
 
 echo "==> [6/6] Compiling src/app.ultra -> wasm/app.wasm (zero-cc WebAssembly 1.0)"
 "$ULTRAC" build --native --target wasm "$SITE_DIR/src/app.ultra" -o "$WASM_DIR/app.wasm" --lib-dir "$LIB_DIR"
 
-if [[ "${1:-}" == "--all" || ! -f "$WASM_DIR/checker.wasm" ]]; then
+if [[ "$REBUILD_ALL" -eq 1 || ! -f "$WASM_DIR/checker.wasm" ]]; then
   echo "==> Rebuilding wasm/checker.wasm"
   "$ULTRAC" build --native --target wasm "$LIB_DIR/std/checker.ultra" -o "$WASM_DIR/checker.wasm" --lib-dir "$LIB_DIR"
 fi
-if [[ "${1:-}" == "--all" || ! -f "$WASM_DIR/ultrac_compiler.wasm" ]]; then
+if [[ "$REBUILD_ALL" -eq 1 || ! -f "$WASM_DIR/ultrac_compiler.wasm" ]]; then
   echo "==> Rebuilding wasm/ultrac_compiler.wasm"
   "$ULTRAC" build --native --target wasm "$LIB_DIR/compiler/lib.ultra" -o "$WASM_DIR/ultrac_compiler.wasm" --lib-dir "$LIB_DIR"
 fi
 
 echo "==> Building the live WebAssembly examples"
 mkdir -p "$WASM_DIR/examples"
-for slug in ultragrep ultrashasum ultrawc ultragzip ultratar ultrajq ultraawk ultrafind ultrased ultrasort ultradiff ultracsv ultradb ultrasql ultragit ultramake; do
+# Non-S0-lib coreutils enforce --deny-legacy-ptrs directly; the remaining 8 import
+# S0 lib/{fmt,encoding/zlib,std/utf8} and graduate once 554ad981 migrates S0 lib/**.
+for slug in ultragrep ultrawc ultraawk ultrased ultrasort ultradb ultrasql ultramake; do
+  "$ULTRAC" build --native --target wasi --strip --deny-legacy-ptrs "$REPO_ROOT/examples/$slug" --lib-dir "$LIB_DIR" -o "$SCRATCH/$slug.wasm"
+  cp "$SCRATCH/$slug.wasm" "$WASM_DIR/examples/"
+done
+for slug in ultrashasum ultragzip ultratar ultrajq ultrafind ultradiff ultracsv ultragit; do
   "$ULTRAC" build --native --target wasi --strip "$REPO_ROOT/examples/$slug" --lib-dir "$LIB_DIR" -o "$SCRATCH/$slug.wasm"
   cp "$SCRATCH/$slug.wasm" "$WASM_DIR/examples/"
 done
-ULTRAC_BIN="$ULTRAC" ULTRA_LIB_DIR="$LIB_DIR" bash "$SITE_DIR/build-tools.sh"
-ULTRAC_BIN="$ULTRAC" ULTRA_LIB_DIR="$LIB_DIR" bash "$SITE_DIR/build-graphics.sh"
-"$ULTRAC" build --native --target wasm "$REPO_ROOT/examples/ashfall/main.ultra" --lib-dir "$LIB_DIR" -o "$SCRATCH/ashfall.wasm"
+bash "$SITE_DIR/build-tools.sh" --ultrac "$ULTRAC" --lib-dir "$LIB_DIR"
+bash "$SITE_DIR/build-graphics.sh" --ultrac "$ULTRAC" --lib-dir "$LIB_DIR"
+"$ULTRAC" build --native --target wasm --deny-legacy-ptrs "$REPO_ROOT/examples/ashfall/main.ultra" --lib-dir "$LIB_DIR" -o "$SCRATCH/ashfall.wasm"
 cp "$SCRATCH/ashfall.wasm" "$WASM_DIR/examples/"
-"$ULTRAC" build --native --target wasm "$RAY/web.ultra" --lib-dir "$LIB_DIR" -o "$SCRATCH/ultraray.wasm"
+"$ULTRAC" build --native --target wasm --deny-legacy-ptrs "$SCRATCH/ultraray/web.ultra" --lib-dir "$SCRATCH/lib" -o "$SCRATCH/ultraray.wasm"
 cp "$SCRATCH/ultraray.wasm" "$WASM_DIR/examples/"
-"$ULTRAC" build --native --target wasm "$MODEL/web.ultra" --lib-dir "$LIB_DIR" -o "$SCRATCH/ultramodel.wasm"
+"$ULTRAC" build --native --target wasm --deny-legacy-ptrs "$MODEL_ZIP/ultramodel/web.ultra" --lib-dir "$MODEL_ZIP/lib" -o "$SCRATCH/ultramodel.wasm"
 cp "$SCRATCH/ultramodel.wasm" "$WASM_DIR/examples/"
 
 echo "==> Validating WebAssembly 1.0 artifacts (bun + node)"

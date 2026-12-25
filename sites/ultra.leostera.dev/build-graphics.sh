@@ -2,8 +2,18 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 repo="$(cd ../.. && pwd)"
-export ULTRA_LIB_PATH="${ULTRA_LIB_DIR:-$repo/lib}"
-uc="${ULTRAC_BIN:-ultrac}"
+uc_arg=""
+lib_arg=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ultrac)  uc_arg="${2:-}"; shift 2 ;;
+    --lib-dir) lib_arg="${2:-}"; shift 2 ;;
+    -h|--help) echo "Usage: bash sites/ultra.leostera.dev/build-graphics.sh [--ultrac <path>] [--lib-dir <dir>]"; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+export ULTRA_LIB_PATH="${lib_arg:-${ULTRA_LIB_DIR:-$repo/lib}}"
+uc="${uc_arg:-${ULTRAC_BIN:-ultrac}}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 output="${GRAPHICS_WASM_DIR:-wasm/examples}"
@@ -69,7 +79,7 @@ fn web_present (src, dst, reduced) effects(read,write,alloc,state,trap)
   return dst
 EOF
   } | sed 's/[[:blank:]]*$//' > "$work/$slug.ultra"
-  if ! "$uc" build --native --target wasm "$work/$slug.ultra" --lib-dir "$ULTRA_LIB_PATH" -o "$work/$slug.wasm"; then
+  if ! "$uc" build --native --target wasm --deny-legacy-ptrs "$work/$slug.ultra" --lib-dir "$ULTRA_LIB_PATH" -o "$work/$slug.wasm"; then
     echo "Failed to compile $slug" >&2
     exit 1
   fi
