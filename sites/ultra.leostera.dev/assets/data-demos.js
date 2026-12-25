@@ -107,4 +107,11 @@ export const demos = {
       {"label": "Dry-run target (release or app)", "value": "release", "multiline": false},
     ],
   },
+  microgpt: {
+    title: "Train on names and generate new ones",
+    fields: [
+      {"label": "Training steps", "options": [["200", "200 steps (fast)"], ["500", "500 steps"], ["1000", "1000 steps"]], "value": "200"},
+      {"label": "Corpus (one item per line)", "value": "emma\nolivia\nava\nisabella\nsophia\ncharlotte\nmia\namelia\nharper\nevelyn\nabigail\nemily\nelizabeth\nmila\nella\navery\nsofia\ncamila\naria\nscarlett\n", "multiline": true},
+    ],
+  },
 }

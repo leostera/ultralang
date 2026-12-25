@@ -1,0 +1,844 @@
+// Core microGPT implementation in pure UltraLang (ext:0, zero legacy pointers):
+// xorshift64 PRNG, byte-level tokenizer, flat f32 layout, forward + analytical
+// backprop + gradient clipping + cosine-LR Adam, and prefix-cached inference decoder.
+
+use std/float64
+use ./schema
+
+// --- Pure f64 transcendentals & fast f32 exp ---
+
+fn _mg_exp (x: f64) -> f64 effects(pure)
+  return f64_from_bits (f64_exp (f64_bits x))
+end
+
+fn _mg_log (x: f64) -> f64 effects(pure)
+  return f64_from_bits (f64_log (f64_bits x))
+end
+
+fn _mg_cos (x: f64) -> f64 effects(pure)
+  return f64_from_bits (f64_cos (f64_bits x))
+end
+
+fn _mg_pow (x: f64, y: f64) -> f64 effects(pure)
+  return f64_from_bits (f64_pow (f64_bits x) (f64_bits y))
+end
+
+fn mg_fast_exp (x: f32) -> f32 effects(pure)
+  if x < -87.0f32; return 0.0f32; end
+  bits = (i64_from_f32 (x * 12102203.1615614f32)) + 1065353216
+  if bits < 0; return 0.0f32; end
+  return f32_from_bits bits
+end
+
+// --- xorshift64 PRNG (bit-exact with microgpt-blood) ---
+
+fn mg_rng_new (seed: i64) -> MgRng effects(write,alloc)
+  r = alloc MgRng
+  r.state = if seed == 0 then 1 else seed end
+  return r
+end
+
+fn mg_rng_next (r: MgRng) -> i64 effects(read,write)
+  s = r.state
+  s = s ^ (s << 13)
+  s = s ^ (ushr s 7)
+  s = s ^ (s << 17)
+  r.state = s
+  return s
+end
+
+fn mg_rng_uniform (r: MgRng) -> f64 effects(read,write)
+  u = ushr (mg_rng_next r) 11
+  return (f64_from_i64 u) * (1.0 / 9007199254740992.0)
+end
+
+fn mg_rng_gauss (r: MgRng, std_dev: f32) -> f32 effects(read,write)
+  u1 = mg_rng_uniform r
+  if u1 < 1e-30; u1 = 1e-30; end
+  u2 = mg_rng_uniform r
+  mag = sqrt (-2.0 * (_mg_log u1))
+  ang = _mg_cos (6.283185307179586476925286766559 * u2)
+  return std_dev * (f32_from_f64 (mag * ang))
+end
+
+fn mg_rng_shuffle_i64 (r: MgRng, xs: ptr i64, n: i64) effects(read,write)
+  i = n
+  while i > 1
+    i -= 1
+    j = i64_from_f64 ((mg_rng_uniform r) * (f64_from_i64 (i + 1)))
+    if j > i; j = i; end
+    tmp = xs[i]
+    xs[i] = xs[j]
+    xs[j] = tmp
+  end
+end
+
+fn mg_rng_shuffle_corpus (r: MgRng, c: MgCorpus) effects(read,write,trap)
+  i = c.num_docs
+  df: vec = c.doc_from
+  dt: vec = c.doc_to
+  while i > 1
+    i -= 1
+    j = i64_from_f64 ((mg_rng_uniform r) * (f64_from_i64 (i + 1)))
+    if j > i; j = i; end
+    tf = df[i]; df[i] = df[j]; df[j] = tf
+    tt = dt[i]; dt[i] = dt[j]; dt[j] = tt
+  end
+end
+
+// --- Corpus & byte-level tokenizer ---
+
+fn mg_corpus_parse (text: bytes) -> MgCorpus effects(read,write,alloc,trap)
+  c = alloc MgCorpus
+  c.text = text
+  df = vec_new 128
+  dt = vec_new 128
+  n = bytes_len text
+  tp = bytes_as_ptr text
+  start = 0
+  for i in 0..(n + 1)
+    if i == n || tp[i] == '\n'
+      stop = i
+      while stop > start && tp[stop - 1] == '\r'
+        stop -= 1
+      end
+      if stop > start
+        vec_push df start
+        vec_push dt stop
+      end
+      start = i + 1
+    end
+  end
+  c.doc_from = df
+  c.doc_to = dt
+  c.num_docs = vec_len df
+  return c
+end
+
+fn mg_tok_build (c: MgCorpus) -> MgTok effects(read,write,alloc,trap)
+  seen = stack_array u8 256
+  for b in 0..256; seen[b] = 0; end
+  tp = bytes_as_ptr c.text
+  df: vec = c.doc_from
+  dt: vec = c.doc_to
+  for d in 0..c.num_docs
+    s = df[d]
+    e = dt[d]
+    for i in s..e
+      seen[tp[i]] = 1
+    end
+  end
+  ids_arr = array i64 256
+  ids: ptr i64 = ids_arr
+  chars_arr = array u8 256
+  chars: ptr u8 = chars_arr
+  cnt = 0
+  for b in 0..256
+    ids[b] = 0
+    if seen[b] != 0
+      ids[b] = cnt
+      chars[cnt] = b
+      cnt += 1
+    end
+  end
+  tok = alloc MgTok
+  tok.ids = ids
+  tok.chars = chars
+  tok.bos = cnt
+  tok.vocab = cnt + 1
+  return tok
+end
+
+fn mg_tok_encode (tok: MgTok, doc: ptr u8, doc_len: i64, out: ptr i64) -> i64 effects(read,write)
+  ids = tok.ids
+  bos = tok.bos
+  out[0] = bos
+  n = 1
+  for i in 0..doc_len
+    if n > MG_BLOCK_SIZE; return n; end
+    out[n] = ids[doc[i]]
+    n += 1
+  end
+  if n <= MG_BLOCK_SIZE
+    out[n] = bos
+    n += 1
+  end
+  return n
+end
+
+// --- Flat f32 parameter layout & initialization ---
+
+fn mg_layout_new (vocab: i64) -> MgLayout effects(write,alloc)
+  embed = vocab * MG_N_EMBD
+  lm_head = embed + MG_BLOCK_SIZE * MG_N_EMBD
+  layers = lm_head + embed
+  l = alloc MgLayout
+  l.vocab = vocab
+  l.wpe = embed
+  l.lm_head = lm_head
+  l.layers = layers
+  l.total = layers + MG_N_LAYER * MG_LAYER_SIZE
+  return l
+end
+
+fn _mg_zero_f32 (p: ptr f32, n: i64) effects(write)
+  for i in 0..n
+    p[i] = 0.0f32
+  end
+end
+
+fn _mg_copy_f32 (dst: ptr f32, src: ptr f32, n: i64) effects(read,write)
+  for i in 0..n
+    dst[i] = src[i]
+  end
+end
+
+fn _mg_init_params (layers_off: i64, total: i64, rng: MgRng) -> ptr f32 effects(read,write,alloc)
+  arr = array f32 total
+  w: ptr f32 = arr
+  idx = 0
+  for _ in 0..layers_off
+    w[idx] = mg_rng_gauss rng 0.02f32
+    idx += 1
+  end
+  for _ in 0..MG_N_LAYER
+    for _ in 0..(3 * MG_ATTN_SIZE)
+      w[idx] = mg_rng_gauss rng 0.02f32
+      idx += 1
+    end
+    for _ in 0..MG_ATTN_SIZE
+      w[idx] = mg_rng_gauss rng 0.0f32
+      idx += 1
+    end
+    for _ in 0..MG_FC_SIZE
+      w[idx] = mg_rng_gauss rng 0.02f32
+      idx += 1
+    end
+    for _ in 0..MG_FC_SIZE
+      w[idx] = mg_rng_gauss rng 0.0f32
+      idx += 1
+    end
+  end
+  return w
+end
+
+// --- f32 vector & matrix math kernels ---
+
+fn _mg_dot4 (a: ptr f32, b: ptr f32) -> f32 effects(read)
+  return (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + a[3] * b[3])
+end
+
+fn _mg_matvec16 (w: ptr f32, x: ptr f32, out: ptr f32, nout: i64) effects(read,write)
+  x0 = x[0]; x1 = x[1]; x2 = x[2]; x3 = x[3]
+  x4 = x[4]; x5 = x[5]; x6 = x[6]; x7 = x[7]
+  x8 = x[8]; x9 = x[9]; x10 = x[10]; x11 = x[11]
+  x12 = x[12]; x13 = x[13]; x14 = x[14]; x15 = x[15]
+  for r in 0..nout
+    row = ptr_add w (r * 16)
+    a = row[0] * x0 + row[1] * x1 + row[2] * x2 + row[3] * x3
+    b = row[4] * x4 + row[5] * x5 + row[6] * x6 + row[7] * x7
+    c = row[8] * x8 + row[9] * x9 + row[10] * x10 + row[11] * x11
+    d = row[12] * x12 + row[13] * x13 + row[14] * x14 + row[15] * x15
+    out[r] = (a + b) + (c + d)
+  end
+end
+
+fn _mg_matvec (w: ptr f32, x: ptr f32, out: ptr f32, nout: i64, nin: i64) effects(read,write)
+  if nin == 16
+    _mg_matvec16 w x out nout
+    return 0
+  end
+  for r in 0..nout
+    row = ptr_add w (r * nin)
+    s0 = 0.0f32
+    s1 = 0.0f32
+    s2 = 0.0f32
+    s3 = 0.0f32
+    c = 0
+    while c < nin
+      s0 += row[c] * x[c]
+      s1 += row[c + 1] * x[c + 1]
+      s2 += row[c + 2] * x[c + 2]
+      s3 += row[c + 3] * x[c + 3]
+      c += 4
+    end
+    out[r] = (s0 + s1) + (s2 + s3)
+  end
+end
+
+fn _mg_axpy (y: ptr f32, s: f32, x: ptr f32, n: i64) effects(read,write)
+  c = 0
+  while c < n
+    y[c] += s * x[c]
+    y[c + 1] += s * x[c + 1]
+    y[c + 2] += s * x[c + 2]
+    y[c + 3] += s * x[c + 3]
+    c += 4
+  end
+end
+
+fn _mg_matvec_bwd (w: ptr f32, dw: ptr f32, x: ptr f32, dout: ptr f32, dx: ptr f32, nout: i64, nin: i64) effects(read,write)
+  for r in 0..nout
+    g = dout[r]
+    off = r * nin
+    _mg_axpy dx g (ptr_add w off) nin
+    _mg_axpy (ptr_add dw off) g x nin
+  end
+end
+
+fn _mg_rms_scale (x: ptr f32) -> f32 effects(read)
+  s0 = 0.0f32
+  s1 = 0.0f32
+  s2 = 0.0f32
+  s3 = 0.0f32
+  c = 0
+  while c < MG_N_EMBD
+    x0 = x[c]; x1 = x[c + 1]; x2 = x[c + 2]; x3 = x[c + 3]
+    s0 += x0 * x0
+    s1 += x1 * x1
+    s2 += x2 * x2
+    s3 += x3 * x3
+    c += 4
+  end
+  ss = (s0 + s1) + (s2 + s3)
+  return 1.0f32 / (sqrt (ss * 0.0625f32 + 1e-5f32))
+end
+
+fn _mg_rmsnorm (x: ptr f32, out: ptr f32) -> f32 effects(read,write)
+  scale = _mg_rms_scale x
+  for i in 0..MG_N_EMBD
+    out[i] = x[i] * scale
+  end
+  return scale
+end
+
+fn _mg_rmsnorm_bwd (x: ptr f32, scale: f32, dout: ptr f32, dx: ptr f32) effects(read,write)
+  dot = 0.0f32
+  for i in 0..MG_N_EMBD
+    dot += dout[i] * x[i]
+  end
+  coeff = scale * scale * scale * 0.0625f32 * dot
+  for i in 0..MG_N_EMBD
+    dx[i] += scale * dout[i] - coeff * x[i]
+  end
+end
+
+fn _mg_softmax (logits: ptr f32, probs: ptr f32, n: i64) effects(read,write)
+  mx = logits[0]
+  for i in 1..n
+    v = logits[i]
+    if v > mx; mx = v; end
+  end
+  sum = 0.0f32
+  for i in 0..n
+    e = f32_from_f64 (_mg_exp (f64_from_f32 (logits[i] - mx)))
+    probs[i] = e
+    sum += e
+  end
+  inv = 1.0f32 / sum
+  for i in 0..n
+    probs[i] = probs[i] * inv
+  end
+end
+
+// --- Trainer: forward, cross-entropy loss, analytical backward, clip & Adam ---
+
+fn mg_trainer_new (vocab: i64, rng: MgRng) -> MgTrainer effects(read,write,alloc)
+  l = mg_layout_new vocab
+  total = l.total
+  kv = MG_N_LAYER * MG_BLOCK_SIZE * MG_N_EMBD
+  t = alloc MgTrainer
+  t.vocab = vocab
+  t.wpe = l.wpe
+  t.lm_head = l.lm_head
+  t.layers = l.layers
+  t.total = total
+  t.weights = _mg_init_params l.layers total rng
+  t.grads = array f32 total
+  t.adam_m = array f32 total
+  t.adam_v = array f32 total
+  t.keys = array f32 kv
+  t.vals = array f32 kv
+  t.d_keys = array f32 kv
+  t.d_vals = array f32 kv
+  t.pos_acts = array f32 (MG_BLOCK_SIZE * MG_POS_STRIDE)
+  t.layer_acts = array f32 (MG_BLOCK_SIZE * MG_N_LAYER * MG_LAYER_ACT_STRIDE)
+  t.logits = array f32 (MG_BLOCK_SIZE * vocab)
+  t.probs = array f32 (MG_BLOCK_SIZE * vocab)
+  t.d_logits = array f32 vocab
+  t.scratch = array f32 192
+  _mg_zero_f32 t.grads total
+  _mg_zero_f32 t.adam_m total
+  _mg_zero_f32 t.adam_v total
+  return t
+end
+
+fn mg_trainer_forward (t: MgTrainer, token: i64, pos: i64) effects(read,write)
+  w = t.weights
+  pa = ptr_add t.pos_acts (pos * MG_POS_STRIDE)
+  x = t.scratch
+  xn = ptr_add x 16
+  k_buf = ptr_add x 32
+  v_buf = ptr_add x 48
+  tok_row = ptr_add w (token * MG_N_EMBD)
+  pos_row = ptr_add w (t.wpe + pos * MG_N_EMBD)
+  for i in 0..MG_N_EMBD
+    x[i] = tok_row[i] + pos_row[i]
+  end
+  _mg_copy_f32 pa x MG_N_EMBD
+  pa[16] = _mg_rmsnorm x xn
+  _mg_copy_f32 x xn MG_N_EMBD
+
+  for li in 0..MG_N_LAYER
+    wq_off = t.layers + li * MG_LAYER_SIZE
+    wk_off = wq_off + MG_ATTN_SIZE
+    wv_off = wq_off + 2 * MG_ATTN_SIZE
+    wo_off = wq_off + 3 * MG_ATTN_SIZE
+    fc1_off = wq_off + 4 * MG_ATTN_SIZE
+    fc2_off = fc1_off + MG_FC_SIZE
+
+    la = ptr_add t.layer_acts ((pos * MG_N_LAYER + li) * MG_LAYER_ACT_STRIDE)
+    _mg_copy_f32 la x MG_N_EMBD
+    xn_attn = ptr_add la 16
+    la[32] = _mg_rmsnorm x xn_attn
+
+    q_ptr = ptr_add la 33
+    _mg_matvec (ptr_add w wq_off) xn_attn q_ptr MG_N_EMBD MG_N_EMBD
+    _mg_matvec (ptr_add w wk_off) xn_attn k_buf MG_N_EMBD MG_N_EMBD
+    _mg_matvec (ptr_add w wv_off) xn_attn v_buf MG_N_EMBD MG_N_EMBD
+
+    base = li * MG_BLOCK_SIZE * MG_N_EMBD
+    kv_here = base + pos * MG_N_EMBD
+    _mg_copy_f32 (ptr_add t.keys kv_here) k_buf MG_N_EMBD
+    _mg_copy_f32 (ptr_add t.vals kv_here) v_buf MG_N_EMBD
+
+    aw = ptr_add la 49
+    attn_out = ptr_add la 113
+    _mg_zero_f32 attn_out MG_N_EMBD
+
+    for h in 0..MG_N_HEAD
+      hs = h * MG_HEAD_DIM
+      row = h * MG_BLOCK_SIZE
+      qh = ptr_add q_ptr hs
+      mx = -1e30f32
+      for i in 0..(pos + 1)
+        kh = ptr_add t.keys (base + i * MG_N_EMBD + hs)
+        sc = (_mg_dot4 qh kh) * 0.5f32
+        aw[row + i] = sc
+        if sc > mx; mx = sc; end
+      end
+      sum = 0.0f32
+      for i in 0..(pos + 1)
+        e = mg_fast_exp (aw[row + i] - mx)
+        aw[row + i] = e
+        sum += e
+      end
+      inv = 1.0f32 / sum
+      ao_h = ptr_add attn_out hs
+      for i in 0..(pos + 1)
+        wt = aw[row + i] * inv
+        aw[row + i] = wt
+        vh = ptr_add t.vals (base + i * MG_N_EMBD + hs)
+        _mg_axpy ao_h wt vh MG_HEAD_DIM
+      end
+    end
+
+    _mg_matvec (ptr_add w wo_off) attn_out x MG_N_EMBD MG_N_EMBD
+    for i in 0..MG_N_EMBD
+      x[i] += la[i]
+    end
+    x_mid = ptr_add la 129
+    _mg_copy_f32 x_mid x MG_N_EMBD
+
+    xn_mlp = ptr_add la 145
+    la[161] = _mg_rmsnorm x xn_mlp
+    mlp_pre = ptr_add la 162
+    mlp_post = ptr_add la 226
+    _mg_matvec (ptr_add w fc1_off) xn_mlp mlp_pre MG_MLP_DIM MG_N_EMBD
+    for i in 0..MG_MLP_DIM
+      hv = mlp_pre[i]
+      mlp_post[i] = if hv > 0.0f32 then hv * hv else 0.0f32 end
+    end
+    _mg_matvec (ptr_add w fc2_off) mlp_post x MG_N_EMBD MG_MLP_DIM
+    for i in 0..MG_N_EMBD
+      x[i] += x_mid[i]
+    end
+  end
+
+  _mg_copy_f32 (ptr_add pa 17) x MG_N_EMBD
+  _mg_matvec (ptr_add w t.lm_head) x (ptr_add t.logits (pos * t.vocab)) t.vocab MG_N_EMBD
+end
+
+fn mg_trainer_loss (t: MgTrainer, tokens: ptr i64, n_toks: i64) -> f32 effects(read,write)
+  n = n_toks - 1
+  if n <= 0; return 0.0f32; end
+  vocab = t.vocab
+  total = 0.0
+  for pos in 0..n
+    mg_trainer_forward t tokens[pos] pos
+    off = pos * vocab
+    _mg_softmax (ptr_add t.logits off) (ptr_add t.probs off) vocab
+    p = f64_from_f32 t.probs[off + tokens[pos + 1]]
+    total = total - (_mg_log (p + 1e-30))
+  end
+  return f32_from_f64 (total / (f64_from_i64 n))
+end
+
+fn mg_trainer_backward (t: MgTrainer, tokens: ptr i64, n_toks: i64) effects(read,write)
+  n = n_toks - 1
+  if n <= 0; return 0; end
+  inv_n = 1.0f32 / (f32_from_i64 n)
+  w = t.weights
+  dw = t.grads
+  vocab = t.vocab
+  kv = MG_N_LAYER * MG_BLOCK_SIZE * MG_N_EMBD
+  _mg_zero_f32 t.d_keys kv
+  _mg_zero_f32 t.d_vals kv
+
+  dx = t.scratch
+  d_xn = ptr_add dx 16
+  d_ao = ptr_add dx 32
+  d_q = ptr_add dx 48
+  d_aw = ptr_add dx 64
+  d_xa = ptr_add dx 80
+  d_emb = ptr_add dx 96
+  d_h = ptr_add dx 112
+
+  for back in 0..n
+    pos = n - 1 - back
+    tgt = tokens[pos + 1]
+    prob_row = ptr_add t.probs (pos * vocab)
+    for i in 0..vocab
+      hit = if i == tgt then 1.0f32 else 0.0f32 end
+      t.d_logits[i] = (prob_row[i] - hit) * inv_n
+    end
+    pa = ptr_add t.pos_acts (pos * MG_POS_STRIDE)
+    _mg_zero_f32 dx MG_N_EMBD
+    _mg_matvec_bwd (ptr_add w t.lm_head) (ptr_add dw t.lm_head) (ptr_add pa 17) t.d_logits dx vocab MG_N_EMBD
+
+    for up in 0..MG_N_LAYER
+      li = MG_N_LAYER - 1 - up
+      wq_off = t.layers + li * MG_LAYER_SIZE
+      wk_off = wq_off + MG_ATTN_SIZE
+      wv_off = wq_off + 2 * MG_ATTN_SIZE
+      wo_off = wq_off + 3 * MG_ATTN_SIZE
+      fc1_off = wq_off + 4 * MG_ATTN_SIZE
+      fc2_off = fc1_off + MG_FC_SIZE
+      la = ptr_add t.layer_acts ((pos * MG_N_LAYER + li) * MG_LAYER_ACT_STRIDE)
+
+      _mg_zero_f32 d_h MG_MLP_DIM
+      _mg_matvec_bwd (ptr_add w fc2_off) (ptr_add dw fc2_off) (ptr_add la 226) dx d_h MG_N_EMBD MG_MLP_DIM
+      mlp_pre = ptr_add la 162
+      for i in 0..MG_MLP_DIM
+        hv = mlp_pre[i]
+        d_h[i] = if hv > 0.0f32 then 2.0f32 * hv * d_h[i] else 0.0f32 end
+      end
+      _mg_zero_f32 d_xn MG_N_EMBD
+      _mg_matvec_bwd (ptr_add w fc1_off) (ptr_add dw fc1_off) (ptr_add la 145) d_h d_xn MG_MLP_DIM MG_N_EMBD
+      _mg_rmsnorm_bwd (ptr_add la 129) la[161] d_xn dx
+
+      _mg_zero_f32 d_ao MG_N_EMBD
+      _mg_matvec_bwd (ptr_add w wo_off) (ptr_add dw wo_off) (ptr_add la 113) dx d_ao MG_N_EMBD MG_N_EMBD
+
+      _mg_zero_f32 d_q MG_N_EMBD
+      base = li * MG_BLOCK_SIZE * MG_N_EMBD
+      aw = ptr_add la 49
+      q_ptr = ptr_add la 33
+      for h in 0..MG_N_HEAD
+        hs = h * MG_HEAD_DIM
+        row = h * MG_BLOCK_SIZE
+        d_ao_h = ptr_add d_ao hs
+        q_h = ptr_add q_ptr hs
+        d_q_h = ptr_add d_q hs
+        dot = 0.0f32
+        for i in 0..(pos + 1)
+          kv_off = base + i * MG_N_EMBD + hs
+          da = _mg_dot4 d_ao_h (ptr_add t.vals kv_off)
+          d_aw[i] = da
+          wt = aw[row + i]
+          dot += da * wt
+          _mg_axpy (ptr_add t.d_vals kv_off) wt d_ao_h MG_HEAD_DIM
+        end
+        for i in 0..(pos + 1)
+          kv_off = base + i * MG_N_EMBD + hs
+          d_score = aw[row + i] * (d_aw[i] - dot) * 0.5f32
+          _mg_axpy d_q_h d_score (ptr_add t.keys kv_off) MG_HEAD_DIM
+          _mg_axpy (ptr_add t.d_keys kv_off) d_score q_h MG_HEAD_DIM
+        end
+      end
+
+      here = base + pos * MG_N_EMBD
+      xn_attn = ptr_add la 16
+      _mg_zero_f32 d_xa MG_N_EMBD
+      _mg_matvec_bwd (ptr_add w wq_off) (ptr_add dw wq_off) xn_attn d_q d_xa MG_N_EMBD MG_N_EMBD
+      _mg_matvec_bwd (ptr_add w wk_off) (ptr_add dw wk_off) xn_attn (ptr_add t.d_keys here) d_xa MG_N_EMBD MG_N_EMBD
+      _mg_matvec_bwd (ptr_add w wv_off) (ptr_add dw wv_off) xn_attn (ptr_add t.d_vals here) d_xa MG_N_EMBD MG_N_EMBD
+      _mg_rmsnorm_bwd la la[32] d_xa dx
+    end
+
+    _mg_zero_f32 d_emb MG_N_EMBD
+    _mg_rmsnorm_bwd pa pa[16] dx d_emb
+    _mg_axpy (ptr_add dw (tokens[pos] * MG_N_EMBD)) 1.0f32 d_emb MG_N_EMBD
+    _mg_axpy (ptr_add dw (t.wpe + pos * MG_N_EMBD)) 1.0f32 d_emb MG_N_EMBD
+  end
+end
+
+fn mg_trainer_clip_grads (t: MgTrainer) effects(read,write)
+  g = t.grads
+  n = t.total
+  ss = 0.0f32
+  for i in 0..n
+    v = g[i]
+    ss += v * v
+  end
+  norm = sqrt ss
+  if norm > 1.0f32
+    scale = 1.0f32 / norm
+    for i in 0..n
+      g[i] = g[i] * scale
+    end
+  end
+end
+
+fn mg_trainer_adam_step (t: MgTrainer, step: i64, lr: f32) effects(read,write)
+  b1 = 0.9f32
+  b2 = 0.999f32
+  a1 = 0.1f32
+  a2 = 0.001f32
+  done = f64_from_i64 (step + 1)
+  inv_fix1 = 1.0f32 / (f32_from_f64 (1.0 - (_mg_pow 0.9 done)))
+  inv_fix2 = 1.0f32 / (f32_from_f64 (1.0 - (_mg_pow 0.999 done)))
+  w = t.weights
+  g = t.grads
+  am = t.adam_m
+  av = t.adam_v
+  n = t.total
+  for i in 0..n
+    gi = g[i]
+    m = b1 * am[i] + a1 * gi
+    v = b2 * av[i] + a2 * gi * gi
+    am[i] = m
+    av[i] = v
+    w[i] = w[i] - lr * (m * inv_fix1) / ((sqrt (v * inv_fix2)) + 1e-8f32)
+    g[i] = 0.0f32
+  end
+end
+
+fn mg_trainer_step (t: MgTrainer, tokens: ptr i64, n_toks: i64, step: i64, num_steps: i64) -> f32 effects(read,write,trap)
+  loss = mg_trainer_loss t tokens n_toks
+  mg_trainer_backward t tokens n_toks
+  mg_trainer_clip_grads t
+  den = if num_steps > 0 then num_steps else 1 end
+  progress = (f64_from_i64 step) / (f64_from_i64 den)
+  lr = f32_from_f64 (0.003 * 0.5 * (1.0 + (_mg_cos (3.14159265358979323846 * progress))))
+  mg_trainer_adam_step t step lr
+  return loss
+end
+
+// --- Prefix-cached fast inference Decoder (logits match Trainer forward) ---
+
+fn mg_decoder_new (t: MgTrainer) -> MgDecoder effects(read,write,alloc)
+  d = alloc MgDecoder
+  d.vocab = t.vocab
+  d.wpe = t.wpe
+  d.lm_head = t.lm_head
+  d.layers = t.layers
+  d.weights = t.weights
+  pref_n = t.vocab * MG_BLOCK_SIZE * MG_PREFIX_STRIDE
+  d.prefixes = array f32 pref_n
+  kv = MG_N_LAYER * MG_BLOCK_SIZE * MG_N_EMBD
+  d.keys = array f32 kv
+  d.vals = array f32 kv
+  d.logits = array f32 t.vocab
+  d.scratch = array f32 224
+
+  // Precompute layer-0 prefix table: (x_in, q, k, v) for every (token, pos).
+  w = t.weights
+  wq0 = ptr_add w t.layers
+  wk0 = ptr_add w (t.layers + MG_ATTN_SIZE)
+  wv0 = ptr_add w (t.layers + 2 * MG_ATTN_SIZE)
+  x = d.scratch
+  xn = ptr_add x 16
+  for tok in 0..t.vocab
+    tok_row = ptr_add w (tok * MG_N_EMBD)
+    for pos in 0..MG_BLOCK_SIZE
+      pos_row = ptr_add w (t.wpe + pos * MG_N_EMBD)
+      for i in 0..MG_N_EMBD
+        x[i] = tok_row[i] + pos_row[i]
+      end
+      pref = ptr_add d.prefixes ((tok * MG_BLOCK_SIZE + pos) * MG_PREFIX_STRIDE)
+      _ = _mg_rmsnorm x pref
+      _ = _mg_rmsnorm pref xn
+      _mg_matvec wq0 xn (ptr_add pref 16) MG_N_EMBD MG_N_EMBD
+      _mg_matvec wk0 xn (ptr_add pref 32) MG_N_EMBD MG_N_EMBD
+      _mg_matvec wv0 xn (ptr_add pref 48) MG_N_EMBD MG_N_EMBD
+    end
+  end
+  return d
+end
+
+fn mg_decoder_forward (d: MgDecoder, token: i64, pos: i64) -> f32 effects(read,write)
+  w = d.weights
+  x = d.scratch
+  x_in = ptr_add x 16
+  xn = ptr_add x 32
+  q = ptr_add x 48
+  k_buf = ptr_add x 64
+  v_buf = ptr_add x 80
+  attn_out = ptr_add x 96
+  scores = ptr_add x 112
+  mlp_out = ptr_add x 128
+  mlp_h = ptr_add x 144
+
+  for li in 0..MG_N_LAYER
+    wq_off = d.layers + li * MG_LAYER_SIZE
+    wo_off = wq_off + 3 * MG_ATTN_SIZE
+    fc1_off = wq_off + 4 * MG_ATTN_SIZE
+    fc2_off = fc1_off + MG_FC_SIZE
+    base = li * MG_BLOCK_SIZE * MG_N_EMBD
+    kv_here = base + pos * MG_N_EMBD
+
+    if li == 0
+      pref = ptr_add d.prefixes ((token * MG_BLOCK_SIZE + pos) * MG_PREFIX_STRIDE)
+      _mg_copy_f32 x_in pref MG_N_EMBD
+      _mg_copy_f32 q (ptr_add pref 16) MG_N_EMBD
+      _mg_copy_f32 (ptr_add d.keys kv_here) (ptr_add pref 32) MG_N_EMBD
+      _mg_copy_f32 (ptr_add d.vals kv_here) (ptr_add pref 48) MG_N_EMBD
+    else
+      _mg_copy_f32 x_in x MG_N_EMBD
+      _ = _mg_rmsnorm x xn
+      _mg_matvec (ptr_add w wq_off) xn q MG_N_EMBD MG_N_EMBD
+      _mg_matvec (ptr_add w (wq_off + MG_ATTN_SIZE)) xn k_buf MG_N_EMBD MG_N_EMBD
+      _mg_matvec (ptr_add w (wq_off + 2 * MG_ATTN_SIZE)) xn v_buf MG_N_EMBD MG_N_EMBD
+      _mg_copy_f32 (ptr_add d.keys kv_here) k_buf MG_N_EMBD
+      _mg_copy_f32 (ptr_add d.vals kv_here) v_buf MG_N_EMBD
+    end
+
+    _mg_zero_f32 attn_out MG_N_EMBD
+    for h in 0..MG_N_HEAD
+      hs = h * MG_HEAD_DIM
+      qh = ptr_add q hs
+      mx = -1e30f32
+      for i in 0..(pos + 1)
+        sc = (_mg_dot4 qh (ptr_add d.keys (base + i * MG_N_EMBD + hs))) * 0.5f32
+        scores[i] = sc
+        if sc > mx; mx = sc; end
+      end
+      sum = 0.0f32
+      for i in 0..(pos + 1)
+        e = mg_fast_exp (scores[i] - mx)
+        scores[i] = e
+        sum += e
+      end
+      inv = 1.0f32 / sum
+      ao_h = ptr_add attn_out hs
+      for i in 0..(pos + 1)
+        _mg_axpy ao_h (scores[i] * inv) (ptr_add d.vals (base + i * MG_N_EMBD + hs)) MG_HEAD_DIM
+      end
+    end
+
+    _mg_matvec (ptr_add w wo_off) attn_out x MG_N_EMBD MG_N_EMBD
+    for i in 0..MG_N_EMBD
+      x[i] += x_in[i]
+    end
+
+    // ReLU^2 homogeneity: defer norm scale s^2 until after fc2.
+    s = _mg_rms_scale x
+    s2 = s * s
+    _mg_matvec (ptr_add w fc1_off) x mlp_h MG_MLP_DIM MG_N_EMBD
+    for i in 0..MG_MLP_DIM
+      hv = mlp_h[i]
+      mlp_h[i] = if hv > 0.0f32 then hv * hv else 0.0f32 end
+    end
+    _mg_matvec (ptr_add w fc2_off) mlp_h mlp_out MG_N_EMBD MG_MLP_DIM
+    for i in 0..MG_N_EMBD
+      x[i] += s2 * mlp_out[i]
+    end
+  end
+
+  lm = ptr_add w d.lm_head
+  out = d.logits
+  _mg_matvec lm x out d.vocab MG_N_EMBD
+  mx = out[0]
+  for i in 1..d.vocab
+    v = out[i]
+    if v > mx; mx = v; end
+  end
+  return mx
+end
+
+fn mg_decoder_sample (d: MgDecoder, max_logit: f32, inv_t: f32, rng: MgRng) -> i64 effects(read,write)
+  logits = d.logits
+  vocab = d.vocab
+  mx_t = max_logit * inv_t
+  total = 0.0f32
+  for i in 0..vocab
+    e = mg_fast_exp (logits[i] * inv_t - mx_t)
+    logits[i] = e
+    total += e
+  end
+  r = (f32_from_f64 (mg_rng_uniform rng)) * total
+  cum = 0.0f32
+  for i in 0..vocab
+    cum += logits[i]
+    if r < cum; return i; end
+  end
+  return vocab - 1
+end
+
+fn mg_decoder_generate (d: MgDecoder, tok: MgTok, inv_t: f32, rng: MgRng, out: bytes) effects(read,write,alloc,trap)
+  bytes_clear out
+  id = tok.bos
+  chars = tok.chars
+  for pos in 0..MG_BLOCK_SIZE
+    mx = mg_decoder_forward d id pos
+    id = mg_decoder_sample d mx inv_t rng
+    if id == tok.bos; break; end
+    bytes_push_u8 out chars[id]
+  end
+end
+
+fn mg_decoder_throughput (d: MgDecoder, n_tokens: i64, inv_t: f32, rng: MgRng) -> f64 effects(read,write,io)
+  bos = d.vocab - 1
+  id = bos
+  pos = 0
+  t0 = clock_ns
+  for _ in 0..n_tokens
+    if pos >= MG_BLOCK_SIZE; pos = 0; end
+    mx = mg_decoder_forward d id pos
+    id = mg_decoder_sample d mx inv_t rng
+    pos = if id == bos then 0 else pos + 1 end
+  end
+  dt = (f64_from_i64 ((clock_ns) - t0)) * 1e-9
+  if dt <= 0.0; return 0.0; end
+  return (f64_from_i64 n_tokens) / dt
+end
+
+fn mg_fmt_fixed (x: f64, prec: i64, out: bytes) effects(read,write,alloc,trap)
+  _ = f64_fmt_spec (f64_bits x) 'f' 0 1 prec 0 0 0 0 0 out
+end
+
+fn mg_push_pad_i64 (out: bytes, v: i64, width: i64) effects(read,write,alloc,trap)
+  digits = stack_array u8 24
+  n = 0
+  x = v
+  if x == 0
+    digits[0] = '0'
+    n = 1
+  else
+    while x > 0
+      digits[n] = '0' + (x % 10)
+      x = x / 10
+      n += 1
+    end
+  end
+  pad = width - n
+  while pad > 0
+    bytes_push_u8 out ' '
+    pad -= 1
+  end
+  while n > 0
+    n -= 1
+    bytes_push_u8 out digits[n]
+  end
+end

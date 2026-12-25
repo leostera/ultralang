@@ -1,0 +1,223 @@
+// UltraMicroGPT — dependency-free char-level GPT trained and sampled in pure UltraLang.
+// Reference architecture: microgpt-blood (1 layer, 4 heads, 16-d embed, 16-char context,
+// RMSNorm, ReLU^2 MLP, analytical backprop, grad clipping, cosine-LR Adam, prefix decoder).
+//
+// Usage:
+//   ultra run examples/microgpt/main.ultra
+//   microgpt [corpus_file] [--steps N] [--seed S] [--temp T] [--samples K] [--bench N]
+
+use std/float64
+use ./schema
+use ./model
+
+fn _mg_builtin_corpus () -> bytes effects(read,write,alloc,trap)
+  b = bytes_new 1024
+  bytes_push b "emma\nolivia\nava\nisabella\nsophia\ncharlotte\nmia\namelia\nharper\nevelyn\n"
+  bytes_push b "abigail\nemily\nelizabeth\nmila\nella\navery\nsofia\ncamila\naria\nscarlett\n"
+  bytes_push b "victoria\nmadison\nluna\ngrace\nchloe\npenelope\nlayla\nriley\nzoey\nnora\n"
+  bytes_push b "lily\neleanor\nhannah\nlillian\naddison\naubrey\nellie\nstella\nnatalie\nzoe\n"
+  bytes_push b "leah\nhazel\nviolet\naurora\nsavannah\naudrey\nbrooklyn\nbella\nclaire\nskylar\n"
+  bytes_push b "lucy\npaisley\neverly\nanna\ncaroline\nnova\ngenesis\nemilia\nkennedy\nsamantha\n"
+  bytes_push b "maya\nwillow\nkinsley\nnaomi\naaliyah\nelena\nsarah\nariana\nallison\ngabriella\n"
+  bytes_push b "alice\nmadelyn\ncora\nruby\neva\nserenity\nautumn\nadeline\nhailey\ngianna\n"
+  bytes_push b "valentina\nisla\neliana\nquinn\nnevaeh\nivy\nsadie\npiper\nlydia\nalexa\n"
+  bytes_push b "josephine\nemery\njulia\ndelilah\narianna\nvivian\nkaylee\nsophie\nbrielle\nmadeline\n"
+  return b
+end
+
+fn _mg_parse_pos_i64 (p: ptr u8, n: i64) -> i64 effects(read)
+  if n <= 0 || n > 15; return -1; end
+  v = 0
+  for i in 0..n
+    c = p[i]
+    if c < '0' || c > '9'; return -1; end
+    v = v * 10 + (c - '0')
+  end
+  return v
+end
+
+fn _mg_parse_args (cfg: MgCfg) -> i64 effects(read,write,io)
+  cfg.steps = 1000
+  cfg.seed = 42
+  cfg.samples = 10
+  cfg.bench_tokens = 100000
+  cfg.temp = 0.5f32
+  cfg.path_p = 0
+  cfg.path_l = 0
+  cfg.show_help = 0
+
+  argc = arg_count
+  i = 0
+  while i < argc
+    ap = ptr_cast(u8, arg_ptr i)
+    al = arg_len i
+    if (str_eq ap al "-h") != 0 || (str_eq ap al "--help") != 0
+      cfg.show_help = 1
+      return 0
+    elif (str_eq ap al "--steps") != 0
+      i += 1
+      if i >= argc; return -1; end
+      v = _mg_parse_pos_i64 (ptr_cast(u8, arg_ptr i)) (arg_len i)
+      if v < 1; return -1; end
+      cfg.steps = v
+    elif (str_eq ap al "--seed") != 0
+      i += 1
+      if i >= argc; return -1; end
+      v = _mg_parse_pos_i64 (ptr_cast(u8, arg_ptr i)) (arg_len i)
+      if v < 0; return -1; end
+      cfg.seed = v
+    elif (str_eq ap al "--samples") != 0
+      i += 1
+      if i >= argc; return -1; end
+      v = _mg_parse_pos_i64 (ptr_cast(u8, arg_ptr i)) (arg_len i)
+      if v < 0; return -1; end
+      cfg.samples = v
+    elif (str_eq ap al "--bench") != 0
+      i += 1
+      if i >= argc; return -1; end
+      v = _mg_parse_pos_i64 (ptr_cast(u8, arg_ptr i)) (arg_len i)
+      if v < 0; return -1; end
+      cfg.bench_tokens = v
+    elif (str_eq ap al "--temp") != 0
+      i += 1
+      if i >= argc; return -1; end
+      tb = f64_parse (ptr_cast(u8, arg_ptr i)) (arg_len i)
+      if (f64_is_nan tb) != 0 || (f64_is_inf tb) != 0; return -1; end
+      tf = f64_from_bits tb
+      if tf <= 0.0 || tf > 100.0; return -1; end
+      cfg.temp = f32_from_f64 tf
+    elif al > 0 && ap[0] == '-'
+      return -1
+    else
+      if cfg.path_l != 0; return -1; end
+      cfg.path_p = ap
+      cfg.path_l = al
+    end
+    i += 1
+  end
+  return 0
+end
+
+fn _mg_print_usage () effects(read,io)
+  io_write 1 "usage: microgpt [corpus_file] [--steps N] [--seed S] [--temp T] [--samples K] [--bench N]\n"
+end
+
+fn mg_run (text: bytes, cfg: MgCfg) -> i64 effects(read,write,alloc,io,state,trap)
+  corpus = mg_corpus_parse text
+  if corpus.num_docs == 0
+    _ = MG_FAIL
+    io_write 2 "microgpt: empty corpus\n"
+    return 1
+  end
+  _ = MG_LOAD_CORPUS
+
+  rng = mg_rng_new cfg.seed
+  mg_rng_shuffle_corpus rng corpus
+  tok = mg_tok_build corpus
+  _ = MG_BUILD_VOCAB
+
+  trainer = mg_trainer_new tok.vocab rng
+  _ = MG_INIT_TRAINER
+
+  out = bytes_new 256
+  bytes_push out "num docs: "
+  bytes_push_i64 out corpus.num_docs
+  bytes_push out "\nvocab size: "
+  bytes_push_i64 out tok.vocab
+  bytes_push out "\nnum params: "
+  bytes_push_i64 out trainer.total
+  bytes_push_u8 out '\n'
+  io_write 1 out
+
+  tok_buf = stack_array i64 32
+  tok_p: ptr i64 = tok_buf
+  tp = bytes_as_ptr corpus.text
+  df: vec = corpus.doc_from
+  dt: vec = corpus.doc_to
+  ndocs = corpus.num_docs
+  num_steps = cfg.steps
+  log_every = if num_steps >= 200 then 100 else (max 1 (num_steps / 5)) end
+  avg = 3.3f32
+  epochs_done = 0
+
+  for step in 0..num_steps
+    di = step % ndocs
+    ds = df[di]
+    de = dt[di]
+    nt = mg_tok_encode tok (ptr_add tp ds) (de - ds) tok_p
+    loss = mg_trainer_step trainer tok_p nt step num_steps
+    avg = avg * 0.99f32 + loss * 0.01f32
+    done = step + 1
+    if epochs_done < 4 && (done * 4) >= ((epochs_done + 1) * num_steps)
+      _ = MG_TRAIN_EPOCH
+      epochs_done += 1
+    end
+    if (done % log_every) == 0 || step == 0 || done == num_steps
+      bytes_clear out
+      bytes_push out "step "
+      mg_push_pad_i64 out done 5
+      bytes_push out " / "
+      bytes_push_i64 out num_steps
+      bytes_push out " | loss "
+      mg_fmt_fixed (f64_from_f32 loss) 4 out
+      bytes_push out "  (avg "
+      mg_fmt_fixed (f64_from_f32 avg) 4 out
+      bytes_push out ")\n"
+      io_write 1 out
+    end
+  end
+
+  decoder = mg_decoder_new trainer
+  _ = MG_PACK_DECODER
+
+  inv_t = 1.0f32 / cfg.temp
+  io_write 1 "\ninference\n"
+  sample_buf = bytes_new 32
+  for i in 1..(cfg.samples + 1)
+    mg_decoder_generate decoder tok inv_t rng sample_buf
+    bytes_clear out
+    bytes_push out "sample "
+    mg_push_pad_i64 out i 2
+    bytes_push out ": "
+    bytes_push out (bytes_as_ptr sample_buf) (bytes_len sample_buf)
+    bytes_push_u8 out '\n'
+    io_write 1 out
+  end
+
+  if cfg.bench_tokens > 0
+    rate = mg_decoder_throughput decoder cfg.bench_tokens inv_t rng
+    bytes_clear out
+    bytes_push out "  ultra fp32 "
+    mg_push_pad_i64 out (i64_from_f64 rate) 12
+    bytes_push out " tok/sec\n"
+    io_write 1 out
+  end
+  return 0
+end
+
+fn main () effects(read,write,alloc,io,state,trap)
+  cfg = alloc MgCfg
+  if (_mg_parse_args cfg) != 0
+    _ = MG_FAIL
+    io_write 2 "microgpt: invalid arguments\n"
+    _mg_print_usage
+    exit 1
+  end
+  if cfg.show_help != 0
+    _mg_print_usage
+    exit 0
+  end
+  text: bytes = 0
+  if cfg.path_l > 0
+    text = file_read cfg.path_p cfg.path_l
+    if text == 0
+      _ = MG_FAIL
+      io_write 2 "microgpt: cannot read file\n"
+      exit 1
+    end
+  else
+    text = _mg_builtin_corpus
+  end
+  rc = mg_run text cfg
+  exit rc
+end

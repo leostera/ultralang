@@ -1,0 +1,288 @@
+// Pure-UltraLang Test Suite for examples/microgpt (zero Python, zero Rust)
+// Ports every verification test from microgpt-blood plus state machine & CLI E2E checks:
+//   - shape constants & Layout(27).total == 4192
+//   - bit-exact xorshift64 sequence & Fisher-Yates shuffle
+//   - corpus line/CRLF parsing & BOS-wrapped bounded tokenizer (including 254-byte alphabet)
+//   - fast_exp accuracy vs std/float64 exp
+//   - finite-difference gradient check for all 9 weight matrices (wte, wpe, lm_head, wq..fc2)
+//   - prefix-cached Decoder logits vs Trainer forward logits (< 2e-5 across all 16 positions)
+//   - training loss convergence (fresh > 2.0 -> trained < 1.5)
+//   - verified MicroGpt state machine lifecycle transitions
+//   - native CLI E2E (default run, determinism, custom corpus, missing/empty file exit 1)
+
+use std/float64
+use ../schema
+use ../model
+use ../../../tests/cli_harness
+
+struct _MgFix
+  corpus: MgCorpus
+  tok: MgTok
+  t: MgTrainer
+  tokens: ptr i64
+  n_toks: i64
+end
+
+fn _mg_tiny_bytes () -> bytes effects(read,write,alloc,trap)
+  b = bytes_new 128
+  bytes_push b "emma\nolivia\r\n\nava\nisabella\nsophia\nmia\ncharlotte\namelia\n"
+  return b
+end
+
+fn _mg_fixture (steps: i64) -> _MgFix effects(read,write,alloc,trap)
+  rng = mg_rng_new 42
+  corpus = mg_corpus_parse (_mg_tiny_bytes)
+  tok = mg_tok_build corpus
+  t = mg_trainer_new tok.vocab rng
+  tok_arr = array i64 32
+  tok_p: ptr i64 = tok_arr
+  tp = bytes_as_ptr corpus.text
+  df: vec = corpus.doc_from
+  dt: vec = corpus.doc_to
+  for step in 0..steps
+    di = step % corpus.num_docs
+    ds = df[di]
+    de = dt[di]
+    nt = mg_tok_encode tok (ptr_add tp ds) (de - ds) tok_p
+    _ = mg_trainer_step t tok_p nt step steps
+  end
+  ds0 = df[0]
+  de0 = dt[0]
+  n0 = mg_tok_encode tok (ptr_add tp ds0) (de0 - ds0) tok_p
+  f = alloc _MgFix
+  f.corpus = corpus
+  f.tok = tok
+  f.t = t
+  f.tokens = tok_p
+  f.n_toks = n0
+  return f
+end
+
+fn _mg_fd_slope (f: _MgFix, at: i64, size: i64) -> f32 effects(read,write,alloc)
+  t = f.t
+  g_copy = array f32 size
+  gc: ptr f32 = g_copy
+  w_save = array f32 size
+  ws: ptr f32 = w_save
+  ss = 0.0f32
+  for i in 0..size
+    gi = t.grads[at + i]
+    gc[i] = gi
+    ws[i] = t.weights[at + i]
+    ss += gi * gi
+  end
+  norm = sqrt ss
+  h = 0.01f32
+  for i in 0..size
+    t.weights[at + i] = ws[i] + h * gc[i] / norm
+  end
+  up = mg_trainer_loss t f.tokens f.n_toks
+  for i in 0..size
+    t.weights[at + i] = ws[i] - h * gc[i] / norm
+  end
+  down = mg_trainer_loss t f.tokens f.n_toks
+  for i in 0..size
+    t.weights[at + i] = ws[i]
+  end
+  return (up - down) / (2.0f32 * h) / norm
+end
+
+test microgpt_shapes_and_layout
+  assert_eq MG_N_EMBD 16
+  assert_eq MG_N_HEAD 4
+  assert_eq MG_HEAD_DIM 4
+  assert_eq MG_MLP_DIM 64
+  assert_eq MG_BLOCK_SIZE 16
+  l = mg_layout_new 27
+  assert_eq l.total 4192
+  assert_eq (sizeof MgRng) 8
+  assert_eq (sizeof MgLayout) 40
+end
+
+test microgpt_xorshift64_and_shuffle
+  r = mg_rng_new 42
+  assert_eq (mg_rng_next r) 45454805674
+  assert_eq (mg_rng_next r) -6914526270109646145
+  assert_eq (mg_rng_next r) -8425327132182230662
+
+  r2 = mg_rng_new 7
+  v = vec_new 50
+  for i in 0..50; vec_push v i; end
+  mg_rng_shuffle_i64 r2 (vec_as_ptr v) 50
+  assert (v[0] != 0 || v[1] != 1 || v[2] != 2)
+  vec_sort v
+  for i in 0..50
+    assert_eq v[i] i
+  end
+end
+
+test microgpt_corpus_tokenizer_and_all_bytes
+  raw = bytes_new 32
+  bytes_push raw "ab\r\n\n\r\ncd"
+  c = mg_corpus_parse raw
+  assert_eq c.num_docs 2
+  assert_eq c.doc_from[0] 0
+  assert_eq c.doc_to[0] 2
+  assert_eq c.doc_from[1] 7
+  assert_eq c.doc_to[1] 9
+
+  cab = bytes_new 8
+  bytes_push cab "cab"
+  tok = mg_tok_build (mg_corpus_parse cab)
+  assert_eq tok.vocab 4
+  out = stack_array i64 32
+  op: ptr i64 = out
+  n1 = mg_tok_encode tok (bytes_as_ptr cab) 3 op
+  assert_eq n1 5
+  assert_eq op[0] 3
+  assert_eq op[1] 2
+  assert_eq op[2] 0
+  assert_eq op[3] 1
+  assert_eq op[4] 3
+
+  s15 = bytes_new 20
+  bytes_push s15 "aaaaaaaaaaaaaaa"
+  n2 = mg_tok_encode tok (bytes_as_ptr s15) 15 op
+  assert_eq n2 (MG_BLOCK_SIZE + 1)
+  assert_eq op[MG_BLOCK_SIZE] 3
+
+  s20 = bytes_new 24
+  bytes_push s20 "aaaaaaaaaaaaaaaabbbb"
+  n3 = mg_tok_encode tok (bytes_as_ptr s20) 20 op
+  assert_eq n3 (MG_BLOCK_SIZE + 1)
+  assert_eq op[MG_BLOCK_SIZE] 0
+
+  // Any byte except \n and \r can be a character (vocab == 255).
+  all_b = bytes_new 256
+  for b in 0..256
+    if b != 10 && b != 13
+      bytes_push_u8 all_b b
+    end
+  end
+  tok2 = mg_tok_build (mg_corpus_parse all_b)
+  assert_eq tok2.vocab 255
+  rng = mg_rng_new 1
+  t = mg_trainer_new tok2.vocab rng
+  d = mg_decoder_new t
+  gen = bytes_new 32
+  mg_decoder_generate d tok2 1.0f32 rng gen
+  assert ((bytes_len gen) <= MG_BLOCK_SIZE)
+end
+
+test microgpt_fast_exp_accuracy
+  for i in 0..200
+    x = (f32_from_i64 i) * -0.1f32
+    approx = mg_fast_exp x
+    exact = f32_from_f64 (f64_from_bits (f64_exp (f64_bits (f64_from_f32 x))))
+    ratio = approx / exact
+    assert (ratio > 0.99f32 && ratio < 1.07f32)
+  end
+end
+
+test microgpt_gradients_match_finite_differences
+  f = _mg_fixture 60
+  _ = mg_trainer_loss f.t f.tokens f.n_toks
+  mg_trainer_backward f.t f.tokens f.n_toks
+  t = f.t
+  wq = t.layers
+  wk = wq + MG_ATTN_SIZE
+  wv = wq + 2 * MG_ATTN_SIZE
+  wo = wq + 3 * MG_ATTN_SIZE
+  fc1 = wq + 4 * MG_ATTN_SIZE
+  fc2 = fc1 + MG_FC_SIZE
+
+  assert ((abs ((_mg_fd_slope f 0 t.wpe) - 1.0f32)) < 0.05f32)
+  assert ((abs ((_mg_fd_slope f t.wpe (t.lm_head - t.wpe)) - 1.0f32)) < 0.05f32)
+  assert ((abs ((_mg_fd_slope f t.lm_head (t.layers - t.lm_head)) - 1.0f32)) < 0.03f32)
+  assert ((abs ((_mg_fd_slope f wq MG_ATTN_SIZE) - 1.0f32)) < 0.10f32)
+  assert ((abs ((_mg_fd_slope f wk MG_ATTN_SIZE) - 1.0f32)) < 0.10f32)
+  assert ((abs ((_mg_fd_slope f wv MG_ATTN_SIZE) - 1.0f32)) < 0.03f32)
+  assert ((abs ((_mg_fd_slope f wo MG_ATTN_SIZE) - 1.0f32)) < 0.03f32)
+  assert ((abs ((_mg_fd_slope f fc1 MG_FC_SIZE) - 1.0f32)) < 0.03f32)
+  assert ((abs ((_mg_fd_slope f fc2 MG_FC_SIZE) - 1.0f32)) < 0.03f32)
+end
+
+test microgpt_decoder_matches_trainer_logits
+  f = _mg_fixture 200
+  d = mg_decoder_new f.t
+  vocab = f.tok.vocab
+  largest = 0.0f32
+  for pos in 0..MG_BLOCK_SIZE
+    token = (pos * 7) % vocab
+    mg_trainer_forward f.t token pos
+    _ = mg_decoder_forward d token pos
+    for i in 0..vocab
+      want = f.t.logits[pos * vocab + i]
+      got = d.logits[i]
+      assert ((abs (got - want)) < 2e-5f32)
+      aw = abs want
+      if aw > largest; largest = aw; end
+    end
+  end
+  assert (largest > 1.0f32)
+end
+
+test microgpt_training_learns
+  fresh = _mg_fixture 0
+  trained = _mg_fixture 300
+  l0 = mg_trainer_loss fresh.t fresh.tokens fresh.n_toks
+  l1 = mg_trainer_loss trained.t trained.tokens trained.n_toks
+  assert (l0 > 2.0f32)
+  assert (l1 < 1.5f32)
+end
+
+test microgpt_state_machine_transitions
+  assert_eq (reg_get phase) 0
+  _ = MG_LOAD_CORPUS
+  assert_eq (reg_get phase) 1
+  assert_eq (reg_get has_corpus) 1
+  _ = MG_BUILD_VOCAB
+  assert_eq (reg_get phase) 2
+  assert_eq (reg_get has_vocab) 1
+  _ = MG_INIT_TRAINER
+  assert_eq (reg_get phase) 3
+  assert_eq (reg_get has_weights) 1
+  _ = MG_TRAIN_EPOCH
+  assert_eq (reg_get step_epoch) 1
+  _ = MG_PACK_DECODER
+  assert_eq (reg_get phase) 4
+  assert_eq (reg_get has_decoder) 1
+  _ = MG_RESET
+  assert_eq (reg_get phase) 0
+  assert_eq (reg_get has_decoder) 0
+  _ = MG_FAIL
+  assert_eq (reg_get phase) 5
+  assert_eq (reg_get has_error) 1
+end
+
+test microgpt_cli_e2e_and_errors
+  bin = bytes_new 128
+  assert_eq (th_ensure_bin "microgpt" 8 "examples/microgpt/main.ultra" 28 bin) 1
+  wd = bytes_new 128
+  th_mk_workdir "mgpt_e2e" 8 wd
+
+  tiny = _mg_tiny_bytes
+  th_write_rel wd "tiny.txt" 8 (bytes_as_ptr tiny) (bytes_len tiny)
+  th_write_rel wd "empty.txt" 9 "\n\n" 2
+
+  out1 = bytes_new 2048
+  out2 = bytes_new 2048
+  assert_eq (th_run_bin_cwd wd bin "tiny.txt --steps 100 --seed 42 --samples 5 --bench 200" 54 out1) 0
+  assert_eq (th_expect_contains out1 "num docs: 8\nvocab size: 15\n" 27 "mg_hdr" 6) 1
+  assert_eq (th_expect_contains out1 "step     1 / 100 | loss " 24 "mg_s1" 5) 1
+  assert_eq (th_expect_contains out1 "step   100 / 100 | loss " 24 "mg_s100" 7) 1
+  assert_eq (th_expect_contains out1 "\nsample  5: " 12 "mg_smp5" 7) 1
+  assert_eq (th_expect_contains out1 " tok/sec\n" 9 "mg_tps" 6) 1
+
+  // Exact deterministic output across runs with --bench 0
+  assert_eq (th_run_bin_cwd wd bin "tiny.txt --steps 40 --seed 7 --samples 4 --bench 0" 50 out1) 0
+  assert_eq (th_run_bin_cwd wd bin "tiny.txt --steps 40 --seed 7 --samples 4 --bench 0" 50 out2) 0
+  assert_eq (th_bytes_eq out1 out2) 1
+
+  // Missing or empty file returns 1, not a trap
+  assert_eq (th_run_bin_cwd wd bin "missing.txt" 11 out1) 1
+  assert_eq (th_run_bin_cwd wd bin "empty.txt" 9 out1) 1
+  assert_eq (th_run_bin_cwd wd bin "--steps 0" 9 out1) 1
+
+  th_rm_rf wd
+end
