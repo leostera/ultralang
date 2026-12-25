@@ -1699,12 +1699,13 @@ end
 //   2. Remote (`first_seg` contains `.` or `ultralang/*`): `replace` -> `vendor/` -> `ultra.lock` cache -> fail closed (`3`/`4`/`5`).
 //   3. Bare package `<pkg>[/<subpath>]` (flags-over-env zero-ceremony discovery):
 //      a. Explicit `--lib-dir` (or `--std-dir` alias) — flags ALWAYS win over env vars
-//      b. Silent back-compat `ULTRA_LIB_PATH` / `ULTRA_LIB_DIR`
-//      c. Walk ancestor directories from importing file (`basedir`) & CWD looking for `lib/`
-//      c0. Vendored `./vendor/std/` and content-addressed cached `std` (verified by ULTRA_STD_H1)
-//      c1. Launcher `--default-lib-dir <dir>` fallback (below workspace `./lib/`)
-//      c2. Exe-relative installed prefix (`/proc/self/maps` on Linux, POSIX `$_`)
-//      c3. Standard OS installed prefixes
+//      b0. Explicit `--vendor` (`./vendor/std/`, h1-verified) — beats ambient env/workspace
+//      b. Silent back-compat `ULTRA_LIB_PATH` / `ULTRA_LIB_DIR` (skipped when explicit `--cache-dir` isolates resolution)
+//      c. Walk ancestor directories from importing file (`basedir`) & CWD looking for `lib/` (skipped with explicit `--cache-dir`)
+//      c0. Non-`--vendor` `./vendor/std/` and content-addressed cached `std` (verified by ULTRA_STD_H1 / dirhash h1)
+//      c1. Launcher `--default-lib-dir <dir>` fallback (skipped with explicit `--cache-dir`)
+//      c2. Exe-relative installed prefix (skipped with explicit `--cache-dir`)
+//      c3. Standard OS installed prefixes (skipped with explicit `--cache-dir`)
 //      d. Local `<basedir>/<spec>` fallback
 // Returns 1 if found, 0 otherwise; sets `out_is_std[0] = 1` for discovered library imports.
 fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_path:bytes, out_is_std:i64[]) effects(read,write,alloc,io)
@@ -1741,42 +1742,7 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     end
   end
 
-  // (b) Silent back-compat `ULTRA_LIB_PATH` and `ULTRA_LIB_DIR` (`:` or `;` on POSIX; `;` on Windows)
-  is_win = uc_host_is_windows
-  env_p = env_get "ULTRA_LIB_PATH"
-  if env_p != 0 && (bytes_len env_p) > 0
-    ep = bytes_as_ptr env_p
-    el = bytes_len env_p
-    es = 0
-    while es < el
-      ee = uc_lib_path_entry_end ep el es is_win
-      if ee > es
-        if (uc_probe_lib_root ld (ep + es) (ee - es) sp_p sp_l out_path) != 0
-          out_is_std[0] = 1
-          return 1
-        end
-      end
-      es = ee + 1
-    end
-  end
-  env_d = env_get "ULTRA_LIB_DIR"
-  if env_d != 0 && (bytes_len env_d) > 0
-    dp = bytes_as_ptr env_d
-    dl = bytes_len env_d
-    ds = 0
-    while ds < dl
-      de = uc_lib_path_entry_end dp dl ds is_win
-      if de > ds
-        if (uc_probe_lib_root ld (dp + ds) (de - ds) sp_p sp_l out_path) != 0
-          out_is_std[0] = 1
-          return 1
-        end
-      end
-      ds = de + 1
-    end
-  end
-
-  // (c0-vendor) If `--vendor` is requested and `./vendor/std` exists, resolve std from vendor first
+  // (b0) If `--vendor` is requested and `./vendor/std` exists, resolve std from vendor BEFORE ambient env/workspace
   if ld.pkg_vendor != 0
     if (uc_ensure_pkg_manifest ld bd_p bd_l) == 0
       return 0
@@ -1799,10 +1765,50 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     end
   end
 
+  // Explicit `--cache-dir` isolates resolution to that cache (flags always beat env vars & ambient prefixes)
+  cd_explicit:bytes = ld.cache_dir
+  allow_ambient = if ld.pkg_no_workspace_lib == 0 && (bytes_len cd_explicit) == 0 then 1 else 0 end
+
+  // (b) Silent back-compat `ULTRA_LIB_PATH` and `ULTRA_LIB_DIR` (`:` or `;` on POSIX; `;` on Windows)
+  is_win = uc_host_is_windows
+  if allow_ambient != 0
+    env_p = env_get "ULTRA_LIB_PATH"
+    if env_p != 0 && (bytes_len env_p) > 0
+      ep = bytes_as_ptr env_p
+      el = bytes_len env_p
+      es = 0
+      while es < el
+        ee = uc_lib_path_entry_end ep el es is_win
+        if ee > es
+          if (uc_probe_lib_root ld (ep + es) (ee - es) sp_p sp_l out_path) != 0
+            out_is_std[0] = 1
+            return 1
+          end
+        end
+        es = ee + 1
+      end
+    end
+    env_d = env_get "ULTRA_LIB_DIR"
+    if env_d != 0 && (bytes_len env_d) > 0
+      dp = bytes_as_ptr env_d
+      dl = bytes_len env_d
+      ds = 0
+      while ds < dl
+        de = uc_lib_path_entry_end dp dl ds is_win
+        if de > ds
+          if (uc_probe_lib_root ld (dp + ds) (de - ds) sp_p sp_l out_path) != 0
+            out_is_std[0] = 1
+            return 1
+          end
+        end
+        ds = de + 1
+      end
+    end
+  end
+
   // (c) Walk ancestor directories from importing file (`basedir`) & CWD looking for `lib/`
   // Only when `--cache-dir` was NOT explicitly specified (explicit `--cache-dir` isolates resolution to that cache)
-  cd_explicit:bytes = ld.cache_dir
-  if ld.pkg_no_workspace_lib == 0 && (bytes_len cd_explicit) == 0
+  if allow_ambient != 0
     cur = bytes_new 256
     cand_lib = bytes_new 256
     uc_norm_path bd_p bd_l cur
@@ -1875,24 +1881,25 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     return 0
   end
 
-  // (c1) Launcher `--default-lib-dir <dir>` fallback (below workspace `./lib/`)
-  def_lib = bytes_new 128
-  if (uc_cli_default_lib_dir def_lib) != 0
-    if (uc_probe_lib_root ld (bytes_as_ptr def_lib) (bytes_len def_lib) sp_p sp_l out_path) != 0
-      out_is_std[0] = 1
-      return 1
+  // (c1) Launcher `--default-lib-dir <dir>` fallback (below workspace `./lib/`; skipped when explicit --cache-dir is set)
+  if allow_ambient != 0
+    def_lib = bytes_new 128
+    if (uc_cli_default_lib_dir def_lib) != 0
+      if (uc_probe_lib_root ld (bytes_as_ptr def_lib) (bytes_len def_lib) sp_p sp_l out_path) != 0
+        out_is_std[0] = 1
+        return 1
+      end
     end
   end
 
   // (c2) Native exe-relative stdlib discovery (no env var required; skipped when explicit --cache-dir is set)
-  has_explicit_cache = if (bytes_len ld.cache_dir) > 0 then 1 else 0 end
-  if ld.pkg_no_workspace_lib == 0 && has_explicit_cache == 0 && (uc_probe_exe_relative ld is_win sp_p sp_l out_path) != 0
+  if allow_ambient != 0 && (uc_probe_exe_relative ld is_win sp_p sp_l out_path) != 0
     out_is_std[0] = 1
     return 1
   end
 
   // (c3) Legacy installed toolchain prefixes (skipped when explicit --cache-dir is set)
-  if has_explicit_cache == 0
+  if allow_ambient != 0
     if is_win == 0
       if (uc_probe_lib_root ld "/usr/share/ultralang/lib" 24 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
       if (uc_probe_lib_root ld "/usr/local/share/ultralang/lib" 30 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
@@ -2474,3 +2481,127 @@ fn uc_contains_sub (hp, hl, np, nl) effects(read)
   end
   return 0
 end
+
+// =============================================================================
+// COI-Sliced BFS Model: RFD0039 `std` Cache Isolation & Integrity State Machine
+// =============================================================================
+// Faithfully models `uc_resolve_module` + `uc_probe_cached_std` precedence:
+//   - `has_lib_dir`     (0..1): explicit `--lib-dir` / `--std-dir` CLI flag
+//   - `has_vendor_flag` (0..1): explicit `--vendor` CLI flag
+//   - `has_cache_dir`   (0..1): explicit `--cache-dir` CLI flag (isolates from ambient env/workspace/prefixes)
+//   - `has_env_lib`     (0..1): ambient `ULTRA_LIB_DIR`/`ULTRA_LIB_PATH`, workspace `./lib/`, `--default-lib-dir`, or OS prefix
+//   - `vendor_state`    (0..2): 0=absent, 1=valid h1, 2=tampered h1
+//   - `cache_state`     (0..2): 0=cold/missing, 1=warm valid h1, 2=tampered h1
+//   - `resolved`        (0..1): 0=pending, 1=resolved
+//   - `source`          (0..5): 0=none, 1=lib_dir, 2=vendor, 3=ambient, 4=cache, 5=error
+//   - `err_code`        (0..5): 0=ok, 4=missing std, 5=h1 integrity mismatch
+
+state LoaderStdCache
+reg has_lib_dir 0..1 0
+reg has_vendor_flag 0..1 0
+reg has_cache_dir 0..1 0
+reg has_env_lib 0..1 0
+reg vendor_state 0..2 0
+reg cache_state 0..2 0
+reg resolved 0..1 0
+reg source 0..5 0
+reg err_code 0..5 0
+
+inv lib_dir_always_wins expr resolved == 0 || has_lib_dir == 0 || (source == 1 && err_code == 0)
+inv explicit_cache_blocks_ambient expr resolved == 0 || has_cache_dir == 0 || source != 3
+inv vendor_flag_beats_ambient expr resolved == 0 || has_lib_dir == 1 || has_vendor_flag == 0 || vendor_state == 0 || source != 3
+inv tampered_cache_never_loads expr resolved == 0 || cache_state != 2 || source != 4
+inv tampered_cache_fails_closed_isolated expr resolved == 0 || has_lib_dir == 1 || has_cache_dir == 0 || vendor_state != 0 || cache_state != 2 || (source == 5 && err_code == 5)
+inv cold_cache_fails_closed_isolated expr resolved == 0 || has_lib_dir == 1 || has_cache_dir == 0 || vendor_state != 0 || cache_state != 0 || (source == 5 && err_code == 4)
+inv tampered_vendor_never_loads expr resolved == 0 || vendor_state != 2 || source != 2
+inv error_iff_source5 expr resolved == 0 || ((source == 5) == (err_code == 4 || err_code == 5))
+
+tx LOADER_SET_FLAGS (ld_f:0..1, vf:0..1, cd_f:0..1, env_f:0..1) effects(state)
+  has_lib_dir = ld_f
+  has_vendor_flag = vf
+  has_cache_dir = cd_f
+  has_env_lib = env_f
+  resolved = 0
+  source = 0
+  err_code = 0
+
+tx LOADER_SET_VENDOR (vs:0..2) effects(state)
+  vendor_state = vs
+  resolved = 0
+  source = 0
+  err_code = 0
+
+tx LOADER_POPULATE_CACHE () effects(state)
+  guard cache_state == 0
+  cache_state = 1
+  resolved = 0
+  source = 0
+  err_code = 0
+
+tx LOADER_TAMPER_CACHE () effects(state)
+  guard cache_state == 1
+  cache_state = 2
+  resolved = 0
+  source = 0
+  err_code = 0
+
+tx LOADER_CLEAR_CACHE () effects(state)
+  guard cache_state != 0
+  cache_state = 0
+  resolved = 0
+  source = 0
+  err_code = 0
+
+tx LOADER_RESOLVE_LIB_DIR () effects(state)
+  guard resolved == 0 && has_lib_dir == 1
+  resolved = 1
+  source = 1
+  err_code = 0
+
+tx LOADER_RESOLVE_VENDOR_FLAG_OK () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && has_vendor_flag == 1 && vendor_state == 1
+  resolved = 1
+  source = 2
+  err_code = 0
+
+tx LOADER_RESOLVE_VENDOR_FLAG_TAMPER () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && has_vendor_flag == 1 && vendor_state == 2
+  resolved = 1
+  source = 5
+  err_code = 5
+
+tx LOADER_RESOLVE_AMBIENT () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && !(has_vendor_flag == 1 && vendor_state != 0) && has_cache_dir == 0 && has_env_lib == 1
+  resolved = 1
+  source = 3
+  err_code = 0
+
+tx LOADER_RESOLVE_VENDOR_FALLBACK_OK () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && has_vendor_flag == 0 && !(has_cache_dir == 0 && has_env_lib == 1) && vendor_state == 1
+  resolved = 1
+  source = 2
+  err_code = 0
+
+tx LOADER_RESOLVE_VENDOR_FALLBACK_TAMPER () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && has_vendor_flag == 0 && !(has_cache_dir == 0 && has_env_lib == 1) && vendor_state == 2
+  resolved = 1
+  source = 5
+  err_code = 5
+
+tx LOADER_RESOLVE_CACHE_OK () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && vendor_state == 0 && !(has_cache_dir == 0 && has_env_lib == 1) && cache_state == 1
+  resolved = 1
+  source = 4
+  err_code = 0
+
+tx LOADER_RESOLVE_CACHE_TAMPER () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && vendor_state == 0 && !(has_cache_dir == 0 && has_env_lib == 1) && cache_state == 2
+  resolved = 1
+  source = 5
+  err_code = 5
+
+tx LOADER_RESOLVE_MISSING () effects(state)
+  guard resolved == 0 && has_lib_dir == 0 && vendor_state == 0 && !(has_cache_dir == 0 && has_env_lib == 1) && cache_state == 0
+  resolved = 1
+  source = 5
+  err_code = 4

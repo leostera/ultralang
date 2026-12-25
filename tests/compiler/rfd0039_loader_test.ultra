@@ -3,6 +3,7 @@
 use compiler/std_pin
 use compiler/loader
 use cli/pkg_http
+use std/checker
 
 fn _test_last_slash (p: ptr u8, l) -> i64 effects(read)
   i = l - 1
@@ -173,7 +174,71 @@ test rfd0039_std_cache_cold_warm_and_tamper
   assert_eq (uc_load_target ld3 (bytes_as_ptr main_p) (bytes_len main_p) out3) 0
   assert_eq ld3.err_code 5
 
+  // 5. Explicit `--lib-dir` still beats explicit `--cache-dir` (even when cache is tampered)
+  ld4:UltracLoader = uc_loader_new (bytes_as_ptr stage) (bytes_len stage)
+  uc_loader_set_pkg_opts ld4 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  proj4 = bytes_new 64
+  assert_eq (uc_load_target ld4 (bytes_as_ptr main_p) (bytes_len main_p) proj4) 1
+  m4:bytes = ld4.merged
+  assert_ne (mem_find (bytes_as_ptr m4) (bytes_len m4) "abs_i64" 7) (-1)
+
   _ = pkg_cli_rm_rf (bytes_as_ptr root) (bytes_len root)
+end
+
+fn _test_replace_once (src:bytes, needle_p, needle_l, repl_p, repl_l) -> bytes effects(read,write,alloc)
+  sp = bytes_as_ptr src
+  sl = bytes_len src
+  idx = mem_find sp sl needle_p needle_l
+  out = bytes_new (sl + repl_l + 16)
+  if idx < 0
+    return out
+  end
+  bytes_push out sp idx
+  bytes_push out repl_p repl_l
+  bytes_push out (sp + idx + needle_l) (sl - idx - needle_l)
+  return out
+end
+
+test rfd0039_std_cache_model_check_and_mutation_kill
+  // Extract the live `state LoaderStdCache` model directly from `lib/compiler/loader.ultra`
+  raw = file_read "lib/compiler/loader.ultra" 25
+  assert (raw != 0)
+  rp = bytes_as_ptr raw
+  rl = bytes_len raw
+  st = mem_find rp rl "state LoaderStdCache" 20
+  assert (st >= 0)
+  model = bytes_new (rl - st + 16)
+  bytes_push model (rp + st) (rl - st)
+
+  // 1. Exhaustive COI BFS on the real checked-in model: 576 states, 8 invariants, 14 txs, 0 violations
+  ch:UltraChecker = checker_parse (bytes_as_ptr model) (bytes_len model)
+  assert_eq ch.status 2
+  assert_eq (checker_run ch 4096) 1
+  assert_eq (checker_ok ch) 1
+  assert_eq (checker_exhaustive ch) 1
+  assert_eq (checker_states ch) 576
+  assert_eq (checker_inv_count ch) 8
+  assert_eq (checker_tx_count ch) 14
+
+  // 2. Mutation-kill #1: drop `&& has_cache_dir == 0` on ambient resolution (reintroduces ULTRA_LIB_DIR bypass)
+  m1_old = "has_cache_dir == 0 && has_env_lib == 1\n  resolved = 1\n  source = 3"
+  m1_new = "has_env_lib == 1\n  resolved = 1\n  source = 3"
+  mut1 = _test_replace_once model m1_old (str_len m1_old) m1_new (str_len m1_new)
+  assert ((bytes_len mut1) > 0)
+  ch1:UltraChecker = checker_parse (bytes_as_ptr mut1) (bytes_len mut1)
+  assert_eq ch1.status 2
+  assert_eq (checker_run ch1 4096) 0
+  assert_eq (checker_ok ch1) 0
+
+  // 3. Mutation-kill #2: allow tampered cache to resolve cleanly instead of failing closed with err_code=5
+  m2_old = "cache_state == 2\n  resolved = 1\n  source = 5\n  err_code = 5"
+  m2_new = "cache_state == 2\n  resolved = 1\n  source = 4\n  err_code = 0"
+  mut2 = _test_replace_once model m2_old (str_len m2_old) m2_new (str_len m2_new)
+  assert ((bytes_len mut2) > 0)
+  ch2:UltraChecker = checker_parse (bytes_as_ptr mut2) (bytes_len mut2)
+  assert_eq ch2.status 2
+  assert_eq (checker_run ch2 4096) 0
+  assert_eq (checker_ok ch2) 0
 end
 
 test rfd0039_remote_lock_replace_vendor_and_jail
