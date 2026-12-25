@@ -1,0 +1,2526 @@
+// UltraLang Pure Standard Library: lib/net/tls13
+// 100% pure UltraLang RFC 8446 TLS 1.3 client (`ext:0`, zero C, zero curl/git/OpenSSL).
+//
+// Scope (RFD0039 Track T3):
+//   - Strict TLS 1.3 only (0x0304); zero TLS 1.2 fallback.
+//   - Cipher suites: TLS_AES_128_GCM_SHA256 (0x1301) and TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+//   - Key exchange: X25519 (0x001d) with HelloRetryRequest (cookie + transcript message_hash).
+//   - Extensions: SNI, ALPN ("http/1.1"), supported_versions, supported_groups,
+//     signature_algorithms, key_share.
+//   - Record layer: fragmentation, handshake reassembly, 2^14 plaintext limit,
+//     AEAD nonce/seq protection, NewSessionTicket ignored, close_notify shutdown.
+//   - Certificate & CertificateVerify verification (ECDSA P-256/P-384, RSA-PSS,
+//     RSA-PKCS#1 v1.5, X.509 v3 validity, BasicConstraints, RFC 6125 SAN/CN hostname).
+//   - Delegates CSPRNG, X25519, AES-128-GCM, and ChaCha20-Poly1305 directly to
+//     Track T1's `--ct-audit`-clean `lib/crypto/provider` (`crypto_random_bytes`,
+//     `kx_x25519_agree`, `aes_128_gcm_seal/open`, `chacha20_poly1305_aead_seal/open`).
+
+use crypto/sha256
+use crypto/sha512
+use crypto/hmac
+use encoding/base64
+use crypto/provider
+
+effect net
+
+// =============================================================================
+// 1. Public Constants, Error Enum, Config & Connection Types
+// =============================================================================
+
+const TLS13_VER_LEGACY = 0x0303
+const TLS13_VER_13 = 0x0304
+
+const TLS13_REC_CCS = 20
+const TLS13_REC_ALERT = 21
+const TLS13_REC_HANDSHAKE = 22
+const TLS13_REC_APP = 23
+
+const TLS13_MAX_PLAINTEXT = 16384
+const TLS13_MAX_CIPHERTEXT = 16640
+const TLS13_MAX_HANDSHAKE_MSG = 131072
+
+const TLS13_HS_CLIENT_HELLO = 1
+const TLS13_HS_SERVER_HELLO = 2
+const TLS13_HS_NEW_SESSION_TICKET = 4
+const TLS13_HS_ENCRYPTED_EXTENSIONS = 8
+const TLS13_HS_CERTIFICATE = 11
+const TLS13_HS_CERTIFICATE_VERIFY = 15
+const TLS13_HS_FINISHED = 20
+const TLS13_HS_KEY_UPDATE = 24
+const TLS13_HS_MESSAGE_HASH = 254
+
+const TLS13_CS_AES_128_GCM_SHA256 = 0x1301
+const TLS13_CS_CHACHA20_POLY1305_SHA256 = 0x1303
+
+const TLS13_CIPHER_AES128 = 1
+const TLS13_CIPHER_CHACHA20 = 2
+const TLS13_CIPHER_ALL = 3
+
+const TLS13_GROUP_X25519 = 0x001D
+
+const TLS13_SIG_RSA_PKCS1_SHA256 = 0x0401
+const TLS13_SIG_ECDSA_SECP256R1_SHA256 = 0x0403
+const TLS13_SIG_RSA_PKCS1_SHA384 = 0x0501
+const TLS13_SIG_ECDSA_SECP384R1_SHA384 = 0x0503
+const TLS13_SIG_RSA_PSS_RSAE_SHA256 = 0x0804
+const TLS13_SIG_RSA_PSS_RSAE_SHA384 = 0x0805
+
+const TLS13_EXT_SERVER_NAME = 0x0000
+const TLS13_EXT_SUPPORTED_GROUPS = 0x000A
+const TLS13_EXT_SIG_ALGS = 0x000D
+const TLS13_EXT_ALPN = 0x0010
+const TLS13_EXT_SUPPORTED_VERSIONS = 0x002B
+const TLS13_EXT_COOKIE = 0x002C
+const TLS13_EXT_KEY_SHARE = 0x0033
+
+const TLS13_ALERT_CLOSE_NOTIFY = 0
+const TLS13_ALERT_UNEXPECTED_MSG = 10
+const TLS13_ALERT_BAD_RECORD_MAC = 20
+const TLS13_ALERT_HANDSHAKE_FAILURE = 40
+const TLS13_ALERT_BAD_CERTIFICATE = 42
+const TLS13_ALERT_DECODE_ERROR = 50
+const TLS13_ALERT_DECRYPT_ERROR = 51
+const TLS13_ALERT_PROTOCOL_VERSION = 70
+
+const TLS13_OK = 0
+const TLS13_ERR_HANDSHAKE = -1
+const TLS13_ERR_CERT = -2
+const TLS13_ERR_ALERT = -3
+const TLS13_ERR_IO = -4
+const TLS13_ERR_CRYPTO = -5
+const TLS13_ERR_RECORD = -6
+const TLS13_ERR_TIMEOUT = -7
+
+enum Tls13Err {
+  Ok = 0,
+  Handshake = -1,
+  Cert = -2,
+  Alert = -3,
+  Io = -4,
+  Crypto = -5,
+  Record = -6,
+  Timeout = -7
+}
+
+fn tls13_err_msg (code:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new 48
+  match code
+    0 => bytes_push out "tls13: ok"
+    -1 => bytes_push out "tls13: handshake error"
+    -2 => bytes_push out "tls13: certificate verification failed"
+    -3 => bytes_push out "tls13: fatal alert received from peer"
+    -4 => bytes_push out "tls13: transport io error"
+    -5 => bytes_push out "tls13: cryptographic verification failed"
+    -6 => bytes_push out "tls13: malformed or oversized record"
+    -7 => bytes_push out "tls13: operation timed out"
+    _ => bytes_push out "tls13: unknown error"
+  end
+  return out
+
+struct Tls13Config
+  timeout_ms:i64
+  cipher_mask:i64
+  alpn:i64
+  ca_pem:i64
+  ca_path:i64
+  now_unix:i64
+  insecure_skip_verify:i64
+end
+
+fn tls13_config_default () -> Tls13Config effects(read,write,alloc)
+  cfg = alloc Tls13Config
+  cfg.timeout_ms = 15000
+  cfg.cipher_mask = TLS13_CIPHER_ALL
+  alpn = bytes_new 16
+  bytes_push alpn "http/1.1"
+  cfg.alpn = alpn
+  cfg.ca_pem = 0
+  cfg.ca_path = 0
+  cfg.now_unix = 0
+  cfg.insecure_skip_verify = 0
+  return cfg
+
+struct Tls13Conn
+  fd:i64
+  timeout_ms:i64
+  cipher:i64
+  established:i64
+  eof:i64
+  closed:i64
+  last_err:i64
+  last_alert:i64
+  handshake_ns:i64
+  hs_bytes_tx:i64
+  hs_bytes_rx:i64
+  read_enc:i64
+  write_enc:i64
+  read_key:i64
+  read_iv:i64
+  read_seq:i64
+  write_key:i64
+  write_iv:i64
+  write_seq:i64
+  rx_raw:i64
+  rx_raw_off:i64
+  hs_buf:i64
+  hs_off:i64
+  app_buf:i64
+  app_off:i64
+  transcript:i64
+  alpn_selected:i64
+end
+
+fn tls13_conn_new () -> Tls13Conn effects(read,write,alloc)
+  c = alloc Tls13Conn
+  c.fd = -1
+  c.timeout_ms = 15000
+  c.cipher = 0
+  c.established = 0
+  c.eof = 0
+  c.closed = 0
+  c.last_err = TLS13_OK
+  c.last_alert = -1
+  c.handshake_ns = 0
+  c.hs_bytes_tx = 0
+  c.hs_bytes_rx = 0
+  c.read_enc = 0
+  c.write_enc = 0
+  c.read_key = 0
+  c.read_iv = 0
+  c.read_seq = 0
+  c.write_key = 0
+  c.write_iv = 0
+  c.write_seq = 0
+  c.rx_raw = bytes_new 18432
+  c.rx_raw_off = 0
+  c.hs_buf = bytes_new 8192
+  c.hs_off = 0
+  c.app_buf = bytes_new 16384
+  c.app_off = 0
+  c.transcript = bytes_new 8192
+  c.alpn_selected = bytes_new 32
+  return c
+
+// =============================================================================
+// 2. Byte / Endian / CSPRNG Helpers
+// =============================================================================
+
+fn _u16_be (b:bytes, off:i64) -> i64 effects(read)
+  return (b[off] << 8) | b[off + 1]
+
+fn _u24_be (b:bytes, off:i64) -> i64 effects(read)
+  return (b[off] << 16) | (b[off + 1] << 8) | b[off + 2]
+
+fn _push_u16_be (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 2
+
+fn _push_u24_be (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 3
+
+fn _push_u32_be (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out ((v >> 24) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 4
+
+fn _push_u64_le (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((ushr v 8) & 255)
+  bytes_push_u8 out ((ushr v 16) & 255)
+  bytes_push_u8 out ((ushr v 24) & 255)
+  bytes_push_u8 out ((ushr v 32) & 255)
+  bytes_push_u8 out ((ushr v 40) & 255)
+  bytes_push_u8 out ((ushr v 48) & 255)
+  bytes_push_u8 out ((ushr v 56) & 255)
+  return 8
+
+fn _bytes_slice (src:bytes, off:i64, n:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new (if n > 0 then n else 1 end)
+  if n > 0
+    bytes_push out ((bytes_as_ptr src) + off) n
+  end
+  return out
+
+fn _bytes_zero (n:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new (if n > 0 then n else 1 end)
+  for i in 0..n
+    bytes_push_u8 out 0
+  end
+  return out
+
+fn _bytes_eq (a:bytes, b:bytes) -> i64 effects(read)
+  if a == 0 || b == 0; return 0; end
+  la = bytes_len a
+  if la != (bytes_len b); return 0; end
+  if la == 0; return 1; end
+  return mem_eq (bytes_as_ptr a) (bytes_as_ptr b) la
+
+// Reads `n` cryptographically random bytes from `/dev/urandom`, falling back to
+// a SHA-256 `clock_ns` + counter DRBG when `/dev/urandom` is unavailable (e.g. WASI).
+// Reads `n` cryptographically random bytes via `crypto_random_bytes` (OS CSPRNG:
+// /dev/urandom on macOS/Linux, BCryptGenRandom on Windows), falling back to a
+// SHA-256 DRBG only on targets without an OS RNG (e.g. WASI).
+fn _tls13_rand_bytes (out:bytes, n:i64) -> i64 effects(read,write,alloc,io)
+  bytes_clear out
+  if n <= 0; return 0; end
+  tmp = bytes_new n
+  for i in 0..n; bytes_push_u8 tmp 0; end
+  if (crypto_random_bytes (bytes_as_ptr tmp) n) == 0
+    bytes_push out (bytes_as_ptr tmp) n
+    return n
+  end
+  // Fallback DRBG (WASI / restricted sandboxes without OS RNG)
+  seed = bytes_new 64
+  _push_u64_le seed (clock_ns)
+  _push_u64_le seed n
+  _push_u64_le seed (bytes_as_ptr out)
+  ctr = 1
+  while (bytes_len out) < n
+    _push_u64_le seed (clock_ns)
+    _push_u64_le seed ctr
+    blk = bytes_new 32
+    crypto_sha256_raw (bytes_as_ptr seed) (bytes_len seed) blk
+    rem = n - (bytes_len out)
+    take = if rem < 32 then rem else 32 end
+    bytes_push out (bytes_as_ptr blk) take
+    bytes_clear seed
+    bytes_push seed (bytes_as_ptr blk) 32
+    ctr += 1
+  end
+  return n
+
+// =============================================================================
+// 3. RFC 8446 §7.1 Key Schedule (HKDF-Expand-Label & Derive-Secret)
+// =============================================================================
+
+fn tls13_hkdf_expand_label (secret:bytes, label:bytes, ctx:bytes, out_len:i64) -> bytes effects(read,write,alloc,trap)
+  if secret == 0 || label == 0 || out_len < 0 || out_len > 255
+    return 0
+  end
+  llen = bytes_len label
+  clen = if ctx == 0 then 0 else (bytes_len ctx) end
+  info = bytes_new (10 + llen + clen)
+  _push_u16_be info out_len
+  bytes_push_u8 info (6 + llen)
+  bytes_push info "tls13 "
+  if llen > 0
+    bytes_push info (bytes_as_ptr label) llen
+  end
+  bytes_push_u8 info clen
+  if clen > 0
+    bytes_push info (bytes_as_ptr ctx) clen
+  end
+  return hkdf_sha256_expand secret info out_len
+
+fn tls13_ks_derive_secret (secret:bytes, label:bytes, transcript_hash:bytes) -> bytes effects(read,write,alloc,trap)
+  return tls13_hkdf_expand_label secret label transcript_hash 32
+
+fn _tls13_label (p: ptr u8, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new n
+  bytes_push b p n
+  return b
+
+fn _tls13_sha256_empty () -> bytes effects(read,write,alloc)
+  out = bytes_new 32
+  empty = bytes_new 1
+  crypto_sha256_raw (bytes_as_ptr empty) 0 out
+  return out
+
+// Computes RFC 8446 §7.1 Early Secret (no PSK): HKDF-Extract(0, 0^32).
+fn tls13_early_secret () -> bytes effects(read,write,alloc)
+  z32 = _bytes_zero 32
+  return hkdf_sha256_extract z32 z32
+
+// Computes RFC 8446 §7.1 Handshake Secret from Early Secret + X25519 shared secret.
+fn tls13_handshake_secret (early:bytes, shared_secret:bytes) -> bytes effects(read,write,alloc,trap)
+  lbl = _tls13_label "derived" 7
+  derived = tls13_ks_derive_secret early lbl (_tls13_sha256_empty)
+  return hkdf_sha256_extract derived shared_secret
+
+// Computes RFC 8446 §7.1 Master Secret from Handshake Secret.
+fn tls13_master_secret (hs_secret:bytes) -> bytes effects(read,write,alloc,trap)
+  lbl = _tls13_label "derived" 7
+  derived = tls13_ks_derive_secret hs_secret lbl (_tls13_sha256_empty)
+  z32 = _bytes_zero 32
+  return hkdf_sha256_extract derived z32
+
+// Derives traffic key (16B for AES-128-GCM, 32B for ChaCha20-Poly1305) from a traffic secret.
+fn tls13_traffic_key (traffic_secret:bytes, cipher:i64) -> bytes effects(read,write,alloc,trap)
+  klen = if cipher == TLS13_CS_CHACHA20_POLY1305_SHA256 then 32 else 16 end
+  lbl = _tls13_label "key" 3
+  return tls13_hkdf_expand_label traffic_secret lbl 0 klen
+
+// Derives 12-byte traffic IV from a traffic secret.
+fn tls13_traffic_iv (traffic_secret:bytes) -> bytes effects(read,write,alloc,trap)
+  lbl = _tls13_label "iv" 2
+  return tls13_hkdf_expand_label traffic_secret lbl 0 12
+
+// Computes Finished verify_data = HMAC-SHA256(HKDF-Expand-Label(base_secret, "finished", "", 32), transcript_hash).
+fn tls13_finished_mac (base_secret:bytes, transcript_hash:bytes) -> bytes effects(read,write,alloc,trap)
+  lbl = _tls13_label "finished" 8
+  fk = tls13_hkdf_expand_label base_secret lbl 0 32
+  return hmac_sha256 fk transcript_hash
+
+// =============================================================================
+// 4. Crypto Seam: Delegation to Track T1 `lib/crypto/provider` (--ct-audit clean)
+// =============================================================================
+
+fn _tls13_crypto_x25519 (out32:bytes, scalar32:bytes, point32:bytes) -> i64 effects(read,write,alloc)
+  if out32 == 0 || scalar32 == 0 || point32 == 0; return -1; end
+  if (bytes_len scalar32) != 32 || (bytes_len point32) != 32; return -1; end
+  bytes_clear out32
+  for i in 0..32; bytes_push_u8 out32 0; end
+  if (kx_x25519_agree (bytes_as_ptr out32) (bytes_as_ptr scalar32) (bytes_as_ptr point32)) != 0
+    bytes_clear out32
+    return -1
+  end
+  return 0
+
+fn _tls13_crypto_x25519_pub (pub32:bytes, priv32:bytes) -> i64 effects(read,write,alloc)
+  bp = _bytes_zero 32
+  bp[0] = 9
+  return _tls13_crypto_x25519 pub32 priv32 bp
+
+fn _tls13_crypto_aes_gcm_encrypt (key16:bytes, iv12:bytes, aad:bytes, pt_p: ptr? u8, pt_len:i64, out:bytes) -> i64 effects(read,write,alloc)
+  if key16 == 0 || iv12 == 0 || out == 0; return -1; end
+  if (bytes_len key16) != 16 || (bytes_len iv12) != 12 || pt_len < 0; return -1; end
+  bytes_clear out
+  ct_buf = bytes_new (if pt_len > 0 then pt_len else 1 end)
+  for i in 0..pt_len; bytes_push_u8 ct_buf 0; end
+  tag = bytes_new 16
+  for i in 0..16; bytes_push_u8 tag 0; end
+  aad_p = if aad == 0 then ptr_cast(u8, 0) else (bytes_as_ptr aad) end
+  aad_len = if aad == 0 then 0 else (bytes_len aad) end
+  ct_p = if pt_len > 0 then (bytes_as_ptr ct_buf) else ptr_cast(u8, 0) end
+  if (aes_128_gcm_seal (bytes_as_ptr key16) (bytes_as_ptr iv12) aad_p aad_len pt_p pt_len ct_p (bytes_as_ptr tag)) != 0
+    return -1
+  end
+  if pt_len > 0; bytes_push out (bytes_as_ptr ct_buf) pt_len; end
+  bytes_push out (bytes_as_ptr tag) 16
+  return 0
+
+fn _tls13_crypto_aes_gcm_decrypt (key16:bytes, iv12:bytes, aad:bytes, ct_p: ptr? u8, ct_total:i64, out:bytes) -> i64 effects(read,write,alloc)
+  if key16 == 0 || iv12 == 0 || out == 0 || ct_p == 0; return -1; end
+  if (bytes_len key16) != 16 || (bytes_len iv12) != 12 || ct_total < 16; return -1; end
+  bytes_clear out
+  ct_len = ct_total - 16
+  pt_buf = bytes_new (if ct_len > 0 then ct_len else 1 end)
+  for i in 0..ct_len; bytes_push_u8 pt_buf 0; end
+  aad_p = if aad == 0 then ptr_cast(u8, 0) else (bytes_as_ptr aad) end
+  aad_len = if aad == 0 then 0 else (bytes_len aad) end
+  pt_p = if ct_len > 0 then (bytes_as_ptr pt_buf) else ptr_cast(u8, 0) end
+  if (aes_128_gcm_open (bytes_as_ptr key16) (bytes_as_ptr iv12) aad_p aad_len ct_p ct_len (ct_p + ct_len) pt_p) != 0
+    return -1
+  end
+  if ct_len > 0; bytes_push out (bytes_as_ptr pt_buf) ct_len; end
+  return 0
+
+fn _tls13_crypto_chacha_encrypt (key32:bytes, iv12:bytes, aad:bytes, pt_p: ptr? u8, pt_len:i64, out:bytes) -> i64 effects(read,write,alloc)
+  if key32 == 0 || iv12 == 0 || out == 0; return -1; end
+  if (bytes_len key32) != 32 || (bytes_len iv12) != 12 || pt_len < 0; return -1; end
+  bytes_clear out
+  ct_buf = bytes_new (if pt_len > 0 then pt_len else 1 end)
+  for i in 0..pt_len; bytes_push_u8 ct_buf 0; end
+  tag = bytes_new 16
+  for i in 0..16; bytes_push_u8 tag 0; end
+  aad_p = if aad == 0 then ptr_cast(u8, 0) else (bytes_as_ptr aad) end
+  aad_len = if aad == 0 then 0 else (bytes_len aad) end
+  ct_p = if pt_len > 0 then (bytes_as_ptr ct_buf) else ptr_cast(u8, 0) end
+  if (chacha20_poly1305_aead_seal (bytes_as_ptr key32) (bytes_as_ptr iv12) aad_p aad_len pt_p pt_len ct_p (bytes_as_ptr tag)) != 0
+    return -1
+  end
+  if pt_len > 0; bytes_push out (bytes_as_ptr ct_buf) pt_len; end
+  bytes_push out (bytes_as_ptr tag) 16
+  return 0
+
+fn _tls13_crypto_chacha_decrypt (key32:bytes, iv12:bytes, aad:bytes, ct_p: ptr? u8, ct_total:i64, out:bytes) -> i64 effects(read,write,alloc)
+  if key32 == 0 || iv12 == 0 || out == 0 || ct_p == 0; return -1; end
+  if (bytes_len key32) != 32 || (bytes_len iv12) != 12 || ct_total < 16; return -1; end
+  bytes_clear out
+  ct_len = ct_total - 16
+  pt_buf = bytes_new (if ct_len > 0 then ct_len else 1 end)
+  for i in 0..ct_len; bytes_push_u8 pt_buf 0; end
+  aad_p = if aad == 0 then ptr_cast(u8, 0) else (bytes_as_ptr aad) end
+  aad_len = if aad == 0 then 0 else (bytes_len aad) end
+  pt_p = if ct_len > 0 then (bytes_as_ptr pt_buf) else ptr_cast(u8, 0) end
+  if (chacha20_poly1305_aead_open (bytes_as_ptr key32) (bytes_as_ptr iv12) aad_p aad_len ct_p ct_len (ct_p + ct_len) pt_p) != 0
+    return -1
+  end
+  if ct_len > 0; bytes_push out (bytes_as_ptr pt_buf) ct_len; end
+  return 0
+
+// =============================================================================
+// 7. BigInt (radix 2^16) + RSA (PKCS#1 v1.5 / PSS) + ECDSA (P-256 / P-384)
+// =============================================================================
+
+fn _bi_from_be (b:bytes, off:i64, len:i64, nlimbs:i64) -> i64[] effects(read,write,alloc)
+  a = array i64 nlimbs
+  for i in 0..nlimbs; a[i] = 0; end
+  for i in 0..len
+    bv = b[off + len - 1 - i]
+    li = i >> 1
+    if li < nlimbs
+      if (i & 1) == 0
+        a[li] = a[li] | bv
+      else
+        a[li] = a[li] | (bv << 8)
+      end
+    end
+  end
+  return a
+
+fn _bi_to_be (a:i64[], n:i64, out:bytes, out_len:i64) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  i = out_len - 1
+  while i >= 0
+    li = i >> 1
+    v = if li < n then a[li] else 0 end
+    if (i & 1) == 0
+      bytes_push_u8 out (v & 255)
+    else
+      bytes_push_u8 out ((v >> 8) & 255)
+    end
+    i -= 1
+  end
+  return out_len
+
+fn _bi_is_zero (a:i64[], n:i64) -> i64 effects(read)
+  for i in 0..n
+    if a[i] != 0; return 0; end
+  end
+  return 1
+
+fn _bi_cmp (a:i64[], b:i64[], n:i64) -> i64 effects(read)
+  i = n - 1
+  while i >= 0
+    if a[i] < b[i]; return -1; end
+    if a[i] > b[i]; return 1; end
+    i -= 1
+  end
+  return 0
+
+fn _bi_sub_in_place (a:i64[], b:i64[], n:i64) -> i64 effects(read,write)
+  borrow = 0
+  for i in 0..n
+    d = a[i] - b[i] - borrow
+    if d < 0
+      a[i] = d + 65536
+      borrow = 1
+    else
+      a[i] = d
+      borrow = 0
+    end
+  end
+  return borrow
+
+fn _bi_add_mod (a:i64[], b:i64[], m:i64[], n:i64) -> i64[] effects(read,write,alloc)
+  r = array i64 n
+  carry = 0
+  for i in 0..n
+    s = a[i] + b[i] + carry
+    r[i] = s & 65535
+    carry = ushr s 16
+  end
+  if carry != 0 || (_bi_cmp r m n) >= 0
+    _bi_sub_in_place r m n
+  end
+  return r
+
+fn _bi_sub_mod (a:i64[], b:i64[], m:i64[], n:i64) -> i64[] effects(read,write,alloc)
+  r = array i64 n
+  for i in 0..n; r[i] = a[i]; end
+  if (_bi_sub_in_place r b n) != 0
+    carry = 0
+    for i in 0..n
+      s = r[i] + m[i] + carry
+      r[i] = s & 65535
+      carry = ushr s 16
+    end
+  end
+  return r
+
+fn _bi_bit_len (a:i64[], n:i64) -> i64 effects(read)
+  i = n - 1
+  while i >= 0
+    v = a[i]
+    if v != 0
+      b = 15
+      while b >= 0
+        if ((v >> b) & 1) != 0
+          return i * 16 + b + 1
+        end
+        b -= 1
+      end
+    end
+    i -= 1
+  end
+  return 0
+
+fn _bi_get_bit (a:i64[], n:i64, bit:i64) -> i64 effects(read)
+  li = bit >> 4
+  if li >= n; return 0; end
+  return (a[li] >> (bit & 15)) & 1
+
+// Reduces `prod` (2*n limbs) modulo `m` (n limbs) via shift-subtract (exact, zero overflow).
+fn _bi_mod_wide (prod:i64[], pn:i64, m:i64[], n:i64) -> i64[] effects(read,write,alloc)
+  rem = array i64 (n + 1)
+  for i in 0..(n + 1); rem[i] = 0; end
+  top = _bi_bit_len prod pn
+  bit = top - 1
+  while bit >= 0
+    // rem = (rem << 1) | bit(prod, bit)
+    carry = _bi_get_bit prod pn bit
+    for i in 0..(n + 1)
+      nv = (rem[i] << 1) | carry
+      rem[i] = nv & 65535
+      carry = ushr nv 16
+    end
+    // if rem >= m: rem -= m
+    ge = 0
+    if rem[n] != 0
+      ge = 1
+    else
+      if (_bi_cmp rem m n) >= 0; ge = 1; end
+    end
+    if ge != 0
+      borrow = 0
+      for i in 0..n
+        d = rem[i] - m[i] - borrow
+        if d < 0
+          rem[i] = d + 65536
+          borrow = 1
+        else
+          rem[i] = d
+          borrow = 0
+        end
+      end
+      rem[n] -= borrow
+    end
+    bit -= 1
+  end
+  out = array i64 n
+  for i in 0..n; out[i] = rem[i]; end
+  return out
+
+fn _bi_mul_mod (a:i64[], b:i64[], m:i64[], n:i64) -> i64[] effects(read,write,alloc)
+  prod = array i64 (n * 2)
+  for i in 0..(n * 2); prod[i] = 0; end
+  for i in 0..n
+    ai = a[i]
+    if ai != 0
+      carry = 0
+      for j in 0..n
+        s = prod[i + j] + ai * b[j] + carry
+        prod[i + j] = s & 65535
+        carry = ushr s 16
+      end
+      prod[i + n] += carry
+    end
+  end
+  return _bi_mod_wide prod (n * 2) m n
+
+fn _bi_pow_mod (base:i64[], exp:i64[], exp_n:i64, m:i64[], n:i64) -> i64[] effects(read,write,alloc)
+  res = array i64 n
+  res[0] = 1
+  for i in 1..n; res[i] = 0; end
+  b = _bi_mod_wide base n m n
+  bits = _bi_bit_len exp exp_n
+  for i in 0..bits
+    if (_bi_get_bit exp exp_n i) != 0
+      res = _bi_mul_mod res b m n
+    end
+    if i + 1 < bits
+      b = _bi_mul_mod b b m n
+    end
+  end
+  return res
+
+// Modular inverse via Fermat's Little Theorem: a^(p-2) mod p (prime modulus p).
+fn _bi_inv_prime (a:i64[], p:i64[], n:i64) -> i64[] effects(read,write,alloc)
+  pm2 = array i64 n
+  for i in 0..n; pm2[i] = p[i]; end
+  two = array i64 n
+  two[0] = 2
+  for i in 1..n; two[i] = 0; end
+  _bi_sub_in_place pm2 two n
+  return _bi_pow_mod a pm2 n p n
+
+// --- ECDSA P-256 & P-384 Jacobian Curve Verification ---
+
+struct EcCurve
+  nlimbs:i64
+  coord_bytes:i64
+  p:i64[]
+  n:i64[]
+  gx:i64[]
+  gy:i64[]
+end
+
+fn _hex_to_bytes (s: ptr u8, slen:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new (slen >> 1)
+  i = 0
+  while i + 1 < slen
+    c0 = s[i]; c1 = s[i + 1]
+    v0 = if c0 >= '0' && c0 <= '9' then (c0 - '0') elif c0 >= 'a' && c0 <= 'f' then (c0 - 'a' + 10) else (c0 - 'A' + 10) end
+    v1 = if c1 >= '0' && c1 <= '9' then (c1 - '0') elif c1 >= 'a' && c1 <= 'f' then (c1 - 'a' + 10) else (c1 - 'A' + 10) end
+    bytes_push_u8 out ((v0 << 4) | v1)
+    i += 2
+  end
+  return out
+
+fn _ec_curve_p256 () -> EcCurve effects(read,write,alloc)
+  c = alloc EcCurve
+  c.nlimbs = 16
+  c.coord_bytes = 32
+  pb = _hex_to_bytes "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff" 64
+  nb = _hex_to_bytes "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" 64
+  gxb = _hex_to_bytes "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" 64
+  gyb = _hex_to_bytes "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5" 64
+  c.p = _bi_from_be pb 0 32 16
+  c.n = _bi_from_be nb 0 32 16
+  c.gx = _bi_from_be gxb 0 32 16
+  c.gy = _bi_from_be gyb 0 32 16
+  return c
+
+fn _ec_curve_p384 () -> EcCurve effects(read,write,alloc)
+  c = alloc EcCurve
+  c.nlimbs = 24
+  c.coord_bytes = 48
+  pb = _hex_to_bytes "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff" 96
+  nb = _hex_to_bytes "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973" 96
+  gxb = _hex_to_bytes "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7" 96
+  gyb = _hex_to_bytes "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f" 96
+  c.p = _bi_from_be pb 0 48 24
+  c.n = _bi_from_be nb 0 48 24
+  c.gx = _bi_from_be gxb 0 48 24
+  c.gy = _bi_from_be gyb 0 48 24
+  return c
+
+fn _ec_curve_p521 () -> EcCurve effects(read,write,alloc)
+  c = alloc EcCurve
+  c.nlimbs = 33
+  c.coord_bytes = 66
+  pb = _hex_to_bytes "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" 132
+  nb = _hex_to_bytes "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409" 132
+  gxb = _hex_to_bytes "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66" 132
+  gyb = _hex_to_bytes "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650" 132
+  c.p = _bi_from_be pb 0 66 33
+  c.n = _bi_from_be nb 0 66 33
+  c.gx = _bi_from_be gxb 0 66 33
+  c.gy = _bi_from_be gyb 0 66 33
+  return c
+
+struct EcJacPt
+  x:i64[]
+  y:i64[]
+  z:i64[]
+  inf:i64
+end
+
+fn _ec_jac_inf (nl:i64) -> EcJacPt effects(read,write,alloc)
+  pt = alloc EcJacPt
+  pt.x = array i64 nl
+  pt.y = array i64 nl
+  pt.z = array i64 nl
+  pt.inf = 1
+  return pt
+
+fn _ec_jac_from_aff (x:i64[], y:i64[], nl:i64) -> EcJacPt effects(read,write,alloc)
+  pt = alloc EcJacPt
+  pt.x = array i64 nl
+  pt.y = array i64 nl
+  pt.z = array i64 nl
+  for i in 0..nl
+    pt.x[i] = x[i]
+    pt.y[i] = y[i]
+    pt.z[i] = 0
+  end
+  pt.z[0] = 1
+  pt.inf = 0
+  return pt
+
+// Jacobian point doubling for curves with a = -3 (P-256 and P-384).
+fn _ec_jac_double (pt:EcJacPt, c:EcCurve) -> EcJacPt effects(read,write,alloc)
+  nl = c.nlimbs
+  p = c.p
+  if pt.inf != 0 || (_bi_is_zero pt.y nl) != 0
+    return _ec_jac_inf nl
+  end
+  delta = _bi_mul_mod pt.z pt.z p nl
+  gamma = _bi_mul_mod pt.y pt.y p nl
+  beta = _bi_mul_mod pt.x gamma p nl
+  // alpha = 3 * (X - delta) * (X + delta)
+  xm = _bi_sub_mod pt.x delta p nl
+  xp = _bi_add_mod pt.x delta p nl
+  t = _bi_mul_mod xm xp p nl
+  t2 = _bi_add_mod t t p nl
+  alpha = _bi_add_mod t2 t p nl
+  // X3 = alpha^2 - 8*beta
+  a2 = _bi_mul_mod alpha alpha p nl
+  b2 = _bi_add_mod beta beta p nl
+  b4 = _bi_add_mod b2 b2 p nl
+  b8 = _bi_add_mod b4 b4 p nl
+  x3 = _bi_sub_mod a2 b8 p nl
+  // Z3 = (Y + Z)^2 - gamma - delta
+  yz = _bi_add_mod pt.y pt.z p nl
+  yz2 = _bi_mul_mod yz yz p nl
+  z3 = _bi_sub_mod (_bi_sub_mod yz2 gamma p nl) delta p nl
+  // Y3 = alpha * (4*beta - X3) - 8*gamma^2
+  g2 = _bi_mul_mod gamma gamma p nl
+  g4 = _bi_add_mod g2 g2 p nl
+  g8 = _bi_add_mod g4 g4 p nl
+  g8 = _bi_add_mod g8 g8 p nl
+  y3 = _bi_sub_mod (_bi_mul_mod alpha (_bi_sub_mod b4 x3 p nl) p nl) g8 p nl
+  out = alloc EcJacPt
+  out.x = x3; out.y = y3; out.z = z3; out.inf = 0
+  return out
+
+// Jacobian + Affine mixed addition (`q` has Z=1).
+fn _ec_jac_add_aff (pt:EcJacPt, qx:i64[], qy:i64[], c:EcCurve) -> EcJacPt effects(read,write,alloc)
+  nl = c.nlimbs
+  p = c.p
+  if pt.inf != 0
+    return _ec_jac_from_aff qx qy nl
+  end
+  z1z1 = _bi_mul_mod pt.z pt.z p nl
+  u2 = _bi_mul_mod qx z1z1 p nl
+  s2 = _bi_mul_mod qy (_bi_mul_mod pt.z z1z1 p nl) p nl
+  h = _bi_sub_mod u2 pt.x p nl
+  r = _bi_sub_mod s2 pt.y p nl
+  if (_bi_is_zero h nl) != 0
+    if (_bi_is_zero r nl) != 0
+      return _ec_jac_double pt c
+    end
+    return _ec_jac_inf nl
+  end
+  hh = _bi_mul_mod h h p nl
+  hhh = _bi_mul_mod h hh p nl
+  v = _bi_mul_mod pt.x hh p nl
+  v2 = _bi_add_mod v v p nl
+  x3 = _bi_sub_mod (_bi_sub_mod (_bi_mul_mod r r p nl) hhh p nl) v2 p nl
+  y3 = _bi_sub_mod (_bi_mul_mod r (_bi_sub_mod v x3 p nl) p nl) (_bi_mul_mod pt.y hhh p nl) p nl
+  z3 = _bi_mul_mod pt.z h p nl
+  out = alloc EcJacPt
+  out.x = x3; out.y = y3; out.z = z3; out.inf = 0
+  return out
+
+// Simultaneous Shamir double-scalar multiplication: u1*G + u2*Q.
+fn _ec_shamir_mul (u1:i64[], u2:i64[], qx:i64[], qy:i64[], c:EcCurve) -> EcJacPt effects(read,write,alloc)
+  nl = c.nlimbs
+  // Precompute G + Q in affine
+  g_jac = _ec_jac_from_aff c.gx c.gy nl
+  gq_jac = _ec_jac_add_aff g_jac qx qy c
+  has_gq = 0
+  gqx = array i64 nl
+  gqy = array i64 nl
+  if gq_jac.inf == 0
+    zi = _bi_inv_prime gq_jac.z c.p nl
+    zi2 = _bi_mul_mod zi zi c.p nl
+    zi3 = _bi_mul_mod zi2 zi c.p nl
+    gqx = _bi_mul_mod gq_jac.x zi2 c.p nl
+    gqy = _bi_mul_mod gq_jac.y zi3 c.p nl
+    has_gq = 1
+  end
+
+  b1 = _bi_bit_len u1 nl
+  b2 = _bi_bit_len u2 nl
+  top = if b1 > b2 then b1 else b2 end
+  acc = _ec_jac_inf nl
+  bit = top - 1
+  while bit >= 0
+    if acc.inf == 0
+      acc = _ec_jac_double acc c
+    end
+    k1 = _bi_get_bit u1 nl bit
+    k2 = _bi_get_bit u2 nl bit
+    if k1 != 0 && k2 != 0
+      if has_gq != 0
+        acc = _ec_jac_add_aff acc gqx gqy c
+      else
+        acc = _ec_jac_add_aff acc c.gx c.gy c
+        acc = _ec_jac_add_aff acc qx qy c
+      end
+    elif k1 != 0
+      acc = _ec_jac_add_aff acc c.gx c.gy c
+    elif k2 != 0
+      acc = _ec_jac_add_aff acc qx qy c
+    end
+    bit -= 1
+  end
+  return acc
+
+// Parses DER ECDSA signature `SEQUENCE { INTEGER r, INTEGER s }` and verifies against
+// uncompressed EC point `0x04 || Qx || Qy` and message digest `hash_b`.
+fn _ecdsa_verify_der (curve_id:i64, pub_b:bytes, hash_b:bytes, sig_der:bytes) -> i64 effects(read,write,alloc)
+  c = if curve_id == 521 then (_ec_curve_p521) elif curve_id == 384 then (_ec_curve_p384) else (_ec_curve_p256) end
+  cb = c.coord_bytes
+  nl = c.nlimbs
+  if pub_b == 0 || (bytes_len pub_b) != (1 + cb * 2) || pub_b[0] != 4
+    return 0
+  end
+  if hash_b == 0 || (bytes_len hash_b) < 20 || sig_der == 0
+    return 0
+  end
+  // Parse DER SEQUENCE { INTEGER r, INTEGER s }
+  slen = bytes_len sig_der
+  if slen < 8 || sig_der[0] != 0x30; return 0; end
+  pos = 1
+  seq_len = sig_der[pos]; pos += 1
+  if (seq_len & 0x80) != 0
+    nb = seq_len & 0x7F
+    if nb != 1 || pos >= slen; return 0; end
+    seq_len = sig_der[pos]; pos += 1
+  end
+  if pos + seq_len > slen; return 0; end
+  if sig_der[pos] != 0x02; return 0; end
+  pos += 1
+  rlen = sig_der[pos]; pos += 1
+  if pos + rlen >= slen; return 0; end
+  roff = pos
+  while rlen > 0 && sig_der[roff] == 0; roff += 1; rlen -= 1; end
+  if rlen <= 0 || rlen > cb; return 0; end
+  pos += (sig_der[pos - 1])
+  if pos + 2 >= slen || sig_der[pos] != 0x02; return 0; end
+  pos += 1
+  s_len = sig_der[pos]; pos += 1
+  if pos + s_len > slen; return 0; end
+  soff = pos
+  while s_len > 0 && sig_der[soff] == 0; soff += 1; s_len -= 1; end
+  if s_len <= 0 || s_len > cb; return 0; end
+
+  r = _bi_from_be sig_der roff rlen nl
+  s = _bi_from_be sig_der soff s_len nl
+  if (_bi_is_zero r nl) != 0 || (_bi_cmp r c.n nl) >= 0; return 0; end
+  if (_bi_is_zero s nl) != 0 || (_bi_cmp s c.n nl) >= 0; return 0; end
+
+  qx = _bi_from_be pub_b 1 cb nl
+  qy = _bi_from_be pub_b (1 + cb) cb nl
+  if (_bi_cmp qx c.p nl) >= 0 || (_bi_cmp qy c.p nl) >= 0; return 0; end
+
+  hlen = bytes_len hash_b
+  take = if hlen < cb then hlen else cb end
+  z = _bi_from_be hash_b 0 take nl
+  if (_bi_cmp z c.n nl) >= 0; _bi_sub_in_place z c.n nl; end
+  w = _bi_inv_prime s c.n nl
+  u1 = _bi_mul_mod z w c.n nl
+  u2 = _bi_mul_mod r w c.n nl
+
+  pt = _ec_shamir_mul u1 u2 qx qy c
+  if pt.inf != 0; return 0; end
+  zi = _bi_inv_prime pt.z c.p nl
+  zi2 = _bi_mul_mod zi zi c.p nl
+  rx = _bi_mul_mod pt.x zi2 c.p nl
+  if (_bi_cmp rx c.n nl) >= 0; _bi_sub_in_place rx c.n nl; end
+  return (_bi_cmp rx r nl) == 0
+
+// --- RSA PKCS#1 v1.5 & RSA-PSS Verification (SHA-256 / SHA-384) ---
+
+fn _mgf1_sha (seed:bytes, out_len:i64, use_sha384:i64) -> bytes effects(read,write,alloc)
+  hlen = if use_sha384 != 0 then 48 else 32 end
+  out = bytes_new (out_len + hlen)
+  ctr = 0
+  inp = bytes_new ((bytes_len seed) + 4)
+  blk = bytes_new hlen
+  while (bytes_len out) < out_len
+    bytes_clear inp
+    bytes_push inp (bytes_as_ptr seed) (bytes_len seed)
+    _push_u32_be inp ctr
+    bytes_clear blk
+    if use_sha384 != 0
+      sha384_raw (bytes_as_ptr inp) (bytes_len inp) blk
+    else
+      crypto_sha256_raw (bytes_as_ptr inp) (bytes_len inp) blk
+    end
+    rem = out_len - (bytes_len out)
+    take = if rem < hlen then rem else hlen end
+    bytes_push out (bytes_as_ptr blk) take
+    ctr += 1
+  end
+  return out
+
+// Verifies RSA signature (`is_pss == 1` for RSASSA-PSS, `0` for PKCS#1 v1.5).
+// `mod_b` and `exp_b` are big-endian unsigned modulus and public exponent bytes.
+fn _rsa_verify (mod_b:bytes, exp_b:bytes, hash_b:bytes, sig_b:bytes, is_pss:i64, use_sha384:i64) -> i64 effects(read,write,alloc)
+  if mod_b == 0 || exp_b == 0 || hash_b == 0 || sig_b == 0; return 0; end
+  // Strip leading zero padding on modulus & exponent
+  moff = 0; mlen = bytes_len mod_b
+  while mlen > 0 && mod_b[moff] == 0; moff += 1; mlen -= 1; end
+  if mlen < 128 || mlen > 512; return 0; end
+  if (bytes_len sig_b) != mlen; return 0; end
+  eoff = 0; elen = bytes_len exp_b
+  while elen > 0 && exp_b[eoff] == 0; eoff += 1; elen -= 1; end
+  if elen <= 0 || elen > 8; return 0; end
+
+  nl = (mlen + 1) >> 1
+  enl = (elen + 1) >> 1
+  m_bi = _bi_from_be mod_b moff mlen nl
+  e_bi = _bi_from_be exp_b eoff elen enl
+  s_bi = _bi_from_be sig_b 0 mlen nl
+  if (_bi_cmp s_bi m_bi nl) >= 0; return 0; end
+
+  em_bi = _bi_pow_mod s_bi e_bi enl m_bi nl
+  em = bytes_new mlen
+  _bi_to_be em_bi nl em mlen
+
+  hlen = if use_sha384 != 0 then 48 else 32 end
+  if (bytes_len hash_b) != hlen; return 0; end
+
+  if is_pss == 0
+    // EMSA-PKCS1-v1_5: 0x00 0x01 0xFF...0xFF 0x00 DigestInfo || H
+    di = if use_sha384 != 0 then (_hex_to_bytes "3041300d060960864801650304020205000430" 38) else (_hex_to_bytes "3031300d060960864801650304020105000420" 38) end
+    dilen = bytes_len di
+    ps_len = mlen - dilen - hlen - 3
+    if ps_len < 8; return 0; end
+    if em[0] != 0 || em[1] != 1; return 0; end
+    for i in 0..ps_len
+      if em[2 + i] != 0xFF; return 0; end
+    end
+    if em[2 + ps_len] != 0; return 0; end
+    off = 3 + ps_len
+    if (mem_eq ((bytes_as_ptr em) + off) (bytes_as_ptr di) dilen) == 0; return 0; end
+    return mem_eq ((bytes_as_ptr em) + off + dilen) (bytes_as_ptr hash_b) hlen
+  end
+
+  // EMSA-PSS-VERIFY (RFC 8017 §9.1.2, emBits = modBits - 1)
+  top_byte = mod_b[moff]
+  top_bits = 8
+  tb = top_byte
+  while top_bits > 0 && ((tb & 0x80) == 0); tb = tb << 1; top_bits -= 1; end
+  em_bits = (mlen - 1) * 8 + top_bits - 1
+  unused_bits = mlen * 8 - em_bits
+  if em[mlen - 1] != 0xBC; return 0; end
+  if unused_bits > 0
+    hi_mask = (0xFF << (8 - unused_bits)) & 0xFF
+    if (em[0] & hi_mask) != 0; return 0; end
+  end
+  db_len = mlen - hlen - 1
+  if db_len < hlen + 2; return 0; end
+  h_prime = _bytes_slice em db_len hlen
+  mask = _mgf1_sha h_prime db_len use_sha384
+  db = bytes_new db_len
+  for i in 0..db_len
+    bytes_push_u8 db (em[i] ^ mask[i])
+  end
+  if unused_bits > 0
+    db[0] = db[0] & (0xFF >> unused_bits)
+  end
+  // Scan 0x00* || 0x01 || salt (salt_len == hlen for TLS 1.3 RSA-PSS)
+  ps_end = db_len - hlen - 1
+  for i in 0..ps_end
+    if db[i] != 0; return 0; end
+  end
+  if db[ps_end] != 1; return 0; end
+  m_prime = bytes_new (8 + hlen + hlen)
+  for i in 0..8; bytes_push_u8 m_prime 0; end
+  bytes_push m_prime (bytes_as_ptr hash_b) hlen
+  bytes_push m_prime ((bytes_as_ptr db) + ps_end + 1) hlen
+  h2 = bytes_new hlen
+  if use_sha384 != 0
+    sha384_raw (bytes_as_ptr m_prime) (bytes_len m_prime) h2
+  else
+    crypto_sha256_raw (bytes_as_ptr m_prime) (bytes_len m_prime) h2
+  end
+  return ct_eq h_prime h2
+
+// =============================================================================
+// 8. ASN.1 DER + X.509 v3 Certificate Parser, Hostname & Chain Verifier Seam
+// =============================================================================
+
+struct DerTlv
+  tag:i64
+  val_off:i64
+  val_len:i64
+  next_off:i64
+end
+
+fn _der_read (b:bytes, off:i64, end_off:i64, out:DerTlv) -> i64 effects(read,write)
+  if off < 0 || off + 2 > end_off; return 0; end
+  tag = b[off]
+  l0 = b[off + 1]
+  p = off + 2
+  vlen = 0
+  if (l0 & 0x80) == 0
+    vlen = l0
+  else
+    nb = l0 & 0x7F
+    if nb == 0 || nb > 4 || p + nb > end_off; return 0; end
+    for i in 0..nb
+      vlen = (vlen << 8) | b[p + i]
+    end
+    p += nb
+  end
+  if p + vlen > end_off; return 0; end
+  out.tag = tag
+  out.val_off = p
+  out.val_len = vlen
+  out.next_off = p + vlen
+  return 1
+
+fn _oid_eq (b:bytes, off:i64, len:i64, hex_oid: ptr u8, hlen:i64) -> i64 effects(read,write,alloc)
+  o = _hex_to_bytes hex_oid hlen
+  if len != (bytes_len o); return 0; end
+  return mem_eq ((bytes_as_ptr b) + off) (bytes_as_ptr o) len
+
+// Converts civil date (YYYY, MM, DD, hh, mm, ss) to Unix epoch seconds (Howard Hinnant algorithm).
+fn _civil_to_unix (y:i64, mo:i64, d:i64, hh:i64, mm:i64, ss:i64) -> i64 effects(pure)
+  yr = if mo <= 2 then (y - 1) else y end
+  era = (if yr >= 0 then yr else (yr - 399) end) / 400
+  yoe = yr - era * 400
+  m2 = if mo > 2 then (mo - 3) else (mo + 9) end
+  doy = (153 * m2 + 2) / 5 + d - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  days = era * 146097 + doe - 719468
+  return days * 86400 + hh * 3600 + mm * 60 + ss
+
+fn _dec2 (b:bytes, off:i64) -> i64 effects(read)
+  d0 = b[off] - '0'
+  d1 = b[off + 1] - '0'
+  if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9; return -1; end
+  return d0 * 10 + d1
+
+fn _x509_parse_time (b:bytes, tlv:DerTlv) -> i64 effects(read,trap)
+  off = tlv.val_off; len = tlv.val_len
+  if tlv.tag == 0x17
+    // UTCTime: YYMMDDHHMMSSZ
+    if len < 13 || b[off + 12] != 'Z'; return -1; end
+    yy = _dec2 b off
+    if yy < 0; return -1; end
+    yr = if yy >= 50 then (1900 + yy) else (2000 + yy) end
+    mo = _dec2 b (off + 2); da = _dec2 b (off + 4)
+    hh = _dec2 b (off + 6); mi = _dec2 b (off + 8); ss = _dec2 b (off + 10)
+    if mo < 1 || mo > 12 || da < 1 || da > 31 || hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 60; return -1; end
+    return _civil_to_unix yr mo da hh mi ss
+  elif tlv.tag == 0x18
+    // GeneralizedTime: YYYYMMDDHHMMSSZ
+    if len < 15 || b[off + 14] != 'Z'; return -1; end
+    y1 = _dec2 b off; y2 = _dec2 b (off + 2)
+    if y1 < 0 || y2 < 0; return -1; end
+    yr = y1 * 100 + y2
+    mo = _dec2 b (off + 4); da = _dec2 b (off + 6)
+    hh = _dec2 b (off + 8); mi = _dec2 b (off + 10); ss = _dec2 b (off + 12)
+    if mo < 1 || mo > 12 || da < 1 || da > 31 || hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 60; return -1; end
+    return _civil_to_unix yr mo da hh mi ss
+  end
+  return -1
+
+const _X509_KEY_UNKNOWN = 0
+const _X509_KEY_RSA = 1
+const _X509_KEY_EC_P256 = 2
+const _X509_KEY_EC_P384 = 3
+const _X509_KEY_EC_P521 = 4
+
+const _X509_SIG_UNKNOWN = 0
+const _X509_SIG_RSA_SHA256 = 1
+const _X509_SIG_RSA_SHA384 = 2
+const _X509_SIG_ECDSA_SHA256 = 3
+const _X509_SIG_ECDSA_SHA384 = 4
+const _X509_SIG_RSA_PSS_SHA256 = 5
+const _X509_SIG_RSA_PSS_SHA384 = 6
+const _X509_SIG_ECDSA_SHA512 = 7
+
+struct _TlsX509Cert
+  raw_der:i64
+  tbs_off:i64
+  tbs_len:i64
+  sig_alg:i64
+  sig_bytes:i64
+  not_before:i64
+  not_after:i64
+  issuer_der:i64
+  subject_der:i64
+  subject_cn:i64
+  key_type:i64
+  rsa_mod:i64
+  rsa_exp:i64
+  ec_pub:i64
+  is_ca:i64
+  has_san:i64
+  san_dns:i64
+  san_ips:i64
+end
+
+fn _x509_parse_sig_alg (der:bytes, off:i64, end_off:i64) -> i64 effects(read,write,alloc)
+  t = alloc DerTlv
+  if (_der_read der off end_off t) == 0 || t.tag != 0x06; return _X509_SIG_UNKNOWN; end
+  // sha256WithRSAEncryption: 1.2.840.113549.1.1.11 -> 2a864886f70d01010b
+  if (_oid_eq der t.val_off t.val_len "2a864886f70d01010b" 18) != 0; return _X509_SIG_RSA_SHA256; end
+  // sha384WithRSAEncryption: 1.2.840.113549.1.1.12 -> 2a864886f70d01010c
+  if (_oid_eq der t.val_off t.val_len "2a864886f70d01010c" 18) != 0; return _X509_SIG_RSA_SHA384; end
+  // ecdsa-with-SHA256: 1.2.840.10045.4.3.2 -> 2a8648ce3d040302
+  if (_oid_eq der t.val_off t.val_len "2a8648ce3d040302" 16) != 0; return _X509_SIG_ECDSA_SHA256; end
+  // ecdsa-with-SHA384: 1.2.840.10045.4.3.3 -> 2a8648ce3d040303
+  if (_oid_eq der t.val_off t.val_len "2a8648ce3d040303" 16) != 0; return _X509_SIG_ECDSA_SHA384; end
+  // ecdsa-with-SHA512: 1.2.840.10045.4.3.4 -> 2a8648ce3d040304
+  if (_oid_eq der t.val_off t.val_len "2a8648ce3d040304" 16) != 0; return _X509_SIG_ECDSA_SHA512; end
+  // rsassa-pss: 1.2.840.113549.1.1.10 -> 2a864886f70d01010a
+  if (_oid_eq der t.val_off t.val_len "2a864886f70d01010a" 18) != 0
+    // Scan parameters for SHA-384 OID (608648016503040202) vs SHA-256 (default)
+    s384 = _hex_to_bytes "608648016503040202" 18
+    if (mem_find ((bytes_as_ptr der) + t.next_off) (end_off - t.next_off) (bytes_as_ptr s384) 9) >= 0
+      return _X509_SIG_RSA_PSS_SHA384
+    end
+    return _X509_SIG_RSA_PSS_SHA256
+  end
+  return _X509_SIG_UNKNOWN
+
+fn _x509_extract_cn (der:bytes, off:i64, end_off:i64, out_cn:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_cn
+  rdn = alloc DerTlv; atv = alloc DerTlv; oid = alloc DerTlv; val = alloc DerTlv
+  p = off
+  while p < end_off
+    if (_der_read der p end_off rdn) == 0; break; end
+    if rdn.tag == 0x31
+      q = rdn.val_off
+      while q < rdn.next_off
+        if (_der_read der q rdn.next_off atv) == 0; break; end
+        if atv.tag == 0x30
+          if (_der_read der atv.val_off atv.next_off oid) != 0 && oid.tag == 0x06
+            // CN OID: 2.5.4.3 -> 55 04 03
+            if (_oid_eq der oid.val_off oid.val_len "550403" 6) != 0
+              if (_der_read der oid.next_off atv.next_off val) != 0
+                bytes_clear out_cn
+                bytes_push out_cn ((bytes_as_ptr der) + val.val_off) val.val_len
+                return 1
+              end
+            end
+          end
+        end
+        q = atv.next_off
+      end
+    end
+    p = rdn.next_off
+  end
+  return 0
+
+fn _x509_parse_der (der:bytes) -> _TlsX509Cert effects(read,write,alloc,trap)
+  if der == 0 || (bytes_len der) < 64; return 0; end
+  dlen = bytes_len der
+  outer = alloc DerTlv
+  if (_der_read der 0 dlen outer) == 0 || outer.tag != 0x30; return 0; end
+  tbs = alloc DerTlv
+  if (_der_read der outer.val_off outer.next_off tbs) == 0 || tbs.tag != 0x30; return 0; end
+  salg = alloc DerTlv
+  if (_der_read der tbs.next_off outer.next_off salg) == 0 || salg.tag != 0x30; return 0; end
+  sval = alloc DerTlv
+  if (_der_read der salg.next_off outer.next_off sval) == 0 || sval.tag != 0x03 || sval.val_len < 2; return 0; end
+
+  cert = alloc _TlsX509Cert
+  cert.raw_der = der
+  cert.tbs_off = outer.val_off
+  cert.tbs_len = tbs.next_off - outer.val_off
+  cert.sig_alg = _x509_parse_sig_alg der salg.val_off salg.next_off
+  // BitString: first byte is unused bits (must be 0)
+  if der[sval.val_off] != 0; return 0; end
+  cert.sig_bytes = _bytes_slice der (sval.val_off + 1) (sval.val_len - 1)
+  cert.is_ca = 0
+  cert.has_san = 0
+  cert.san_dns = vec_new 4
+  cert.san_ips = vec_new 2
+  cert.key_type = _X509_KEY_UNKNOWN
+  cert.rsa_mod = 0; cert.rsa_exp = 0; cert.ec_pub = 0
+
+  // Parse TBSCertificate fields
+  p = tbs.val_off
+  tend = tbs.next_off
+  t = alloc DerTlv
+  if (_der_read der p tend t) == 0; return 0; end
+  // Optional [0] version
+  if t.tag == 0xA0
+    p = t.next_off
+    if (_der_read der p tend t) == 0; return 0; end
+  end
+  // serialNumber (INTEGER)
+  if t.tag != 0x02; return 0; end
+  p = t.next_off
+  // signature AlgorithmIdentifier
+  if (_der_read der p tend t) == 0 || t.tag != 0x30; return 0; end
+  p = t.next_off
+  // issuer Name
+  if (_der_read der p tend t) == 0 || t.tag != 0x30; return 0; end
+  cert.issuer_der = _bytes_slice der p (t.next_off - p)
+  p = t.next_off
+  // validity SEQUENCE { notBefore, notAfter }
+  if (_der_read der p tend t) == 0 || t.tag != 0x30; return 0; end
+  t1 = alloc DerTlv; t2 = alloc DerTlv
+  if (_der_read der t.val_off t.next_off t1) == 0; return 0; end
+  if (_der_read der t1.next_off t.next_off t2) == 0; return 0; end
+  cert.not_before = _x509_parse_time der t1
+  cert.not_after = _x509_parse_time der t2
+  if cert.not_before < 0 || cert.not_after < 0; return 0; end
+  p = t.next_off
+  // subject Name
+  if (_der_read der p tend t) == 0 || t.tag != 0x30; return 0; end
+  cert.subject_der = _bytes_slice der p (t.next_off - p)
+  cn = bytes_new 64
+  _x509_extract_cn der t.val_off t.next_off cn
+  cert.subject_cn = cn
+  p = t.next_off
+  // subjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey BIT STRING }
+  if (_der_read der p tend t) == 0 || t.tag != 0x30; return 0; end
+  spki_alg = alloc DerTlv; spki_bs = alloc DerTlv
+  if (_der_read der t.val_off t.next_off spki_alg) == 0 || spki_alg.tag != 0x30; return 0; end
+  if (_der_read der spki_alg.next_off t.next_off spki_bs) == 0 || spki_bs.tag != 0x03 || spki_bs.val_len < 2; return 0; end
+  if der[spki_bs.val_off] != 0; return 0; end
+  koid = alloc DerTlv; kparam = alloc DerTlv
+  if (_der_read der spki_alg.val_off spki_alg.next_off koid) != 0 && koid.tag == 0x06
+    // rsaEncryption: 1.2.840.113549.1.1.1 -> 2a864886f70d010101
+    if (_oid_eq der koid.val_off koid.val_len "2a864886f70d010101" 18) != 0
+      rseq = alloc DerTlv; rmod = alloc DerTlv; rexp = alloc DerTlv
+      kstart = spki_bs.val_off + 1; kend = spki_bs.next_off
+      if (_der_read der kstart kend rseq) != 0 && rseq.tag == 0x30
+        if (_der_read der rseq.val_off rseq.next_off rmod) != 0 && rmod.tag == 0x02
+          if (_der_read der rmod.next_off rseq.next_off rexp) != 0 && rexp.tag == 0x02
+            cert.key_type = _X509_KEY_RSA
+            cert.rsa_mod = _bytes_slice der rmod.val_off rmod.val_len
+            cert.rsa_exp = _bytes_slice der rexp.val_off rexp.val_len
+          end
+        end
+      end
+    // id-ecPublicKey: 1.2.840.10045.2.1 -> 2a8648ce3d0201
+    elif (_oid_eq der koid.val_off koid.val_len "2a8648ce3d0201" 14) != 0
+      if (_der_read der koid.next_off spki_alg.next_off kparam) != 0 && kparam.tag == 0x06
+        // secp256r1: 1.2.840.10045.3.1.7 -> 2a8648ce3d030107
+        if (_oid_eq der kparam.val_off kparam.val_len "2a8648ce3d030107" 16) != 0
+          cert.key_type = _X509_KEY_EC_P256
+          cert.ec_pub = _bytes_slice der (spki_bs.val_off + 1) (spki_bs.val_len - 1)
+        // secp384r1: 1.3.132.0.34 -> 2b81040022
+        elif (_oid_eq der kparam.val_off kparam.val_len "2b81040022" 10) != 0
+          cert.key_type = _X509_KEY_EC_P384
+          cert.ec_pub = _bytes_slice der (spki_bs.val_off + 1) (spki_bs.val_len - 1)
+        // secp521r1: 1.3.132.0.35 -> 2b81040023
+        elif (_oid_eq der kparam.val_off kparam.val_len "2b81040023" 10) != 0
+          cert.key_type = _X509_KEY_EC_P521
+          cert.ec_pub = _bytes_slice der (spki_bs.val_off + 1) (spki_bs.val_len - 1)
+        end
+      end
+    end
+  end
+  p = t.next_off
+
+  // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+  while p < tend
+    if (_der_read der p tend t) == 0; break; end
+    if t.tag == 0xA3
+      eseq = alloc DerTlv
+      if (_der_read der t.val_off t.next_off eseq) != 0 && eseq.tag == 0x30
+        ep = eseq.val_off
+        ext = alloc DerTlv; eoid = alloc DerTlv; eval = alloc DerTlv
+        while ep < eseq.next_off
+          if (_der_read der ep eseq.next_off ext) == 0; break; end
+          if ext.tag == 0x30 && (_der_read der ext.val_off ext.next_off eoid) != 0 && eoid.tag == 0x06
+            vp = eoid.next_off
+            if (_der_read der vp ext.next_off eval) != 0
+              if eval.tag == 0x01
+                // critical BOOLEAN — read following OCTET STRING
+                vp = eval.next_off
+                if (_der_read der vp ext.next_off eval) == 0; eval.tag = 0; end
+              end
+              if eval.tag == 0x04
+                // BasicConstraints: 2.5.29.19 -> 55 1d 13
+                if (_oid_eq der eoid.val_off eoid.val_len "551d13" 6) != 0
+                  bc = alloc DerTlv; bca = alloc DerTlv
+                  if (_der_read der eval.val_off eval.next_off bc) != 0 && bc.tag == 0x30
+                    if (_der_read der bc.val_off bc.next_off bca) != 0 && bca.tag == 0x01 && bca.val_len == 1
+                      if der[bca.val_off] != 0; cert.is_ca = 1; end
+                    end
+                  end
+                // SubjectAlternativeName: 2.5.29.17 -> 55 1d 11
+                elif (_oid_eq der eoid.val_off eoid.val_len "551d11" 6) != 0
+                  cert.has_san = 1
+                  sseq = alloc DerTlv; gn = alloc DerTlv
+                  if (_der_read der eval.val_off eval.next_off sseq) != 0 && sseq.tag == 0x30
+                    sp = sseq.val_off
+                    while sp < sseq.next_off
+                      if (_der_read der sp sseq.next_off gn) == 0; break; end
+                      if gn.tag == 0x82 && gn.val_len > 0
+                        vec_push cert.san_dns (_bytes_slice der gn.val_off gn.val_len)
+                      elif gn.tag == 0x87 && gn.val_len == 4
+                        vec_push cert.san_ips (_bytes_slice der gn.val_off gn.val_len)
+                      end
+                      sp = gn.next_off
+                    end
+                  end
+                end
+              end
+            end
+          end
+          ep = ext.next_off
+        end
+      end
+    end
+    p = t.next_off
+  end
+  return cert
+
+fn _x509_verify_cert_sig (child:_TlsX509Cert, issuer:_TlsX509Cert) -> i64 effects(read,write,alloc)
+  cder:bytes = child.raw_der
+  tbs_p = (bytes_as_ptr cder) + child.tbs_off
+  tbs_l = child.tbs_len
+  sig_b:bytes = child.sig_bytes
+  sa = child.sig_alg
+  if sa == _X509_SIG_ECDSA_SHA256 || sa == _X509_SIG_ECDSA_SHA384 || sa == _X509_SIG_ECDSA_SHA512
+    cid = if issuer.key_type == _X509_KEY_EC_P256 then 256 elif issuer.key_type == _X509_KEY_EC_P384 then 384 elif issuer.key_type == _X509_KEY_EC_P521 then 521 else 0 end
+    if cid == 0; return 0; end
+    h = bytes_new 64
+    if sa == _X509_SIG_ECDSA_SHA256
+      crypto_sha256_raw tbs_p tbs_l h
+    elif sa == _X509_SIG_ECDSA_SHA384
+      sha384_raw tbs_p tbs_l h
+    else
+      sha512_raw tbs_p tbs_l h
+    end
+    ep:bytes = issuer.ec_pub
+    return _ecdsa_verify_der cid ep h sig_b
+  elif sa == _X509_SIG_RSA_SHA256 && issuer.key_type == _X509_KEY_RSA
+    h = bytes_new 32
+    crypto_sha256_raw tbs_p tbs_l h
+    rm:bytes = issuer.rsa_mod; re:bytes = issuer.rsa_exp
+    return _rsa_verify rm re h sig_b 0 0
+  elif sa == _X509_SIG_RSA_SHA384 && issuer.key_type == _X509_KEY_RSA
+    h = bytes_new 48
+    sha384_raw tbs_p tbs_l h
+    rm:bytes = issuer.rsa_mod; re:bytes = issuer.rsa_exp
+    return _rsa_verify rm re h sig_b 0 1
+  elif sa == _X509_SIG_RSA_PSS_SHA256 && issuer.key_type == _X509_KEY_RSA
+    h = bytes_new 32
+    crypto_sha256_raw tbs_p tbs_l h
+    rm:bytes = issuer.rsa_mod; re:bytes = issuer.rsa_exp
+    return _rsa_verify rm re h sig_b 1 0
+  elif sa == _X509_SIG_RSA_PSS_SHA384 && issuer.key_type == _X509_KEY_RSA
+    h = bytes_new 48
+    sha384_raw tbs_p tbs_l h
+    rm:bytes = issuer.rsa_mod; re:bytes = issuer.rsa_exp
+    return _rsa_verify rm re h sig_b 1 1
+  end
+  return 0
+
+fn _ascii_low (c:i64) -> i64 effects(pure)
+  if c >= 'A' && c <= 'Z'; return c + 32; end
+  return c
+
+// RFC 6125 hostname matching (exact or single-label wildcard `*.example.com`).
+fn _x509_dns_match (pattern:bytes, host:bytes) -> i64 effects(read)
+  pl = bytes_len pattern
+  hl = bytes_len host
+  if pl <= 0 || hl <= 0; return 0; end
+  // Wildcard `*.<suffix>`
+  if pl >= 3 && pattern[0] == '*' && pattern[1] == '.'
+    // Ensure suffix has at least one dot (disallow `*.com`) and no other '*'
+    dots = 0
+    for i in 2..pl
+      if pattern[i] == '*'; return 0; end
+      if pattern[i] == '.'; dots += 1; end
+    end
+    if dots < 1; return 0; end
+    // Find first dot in host (single-label prefix)
+    hdot = -1
+    for i in 0..hl
+      if host[i] == '.'; hdot = i; break; end
+    end
+    if hdot <= 0; return 0; end
+    suf_len = pl - 2
+    if hl - (hdot + 1) != suf_len; return 0; end
+    for i in 0..suf_len
+      if (_ascii_low pattern[2 + i]) != (_ascii_low host[hdot + 1 + i]); return 0; end
+    end
+    return 1
+  end
+  if pl != hl; return 0; end
+  for i in 0..pl
+    if (_ascii_low pattern[i]) != (_ascii_low host[i]); return 0; end
+  end
+  return 1
+
+fn _parse_ipv4_4bytes (host:bytes, out4:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out4
+  hl = bytes_len host
+  if hl < 7 || hl > 15; return 0; end
+  oct = 0; digits = 0; parts = 0
+  for i in 0..hl
+    c = host[i]
+    if c == '.'
+      if digits == 0 || oct > 255 || parts >= 3; return 0; end
+      bytes_push_u8 out4 oct
+      oct = 0; digits = 0; parts += 1
+    elif c >= '0' && c <= '9'
+      oct = oct * 10 + (c - '0')
+      digits += 1
+      if digits > 3 || oct > 255; return 0; end
+    else
+      return 0
+    end
+  end
+  if parts != 3 || digits == 0 || oct > 255; return 0; end
+  bytes_push_u8 out4 oct
+  return 1
+
+fn _x509_match_host (leaf:_TlsX509Cert, host:bytes) -> i64 effects(read,write,alloc)
+  if host == 0 || (bytes_len host) == 0; return 0; end
+  ip4 = bytes_new 4
+  if (_parse_ipv4_4bytes host ip4) != 0
+    ips:vec = leaf.san_ips
+    n = vec_len ips
+    for i in 0..n
+      cand:bytes = vec_get ips i
+      if (_bytes_eq cand ip4) != 0; return 1; end
+    end
+    return 0
+  end
+  if leaf.has_san != 0
+    dns_v:vec = leaf.san_dns
+    n = vec_len dns_v
+    for i in 0..n
+      pat:bytes = vec_get dns_v i
+      if (_x509_dns_match pat host) != 0; return 1; end
+    end
+    return 0
+  end
+  cn:bytes = leaf.subject_cn
+  return _x509_dns_match cn host
+
+// Extracts all DER certificates from a PEM bundle into `out_roots` (vec of _TlsX509Cert).
+fn _x509_load_pem_roots (pem:bytes, out_roots:vec) -> i64 effects(read,write,alloc,trap)
+  if pem == 0; return 0; end
+  plen = bytes_len pem
+  pptr = bytes_as_ptr pem
+  pos = 0
+  b64_buf = bytes_new 2048
+  count = 0
+  while pos < plen
+    hdr = mem_find (pptr + pos) (plen - pos) "-----BEGIN CERTIFICATE-----" 27
+    if hdr < 0; break; end
+    bstart = pos + hdr + 27
+    ftr = mem_find (pptr + bstart) (plen - bstart) "-----END CERTIFICATE-----" 25
+    if ftr < 0; break; end
+    bend = bstart + ftr
+    bytes_clear b64_buf
+    for i in bstart..bend
+      c = pem[i]
+      if c != '\n' && c != '\r' && c != ' ' && c != '\t'
+        bytes_push_u8 b64_buf c
+      end
+    end
+    der = bytes_new ((bytes_len b64_buf) * 3 / 4 + 4)
+    if (b64_decode b64_buf der) == 0 && (bytes_len der) > 0
+      cert:_TlsX509Cert = _x509_parse_der der
+      if cert != 0
+        vec_push out_roots cert
+        count += 1
+      end
+    end
+    pos = bend + 25
+  end
+  return count
+
+// X.509 chain verification seam (`_tls13_crypto_x509_verify_chain`):
+// Validates hostname (RFC 6125), validity window (`notBefore <= now <= notAfter`),
+// BasicConstraints (`is_ca == 1` on issuers), and cryptographic signature chain to a
+// trusted root in `roots`. Returns 1 if verified, 0 otherwise.
+fn _tls13_crypto_x509_verify_chain (chain_certs:vec, host:bytes, now_unix:i64, roots:vec) -> i64 effects(read,write,alloc)
+  n = vec_len chain_certs
+  if n <= 0; return 0; end
+  leaf:_TlsX509Cert = vec_get chain_certs 0
+  if leaf == 0; return 0; end
+  // 1. Hostname check on leaf
+  if (_x509_match_host leaf host) == 0; return 0; end
+  // 2. Validity window on every certificate in presented chain
+  // Default lower bound 2024-01-01 (1704067200) if caller did not supply exact epoch
+  check_t = if now_unix > 0 then now_unix else 1704067200 end
+  for i in 0..n
+    ci:_TlsX509Cert = vec_get chain_certs i
+    if ci == 0; return 0; end
+    if ci.not_before > ci.not_after; return 0; end
+    if now_unix > 0
+      if check_t < ci.not_before || check_t > ci.not_after; return 0; end
+    else
+      // Without exact wall clock, still reject obviously expired certs (< 2024-01-01)
+      if ci.not_after < check_t; return 0; end
+    end
+    if i > 0 && ci.is_ca == 0; return 0; end
+  end
+
+  // 3. Walk chain links: verify cert[i] against cert[i+1] or a trusted root
+  nr = vec_len roots
+  for i in 0..n
+    cur:_TlsX509Cert = vec_get chain_certs i
+    cur_iss:bytes = cur.issuer_der
+    // Check if cur itself is directly signed by (or identical to) a trusted root
+    for r in 0..nr
+      rc:_TlsX509Cert = vec_get roots r
+      rc_sub:bytes = rc.subject_der
+      if (_bytes_eq cur_iss rc_sub) != 0 && rc.is_ca != 0
+        if now_unix <= 0 || (now_unix >= rc.not_before && now_unix <= rc.not_after)
+          if (_x509_verify_cert_sig cur rc) != 0
+            return 1
+          end
+        end
+      end
+    end
+    // Otherwise must chain to cert[i+1]
+    if i + 1 >= n; return 0; end
+    nxt:_TlsX509Cert = vec_get chain_certs (i + 1)
+    nxt_sub:bytes = nxt.subject_der
+    if nxt.is_ca == 0 || (_bytes_eq cur_iss nxt_sub) == 0; return 0; end
+    if (_x509_verify_cert_sig cur nxt) == 0; return 0; end
+  end
+  return 0
+
+// =============================================================================
+// 9. TLS 1.3 Record Protection & Non-Blocking Transport Layer
+// =============================================================================
+
+fn _tls13_make_nonce (iv12:bytes, seq:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new 12
+  bytes_push out (bytes_as_ptr iv12) 12
+  for i in 0..8
+    shift = (7 - i) * 8
+    out[4 + i] = out[4 + i] ^ ((ushr seq shift) & 255)
+  end
+  return out
+
+fn _tls13_aead_encrypt (cipher:i64, key:bytes, iv12:bytes, seq:i64, aad:bytes, pt_p: ptr? u8, pt_len:i64, out:bytes) -> i64 effects(read,write,alloc)
+  nonce = _tls13_make_nonce iv12 seq
+  if cipher == TLS13_CS_AES_128_GCM_SHA256
+    return _tls13_crypto_aes_gcm_encrypt key nonce aad pt_p pt_len out
+  elif cipher == TLS13_CS_CHACHA20_POLY1305_SHA256
+    return _tls13_crypto_chacha_encrypt key nonce aad pt_p pt_len out
+  end
+  return -1
+
+fn _tls13_aead_decrypt (cipher:i64, key:bytes, iv12:bytes, seq:i64, aad:bytes, ct_p: ptr? u8, ct_len:i64, out:bytes) -> i64 effects(read,write,alloc)
+  nonce = _tls13_make_nonce iv12 seq
+  if cipher == TLS13_CS_AES_128_GCM_SHA256
+    return _tls13_crypto_aes_gcm_decrypt key nonce aad ct_p ct_len out
+  elif cipher == TLS13_CS_CHACHA20_POLY1305_SHA256
+    return _tls13_crypto_chacha_decrypt key nonce aad ct_p ct_len out
+  end
+  return -1
+
+// Waits for fd readability (mask=1) or writability (mask=2) up to `wait_ms`.
+// Returns 1 if ready, 0 on timeout, -1 on error.
+fn _tls13_wait_fd (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc,io,net)
+  pfd = net_poll_new
+  if pfd < 0
+    return 1
+  end
+  if (net_poll_add pfd fd mask) < 0
+    _ = net_poll_close pfd
+    return -1
+  end
+  fds = vec_new 2
+  evs = vec_new 2
+  n = net_poll_wait pfd fds evs wait_ms
+  _ = net_poll_close pfd
+  if n > 0; return 1; end
+  if n == 0; return 0; end
+  return -1
+
+// Writes all bytes in `buf` to non-blocking `fd` respecting `deadline_ns`.
+fn _tls13_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  total = bytes_len buf
+  if total <= 0; return 0; end
+  off = 0
+  tmp = bytes_new 16640
+  while off < total
+    rem = total - off
+    bytes_clear tmp
+    bytes_push tmp ((bytes_as_ptr buf) + off) rem
+    w = tcp_write fd tmp
+    if w > 0
+      off += w
+      continue
+    end
+    if w == -2
+      now = clock_ns
+      if deadline_ns > 0 && now >= deadline_ns
+        return TLS13_ERR_TIMEOUT
+      end
+      wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
+      if wait_ms > 500; wait_ms = 500; end
+      r = _tls13_wait_fd fd 2 wait_ms
+      if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns
+        return TLS13_ERR_TIMEOUT
+      end
+      if r < 0; return TLS13_ERR_IO; end
+      continue
+    end
+    return TLS13_ERR_IO
+  end
+  return TLS13_OK
+
+// Ensures at least `need` unread bytes exist in `conn.rx_raw[rx_raw_off..]`.
+fn _tls13_fill_raw (conn:Tls13Conn, need:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  raw:bytes = conn.rx_raw
+  // Compact buffer if prefix is consumed
+  avail = (bytes_len raw) - conn.rx_raw_off
+  if avail >= need; return TLS13_OK; end
+  if conn.rx_raw_off > 0
+    if avail > 0
+      tmp = _bytes_slice raw conn.rx_raw_off avail
+      bytes_clear raw
+      bytes_push raw (bytes_as_ptr tmp) avail
+    else
+      bytes_clear raw
+    end
+    conn.rx_raw_off = 0
+  end
+  while (bytes_len raw) < need
+    want = need - (bytes_len raw)
+    if want < 4096; want = 4096; end
+    n = tcp_read conn.fd raw want
+    if n > 0
+      conn.hs_bytes_rx += n
+      continue
+    end
+    if n == 0
+      return TLS13_ERR_IO
+    end
+    if n == -2
+      now = clock_ns
+      if deadline_ns > 0 && now >= deadline_ns
+        return TLS13_ERR_TIMEOUT
+      end
+      wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
+      if wait_ms > 500; wait_ms = 500; end
+      r = _tls13_wait_fd conn.fd 1 wait_ms
+      if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns
+        return TLS13_ERR_TIMEOUT
+      end
+      if r < 0; return TLS13_ERR_IO; end
+      continue
+    end
+    return TLS13_ERR_IO
+  end
+  return TLS13_OK
+
+fn _tls13_send_record (conn:Tls13Conn, ctype:i64, payload:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  plen = bytes_len payload
+  off = 0
+  rec = bytes_new 16650
+  inner = bytes_new 16385
+  aad = bytes_new 5
+  ct = bytes_new 16640
+  while off < plen || (plen == 0 && off == 0)
+    chunk = plen - off
+    if chunk > TLS13_MAX_PLAINTEXT; chunk = TLS13_MAX_PLAINTEXT; end
+    bytes_clear rec
+    if conn.write_enc == 0
+      bytes_push_u8 rec ctype
+      _push_u16_be rec TLS13_VER_LEGACY
+      _push_u16_be rec chunk
+      if chunk > 0
+        bytes_push rec ((bytes_as_ptr payload) + off) chunk
+      end
+    else
+      bytes_clear inner
+      if chunk > 0
+        bytes_push inner ((bytes_as_ptr payload) + off) chunk
+      end
+      bytes_push_u8 inner ctype
+      ct_len = chunk + 1 + 16
+      bytes_clear aad
+      bytes_push_u8 aad TLS13_REC_APP
+      _push_u16_be aad TLS13_VER_LEGACY
+      _push_u16_be aad ct_len
+      wk:bytes = conn.write_key
+      wi:bytes = conn.write_iv
+      if (_tls13_aead_encrypt conn.cipher wk wi conn.write_seq aad (bytes_as_ptr inner) (chunk + 1) ct) != 0
+        conn.last_err = TLS13_ERR_CRYPTO
+        return TLS13_ERR_CRYPTO
+      end
+      conn.write_seq += 1
+      bytes_push rec (bytes_as_ptr aad) 5
+      bytes_push rec (bytes_as_ptr ct) (bytes_len ct)
+    end
+    conn.hs_bytes_tx += bytes_len rec
+    rc = _tls13_send_all conn.fd rec deadline_ns
+    if rc != TLS13_OK
+      conn.last_err = rc
+      return rc
+    end
+    off += chunk
+    if plen == 0; break; end
+  end
+  return TLS13_OK
+
+// Reads and decrypts one TLS record into `out_payload`, returning inner content type (>0)
+// or negative `TLS13_ERR_*`. Transparently skips RFC 8446 middlebox ChangeCipherSpec.
+fn _tls13_recv_record (conn:Tls13Conn, out_payload:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  bytes_clear out_payload
+  raw:bytes = conn.rx_raw
+  while 1
+    rc = _tls13_fill_raw conn 5 deadline_ns
+    if rc != TLS13_OK; conn.last_err = rc; return rc; end
+    base = conn.rx_raw_off
+    ctype = raw[base]
+    rlen = _u16_be raw (base + 3)
+    max_allowed = if conn.read_enc != 0 then TLS13_MAX_CIPHERTEXT else TLS13_MAX_PLAINTEXT end
+    if rlen > max_allowed
+      conn.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    rc2 = _tls13_fill_raw conn (5 + rlen) deadline_ns
+    if rc2 != TLS13_OK; conn.last_err = rc2; return rc2; end
+    base = conn.rx_raw_off
+    // Ignore middlebox ChangeCipherSpec (RFC 8446 §5)
+    if ctype == TLS13_REC_CCS
+      if rlen != 1 || raw[base + 5] != 1
+        conn.last_err = TLS13_ERR_RECORD
+        return TLS13_ERR_RECORD
+      end
+      conn.rx_raw_off = base + 5 + rlen
+      continue
+    end
+    if conn.read_enc == 0
+      if ctype != TLS13_REC_HANDSHAKE && ctype != TLS13_REC_ALERT
+        conn.last_err = TLS13_ERR_RECORD
+        return TLS13_ERR_RECORD
+      end
+      if rlen > 0
+        bytes_push out_payload ((bytes_as_ptr raw) + base + 5) rlen
+      end
+      conn.rx_raw_off = base + 5 + rlen
+      return ctype
+    end
+    // Encrypted record: outer type must be ApplicationData (23) unless plaintext Alert
+    if ctype == TLS13_REC_ALERT
+      if rlen >= 2
+        conn.last_alert = raw[base + 6]
+        conn.rx_raw_off = base + 5 + rlen
+        conn.last_err = TLS13_ERR_ALERT
+        return TLS13_ERR_ALERT
+      end
+      conn.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    if ctype != TLS13_REC_APP || rlen < 17
+      conn.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    aad = _bytes_slice raw base 5
+    pt = bytes_new rlen
+    rk:bytes = conn.read_key
+    ri:bytes = conn.read_iv
+    if (_tls13_aead_decrypt conn.cipher rk ri conn.read_seq aad ((bytes_as_ptr raw) + base + 5) rlen pt) != 0
+      conn.rx_raw_off = base + 5 + rlen
+      conn.last_err = TLS13_ERR_CRYPTO
+      return TLS13_ERR_CRYPTO
+    end
+    conn.read_seq += 1
+    conn.rx_raw_off = base + 5 + rlen
+    // Strip trailing zero padding to locate inner content type (RFC 8446 §5.4)
+    plen = bytes_len pt
+    k = plen - 1
+    while k >= 0 && pt[k] == 0
+      k -= 1
+    end
+    if k < 0
+      conn.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    inner_type = pt[k]
+    if k > TLS13_MAX_PLAINTEXT
+      conn.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    if k > 0
+      bytes_push out_payload (bytes_as_ptr pt) k
+    end
+    return inner_type
+  end
+  return TLS13_ERR_RECORD
+
+// Reads one complete reassembled TLS handshake message (4B header + body) into `out_msg`.
+// Returns handshake msg type (>=0) or negative `TLS13_ERR_*`.
+fn _tls13_recv_handshake (conn:Tls13Conn, out_msg:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  bytes_clear out_msg
+  hb:bytes = conn.hs_buf
+  rec_buf = bytes_new 16384
+  while 1
+    avail = (bytes_len hb) - conn.hs_off
+    if avail >= 4
+      mtype = hb[conn.hs_off]
+      mlen = _u24_be hb (conn.hs_off + 1)
+      if mlen > TLS13_MAX_HANDSHAKE_MSG
+        conn.last_err = TLS13_ERR_HANDSHAKE
+        return TLS13_ERR_HANDSHAKE
+      end
+      if avail >= 4 + mlen
+        bytes_push out_msg ((bytes_as_ptr hb) + conn.hs_off) (4 + mlen)
+        conn.hs_off += 4 + mlen
+        if conn.hs_off == (bytes_len hb)
+          bytes_clear hb
+          conn.hs_off = 0
+        end
+        return mtype
+      end
+    end
+    // Compact consumed prefix before appending next record
+    if conn.hs_off > 0
+      rem = (bytes_len hb) - conn.hs_off
+      if rem > 0
+        tmp = _bytes_slice hb conn.hs_off rem
+        bytes_clear hb
+        bytes_push hb (bytes_as_ptr tmp) rem
+      else
+        bytes_clear hb
+      end
+      conn.hs_off = 0
+    end
+    ctype = _tls13_recv_record conn rec_buf deadline_ns
+    if ctype < 0; return ctype; end
+    if ctype == TLS13_REC_ALERT
+      if (bytes_len rec_buf) >= 2
+        conn.last_alert = rec_buf[1]
+      end
+      conn.last_err = TLS13_ERR_ALERT
+      return TLS13_ERR_ALERT
+    end
+    if ctype != TLS13_REC_HANDSHAKE
+      conn.last_err = TLS13_ERR_HANDSHAKE
+      return TLS13_ERR_HANDSHAKE
+    end
+    if (bytes_len rec_buf) > 0
+      bytes_push hb (bytes_as_ptr rec_buf) (bytes_len rec_buf)
+    end
+  end
+  return TLS13_ERR_HANDSHAKE
+
+// =============================================================================
+// 10. TLS 1.3 Handshake Messages & State Machine (RFC 8446 §4)
+// =============================================================================
+
+fn _is_hrr_random (sh_msg:bytes) -> i64 effects(read,write,alloc)
+  if (bytes_len sh_msg) < 38; return 0; end
+  hrr = _hex_to_bytes "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c" 64
+  return mem_eq ((bytes_as_ptr sh_msg) + 6) (bytes_as_ptr hrr) 32
+
+fn _tls13_build_client_hello (host:bytes, rand32:bytes, sid32:bytes, pub32:bytes, cfg:Tls13Config, cookie:bytes) -> bytes effects(read,write,alloc)
+  body = bytes_new 512
+  _push_u16_be body TLS13_VER_LEGACY
+  bytes_push body (bytes_as_ptr rand32) 32
+  bytes_push_u8 body 32
+  bytes_push body (bytes_as_ptr sid32) 32
+
+  // Cipher suites
+  cm = cfg.cipher_mask
+  if cm == 0; cm = TLS13_CIPHER_ALL; end
+  cs = bytes_new 8
+  if (cm & TLS13_CIPHER_AES128) != 0; _push_u16_be cs TLS13_CS_AES_128_GCM_SHA256; end
+  if (cm & TLS13_CIPHER_CHACHA20) != 0; _push_u16_be cs TLS13_CS_CHACHA20_POLY1305_SHA256; end
+  _push_u16_be body (bytes_len cs)
+  bytes_push body (bytes_as_ptr cs) (bytes_len cs)
+
+  // legacy_compression_methods = [0]
+  bytes_push_u8 body 1
+  bytes_push_u8 body 0
+
+  // Build extensions
+  exts = bytes_new 256
+
+  // 1. SNI (omit for raw IPv4 literals per RFC 6066 §3)
+  ip4 = bytes_new 4
+  if host != 0 && (bytes_len host) > 0 && (_parse_ipv4_4bytes host ip4) == 0
+    hlen = bytes_len host
+    _push_u16_be exts TLS13_EXT_SERVER_NAME
+    _push_u16_be exts (hlen + 5)
+    _push_u16_be exts (hlen + 3)
+    bytes_push_u8 exts 0
+    _push_u16_be exts hlen
+    bytes_push exts (bytes_as_ptr host) hlen
+  end
+
+  // 2. ALPN (e.g. "http/1.1")
+  alpn:bytes = cfg.alpn
+  if alpn != 0 && (bytes_len alpn) > 0
+    alen = bytes_len alpn
+    _push_u16_be exts TLS13_EXT_ALPN
+    _push_u16_be exts (alen + 3)
+    _push_u16_be exts (alen + 1)
+    bytes_push_u8 exts alen
+    bytes_push exts (bytes_as_ptr alpn) alen
+  end
+
+  // 3. supported_versions = [TLS 1.3 (0x0304)] ONLY
+  _push_u16_be exts TLS13_EXT_SUPPORTED_VERSIONS
+  _push_u16_be exts 3
+  bytes_push_u8 exts 2
+  _push_u16_be exts TLS13_VER_13
+
+  // 4. supported_groups = [x25519 (0x001D)]
+  _push_u16_be exts TLS13_EXT_SUPPORTED_GROUPS
+  _push_u16_be exts 4
+  _push_u16_be exts 2
+  _push_u16_be exts TLS13_GROUP_X25519
+
+  // 5. signature_algorithms
+  _push_u16_be exts TLS13_EXT_SIG_ALGS
+  _push_u16_be exts 14
+  _push_u16_be exts 12
+  _push_u16_be exts TLS13_SIG_ECDSA_SECP256R1_SHA256
+  _push_u16_be exts TLS13_SIG_ECDSA_SECP384R1_SHA384
+  _push_u16_be exts TLS13_SIG_RSA_PSS_RSAE_SHA256
+  _push_u16_be exts TLS13_SIG_RSA_PSS_RSAE_SHA384
+  _push_u16_be exts TLS13_SIG_RSA_PKCS1_SHA256
+  _push_u16_be exts TLS13_SIG_RSA_PKCS1_SHA384
+
+  // 6. Optional HRR cookie
+  if cookie != 0 && (bytes_len cookie) > 0
+    clen = bytes_len cookie
+    _push_u16_be exts TLS13_EXT_COOKIE
+    _push_u16_be exts (clen + 2)
+    _push_u16_be exts clen
+    bytes_push exts (bytes_as_ptr cookie) clen
+  end
+
+  // 7. key_share (X25519 32-byte public key)
+  _push_u16_be exts TLS13_EXT_KEY_SHARE
+  _push_u16_be exts 38
+  _push_u16_be exts 36
+  _push_u16_be exts TLS13_GROUP_X25519
+  _push_u16_be exts 32
+  bytes_push exts (bytes_as_ptr pub32) 32
+
+  _push_u16_be body (bytes_len exts)
+  bytes_push body (bytes_as_ptr exts) (bytes_len exts)
+
+  msg = bytes_new ((bytes_len body) + 4)
+  bytes_push_u8 msg TLS13_HS_CLIENT_HELLO
+  _push_u24_be msg (bytes_len body)
+  bytes_push msg (bytes_as_ptr body) (bytes_len body)
+  return msg
+
+struct _ServerHelloInfo
+  cipher:i64
+  selected_ver:i64
+  is_hrr:i64
+  hrr_group:i64
+  server_pub:i64
+  cookie:i64
+end
+
+fn _tls13_parse_server_hello (msg:bytes, expected_sid:bytes, allowed_cm:i64, out:_ServerHelloInfo) -> i64 effects(read,write,alloc)
+  mlen = bytes_len msg
+  if mlen < 42 || msg[0] != TLS13_HS_SERVER_HELLO; return TLS13_ERR_HANDSHAKE; end
+  if (_u16_be msg 4) != TLS13_VER_LEGACY; return TLS13_ERR_HANDSHAKE; end
+  out.is_hrr = _is_hrr_random msg
+  sid_len = msg[38]
+  if 39 + sid_len + 5 > mlen; return TLS13_ERR_HANDSHAKE; end
+  if sid_len != (bytes_len expected_sid); return TLS13_ERR_HANDSHAKE; end
+  if sid_len > 0 && (mem_eq ((bytes_as_ptr msg) + 39) (bytes_as_ptr expected_sid) sid_len) == 0
+    return TLS13_ERR_HANDSHAKE
+  end
+  p = 39 + sid_len
+  cipher = _u16_be msg p; p += 2
+  comp = msg[p]; p += 1
+  if comp != 0; return TLS13_ERR_HANDSHAKE; end
+  cm = if allowed_cm == 0 then TLS13_CIPHER_ALL else allowed_cm end
+  if cipher == TLS13_CS_AES_128_GCM_SHA256
+    if (cm & TLS13_CIPHER_AES128) == 0; return TLS13_ERR_CRYPTO; end
+  elif cipher == TLS13_CS_CHACHA20_POLY1305_SHA256
+    if (cm & TLS13_CIPHER_CHACHA20) == 0; return TLS13_ERR_CRYPTO; end
+  else
+    return TLS13_ERR_CRYPTO
+  end
+  out.cipher = cipher
+  out.selected_ver = 0
+  out.hrr_group = 0
+  out.server_pub = 0
+  out.cookie = 0
+
+  exts_len = _u16_be msg p; p += 2
+  if p + exts_len != mlen; return TLS13_ERR_HANDSHAKE; end
+  end_p = p + exts_len
+  while p + 4 <= end_p
+    et = _u16_be msg p
+    el = _u16_be msg (p + 2)
+    p += 4
+    if p + el > end_p; return TLS13_ERR_HANDSHAKE; end
+    if et == TLS13_EXT_SUPPORTED_VERSIONS
+      if el != 2; return TLS13_ERR_HANDSHAKE; end
+      out.selected_ver = _u16_be msg p
+    elif et == TLS13_EXT_KEY_SHARE
+      if out.is_hrr != 0
+        if el != 2; return TLS13_ERR_HANDSHAKE; end
+        out.hrr_group = _u16_be msg p
+      else
+        if el < 4; return TLS13_ERR_HANDSHAKE; end
+        grp = _u16_be msg p
+        klen = _u16_be msg (p + 2)
+        if grp != TLS13_GROUP_X25519 || klen != 32 || el != 36; return TLS13_ERR_CRYPTO; end
+        out.server_pub = _bytes_slice msg (p + 4) 32
+      end
+    elif et == TLS13_EXT_COOKIE
+      if el < 2; return TLS13_ERR_HANDSHAKE; end
+      clen = _u16_be msg p
+      if clen + 2 != el; return TLS13_ERR_HANDSHAKE; end
+      out.cookie = _bytes_slice msg (p + 2) clen
+    end
+    p += el
+  end
+  if p != end_p; return TLS13_ERR_HANDSHAKE; end
+  // Strict TLS 1.3 only — reject any non-0x0304 ServerHello (no TLS 1.2 fallback!)
+  if out.selected_ver != TLS13_VER_13; return TLS13_ERR_HANDSHAKE; end
+  if out.is_hrr == 0 && out.server_pub == 0; return TLS13_ERR_HANDSHAKE; end
+  return TLS13_OK
+
+fn _tls13_parse_enc_exts (msg:bytes, out_alpn:bytes) -> i64 effects(read,write,alloc)
+  mlen = bytes_len msg
+  if mlen < 6 || msg[0] != TLS13_HS_ENCRYPTED_EXTENSIONS; return TLS13_ERR_HANDSHAKE; end
+  elen = _u16_be msg 4
+  if 6 + elen != mlen; return TLS13_ERR_HANDSHAKE; end
+  p = 6
+  end_p = mlen
+  while p + 4 <= end_p
+    et = _u16_be msg p
+    el = _u16_be msg (p + 2)
+    p += 4
+    if p + el > end_p; return TLS13_ERR_HANDSHAKE; end
+    if et == TLS13_EXT_ALPN && el >= 3
+      llen = _u16_be msg p
+      plen = msg[p + 2]
+      if 2 + llen == el && plen + 1 == llen
+        bytes_clear out_alpn
+        bytes_push out_alpn ((bytes_as_ptr msg) + p + 3) plen
+      end
+    end
+    p += el
+  end
+  return TLS13_OK
+
+fn _tls13_parse_certificate (msg:bytes, out_certs:vec) -> i64 effects(read,write,alloc,trap)
+  mlen = bytes_len msg
+  if mlen < 8 || msg[0] != TLS13_HS_CERTIFICATE; return TLS13_ERR_CERT; end
+  ctx_len = msg[4]
+  p = 5 + ctx_len
+  if p + 3 > mlen; return TLS13_ERR_CERT; end
+  list_len = _u24_be msg p; p += 3
+  if p + list_len != mlen || list_len == 0; return TLS13_ERR_CERT; end
+  end_p = p + list_len
+  while p < end_p
+    if p + 3 > end_p; return TLS13_ERR_CERT; end
+    clen = _u24_be msg p; p += 3
+    if clen <= 0 || p + clen + 2 > end_p; return TLS13_ERR_CERT; end
+    der = _bytes_slice msg p clen
+    cert:_TlsX509Cert = _x509_parse_der der
+    if cert == 0; return TLS13_ERR_CERT; end
+    vec_push out_certs cert
+    p += clen
+    ext_len = _u16_be msg p; p += 2
+    if p + ext_len > end_p; return TLS13_ERR_CERT; end
+    p += ext_len
+  end
+  if (vec_len out_certs) == 0; return TLS13_ERR_CERT; end
+  return TLS13_OK
+
+// Verifies RFC 8446 §4.4.3 server CertificateVerify against leaf certificate public key.
+fn _tls13_verify_cert_verify (msg:bytes, transcript_hash:bytes, leaf:_TlsX509Cert) -> i64 effects(read,write,alloc)
+  mlen = bytes_len msg
+  if mlen < 8 || msg[0] != TLS13_HS_CERTIFICATE_VERIFY; return TLS13_ERR_CERT; end
+  sig_scheme = _u16_be msg 4
+  sig_len = _u16_be msg 6
+  if 8 + sig_len != mlen; return TLS13_ERR_CERT; end
+  sig_b = _bytes_slice msg 8 sig_len
+
+  // Content = 64*0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || transcript_hash
+  content = bytes_new 130
+  for i in 0..64; bytes_push_u8 content 0x20; end
+  bytes_push content "TLS 1.3, server CertificateVerify"
+  bytes_push_u8 content 0
+  bytes_push content (bytes_as_ptr transcript_hash) 32
+
+  ok = 0
+  if sig_scheme == TLS13_SIG_ECDSA_SECP256R1_SHA256 && leaf.key_type == _X509_KEY_EC_P256
+    h = bytes_new 32
+    crypto_sha256_raw (bytes_as_ptr content) (bytes_len content) h
+    ep:bytes = leaf.ec_pub
+    ok = _ecdsa_verify_der 256 ep h sig_b
+  elif sig_scheme == TLS13_SIG_ECDSA_SECP384R1_SHA384 && leaf.key_type == _X509_KEY_EC_P384
+    h = bytes_new 48
+    sha384_raw (bytes_as_ptr content) (bytes_len content) h
+    ep:bytes = leaf.ec_pub
+    ok = _ecdsa_verify_der 384 ep h sig_b
+  elif sig_scheme == TLS13_SIG_RSA_PSS_RSAE_SHA256 && leaf.key_type == _X509_KEY_RSA
+    h = bytes_new 32
+    crypto_sha256_raw (bytes_as_ptr content) (bytes_len content) h
+    rm:bytes = leaf.rsa_mod; re:bytes = leaf.rsa_exp
+    ok = _rsa_verify rm re h sig_b 1 0
+  elif sig_scheme == TLS13_SIG_RSA_PSS_RSAE_SHA384 && leaf.key_type == _X509_KEY_RSA
+    h = bytes_new 48
+    sha384_raw (bytes_as_ptr content) (bytes_len content) h
+    rm:bytes = leaf.rsa_mod; re:bytes = leaf.rsa_exp
+    ok = _rsa_verify rm re h sig_b 1 1
+  elif sig_scheme == TLS13_SIG_RSA_PKCS1_SHA256 && leaf.key_type == _X509_KEY_RSA
+    h = bytes_new 32
+    crypto_sha256_raw (bytes_as_ptr content) (bytes_len content) h
+    rm:bytes = leaf.rsa_mod; re:bytes = leaf.rsa_exp
+    ok = _rsa_verify rm re h sig_b 0 0
+  elif sig_scheme == TLS13_SIG_RSA_PKCS1_SHA384 && leaf.key_type == _X509_KEY_RSA
+    h = bytes_new 48
+    sha384_raw (bytes_as_ptr content) (bytes_len content) h
+    rm:bytes = leaf.rsa_mod; re:bytes = leaf.rsa_exp
+    ok = _rsa_verify rm re h sig_b 0 1
+  end
+  if ok == 0; return TLS13_ERR_CERT; end
+  return TLS13_OK
+
+fn _tls13_load_default_roots (cfg:Tls13Config, out_roots:vec) -> i64 effects(read,write,alloc,io,trap)
+  if cfg.ca_pem != 0
+    pem:bytes = cfg.ca_pem
+    return _x509_load_pem_roots pem out_roots
+  end
+  if cfg.ca_path != 0
+    cp:bytes = cfg.ca_path
+    fb = file_read (bytes_as_ptr cp) (bytes_len cp)
+    if fb != 0
+      return _x509_load_pem_roots fb out_roots
+    end
+    return 0
+  end
+  // Standard OS trust-store bundle fallback until `lib/crypto/trust_store.ultra` lands
+  fb1 = file_read "/etc/ssl/cert.pem" 17
+  if fb1 != 0; return _x509_load_pem_roots fb1 out_roots; end
+  fb2 = file_read "/etc/ssl/certs/ca-certificates.crt" 34
+  if fb2 != 0; return _x509_load_pem_roots fb2 out_roots; end
+  fb3 = file_read "/etc/pki/tls/certs/ca-bundle.crt" 32
+  if fb3 != 0; return _x509_load_pem_roots fb3 out_roots; end
+  return 0
+
+fn _tls13_transcript_hash (conn:Tls13Conn) -> bytes effects(read,write,alloc)
+  tr:bytes = conn.transcript
+  h = bytes_new 32
+  crypto_sha256_raw (bytes_as_ptr tr) (bytes_len tr) h
+  return h
+
+// Performs a complete RFC 8446 TLS 1.3 client handshake over an already-connected TCP `fd`.
+fn tls13_connect_fd (fd:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,trap)
+  if fd < 0 || conn == 0; return TLS13_ERR_IO; end
+  eff_cfg = if cfg == 0 then (tls13_config_default) else cfg end
+  t0 = clock_ns
+  conn.fd = fd
+  conn.timeout_ms = if eff_cfg.timeout_ms > 0 then eff_cfg.timeout_ms else 15000 end
+  _ = net_set_nonblock fd
+  deadline = if conn.timeout_ms > 0 then (t0 + conn.timeout_ms * 1000000) else 0 end
+
+  // Generate ephemeral X25519 keypair + client_random + legacy_session_id
+  rand32 = bytes_new 32; _tls13_rand_bytes rand32 32
+  sid32 = bytes_new 32; _tls13_rand_bytes sid32 32
+  priv32 = bytes_new 32; _tls13_rand_bytes priv32 32
+  pub32 = bytes_new 32
+  if (_tls13_crypto_x25519_pub pub32 priv32) != 0
+    conn.last_err = TLS13_ERR_CRYPTO
+    return TLS13_ERR_CRYPTO
+  end
+
+  // 1. Send ClientHello
+  ch = _tls13_build_client_hello host rand32 sid32 pub32 eff_cfg 0
+  tr:bytes = conn.transcript
+  bytes_clear tr
+  bytes_push tr (bytes_as_ptr ch) (bytes_len ch)
+  rc = _tls13_send_record conn TLS13_REC_HANDSHAKE ch deadline
+  if rc != TLS13_OK; return rc; end
+
+  // 2. Receive ServerHello (or HelloRetryRequest -> ClientHello2 -> ServerHello)
+  sh_msg = bytes_new 512
+  mtype = _tls13_recv_handshake conn sh_msg deadline
+  if mtype < 0; return mtype; end
+  if mtype != TLS13_HS_SERVER_HELLO
+    conn.last_err = TLS13_ERR_HANDSHAKE
+    return TLS13_ERR_HANDSHAKE
+  end
+  shi = alloc _ServerHelloInfo
+  rc = _tls13_parse_server_hello sh_msg sid32 eff_cfg.cipher_mask shi
+  if rc != TLS13_OK; conn.last_err = rc; return rc; end
+
+  if shi.is_hrr != 0
+    if shi.hrr_group != 0 && shi.hrr_group != TLS13_GROUP_X25519
+      conn.last_err = TLS13_ERR_CRYPTO
+      return TLS13_ERR_CRYPTO
+    end
+    // RFC 8446 §4.4.1 transcript replacement for HRR: message_hash(CH1) || HRR
+    ch1_hash = _tls13_transcript_hash conn
+    bytes_clear tr
+    bytes_push_u8 tr TLS13_HS_MESSAGE_HASH
+    _push_u24_be tr 32
+    bytes_push tr (bytes_as_ptr ch1_hash) 32
+    bytes_push tr (bytes_as_ptr sh_msg) (bytes_len sh_msg)
+
+    // Send ClientHello2 with cookie
+    ck:bytes = shi.cookie
+    ch2 = _tls13_build_client_hello host rand32 sid32 pub32 eff_cfg ck
+    bytes_push tr (bytes_as_ptr ch2) (bytes_len ch2)
+    rc = _tls13_send_record conn TLS13_REC_HANDSHAKE ch2 deadline
+    if rc != TLS13_OK; return rc; end
+
+    mtype = _tls13_recv_handshake conn sh_msg deadline
+    if mtype < 0; return mtype; end
+    if mtype != TLS13_HS_SERVER_HELLO
+      conn.last_err = TLS13_ERR_HANDSHAKE
+      return TLS13_ERR_HANDSHAKE
+    end
+    rc = _tls13_parse_server_hello sh_msg sid32 eff_cfg.cipher_mask shi
+    if rc != TLS13_OK || shi.is_hrr != 0
+      conn.last_err = TLS13_ERR_HANDSHAKE
+      return TLS13_ERR_HANDSHAKE
+    end
+  end
+
+  bytes_push tr (bytes_as_ptr sh_msg) (bytes_len sh_msg)
+  conn.cipher = shi.cipher
+
+  // 3. Key Schedule: X25519 -> Handshake Traffic Keys
+  shared = bytes_new 32
+  spub:bytes = shi.server_pub
+  if (_tls13_crypto_x25519 shared priv32 spub) != 0
+    conn.last_err = TLS13_ERR_CRYPTO
+    return TLS13_ERR_CRYPTO
+  end
+  early = tls13_early_secret
+  hs_secret = tls13_handshake_secret early shared
+  th_sh = _tls13_transcript_hash conn
+  c_hs_ts = tls13_ks_derive_secret hs_secret (_tls13_label "c hs traffic" 12) th_sh
+  s_hs_ts = tls13_ks_derive_secret hs_secret (_tls13_label "s hs traffic" 12) th_sh
+
+  conn.read_key = tls13_traffic_key s_hs_ts conn.cipher
+  conn.read_iv = tls13_traffic_iv s_hs_ts
+  conn.read_seq = 0
+  conn.read_enc = 1
+  conn.write_key = tls13_traffic_key c_hs_ts conn.cipher
+  conn.write_iv = tls13_traffic_iv c_hs_ts
+  conn.write_seq = 0
+  conn.write_enc = 1
+
+  // 4. EncryptedExtensions
+  ee_msg = bytes_new 512
+  mtype = _tls13_recv_handshake conn ee_msg deadline
+  if mtype < 0; return mtype; end
+  if mtype != TLS13_HS_ENCRYPTED_EXTENSIONS
+    conn.last_err = TLS13_ERR_HANDSHAKE
+    return TLS13_ERR_HANDSHAKE
+  end
+  alpn_out:bytes = conn.alpn_selected
+  rc = _tls13_parse_enc_exts ee_msg alpn_out
+  if rc != TLS13_OK; conn.last_err = rc; return rc; end
+  bytes_push tr (bytes_as_ptr ee_msg) (bytes_len ee_msg)
+
+  // 5. Certificate (skip optional CertificateRequest? No — fail closed on unexpected msg)
+  cert_msg = bytes_new 8192
+  mtype = _tls13_recv_handshake conn cert_msg deadline
+  if mtype < 0; return mtype; end
+  if mtype != TLS13_HS_CERTIFICATE
+    conn.last_err = TLS13_ERR_HANDSHAKE
+    return TLS13_ERR_HANDSHAKE
+  end
+  certs = vec_new 4
+  rc = _tls13_parse_certificate cert_msg certs
+  if rc != TLS13_OK; conn.last_err = rc; return rc; end
+  bytes_push tr (bytes_as_ptr cert_msg) (bytes_len cert_msg)
+
+  // 6. CertificateVerify (transcript hash is BEFORE CertificateVerify!)
+  cv_msg = bytes_new 1024
+  mtype = _tls13_recv_handshake conn cv_msg deadline
+  if mtype < 0; return mtype; end
+  if mtype != TLS13_HS_CERTIFICATE_VERIFY
+    conn.last_err = TLS13_ERR_HANDSHAKE
+    return TLS13_ERR_HANDSHAKE
+  end
+  th_before_cv = _tls13_transcript_hash conn
+  leaf:_TlsX509Cert = vec_get certs 0
+  rc = _tls13_verify_cert_verify cv_msg th_before_cv leaf
+  if rc != TLS13_OK; conn.last_err = rc; return rc; end
+  bytes_push tr (bytes_as_ptr cv_msg) (bytes_len cv_msg)
+
+  // 7. X.509 Chain, Hostname & Validity Verification
+  if eff_cfg.insecure_skip_verify == 0
+    roots = vec_new 16
+    _ = _tls13_load_default_roots eff_cfg roots
+    if (_tls13_crypto_x509_verify_chain certs host eff_cfg.now_unix roots) == 0
+      conn.last_err = TLS13_ERR_CERT
+      return TLS13_ERR_CERT
+    end
+  end
+
+  // 8. Server Finished
+  sf_msg = bytes_new 64
+  mtype = _tls13_recv_handshake conn sf_msg deadline
+  if mtype < 0; return mtype; end
+  if mtype != TLS13_HS_FINISHED || (bytes_len sf_msg) != 36
+    conn.last_err = TLS13_ERR_HANDSHAKE
+    return TLS13_ERR_HANDSHAKE
+  end
+  th_before_sf = _tls13_transcript_hash conn
+  exp_sf = tls13_finished_mac s_hs_ts th_before_sf
+  got_sf = _bytes_slice sf_msg 4 32
+  if (ct_eq exp_sf got_sf) == 0
+    conn.last_err = TLS13_ERR_HANDSHAKE
+    return TLS13_ERR_HANDSHAKE
+  end
+  bytes_push tr (bytes_as_ptr sf_msg) (bytes_len sf_msg)
+
+  // 9. Derive Application Traffic Keys (transcript includes server Finished!)
+  th_after_sf = _tls13_transcript_hash conn
+  master = tls13_master_secret hs_secret
+  c_ap_ts = tls13_ks_derive_secret master (_tls13_label "c ap traffic" 12) th_after_sf
+  s_ap_ts = tls13_ks_derive_secret master (_tls13_label "s ap traffic" 12) th_after_sf
+
+  // 10. Send Client Finished (encrypted under client handshake key)
+  cf_mac = tls13_finished_mac c_hs_ts th_after_sf
+  cf_msg = bytes_new 36
+  bytes_push_u8 cf_msg TLS13_HS_FINISHED
+  _push_u24_be cf_msg 32
+  bytes_push cf_msg (bytes_as_ptr cf_mac) 32
+  rc = _tls13_send_record conn TLS13_REC_HANDSHAKE cf_msg deadline
+  if rc != TLS13_OK; return rc; end
+
+  // 11. Switch to Application Traffic Keys
+  conn.read_key = tls13_traffic_key s_ap_ts conn.cipher
+  conn.read_iv = tls13_traffic_iv s_ap_ts
+  conn.read_seq = 0
+  conn.write_key = tls13_traffic_key c_ap_ts conn.cipher
+  conn.write_iv = tls13_traffic_iv c_ap_ts
+  conn.write_seq = 0
+  conn.established = 1
+  conn.handshake_ns = (clock_ns) - t0
+  return TLS13_OK
+
+// Opens a TCP connection to `ip_be:port` and completes a TLS 1.3 handshake for `host`.
+fn tls13_connect (ip_be:i64, port:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,trap)
+  fd = tcp_connect ip_be port
+  if fd < 0
+    if conn != 0; conn.last_err = TLS13_ERR_IO; end
+    return TLS13_ERR_IO
+  end
+  rc = tls13_connect_fd fd host cfg conn
+  if rc != TLS13_OK
+    _ = tcp_close fd
+    conn.fd = -1
+    conn.closed = 1
+  end
+  return rc
+
+// Encrypts and sends `data_p[0..data_len]` over an established TLS 1.3 connection.
+fn tls13_write (conn:Tls13Conn, data_p: ptr? u8, data_len:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  if conn == 0 || conn.established == 0 || conn.closed != 0; return TLS13_ERR_IO; end
+  if data_len <= 0; return 0; end
+  if data_p == 0; return TLS13_ERR_IO; end
+  deadline = if conn.timeout_ms > 0 then ((clock_ns) + conn.timeout_ms * 1000000) else 0 end
+  buf = bytes_new data_len
+  bytes_push buf data_p data_len
+  rc = _tls13_send_record conn TLS13_REC_APP buf deadline
+  if rc != TLS13_OK; return rc; end
+  return data_len
+
+// Reads up to `max_len` decrypted application bytes, appending to `out_buf`.
+// Returns bytes appended (>0), 0 on clean EOF / close_notify, or negative `TLS13_ERR_*`.
+fn tls13_read (conn:Tls13Conn, out_buf:bytes, max_len:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  if conn == 0 || out_buf == 0 || max_len <= 0; return TLS13_ERR_IO; end
+  ab:bytes = conn.app_buf
+  avail = (bytes_len ab) - conn.app_off
+  if avail > 0
+    take = if avail < max_len then avail else max_len end
+    bytes_push out_buf ((bytes_as_ptr ab) + conn.app_off) take
+    conn.app_off += take
+    if conn.app_off == (bytes_len ab)
+      bytes_clear ab
+      conn.app_off = 0
+    end
+    return take
+  end
+  if conn.eof != 0; return 0; end
+  if conn.established == 0 || conn.closed != 0; return TLS13_ERR_IO; end
+
+  deadline = if conn.timeout_ms > 0 then ((clock_ns) + conn.timeout_ms * 1000000) else 0 end
+  rec = bytes_new 16384
+  while 1
+    ctype = _tls13_recv_record conn rec deadline
+    if ctype < 0
+      // Peer closed TCP after HTTP/1.1 Connection: close without close_notify
+      if ctype == TLS13_ERR_IO && (bytes_len conn.rx_raw) == conn.rx_raw_off
+        conn.eof = 1
+        return 0
+      end
+      return ctype
+    end
+    if ctype == TLS13_REC_APP
+      rlen = bytes_len rec
+      if rlen == 0; continue; end
+      take = if rlen < max_len then rlen else max_len end
+      bytes_push out_buf (bytes_as_ptr rec) take
+      if take < rlen
+        bytes_clear ab
+        bytes_push ab ((bytes_as_ptr rec) + take) (rlen - take)
+        conn.app_off = 0
+      end
+      return take
+    elif ctype == TLS13_REC_HANDSHAKE
+      // Post-handshake NewSessionTicket (type 4) is safely ignored per RFC 8446 §4.6.1
+      if (bytes_len rec) >= 4 && rec[0] == TLS13_HS_NEW_SESSION_TICKET
+        continue
+      end
+      // Ignore coalesced NewSessionTickets or KeyUpdate notification without failing normal GETs
+      if (bytes_len rec) >= 4 && rec[0] == TLS13_HS_KEY_UPDATE
+        continue
+      end
+      continue
+    elif ctype == TLS13_REC_ALERT
+      if (bytes_len rec) >= 2 && rec[1] == TLS13_ALERT_CLOSE_NOTIFY
+        conn.eof = 1
+        return 0
+      end
+      if (bytes_len rec) >= 2
+        conn.last_alert = rec[1]
+      end
+      conn.last_err = TLS13_ERR_ALERT
+      return TLS13_ERR_ALERT
+    end
+  end
+  return 0
+
+// Sends encrypted `close_notify` alert and closes the underlying TCP socket.
+fn tls13_close (conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,trap)
+  if conn == 0 || conn.closed != 0; return 0; end
+  if conn.established != 0 && conn.fd >= 0
+    alert = bytes_new 2
+    bytes_push_u8 alert 1
+    bytes_push_u8 alert TLS13_ALERT_CLOSE_NOTIFY
+    deadline = (clock_ns) + 1000000000
+    _ = _tls13_send_record conn TLS13_REC_ALERT alert deadline
+  end
+  if conn.fd >= 0
+    _ = tcp_close conn.fd
+    conn.fd = -1
+  end
+  conn.closed = 1
+  return 0
+
+// =============================================================================
+// 11. Public Crypto / Vector Self-Check Entrypoints (RFC 7748 / 8439 / 8448)
+// =============================================================================
+
+fn tls13_x25519 (out:bytes, scalar:bytes, point:bytes) -> i64 effects(read,write,alloc)
+  return _tls13_crypto_x25519 out scalar point
+
+fn tls13_aes128_gcm_encrypt (key:bytes, iv12:bytes, aad:bytes, pt:bytes, out:bytes) -> i64 effects(read,write,alloc)
+  if pt == 0; return _tls13_crypto_aes_gcm_encrypt key iv12 aad ptr_cast(u8, 0) 0 out; end
+  return _tls13_crypto_aes_gcm_encrypt key iv12 aad (bytes_as_ptr pt) (bytes_len pt) out
+
+fn tls13_aes128_gcm_decrypt (key:bytes, iv12:bytes, aad:bytes, ct_tag:bytes, out:bytes) -> i64 effects(read,write,alloc)
+  if ct_tag == 0; return -1; end
+  return _tls13_crypto_aes_gcm_decrypt key iv12 aad (bytes_as_ptr ct_tag) (bytes_len ct_tag) out
+
+fn tls13_chacha20_poly1305_encrypt (key32:bytes, iv12:bytes, aad:bytes, pt:bytes, out:bytes) -> i64 effects(read,write,alloc)
+  if pt == 0; return _tls13_crypto_chacha_encrypt key32 iv12 aad ptr_cast(u8, 0) 0 out; end
+  return _tls13_crypto_chacha_encrypt key32 iv12 aad (bytes_as_ptr pt) (bytes_len pt) out
+
+fn tls13_chacha20_poly1305_decrypt (key32:bytes, iv12:bytes, aad:bytes, ct_tag:bytes, out:bytes) -> i64 effects(read,write,alloc)
+  if ct_tag == 0; return -1; end
+  return _tls13_crypto_chacha_decrypt key32 iv12 aad (bytes_as_ptr ct_tag) (bytes_len ct_tag) out
+
+fn tls13_dns_match (pattern:bytes, host:bytes) -> i64 effects(read)
+  return _x509_dns_match pattern host

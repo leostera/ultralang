@@ -1,0 +1,1073 @@
+// UltraLang Pure Standard Library: lib/net/http1
+// 100% pure UltraLang HTTP/1.1 client over `lib/net/tls13` (HTTPS) or plain TCP
+// (`ext:0`, zero C, zero curl/git/OpenSSL, zero raw syscalls).
+//
+// Features (RFD0039 Track T3):
+//   - `http_get(url, out: HttpResp, opts: HttpOpts)`
+//   - Strict URL parser (`https://` and `http://`, Host + non-default port, CRLF guard)
+//   - Pure-Ultra TCP DNS A-record resolver over `lib/net/dns` (`/etc/resolv.conf`, `1.1.1.1`, `8.8.8.8`)
+//   - Bounded redirects (301/302/303/307/308, max 5, same-host by default, never downgrades HTTPS -> HTTP)
+//   - Streaming `Content-Length`, incremental `Transfer-Encoding: chunked`, and EOF-delimited bodies
+//   - Streaming `fn_ref` callback (`call_ind`) + built-in hardware-accelerated streaming SHA-256
+//   - Non-blocking read/write timeouts (`net_poll_wait`), hard `max_body_bytes` cap, `User-Agent: ultra/0.90`
+
+use ./dns
+use ./tls13
+use fmt
+
+// =============================================================================
+// 1. Constants, Error Enum, URL, Options & Response Types
+// =============================================================================
+
+const HTTP1_DEFAULT_TIMEOUT_MS = 15000
+const HTTP1_DEFAULT_MAX_BODY = 16777216
+const HTTP1_DEFAULT_MAX_REDIRECTS = 5
+const HTTP1_MAX_HEADER_BYTES = 65536
+
+const HTTP1_OK = 0
+const HTTP1_ERR_BAD_URL = -1
+const HTTP1_ERR_DNS = -2
+const HTTP1_ERR_CONNECT = -3
+const HTTP1_ERR_TLS = -4
+const HTTP1_ERR_IO = -5
+const HTTP1_ERR_TIMEOUT = -6
+const HTTP1_ERR_BAD_RESP = -7
+const HTTP1_ERR_TOO_MANY_REDIRECTS = -8
+const HTTP1_ERR_REDIRECT_BLOCKED = -9
+const HTTP1_ERR_TOO_LARGE = -10
+const HTTP1_ERR_STREAM_ABORTED = -11
+
+enum Http1Err {
+  Ok = 0,
+  BadUrl = -1,
+  Dns = -2,
+  Connect = -3,
+  Tls = -4,
+  Io = -5,
+  Timeout = -6,
+  BadResp = -7,
+  TooManyRedirects = -8,
+  RedirectBlocked = -9,
+  TooLarge = -10,
+  StreamAborted = -11
+}
+
+fn http1_err_msg (code:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new 56
+  match code
+    0 => bytes_push out "http1: ok"
+    -1 => bytes_push out "http1: invalid URL"
+    -2 => bytes_push out "http1: DNS resolution failed"
+    -3 => bytes_push out "http1: TCP connect failed"
+    -4 => bytes_push out "http1: TLS 1.3 handshake/record error"
+    -5 => bytes_push out "http1: transport IO error"
+    -6 => bytes_push out "http1: request timed out"
+    -7 => bytes_push out "http1: malformed HTTP/1.1 response"
+    -8 => bytes_push out "http1: too many redirects"
+    -9 => bytes_push out "http1: redirect blocked by security policy"
+    -10 => bytes_push out "http1: response body exceeded max_body_bytes cap"
+    -11 => bytes_push out "http1: aborted by streaming callback"
+    _ => bytes_push out "http1: unknown error"
+  end
+  return out
+
+struct HttpUrl
+  is_tls:i64
+  host:i64
+  port:i64
+  target:i64
+end
+
+fn http_url_new () -> HttpUrl effects(read,write,alloc)
+  u = alloc HttpUrl
+  u.is_tls = 0
+  u.host = bytes_new 64
+  u.port = 0
+  u.target = bytes_new 128
+  return u
+
+struct HttpOpts
+  timeout_ms:i64
+  max_body_bytes:i64
+  max_redirects:i64
+  allow_cross_host_redirect:i64
+  user_agent:i64
+  extra_headers:i64
+  stream_cb:i64
+  stream_ctx:i64
+  skip_body_buf:i64
+  tls_cfg:i64
+end
+
+fn http_opts_default () -> HttpOpts effects(read,write,alloc)
+  o = alloc HttpOpts
+  o.timeout_ms = HTTP1_DEFAULT_TIMEOUT_MS
+  o.max_body_bytes = HTTP1_DEFAULT_MAX_BODY
+  o.max_redirects = HTTP1_DEFAULT_MAX_REDIRECTS
+  o.allow_cross_host_redirect = 0
+  ua = bytes_new 24
+  bytes_push ua "ultra/0.90"
+  o.user_agent = ua
+  o.extra_headers = 0
+  o.stream_cb = 0
+  o.stream_ctx = 0
+  o.skip_body_buf = 0
+  o.tls_cfg = 0
+  return o
+
+struct HttpResp
+  status:i64
+  headers:i64
+  body:i64
+  body_bytes:i64
+  redirects:i64
+  final_url:i64
+  err:i64
+  tls_err:i64
+  tls_alert:i64
+  tls_cipher:i64
+  handshake_ns:i64
+  total_ns:i64
+  hs_bytes_tx:i64
+  hs_bytes_rx:i64
+end
+
+fn http_resp_new () -> HttpResp effects(read,write,alloc)
+  r = alloc HttpResp
+  r.status = 0
+  r.headers = bytes_new 1024
+  r.body = bytes_new 4096
+  r.body_bytes = 0
+  r.redirects = 0
+  r.final_url = bytes_new 128
+  r.err = HTTP1_OK
+  r.tls_err = TLS13_OK
+  r.tls_alert = -1
+  r.tls_cipher = 0
+  r.handshake_ns = 0
+  r.total_ns = 0
+  r.hs_bytes_tx = 0
+  r.hs_bytes_rx = 0
+  return r
+
+fn _http_resp_reset (r:HttpResp) -> i64 effects(read,write,alloc)
+  r.status = 0
+  hb:bytes = r.headers; bytes_clear hb
+  bb:bytes = r.body; bytes_clear bb
+  r.body_bytes = 0
+  r.redirects = 0
+  fu:bytes = r.final_url; bytes_clear fu
+  r.err = HTTP1_OK
+  r.tls_err = TLS13_OK
+  r.tls_alert = -1
+  r.tls_cipher = 0
+  r.handshake_ns = 0
+  r.total_ns = 0
+  r.hs_bytes_tx = 0
+  r.hs_bytes_rx = 0
+  return 0
+
+// =============================================================================
+// 2. Streaming SHA-256 Callback Helper (`HttpSha256Stream`)
+// =============================================================================
+
+struct HttpSha256Stream
+  st:i64
+  tail:i64
+  total_bytes:i64
+end
+
+fn _push_le32_h (b:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 4
+
+fn http_sha256_stream_new () -> HttpSha256Stream effects(read,write,alloc)
+  s = alloc HttpSha256Stream
+  st = bytes_new 32
+  _push_le32_h st 0x6a09e667; _push_le32_h st 0xbb67ae85
+  _push_le32_h st 0x3c6ef372; _push_le32_h st 0xa54ff53a
+  _push_le32_h st 0x510e527f; _push_le32_h st 0x9b05688c
+  _push_le32_h st 0x1f83d9ab; _push_le32_h st 0x5be0cd19
+  s.st = st
+  s.tail = bytes_new 64
+  s.total_bytes = 0
+  return s
+
+// `fn_ref`-compatible streaming callback (`effects(read,write,alloc)`).
+fn http_sha256_stream_cb (ctx_raw:i64, chunk_p: ptr u8, chunk_len:i64) -> i64 effects(read,write,alloc)
+  if ctx_raw == 0 || chunk_len <= 0; return 0; end
+  s:HttpSha256Stream = ctx_raw
+  st_b:bytes = s.st
+  st_p = bytes_as_ptr st_b
+  tail:bytes = s.tail
+  s.total_bytes += chunk_len
+  off = 0
+  tlen = bytes_len tail
+  if tlen > 0
+    need = 64 - tlen
+    take = if chunk_len < need then chunk_len else need end
+    bytes_push tail chunk_p take
+    off += take
+    if (bytes_len tail) == 64
+      mem_sha256_blocks st_p (bytes_as_ptr tail) 1
+      bytes_clear tail
+    end
+  end
+  rem = chunk_len - off
+  nblk = rem >> 6
+  if nblk > 0
+    mem_sha256_blocks st_p (chunk_p + off) nblk
+    off += nblk << 6
+    rem = chunk_len - off
+  end
+  if rem > 0
+    bytes_push tail (chunk_p + off) rem
+  end
+  return 0
+
+fn http_sha256_stream_hex (s:HttpSha256Stream) -> bytes effects(read,write,alloc)
+  st_src:bytes = s.st
+  st = bytes_new 32
+  bytes_push st (bytes_as_ptr st_src) 32
+  tail:bytes = s.tail
+  tlen = bytes_len tail
+  pad = bytes_new 128
+  if tlen > 0; bytes_push pad (bytes_as_ptr tail) tlen; end
+  bytes_push_u8 pad 0x80
+  while ((bytes_len pad) & 63) != 56
+    bytes_push_u8 pad 0
+  end
+  bits = s.total_bytes << 3
+  bytes_push_u8 pad ((ushr bits 56) & 255)
+  bytes_push_u8 pad ((ushr bits 48) & 255)
+  bytes_push_u8 pad ((ushr bits 40) & 255)
+  bytes_push_u8 pad ((ushr bits 32) & 255)
+  bytes_push_u8 pad ((ushr bits 24) & 255)
+  bytes_push_u8 pad ((ushr bits 16) & 255)
+  bytes_push_u8 pad ((ushr bits 8) & 255)
+  bytes_push_u8 pad (bits & 255)
+  nblk = (bytes_len pad) >> 6
+  mem_sha256_blocks (bytes_as_ptr st) (bytes_as_ptr pad) nblk
+
+  raw = bytes_new 32
+  for i in 0..8
+    o = i * 4
+    bytes_push_u8 raw st[o + 3]
+    bytes_push_u8 raw st[o + 2]
+    bytes_push_u8 raw st[o + 1]
+    bytes_push_u8 raw st[o]
+  end
+  hex = bytes_new 64
+  fmt_hex_bytes hex (bytes_as_ptr raw) 32
+  return hex
+
+// =============================================================================
+// 3. URL Parser & Redirect Location Resolver
+// =============================================================================
+
+fn _has_ctl_or_space (b:bytes, off:i64, len:i64) -> i64 effects(read)
+  for i in 0..len
+    c = b[off + i]
+    if c <= 32 || c == 127; return 1; end
+  end
+  return 0
+
+fn http_parse_url (url:bytes, out:HttpUrl) -> i64 effects(read,write,alloc)
+  if url == 0 || out == 0; return HTTP1_ERR_BAD_URL; end
+  ulen = bytes_len url
+  uptr = bytes_as_ptr url
+  pos = 0
+  if ulen >= 8 && (mem_cmp_ci uptr 8 "https://" 8) == 0
+    out.is_tls = 1
+    out.port = 443
+    pos = 8
+  elif ulen >= 7 && (mem_cmp_ci uptr 7 "http://" 7) == 0
+    out.is_tls = 0
+    out.port = 80
+    pos = 7
+  else
+    return HTTP1_ERR_BAD_URL
+  end
+  if pos >= ulen; return HTTP1_ERR_BAD_URL; end
+
+  // Authority ends at '/', '?', '#' or end
+  auth_end = pos
+  while auth_end < ulen && url[auth_end] != '/' && url[auth_end] != '?' && url[auth_end] != '#'
+    auth_end += 1
+  end
+  if auth_end <= pos; return HTTP1_ERR_BAD_URL; end
+
+  // Reject userinfo (`@`) and control chars in authority
+  colon = -1
+  for i in pos..auth_end
+    c = url[i]
+    if c <= 32 || c == 127 || c == '@'; return HTTP1_ERR_BAD_URL; end
+    if c == ':'
+      if colon >= 0; return HTTP1_ERR_BAD_URL; end
+      colon = i
+    end
+  end
+
+  host_end = if colon >= 0 then colon else auth_end end
+  if host_end <= pos; return HTTP1_ERR_BAD_URL; end
+  hb:bytes = out.host
+  bytes_clear hb
+  bytes_push hb (uptr + pos) (host_end - pos)
+
+  if colon >= 0
+    pstart = colon + 1
+    plen = auth_end - pstart
+    if plen <= 0 || plen > 5; return HTTP1_ERR_BAD_URL; end
+    pval = 0
+    for i in pstart..auth_end
+      d = url[i] - '0'
+      if d < 0 || d > 9; return HTTP1_ERR_BAD_URL; end
+      pval = pval * 10 + d
+    end
+    if pval <= 0 || pval > 65535; return HTTP1_ERR_BAD_URL; end
+    out.port = pval
+  end
+
+  // Strip fragment `#...` from request-target
+  targ_end = auth_end
+  while targ_end < ulen && url[targ_end] != '#'
+    targ_end += 1
+  end
+  tb:bytes = out.target
+  bytes_clear tb
+  if targ_end > auth_end
+    if (_has_ctl_or_space url auth_end (targ_end - auth_end)) != 0
+      return HTTP1_ERR_BAD_URL
+    end
+    if url[auth_end] == '?'
+      bytes_push_u8 tb '/'
+    end
+    bytes_push tb (uptr + auth_end) (targ_end - auth_end)
+  else
+    bytes_push_u8 tb '/'
+  end
+  return HTTP1_OK
+
+fn _http_resolve_location (cur:HttpUrl, loc:bytes, out_url:bytes) -> i64 effects(read,write,alloc)
+  if cur == 0 || loc == 0 || out_url == 0; return HTTP1_ERR_BAD_URL; end
+  llen = bytes_len loc
+  if llen <= 0; return HTTP1_ERR_BAD_URL; end
+  lptr = bytes_as_ptr loc
+  bytes_clear out_url
+  // Full URL with scheme
+  if (llen >= 8 && (mem_cmp_ci lptr 8 "https://" 8) == 0) || (llen >= 7 && (mem_cmp_ci lptr 7 "http://" 7) == 0)
+    bytes_push out_url lptr llen
+    return HTTP1_OK
+  end
+  // Scheme-relative `//host/path`
+  if llen >= 2 && loc[0] == '/' && loc[1] == '/'
+    if cur.is_tls != 0
+      bytes_push out_url "https:"
+    else
+      bytes_push out_url "http:"
+    end
+    bytes_push out_url lptr llen
+    return HTTP1_OK
+  end
+  // Origin prefix
+  if cur.is_tls != 0
+    bytes_push out_url "https://"
+  else
+    bytes_push out_url "http://"
+  end
+  ch:bytes = cur.host
+  bytes_push out_url (bytes_as_ptr ch) (bytes_len ch)
+  def_port = if cur.is_tls != 0 then 443 else 80 end
+  if cur.port != def_port
+    bytes_push_u8 out_url ':'
+    bytes_push_i64 out_url cur.port
+  end
+  if loc[0] == '/'
+    bytes_push out_url lptr llen
+  else
+    bytes_push_u8 out_url '/'
+    bytes_push out_url lptr llen
+  end
+  return HTTP1_OK
+
+// =============================================================================
+// 4. Pure-Ultra TCP DNS A-Record Resolver (`lib/net/dns` + `tcp_connect`)
+// =============================================================================
+
+fn _parse_ipv4_host (host:bytes) -> i64 effects(read)
+  if host == 0; return 0; end
+  hl = bytes_len host
+  hp = bytes_as_ptr host
+  if (mem_cmp_ci hp hl "localhost" 9) == 0
+    return 0x7F000001
+  end
+  if hl < 7 || hl > 15; return 0; end
+  ip = 0; oct = 0; digits = 0; parts = 0
+  for i in 0..hl
+    c = host[i]
+    if c == '.'
+      if digits == 0 || oct > 255 || parts >= 3; return 0; end
+      ip = (ip << 8) | oct
+      oct = 0; digits = 0; parts += 1
+    elif c >= '0' && c <= '9'
+      oct = oct * 10 + (c - '0')
+      digits += 1
+      if digits > 3 || oct > 255; return 0; end
+    else
+      return 0
+    end
+  end
+  if parts != 3 || digits == 0 || oct > 255; return 0; end
+  return (ip << 8) | oct
+
+fn _http_wait_fd (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc,io,net)
+  pfd = net_poll_new
+  if pfd < 0; return 1; end
+  if (net_poll_add pfd fd mask) < 0
+    _ = net_poll_close pfd
+    return -1
+  end
+  fds = vec_new 2
+  evs = vec_new 2
+  n = net_poll_wait pfd fds evs wait_ms
+  _ = net_poll_close pfd
+  if n > 0; return 1; end
+  if n == 0; return 0; end
+  return -1
+
+fn _tcp_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  total = bytes_len buf
+  if total <= 0; return 0; end
+  off = 0
+  tmp = bytes_new 4096
+  while off < total
+    rem = total - off
+    take = if rem < 16384 then rem else 16384 end
+    bytes_clear tmp
+    bytes_push tmp ((bytes_as_ptr buf) + off) take
+    w = tcp_write fd tmp
+    if w > 0
+      off += w
+      continue
+    end
+    if w == -2
+      now = clock_ns
+      if deadline_ns > 0 && now >= deadline_ns; return HTTP1_ERR_TIMEOUT; end
+      wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
+      if wait_ms > 500; wait_ms = 500; end
+      r = _http_wait_fd fd 2 wait_ms
+      if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns; return HTTP1_ERR_TIMEOUT; end
+      if r < 0; return HTTP1_ERR_IO; end
+      continue
+    end
+    return HTTP1_ERR_IO
+  end
+  return HTTP1_OK
+
+fn _tcp_read_chunk (fd:i64, out:bytes, max_n:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  while 1
+    n = tcp_read fd out max_n
+    if n > 0; return n; end
+    if n == 0; return 0; end
+    if n == -2
+      now = clock_ns
+      if deadline_ns > 0 && now >= deadline_ns; return HTTP1_ERR_TIMEOUT; end
+      wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
+      if wait_ms > 500; wait_ms = 500; end
+      r = _http_wait_fd fd 1 wait_ms
+      if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns; return HTTP1_ERR_TIMEOUT; end
+      if r < 0; return HTTP1_ERR_IO; end
+      continue
+    end
+    return HTTP1_ERR_IO
+  end
+  return HTTP1_ERR_IO
+
+fn _dns_query_server_tcp (ns_ip:i64, host:bytes, timeout_ms:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  qpkt = dns_build_query 0x42A1 host DNS_TYPE_A
+  if qpkt == 0; return 0; end
+  fd = tcp_connect ns_ip 53
+  if fd < 0; return 0; end
+  _ = net_set_nonblock fd
+  deadline = (clock_ns) + timeout_ms * 1000000
+
+  // RFC 1035 §4.2.2 TCP framing: 2-byte big-endian length prefix
+  qlen = bytes_len qpkt
+  frame = bytes_new (2 + qlen)
+  bytes_push_u8 frame ((qlen >> 8) & 255)
+  bytes_push_u8 frame (qlen & 255)
+  bytes_push frame (bytes_as_ptr qpkt) qlen
+  if (_tcp_send_all fd frame deadline) != HTTP1_OK
+    _ = tcp_close fd
+    return 0
+  end
+
+  rx = bytes_new 1024
+  while (bytes_len rx) < 2
+    n = _tcp_read_chunk fd rx 512 deadline
+    if n <= 0; _ = tcp_close fd; return 0; end
+  end
+  resp_len = (rx[0] << 8) | rx[1]
+  if resp_len < DNS_HEADER_LEN || resp_len > 4096
+    _ = tcp_close fd
+    return 0
+  end
+  while (bytes_len rx) < 2 + resp_len
+    n = _tcp_read_chunk fd rx 1024 deadline
+    if n <= 0; _ = tcp_close fd; return 0; end
+  end
+  _ = tcp_close fd
+
+  resp_pkt = bytes_new resp_len
+  bytes_push resp_pkt ((bytes_as_ptr rx) + 2) resp_len
+  recs = vec_new 8
+  cnt = dns_parse_answers resp_pkt recs
+  if cnt <= 0; return 0; end
+  for i in 0..cnt
+    rec:DnsRecord = vec_get recs i
+    if rec != 0 && rec.rtype == DNS_TYPE_A
+      rd:bytes = dns_record_rdata rec
+      if rd != 0 && (bytes_len rd) == 4
+        return (rd[0] << 24) | (rd[1] << 16) | (rd[2] << 8) | rd[3]
+      end
+    end
+  end
+  return 0
+
+// Resolves `host` to an IPv4 address (`(a<<24)|(b<<16)|(c<<8)|d`), or 0 on failure.
+fn http_resolve_ipv4 (host:bytes, timeout_ms:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  direct = _parse_ipv4_host host
+  if direct != 0; return direct; end
+
+  ns_list = vec_new 4
+  rc = file_read "/etc/resolv.conf" 16
+  if rc != 0
+    for_lines lp ll in rc
+      if ll >= 12 && (mem_eq lp "nameserver " 11) != 0
+        s = 11
+        while s < ll && (lp[s] == ' ' || lp[s] == '\t'); s += 1; end
+        e = s
+        while e < ll && lp[e] != ' ' && lp[e] != '\t' && lp[e] != '\r' && lp[e] != '#'; e += 1; end
+        if e > s
+          nsb = bytes_new (e - s)
+          bytes_push nsb (lp + s) (e - s)
+          nip = _parse_ipv4_host nsb
+          if nip != 0; vec_push ns_list nip; end
+        end
+      end
+    end
+  end
+  // Fallback well-known public DNS servers
+  vec_push ns_list 0x01010101
+  vec_push ns_list 0x08080808
+
+  dns_to = if timeout_ms > 0 && timeout_ms < 5000 then timeout_ms else 5000 end
+  n = vec_len ns_list
+  for i in 0..n
+    ip = _dns_query_server_tcp (vec_get ns_list i) host dns_to
+    if ip != 0; return ip; end
+  end
+  return 0
+
+// =============================================================================
+// 5. Response Header Inspection & Streaming Body Decoder
+// =============================================================================
+
+// Case-insensitive lookup of response header `name` in `resp.headers`.
+// Writes value into `out_val` and returns 1 if found, 0 otherwise.
+fn http_resp_header (resp:HttpResp, name:bytes, out_val:bytes) -> i64 effects(read,write,alloc)
+  if resp == 0 || name == 0 || out_val == 0; return 0; end
+  bytes_clear out_val
+  hb:bytes = resp.headers
+  hlen = bytes_len hb
+  if hlen <= 0; return 0; end
+  nlen = bytes_len name
+  nptr = bytes_as_ptr name
+  // Skip status line
+  pos = 0
+  while pos + 1 < hlen && !(hb[pos] == '\r' && hb[pos + 1] == '\n'); pos += 1; end
+  if pos + 1 >= hlen; return 0; end
+  pos += 2
+  while pos < hlen
+    lstart = pos
+    while pos + 1 < hlen && !(hb[pos] == '\r' && hb[pos + 1] == '\n'); pos += 1; end
+    lend = pos
+    if pos + 1 < hlen; pos += 2; else break; end
+    if lend <= lstart; break; end
+    colon = -1
+    for i in lstart..lend
+      if hb[i] == ':'; colon = i; break; end
+    end
+    if colon > lstart
+      if (colon - lstart) == nlen && (mem_cmp_ci ((bytes_as_ptr hb) + lstart) nlen nptr nlen) == 0
+        vs = colon + 1
+        while vs < lend && (hb[vs] == ' ' || hb[vs] == '\t'); vs += 1; end
+        ve = lend
+        while ve > vs && (hb[ve - 1] == ' ' || hb[ve - 1] == '\t'); ve -= 1; end
+        if ve > vs
+          bytes_push out_val ((bytes_as_ptr hb) + vs) (ve - vs)
+        end
+        return 1
+      end
+    end
+  end
+  return 0
+
+struct _HttpStream
+  is_tls:i64
+  fd:i64
+  tls:i64
+  deadline_ns:i64
+end
+
+fn _stream_read (st:_HttpStream, out:bytes, max_n:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  if st.is_tls != 0
+    tc:Tls13Conn = st.tls
+    n = tls13_read tc out max_n
+    if n < 0
+      if n == TLS13_ERR_TIMEOUT; return HTTP1_ERR_TIMEOUT; end
+      return HTTP1_ERR_TLS
+    end
+    return n
+  end
+  return _tcp_read_chunk st.fd out max_n st.deadline_ns
+
+fn _stream_write (st:_HttpStream, buf:bytes) -> i64 effects(read,write,alloc,io,net,trap)
+  if st.is_tls != 0
+    tc:Tls13Conn = st.tls
+    rc = tls13_write tc (bytes_as_ptr buf) (bytes_len buf)
+    if rc < 0
+      if rc == TLS13_ERR_TIMEOUT; return HTTP1_ERR_TIMEOUT; end
+      return HTTP1_ERR_TLS
+    end
+    return HTTP1_OK
+  end
+  return _tcp_send_all st.fd buf st.deadline_ns
+
+fn _deliver_body_chunk (out:HttpResp, opts:HttpOpts, p: ptr u8, n:i64) -> i64 effects(read,write,alloc)
+  if n <= 0; return HTTP1_OK; end
+  if opts.max_body_bytes > 0 && out.body_bytes + n > opts.max_body_bytes
+    return HTTP1_ERR_TOO_LARGE
+  end
+  out.body_bytes += n
+  if opts.skip_body_buf == 0
+    bb:bytes = out.body
+    bytes_push bb p n
+  end
+  if opts.stream_cb != 0
+    cb_rc = call_ind opts.stream_cb opts.stream_ctx p n
+    if cb_rc != 0; return HTTP1_ERR_STREAM_ABORTED; end
+  end
+  return HTTP1_OK
+
+fn _hex_digit (c:i64) -> i64 effects(pure)
+  if c >= '0' && c <= '9'; return c - '0'; end
+  if c >= 'a' && c <= 'f'; return (c - 'a') + 10; end
+  if c >= 'A' && c <= 'F'; return (c - 'A') + 10; end
+  return -1
+
+fn _ensure_buf (st:_HttpStream, buf:bytes, off_box:i64[], need:i64) -> i64 effects(read,write,alloc,io,net,trap)
+  off = off_box[0]
+  avail = (bytes_len buf) - off
+  if avail >= need; return 1; end
+  if off > 0
+    if avail > 0
+      tmp = bytes_new avail
+      bytes_push tmp ((bytes_as_ptr buf) + off) avail
+      bytes_clear buf
+      bytes_push buf (bytes_as_ptr tmp) avail
+    else
+      bytes_clear buf
+    end
+    off_box[0] = 0
+  end
+  while (bytes_len buf) < need
+    n = _stream_read st buf 16384
+    if n < 0; return n; end
+    if n == 0; return 0; end
+  end
+  return 1
+
+fn _read_chunked_body (st:_HttpStream, buf:bytes, start_off:i64, out:HttpResp, opts:HttpOpts) -> i64 effects(read,write,alloc,io,net,trap)
+  off_box = array i64 1
+  off_box[0] = start_off
+  while 1
+    // Find CRLF ending chunk-size line
+    line_end = -1
+    while line_end < 0
+      off = off_box[0]
+      blen = bytes_len buf
+      for i in off..(blen - 1)
+        if buf[i] == '\r' && buf[i + 1] == '\n'
+          line_end = i
+          break
+        end
+      end
+      if line_end >= 0; break; end
+      if blen - off > 4096; return HTTP1_ERR_BAD_RESP; end
+      r = _ensure_buf st buf off_box (blen - off + 1)
+      if r < 0; return r; end
+      if r == 0; return HTTP1_ERR_BAD_RESP; end
+    end
+
+    off = off_box[0]
+    // Parse hex chunk size (allow optional `;ext` after size)
+    csize = 0
+    digits = 0
+    p = off
+    while p < line_end
+      c = buf[p]
+      if c == ';' || c == ' ' || c == '\t'; break; end
+      hv = _hex_digit c
+      if hv < 0; return HTTP1_ERR_BAD_RESP; end
+      if csize > 0x07FFFFFFFFFFFFFF; return HTTP1_ERR_TOO_LARGE; end
+      csize = (csize << 4) | hv
+      digits += 1
+      p += 1
+    end
+    if digits == 0; return HTTP1_ERR_BAD_RESP; end
+    off_box[0] = line_end + 2
+
+    if csize == 0
+      // Consume optional trailers until empty line `\r\n` (best-effort)
+      return HTTP1_OK
+    end
+    if opts.max_body_bytes > 0 && out.body_bytes + csize > opts.max_body_bytes
+      return HTTP1_ERR_TOO_LARGE
+    end
+
+    rem = csize
+    while rem > 0
+      avail = (bytes_len buf) - off_box[0]
+      if avail <= 0
+        r = _ensure_buf st buf off_box 1
+        if r < 0; return r; end
+        if r == 0; return HTTP1_ERR_IO; end
+        avail = (bytes_len buf) - off_box[0]
+      end
+      take = if avail < rem then avail else rem end
+      rc = _deliver_body_chunk out opts ((bytes_as_ptr buf) + off_box[0]) take
+      if rc != HTTP1_OK; return rc; end
+      off_box[0] += take
+      rem -= take
+    end
+
+    // Expect trailing CRLF after chunk payload
+    r2 = _ensure_buf st buf off_box 2
+    if r2 < 0; return r2; end
+    if r2 == 0; return HTTP1_ERR_BAD_RESP; end
+    o2 = off_box[0]
+    if buf[o2] != '\r' || buf[o2 + 1] != '\n'; return HTTP1_ERR_BAD_RESP; end
+    off_box[0] = o2 + 2
+  end
+  return HTTP1_OK
+
+// =============================================================================
+// 6. Single-Hop HTTP/1.1 GET & Redirect Loop (`http_get`)
+// =============================================================================
+
+fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64 effects(read,write,alloc,io,net,trap)
+  bytes_clear loc_out
+  host:bytes = u.host
+  ip_be = http_resolve_ipv4 host opts.timeout_ms
+  if ip_be == 0
+    out.err = HTTP1_ERR_DNS
+    return HTTP1_ERR_DNS
+  end
+
+  fd = tcp_connect ip_be u.port
+  if fd < 0
+    out.err = HTTP1_ERR_CONNECT
+    return HTTP1_ERR_CONNECT
+  end
+  _ = net_set_nonblock fd
+
+  st = alloc _HttpStream
+  st.is_tls = u.is_tls
+  st.fd = fd
+  st.tls = 0
+  st.deadline_ns = if opts.timeout_ms > 0 then ((clock_ns) + opts.timeout_ms * 1000000) else 0 end
+
+  tconn:Tls13Conn = 0
+  if u.is_tls != 0
+    tconn = tls13_conn_new
+    tcfg:Tls13Config = if opts.tls_cfg != 0 then opts.tls_cfg else (tls13_config_default) end
+    if opts.timeout_ms > 0 && tcfg.timeout_ms <= 0
+      tcfg.timeout_ms = opts.timeout_ms
+    end
+    trc = tls13_connect_fd fd host tcfg tconn
+    out.tls_err = trc
+    out.tls_alert = tconn.last_alert
+    out.tls_cipher = tconn.cipher
+    out.handshake_ns = tconn.handshake_ns
+    out.hs_bytes_tx = tconn.hs_bytes_tx
+    out.hs_bytes_rx = tconn.hs_bytes_rx
+    if trc != TLS13_OK
+      _ = tcp_close fd
+      out.err = if trc == TLS13_ERR_TIMEOUT then HTTP1_ERR_TIMEOUT else HTTP1_ERR_TLS end
+      return out.err
+    end
+    st.tls = tconn
+  end
+
+  // Build HTTP/1.1 GET request
+  req = bytes_new 512
+  bytes_push req "GET "
+  targ:bytes = u.target
+  bytes_push req (bytes_as_ptr targ) (bytes_len targ)
+  bytes_push req " HTTP/1.1\r\nHost: "
+  bytes_push req (bytes_as_ptr host) (bytes_len host)
+  def_port = if u.is_tls != 0 then 443 else 80 end
+  if u.port != def_port
+    bytes_push_u8 req ':'
+    bytes_push_i64 req u.port
+  end
+  bytes_push req "\r\nUser-Agent: "
+  ua:bytes = opts.user_agent
+  if ua != 0 && (bytes_len ua) > 0
+    bytes_push req (bytes_as_ptr ua) (bytes_len ua)
+  else
+    bytes_push req "ultra/0.90"
+  end
+  bytes_push req "\r\nAccept: */*\r\nConnection: close\r\n"
+  eh:bytes = opts.extra_headers
+  if eh != 0 && (bytes_len eh) > 0
+    bytes_push req (bytes_as_ptr eh) (bytes_len eh)
+  end
+  bytes_push req "\r\n"
+
+  wrc = _stream_write st req
+  if wrc != HTTP1_OK
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    out.err = wrc
+    return wrc
+  end
+
+  // Read response headers until `\r\n\r\n`
+  buf = bytes_new 16384
+  hdr_end = -1
+  while hdr_end < 0
+    n = _stream_read st buf 8192
+    if n < 0
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      out.err = n
+      return n
+    end
+    if n == 0
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      out.err = HTTP1_ERR_BAD_RESP
+      return HTTP1_ERR_BAD_RESP
+    end
+    blen = bytes_len buf
+    idx = mem_find (bytes_as_ptr buf) blen "\r\n\r\n" 4
+    if idx >= 0
+      hdr_end = idx + 4
+      break
+    end
+    if blen > HTTP1_MAX_HEADER_BYTES
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      out.err = HTTP1_ERR_BAD_RESP
+      return HTTP1_ERR_BAD_RESP
+    end
+  end
+
+  // Parse response status line + framing headers directly from header block [0..hdr_end)
+  // (avoids `http_parse_resp` resetting `status_code` on incomplete streaming bodies).
+  bp = bytes_as_ptr buf
+  if hdr_end < 15 || (mem_eq bp "HTTP/1." 7) == 0 || (bp[7] != '1' && bp[7] != '0') || bp[8] != ' '
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    out.err = HTTP1_ERR_BAD_RESP
+    return HTTP1_ERR_BAD_RESP
+  end
+  d0 = buf[9]; d1 = buf[10]; d2 = buf[11]
+  if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9'
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    out.err = HTTP1_ERR_BAD_RESP
+    return HTTP1_ERR_BAD_RESP
+  end
+  sc = (d0 - '0') * 100 + (d1 - '0') * 10 + (d2 - '0')
+  if sc < 100 || sc > 599
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    out.err = HTTP1_ERR_BAD_RESP
+    return HTTP1_ERR_BAD_RESP
+  end
+
+  out.status = sc
+  oh:bytes = out.headers
+  bytes_clear oh
+  bytes_push oh bp hdr_end
+
+  // Extract Transfer-Encoding and Content-Length
+  is_chunked = 0
+  cl = -1
+  te_name = bytes_new 18; bytes_push te_name "Transfer-Encoding"
+  te_val = bytes_new 64
+  if (http_resp_header out te_name te_val) != 0
+    if (mem_cmp_ci (bytes_as_ptr te_val) (bytes_len te_val) "chunked" 7) == 0 || (mem_find (bytes_as_ptr te_val) (bytes_len te_val) "chunked" 7) >= 0
+      is_chunked = 1
+    end
+  end
+  if is_chunked == 0
+    cl_name = bytes_new 16; bytes_push cl_name "Content-Length"
+    cl_val = bytes_new 32
+    if (http_resp_header out cl_name cl_val) != 0 && (bytes_len cl_val) > 0
+      v = 0
+      cl_ok = 1
+      for j in 0..(bytes_len cl_val)
+        c = cl_val[j]
+        if c < '0' || c > '9'; cl_ok = 0; break; end
+        v = v * 10 + (c - '0')
+      end
+      if cl_ok == 0
+        if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+        out.err = HTTP1_ERR_BAD_RESP
+        return HTTP1_ERR_BAD_RESP
+      end
+      cl = v
+    end
+  end
+
+  // Check for redirect (301/302/303/307/308) — skip body read if Location present
+  if sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308
+    loc_name = bytes_new 8
+    bytes_push loc_name "Location"
+    if (http_resp_header out loc_name loc_out) != 0 && (bytes_len loc_out) > 0
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      return HTTP1_OK
+    end
+  end
+
+  // 204 / 304 have no body
+  if sc == 204 || sc == 304
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    return HTTP1_OK
+  end
+
+  // Stream response body according to Transfer-Encoding / Content-Length / EOF
+  brc = HTTP1_OK
+  if is_chunked != 0
+    brc = _read_chunked_body st buf hdr_end out opts
+  elif cl >= 0
+    if opts.max_body_bytes > 0 && cl > opts.max_body_bytes
+      brc = HTTP1_ERR_TOO_LARGE
+    else
+      // Deliver already-buffered prefix
+      rem = cl
+      have = (bytes_len buf) - hdr_end
+      if have > 0
+        take = if have < rem then have else rem end
+        brc = _deliver_body_chunk out opts ((bytes_as_ptr buf) + hdr_end) take
+        rem -= take
+      end
+      chunk = bytes_new 16384
+      while brc == HTTP1_OK && rem > 0
+        bytes_clear chunk
+        want = if rem < 16384 then rem else 16384 end
+        n = _stream_read st chunk want
+        if n < 0; brc = n; break; end
+        if n == 0; brc = HTTP1_ERR_IO; break; end
+        brc = _deliver_body_chunk out opts (bytes_as_ptr chunk) n
+        rem -= n
+      end
+    end
+  else
+    // EOF-delimited body (Connection: close)
+    have = (bytes_len buf) - hdr_end
+    if have > 0
+      brc = _deliver_body_chunk out opts ((bytes_as_ptr buf) + hdr_end) have
+    end
+    chunk = bytes_new 16384
+    while brc == HTTP1_OK
+      bytes_clear chunk
+      n = _stream_read st chunk 16384
+      if n < 0; brc = n; break; end
+      if n == 0; break; end
+      brc = _deliver_body_chunk out opts (bytes_as_ptr chunk) n
+    end
+  end
+
+  if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+  out.err = brc
+  return brc
+
+// Performs an HTTP/1.1 GET (over TLS 1.3 for `https://` or plain TCP for `http://`).
+// Follows bounded redirects (301/302/303/307/308, max `opts.max_redirects`), enforcing
+// same-host (by default) and strict no-HTTPS-downgrade security policy.
+fn http_get (url:bytes, out:HttpResp, opts:HttpOpts) -> i64 effects(read,write,alloc,io,net,trap)
+  if url == 0 || out == 0; return HTTP1_ERR_BAD_URL; end
+  eff_opts = if opts == 0 then (http_opts_default) else opts end
+  _http_resp_reset out
+  t0 = clock_ns
+
+  cur_url = bytes_new ((bytes_len url) + 16)
+  bytes_push cur_url (bytes_as_ptr url) (bytes_len url)
+  cur_u = http_url_new
+  next_u = http_url_new
+  loc_buf = bytes_new 256
+  next_url = bytes_new 256
+  max_red = if eff_opts.max_redirects >= 0 then eff_opts.max_redirects else HTTP1_DEFAULT_MAX_REDIRECTS end
+
+  hops = 0
+  while 1
+    if (http_parse_url cur_url cur_u) != HTTP1_OK
+      out.err = HTTP1_ERR_BAD_URL
+      out.total_ns = (clock_ns) - t0
+      return HTTP1_ERR_BAD_URL
+    end
+    fu:bytes = out.final_url
+    bytes_clear fu
+    bytes_push fu (bytes_as_ptr cur_url) (bytes_len cur_url)
+
+    rc = _http_get_once cur_u out eff_opts loc_buf
+    if rc != HTTP1_OK
+      out.total_ns = (clock_ns) - t0
+      return rc
+    end
+
+    sc = out.status
+    if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) && (bytes_len loc_buf) > 0
+      if hops >= max_red
+        out.err = HTTP1_ERR_TOO_MANY_REDIRECTS
+        out.total_ns = (clock_ns) - t0
+        return HTTP1_ERR_TOO_MANY_REDIRECTS
+      end
+      if (_http_resolve_location cur_u loc_buf next_url) != HTTP1_OK
+        out.err = HTTP1_ERR_BAD_URL
+        out.total_ns = (clock_ns) - t0
+        return HTTP1_ERR_BAD_URL
+      end
+      if (http_parse_url next_url next_u) != HTTP1_OK
+        out.err = HTTP1_ERR_BAD_URL
+        out.total_ns = (clock_ns) - t0
+        return HTTP1_ERR_BAD_URL
+      end
+      // Security policy: NEVER downgrade HTTPS -> HTTP
+      if cur_u.is_tls != 0 && next_u.is_tls == 0
+        out.err = HTTP1_ERR_REDIRECT_BLOCKED
+        out.total_ns = (clock_ns) - t0
+        return HTTP1_ERR_REDIRECT_BLOCKED
+      end
+      // Security policy: same-host unless `allow_cross_host_redirect != 0`
+      if eff_opts.allow_cross_host_redirect == 0
+        ch:bytes = cur_u.host
+        nh:bytes = next_u.host
+        if (bytes_len ch) != (bytes_len nh) || (mem_cmp_ci (bytes_as_ptr ch) (bytes_len ch) (bytes_as_ptr nh) (bytes_len nh)) != 0
+          out.err = HTTP1_ERR_REDIRECT_BLOCKED
+          out.total_ns = (clock_ns) - t0
+          return HTTP1_ERR_REDIRECT_BLOCKED
+        end
+      end
+      bytes_clear cur_url
+      bytes_push cur_url (bytes_as_ptr next_url) (bytes_len next_url)
+      hops += 1
+      out.redirects = hops
+      continue
+    end
+    out.total_ns = (clock_ns) - t0
+    return HTTP1_OK
+  end
+  out.total_ns = (clock_ns) - t0
+  return HTTP1_OK
