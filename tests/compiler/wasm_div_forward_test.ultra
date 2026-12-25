@@ -1,0 +1,177 @@
+use compiler/ir
+use compiler/wasm
+use binfmt/wasm
+
+// Runs emitted straight-line i64 Wasm on a small stack machine, so constant division is
+// checked by value: operand-order mistakes still validate and only show up in results.
+
+fn _wd_leb (p:ptr u8, pos:i64[], signed:i64) -> i64 effects(read,write)
+  v = 0
+  sh = 0
+  more = 1
+  while more != 0
+    b = p[pos[0]]
+    pos[0] = pos[0] + 1
+    v = v | ((b & 127) << sh)
+    sh += 7
+    more = b & 128
+    if more == 0 && signed != 0 && sh < 64 && (b & 64) != 0
+      v = v | ((-1) << sh)
+    end
+  end
+  return v
+end
+
+// Byte offset of the body of the code-section function `want`, or -1.
+fn _wd_find (p:ptr u8, n:i64, want:i64, pos:i64[]) -> i64 effects(read,write)
+  pos[0] = 8
+  while pos[0] < n
+    sid = p[pos[0]]
+    pos[0] = pos[0] + 1
+    sz = _wd_leb p pos 0
+    s_end = pos[0] + sz
+    if sid == 10
+      fc = _wd_leb p pos 0
+      for fi in 0..fc
+        bsz = _wd_leb p pos 0
+        if fi == want
+          return pos[0]
+        end
+        pos[0] = pos[0] + bsz
+      end
+    end
+    pos[0] = s_end
+  end
+  return -1
+end
+
+fn _wd_ult (a:i64, b:i64) -> i64 effects(pure)
+  m = (-9223372036854775807) - 1
+  return if (a ^ m) < (b ^ m) then 1 else 0 end
+end
+
+// Calls code-section function `want` with (x, y). Traps on an opcode it doesn't know.
+fn _wd_run (p:ptr u8, n:i64, want:i64, x:i64, y:i64, loc:i64[], stk:i64[], pos:i64[]) -> i64 effects(read,write,io,trap)
+  at = _wd_find p n want pos
+  assert (at > 0)
+  pos[0] = at
+  for i in 0..64; loc[i] = 0; end
+  loc[0] = x
+  loc[1] = y
+  groups = _wd_leb p pos 0
+  for g in 0..groups
+    _ = _wd_leb p pos 0
+    pos[0] = pos[0] + 1
+  end
+  sp = 0
+  while 1 != 0
+    op = p[pos[0]]
+    pos[0] = pos[0] + 1
+    if op == 0x0B || op == 0x0F
+      // A value left under the result means the operands were pushed out of order.
+      assert_eq sp 1
+      return stk[0]
+    elif op == 0x20
+      l = _wd_leb p pos 0
+      stk[sp] = loc[l]
+      sp += 1
+    elif op == 0x21
+      l = _wd_leb p pos 0
+      sp -= 1
+      loc[l] = stk[sp]
+    elif op == 0x22
+      l = _wd_leb p pos 0
+      loc[l] = stk[sp - 1]
+    elif op == 0x41 || op == 0x42
+      stk[sp] = _wd_leb p pos 1
+      sp += 1
+    elif op == 0x1A
+      sp -= 1
+    elif op == 0x1B
+      sp -= 2
+      if stk[sp + 1] == 0; stk[sp - 1] = stk[sp]; end
+    elif op == 0x50
+      stk[sp - 1] = if stk[sp - 1] == 0 then 1 else 0 end
+    elif op == 0xA7 || op == 0xAD
+      stk[sp - 1] = stk[sp - 1] & 0xFFFFFFFF
+    else
+      sp -= 1
+      a = stk[sp - 1]
+      b = stk[sp]
+      r = 0
+      if op == 0x51; r = if a == b then 1 else 0 end
+      elif op == 0x54; r = _wd_ult a b
+      elif op == 0x7C; r = a + b
+      elif op == 0x7D; r = a - b
+      elif op == 0x7E; r = a * b
+      elif op == 0x7F && b != 0; r = a / b
+      elif op == 0x81 && b != 0; r = a % b
+      elif op == 0x83; r = a & b
+      elif op == 0x84; r = a | b
+      elif op == 0x85; r = a ^ b
+      elif op == 0x86; r = a << (b & 63)
+      elif op == 0x87; r = a >> (b & 63)
+      elif op == 0x88; r = ushr a (b & 63)
+      else; assert_eq op (-1)
+      end
+      stk[sp - 1] = r
+    end
+  end
+  return 0
+end
+
+fn _wd_push (src:bytes, s:str) effects(read,write,alloc)
+  bytes_push src s (str_len s)
+end
+
+// `t` is computed, divided at once, and used again: the shape that forwards it on the stack.
+fn _wd_expect (shape:i64, d:i64, x:i64, y:i64) -> i64 effects(trap)
+  if d == 0; return 0; end
+  t = if shape >= 4 then (x & 1023) else (x ^ y) end
+  n = if (shape & 2) != 0 then (t + y) else t end
+  q = if (shape & 1) != 0 then (n % d) else (n / d) end
+  return (t ^ q) + (q >> 1)
+end
+
+test wasm_constant_division_of_a_forwarded_dividend
+  // Divisors 1, 2, 3, 7, 10, 16, 100, 4096, 1000000007, 2^32 and their negations.
+  ds = stack_array i64 20
+  ds[0] = 1; ds[1] = 2; ds[2] = 3; ds[3] = 7; ds[4] = 10
+  ds[5] = 16; ds[6] = 100; ds[7] = 4096; ds[8] = 1000000007; ds[9] = 4294967296
+  for i in 0..10; ds[10 + i] = 0 - ds[i]; end
+  src = bytes_new 8192
+  for di in 0..20
+    for shape in 0..6
+      _wd_push src "fn f"
+      bytes_push_i64 src (di * 6 + shape)
+      _wd_push src " (x:i64, y:i64) -> i64 effects(trap)\n  t = "
+      _wd_push src (if shape >= 4 then "x & 1023" else "x ^ y" end)
+      _wd_push src (if (shape & 2) != 0 then "\n  q = (t + y)" else "\n  q = t" end)
+      _wd_push src (if (shape & 1) != 0 then " % (" else " / (" end)
+      bytes_push_i64 src ds[di]
+      _wd_push src ")\n  return (t ^ q) + (q >> 1)\nend\n"
+    end
+  end
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+  wasm:bytes = ultra_emit_native_wasm_opts u 0 1
+  p:ptr u8 = bytes_as_ptr wasm
+  n = bytes_len wasm
+  assert_eq (wasm_validate_basic p n) 1
+
+  xs = stack_array i64 8
+  xs[1] = 1; xs[2] = -1; xs[3] = 1000; xs[4] = -4097
+  xs[5] = 415467979; xs[6] = -415467979; xs[7] = -9007199254740993
+  loc = array i64 64
+  stk = array i64 64
+  pos = array i64 1
+  for di in 0..20
+    for shape in 0..6
+      for xi in 0..8
+        got = _wd_run p n (di * 6 + shape) xs[xi] 255 loc stk pos
+        assert_eq got (_wd_expect shape ds[di] xs[xi] 255)
+      end
+    end
+  end
+end
