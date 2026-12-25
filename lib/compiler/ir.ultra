@@ -177,6 +177,10 @@ struct __UComp
   loc_map: i64
   loc_kind: i64
   slot_narrow_kind: i64
+  num_lits: i64        // slot and code position of each number literal in the current function
+  arm_slot: i64        // per open block: next_slot where it began and where its current arm began
+  shut_slot: i64       // first slot and the slot after the last of each finished block or arm
+  mixed_names: i64     // names that held different types in separate blocks of this function
   slot_len: i64        // per slot: the slot holding the length of the slice kept there, or 0
   next_slot: i64
   last_slot: i64
@@ -3235,7 +3239,7 @@ fn __u_join_kind (c:__UComp, a, b) -> i64 effects(read,write,alloc)
 
 fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
   if exp_k == got_k; return 1; end
-  if exp_k == 21 || got_k == 21; return 0; end
+  if (__u_is_float_kind exp_k) != 0 || (__u_is_float_kind got_k) != 0; return 0; end
   if got_k == 23
     if exp_k == 0 || exp_k == 23 || (__u_is_narrow_int_kind exp_k) != 0 || exp_k == 19 || exp_k == 20; return 1; end
     if exp_k <= -1000 && (__u_is_payload_enum_kind c exp_k) == 0; return 1; end
@@ -3455,9 +3459,10 @@ fn __u_parse_type (c:__UComp, s_idx, e_idx) effects(read,write,alloc,trap)
     if cb_a >= s_idx + 4 && (__u_tok_kind c (s_idx + 2)) == 5 && (__u_tok_eq c (s_idx + 2) ";" 1) != 0
       ew = __u_scalar_width_tok c (s_idx + 1)
       if ew == 0
-        __u_err c "fixed array element type must be u8/i8/u16/i16/u32/i32/i64" 58
+        __u_err c "fixed array element type must be u8/i8/u16/i16/u32/i32/i64/f32/f64" 66
         return 0
       end
+      if (__u_tok_eq c (s_idx + 1) "f64" 3) != 0; ew = 8; end
       old_tp = c.tpos
       c.tpos = s_idx + 3
       alen = __u_eval_ct_expr c cb_a 1 0
@@ -4414,11 +4419,16 @@ fn __u_parse_fmt_template (c:__UComp, sid, append_nl) effects(read,write,alloc,t
       c.tcnt = old_cnt; c.tpos = old_pos
       if c.had_err != 0; return 0; end
       if hint == 2
+        if (__u_err_float_int c val_k "':i' takes an integer (i64_from_f64 drops the fraction)") != 0; return 0; end
         __u_emit c 28 0 buf_s 0
         __u_emit c 28 1 val_s 0
         _dp = __u_alloc_tmp c; __u_emit c 45 _dp 8 2
       elif hint == 3 || (hint == 0 && (val_k == 17 || val_k == 21))
         fval_s = val_s
+        if hint == 3 && (__u_lit_to_float c val_s val_k 17) == 0 && (__u_is_float_kind val_k) == 0
+          __u_err c "':f' takes a float: convert the value with f64_from_i64 or f64_from_bits" 74
+          return 0
+        end
         if val_k == 21
           fval_s = __u_alloc_tmp c
           __u_emit c 94 fval_s val_s 0
@@ -4612,10 +4622,215 @@ fn __u_slice_to_str (c:__UComp, slot, sid) effects(read,write,alloc)
   __u_emit c 45 (__u_alloc_tmp c) 41 3
   return ps
 
-// Fits a value of kind k into a place declared `want`: bytes stored as str become a copy too.
-// Returns the slot to store and leaves the value's kind in c.last_expr_kind.
+fn __u_emit_num_lit (c:__UComp, v) effects(read,write,alloc)
+  dst = __u_alloc_tmp c
+  vec_push c.num_lits dst; vec_push c.num_lits (vec_len c.code)
+  __u_emit c 1 dst v 0
+  return dst
+
+fn __u_is_float_kind (k) effects(pure)
+  return if k == 17 || k == 21 then 1 else 0 end
+
+// A number literal (or constant) used where a float of kind `want` is needed is that float:
+// `x * 2`, `x:f64 = 3`, `y:f32 = 0.5`. Returns 1 when slot, of kind k, holds one and now has
+// kind `want`.
+fn __u_lit_to_float (c:__UComp, slot, k, want) -> i64 effects(read,write,alloc)
+  if (k != 0 && k != 23 && !(k == 17 && want == 21)) || (__u_is_float_kind want) == 0; return 0; end
+  lits:vec = c.num_lits
+  i = (vec_len lits) - 2
+  while i >= 0
+    if (ptr_read_i64 (vec_ptr lits) (i << 3)) == slot
+      vp = vec_ptr c.code
+      off = ((ptr_read_i64 (vec_ptr lits) ((i + 1) << 3)) + 2) << 3
+      bits = ptr_read_i64 vp off
+      if k != 17; bits = soft_f64_from_i64 bits; end
+      ptr_write_i64 vp off (if want == 21 then (soft_f32_from_f64 bits) else bits end)
+      ptr_write_i64 (vec_ptr lits) (i << 3) -1
+      return 1
+    end
+    i -= 2
+  end
+  return 0
+
+// Follows the open blocks: call it before each statement.
+fn __u_sync_blocks (c:__UComp) effects(read,write,alloc)
+  arm:vec = c.arm_slot; shut:vec = c.shut_slot
+  d = (vec_len c.cf_kind) << 1
+  while (vec_len arm) > d
+    vec_pop arm
+    first = vec_pop arm
+    while (vec_len shut) > 0 && (ptr_read_i64 (vec_ptr shut) (((vec_len shut) - 2) << 3)) >= first; vec_pop shut; vec_pop shut; end
+    vec_push shut first; vec_push shut c.next_slot
+  end
+  while (vec_len arm) < d; vec_push arm c.next_slot; end
+
+// 1 when slot belongs to a variable first set in a block or arm that has ended.
+fn __u_in_shut_block (c:__UComp, slot) -> i64 effects(read)
+  sp = vec_ptr c.shut_slot
+  i = (vec_len c.shut_slot) - 2
+  while i >= 0
+    if slot >= (ptr_read_i64 sp (i << 3)) && slot < (ptr_read_i64 sp ((i + 1) << 3)); return 1; end
+    i -= 2
+  end
+  return 0
+
+// Prepares name for a value of kind k, held in slot rhs (or -1), at `depth` open blocks. Code
+// after a block sees one type, so a variable that was set before the block stays a float, or
+// stays not a float, inside it. One from another block or arm starts over, until this block
+// ends. Returns the kind of the value, a literal having become a float, or -1 after reporting.
+fn __u_retype (c:__UComp, np, nl, rhs, k, depth) effects(read,write,alloc)
+  slot = map_get_i64 c.loc_map np nl -1
+  if slot < 0; return k; end
+  old = map_get_i64 c.loc_kind np nl 0
+  is_text = if (old == 23 && (k == 19 || k == 20)) || (k == 23 && (old == 19 || old == 20)) then 1 else 0 end
+  if old == k || (is_text == 0 && (__u_is_float_kind old) == 0 && (__u_is_float_kind k) == 0); return k; end
+  ap = vec_ptr c.arm_slot
+  is_outer = if depth > 0 && slot < (ptr_read_i64 ap ((depth << 4) - 8)) then 1 else 0 end
+  is_sibling = if is_outer != 0 && slot >= (ptr_read_i64 ap ((depth << 4) - 16)) then 1 else 0 end
+  if is_sibling != 0 && rhs >= 0 && (__u_lit_to_float c rhs k old) != 0; return old; end
+  if is_outer != 0 && (__u_in_shut_block c slot) != 0
+    map_del c.loc_map np nl
+    map_set_i64 c.mixed_names np nl 1
+    __u_mb_push c depth np nl (__u_alloc_tmp c) k
+    return k
+  end
+  if rhs >= 0 && (__u_lit_to_float c rhs k old) != 0; return old; end
+  if is_outer == 0
+    map_set_i64 c.loc_kind np nl 0
+    return k
+  end
+  em = bytes_new 96
+  bytes_push_u8 em '\''
+  bytes_push em np nl
+  bytes_push em "' is "
+  __u_append_kind_name c em old
+  bytes_push em " outside this block and cannot become "
+  __u_append_kind_name c em k
+  bytes_push em (if is_text != 0 then " here: use another name" elif (__u_is_float_kind old) == 0 then " here: start it as a float, such as 0.0, or use another name" else " here: convert the value, or use another name" end)
+  __u_err_bytes c em
+  return -1
+
+// Parses the index or slice bound that ends at end_pos.
+fn __u_parse_index (c:__UComp, end_pos) effects(read,write,alloc,trap)
+  s = __u_parse_expr c end_pos 1
+  if c.had_err == 0; __u_err_float_int c c.last_expr_kind "an index is an integer (i64_from_f64 drops the fraction)"; end
+  return s
+
+// Returns the slot for a loop variable holding values of kind k. A variable of another type
+// with that name is hidden until the loop ends.
+fn __u_bind_loop_var (c:__UComp, np, nl, k) effects(read,write,alloc)
+  slot = map_get_i64 c.loc_map np nl -1
+  if slot >= 0
+    old = map_get_i64 c.loc_kind np nl 0
+    a = if old == 23 || (__u_is_narrow_int_kind old) != 0 then 0 else old end
+    b = if k == 23 || (__u_is_narrow_int_kind k) != 0 then 0 else k end
+    if (__u_is_ptr_kind old) != 0
+      __u_err c "typed pointer local cannot be used as for-loop variable (counters are i64)" 74
+      return slot
+    end
+    if a != b
+      slot = __u_alloc_tmp c
+      __u_mb_push c ((vec_len c.cf_kind) + 1) np nl slot k
+      return slot
+    end
+    __u_nn_kill_slot c slot
+  else
+    slot = __u_alloc_tmp c
+    map_set_i64 c.loc_map np nl slot
+  end
+  map_set_i64 c.loc_kind np nl k
+  return slot
+
+// Reports an operator between a float and another type. Returns 0.
+fn __u_err_mix (c:__UComp, a, b) effects(read,write,alloc)
+  if (__u_is_float_kind a) == 0; t = a; a = b; b = t; end
+  em = bytes_new 128
+  bytes_push em "cannot mix "
+  __u_append_kind_name c em a
+  bytes_push em " with "
+  __u_append_kind_name c em b
+  if b == 21; bytes_push em ": convert it with f64_from_f32"
+  elif b == 17; bytes_push em ": convert it with f32_from_f64"
+  elif a == 21; bytes_push em ": convert it with f32_from_f64 (f64_from_i64 x)"
+  else; bytes_push em ": convert it with f64_from_i64"
+  end
+  __u_err_bytes c em
+  return 0
+
+// `min a b`, `max a b`, `add a b`, `lt a b` and so on when a or b is a float.
+fn __u_emit_float_prefix (c:__UComp, op, a, ak, b, bk) effects(read,write,alloc)
+  if (__u_lit_to_float c b bk ak) != 0; bk = ak
+  elif (__u_lit_to_float c a ak bk) != 0; ak = bk
+  end
+  if ak != bk; return __u_err_mix c ak bk; end
+  is_sel = if op == 21 || op == 22 then 1 else 0 end
+  cmp = if op == 21 then 10 elif op == 22 then 12 else op end
+  fop = if ak == 17 then (__u_f64_binop cmp) else (__u_f32_binop cmp) end
+  if fop == 0; __u_err c "invalid binary operator for a float" 35; return 0; end
+  dst = __u_alloc_tmp c
+  c.last_str_id = -1
+  if is_sel != 0
+    c.last_expr_kind = ak
+    t = __u_alloc_tmp c
+    __u_emit c fop t a b
+    __u_emit c 2 dst b 0
+    jz = __u_emit c 27 t 0 0
+    __u_emit c 2 dst a 0
+    __u_patch_jmp c jz (vec_len c.code)
+    return dst
+  end
+  __u_emit c fop dst a b
+  c.last_expr_kind = if cmp <= 6 then ak else 0 end
+  return dst
+
+// The float an element of an indexable of kind k holds: 17, 21, or 0 for anything else.
+fn __u_elem_float_kind (c:__UComp, k) -> i64 effects(read)
+  if (__u_is_vec_kind k) != 0
+    ek = __u_vec_elem_kind c k
+    return if (__u_is_float_kind ek) != 0 then ek else 0 end
+  end
+  if (__u_is_map_kind k) != 0
+    ek = __u_map_val_kind c k
+    return if (__u_is_float_kind ek) != 0 then ek else 0 end
+  end
+  if k >= 4000000 && k < 5000000; k = __u_farr_to_ptr_ek (ptr_read_i64 (vec_ptr c.farr_elem_w) ((k - 4000000) << 3)); end
+  if (__u_is_ptr_kind k) != 0; k = __u_ptr_elem_kind k; end
+  return if k == 18 then 17 elif k == 22 then 21 else 0 end
+
+// Reports a float of kind k where only an integer works. Returns 1 after reporting.
+fn __u_err_float_int (c:__UComp, k, what:str) effects(read,write,alloc)
+  if (__u_is_float_kind k) == 0; return 0; end
+  em = bytes_new 96
+  bytes_push em what (str_len what)
+  bytes_push em ", not "
+  __u_append_kind_name c em k
+  __u_err_bytes c em
+  return 1
+
+// Reports a float stored into an indexable of kind base_k that holds integers, or the reverse.
+// Returns 1 after reporting.
+fn __u_err_float_elem (c:__UComp, k, elem_k, base_k) effects(read,write,alloc)
+  if k == elem_k || ((__u_is_float_kind k) == 0 && (__u_is_float_kind elem_k) == 0); return 0; end
+  em = bytes_new 96
+  bytes_push em "element type mismatch: expected "
+  __u_append_kind_name c em elem_k
+  bytes_push em ", got "
+  __u_append_kind_name c em k
+  if (__u_is_float_kind elem_k) == 0
+    is_arr = if base_k >= 4 && base_k <= 9 || base_k == 16 then 1 else 0 end
+    bytes_push em (if (__u_is_map_kind base_k) != 0 then " (declare the values: map_new<str, " elif is_arr != 0 then " (declare the elements: array " else " (declare the elements: vec_new<" end)
+    __u_append_kind_name c em k
+    bytes_push em (if is_arr != 0 then " n)" else ">)" end)
+  end
+  __u_err_bytes c em
+  return 1
+
+// Fits a value of kind k into a place declared `want`: bytes stored as str become a copy too, and
+// an integer literal becomes a float. Returns the slot to store and leaves the value's kind in
+// c.last_expr_kind.
 fn __u_fit_text (c:__UComp, slot, k, sid, want) effects(read,write,alloc)
   c.last_expr_kind = k
+  if (__u_lit_to_float c slot k want) != 0; c.last_expr_kind = want; return slot; end
   if want != 19 || (k != 1 && k != 20 && k != 0); return slot; end
   if k == 1
     pair = array i64 2
@@ -4655,6 +4870,8 @@ fn __u_fit_part (c:__UComp, slot, k, sid, want, what) effects(read,write,alloc)
 // Fits an arm of an `if` or `match` used as a value into the kind of the arms before it (-1 for
 // the first): text arms are all str, or all bytes when the first is bytes and no str is wanted.
 fn __u_fit_arm (c:__UComp, slot, k, sid, first_k, want) effects(read,write,alloc)
+  fl_k = if want != 0 then want else first_k end
+  if (__u_lit_to_float c slot k fl_k) != 0; c.last_expr_kind = fl_k; return slot; end
   if first_k == 1 && want != 19 && (k == 19 || (k == 0 && sid != -1))
     pair = array i64 2
     __u_expand_slice c slot (__u_text_sid c slot k sid) pair
@@ -4693,6 +4910,18 @@ fn __u_bind_text (c:__UComp, lp, ll, lslot, rhs, k, sid) effects(read,write,allo
   return rhs
 
 // Kind of an inline-if branch: a literal joins as str, so the result still prints as text.
+// Reports a returned float when the function does not declare it. Returns 1 after reporting.
+fn __u_check_float_return (c:__UComp, k) effects(read,write,alloc)
+  if (__u_is_float_kind k) == 0 || c.cur_fn_ret_kind != 0; return 0; end
+  em = bytes_new 96
+  bytes_push em "this function returns "
+  __u_append_kind_name c em k
+  bytes_push em ": add '-> "
+  __u_append_kind_name c em k
+  bytes_push em "' to its header"
+  __u_err_bytes c em
+  return 1
+
 fn __u_branch_kind (c:__UComp) effects(read)
   return if c.last_expr_kind == 0 && c.last_str_id >= 0 then 19 else c.last_expr_kind end
 
@@ -5120,13 +5349,13 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         lo_s = -1
         if dots_p > c.tpos + 1
           c.tpos = c.tpos + 1
-          lo_s = __u_parse_expr c dots_p 1
+          lo_s = __u_parse_index c dots_p
           if c.had_err != 0; return 0; end
         end
         hi_s = -1
         if dots_p + 1 < close_br
           c.tpos = dots_p + 1
-          hi_s = __u_parse_expr c close_br 1
+          hi_s = __u_parse_index c close_br
           if c.had_err != 0; return 0; end
         end
         c.tpos = close_br + 1
@@ -5137,7 +5366,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
       end
       idx_ts_r = c.tpos + 1
       c.tpos = idx_ts_r
-      idx_s = __u_parse_expr c close_br 1
+      idx_s = __u_parse_index c close_br
       idx_k = c.last_expr_kind
       idx_sid = c.last_str_id
       if c.had_err != 0; return 0; end
@@ -5207,7 +5436,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
           off_i = __u_alloc_tmp c; __u_emit c 5 off_i idx_s esz_s
         end
         cur_s = __u_emit_width_load c cur_s off_i ew_i
-        cur_k = if ew_i == 9 then 21 else (__u_width_to_narrow_kind ew_i) end; cur_sid = -1
+        cur_k = if ew_i == 9 then 21 elif ew_i == 8 then 17 else (__u_width_to_narrow_kind ew_i) end; cur_sid = -1
       elif cur_k == 5 || (cur_k == 19 && cur_sid == -1)
         dst = __u_alloc_tmp c
         __u_emit c 39 dst cur_s idx_s
@@ -5709,6 +5938,13 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       __u_append_kind_name c em exp_k
       bytes_push em ", got "
       __u_append_kind_name c em got_ak
+      if exp_k == 0 && (__u_is_float_kind got_ak) != 0
+        bytes_push em " (declare parameter "
+        bytes_push_i64 em (ai + 1)
+        bytes_push em " as "
+        __u_append_kind_name c em got_ak
+        bytes_push em ")"
+      end
       __u_err_bytes c em
       return 0
     end
@@ -5988,18 +6224,14 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       v = 0 - (__u_tok_val c c.tpos)
       c.tpos = c.tpos + 1
       c.last_expr_kind = if v != 0 then 23 else 0 end
-      dst = __u_alloc_tmp c
-      __u_emit c 1 dst v 0
-      return dst
+      return __u_emit_num_lit c v
     end
     if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 9
       v = (__u_tok_val c c.tpos) ^ (1 << 63)
       c.tpos = c.tpos + 1
       c.last_expr_kind = 17
       c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 1 dst v 0
-      return dst
+      return __u_emit_num_lit c v
     end
     if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 10
       v = ((__u_tok_val c c.tpos) ^ 0x80000000) & 0xFFFFFFFF
@@ -6047,18 +6279,14 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     else
       c.last_expr_kind = if v != 0 then 23 else 0 end
     end
-    dst = __u_alloc_tmp c
-    __u_emit c 1 dst v 0
-    return dst
+    return __u_emit_num_lit c v
   end
   if k == 9
     v = __u_tok_val c pos
     c.tpos = pos + 1
     c.last_expr_kind = 17
     c.last_str_id = -1
-    dst = __u_alloc_tmp c
-    __u_emit c 1 dst v 0
-    return dst
+    return __u_emit_num_lit c v
   end
   if k == 10
     v = __u_tok_val c pos
@@ -6246,6 +6474,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         c.nn_sc_depth = c.nn_sc_depth - 2
         return 0
       end
+      if (__u_lit_to_float c ets c.last_expr_kind res_k) != 0; c.last_expr_kind = res_k; end
       if (res_k == 21 || c.last_expr_kind == 21) && c.last_expr_kind != res_k
         __u_nn_pop_depth c d_in_neg
         __u_nn_snap_end c 1
@@ -6287,6 +6516,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     vec_trunc pool_in pm_in
     c.nn_sc_depth = c.nn_sc_depth - 2
     if c.had_err != 0; return 0; end
+    if (__u_lit_to_float c es c.last_expr_kind res_k) != 0; c.last_expr_kind = res_k; end
     if (res_k == 21 || c.last_expr_kind == 21) && c.last_expr_kind != res_k
       __u_err c "cannot mix f32 with other types in inline if" 44
       return 0
@@ -7045,7 +7275,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       end
       c.tpos = c.tpos + 1
       cnt_s = __u_parse_atom c end_pos
-      if c.had_err != 0; return 0; end
+      if c.had_err != 0 || (__u_err_float_int c c.last_expr_kind "an array's length is an integer (i64_from_f64 drops the fraction)") != 0; return 0; end
       esz_s = __u_alloc_tmp c
       __u_emit c 1 esz_s esz 0
       __u_emit c 28 0 esz_s 0
@@ -7540,6 +7770,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           c.last_expr_kind = ak_p; c.last_str_id = -1
           return dst
         end
+        if (__u_is_float_kind ak_p) != 0 || (__u_is_float_kind bk_p) != 0; return __u_emit_float_prefix c pbin pa_s[0] ak_p pa_s[1] bk_p; end
         c.last_expr_kind = 0; c.last_str_id = -1
         dst = __u_alloc_tmp c
         __u_emit c pbin dst pa_s[0] pa_s[1]
@@ -7568,6 +7799,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           c.last_expr_kind = ak_p; c.last_str_id = -1
           return dst
         end
+        if (__u_is_float_kind ak_p) != 0 || (__u_is_float_kind bk_p) != 0; return __u_emit_float_prefix c pbin a ak_p b bk_p; end
         c.last_expr_kind = 0; c.last_str_id = -1
         dst = __u_alloc_tmp c
         __u_emit c pbin dst a b
@@ -7741,7 +7973,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
             cbr = __u_find_matching c c.tpos end_pos 6 7
             if cbr < 0; __u_err c "unclosed '[' in const array index" 33; return 0; end
             c.tpos = c.tpos + 1
-            idx_s = __u_parse_expr c cbr 1
+            idx_s = __u_parse_index c cbr
             if c.had_err != 0; return 0; end
             c.tpos = cbr + 1
             dst = __u_alloc_tmp c; __u_emit c 35 dst acid idx_s
@@ -7766,7 +7998,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
             cbr = __u_find_matching c c.tpos end_pos 6 7
             if cbr < 0; __u_err c "unclosed '[' in const byte array index" 38; return 0; end
             c.tpos = c.tpos + 1
-            idx_s = __u_parse_expr c cbr 1
+            idx_s = __u_parse_index c cbr
             if c.had_err != 0; return 0; end
             c.tpos = cbr + 1
             c.last_expr_kind = 0; c.last_str_id = -1
@@ -7790,7 +8022,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
             cbr = __u_find_matching c c.tpos end_pos 6 7
             if cbr < 0; __u_err c "unclosed '[' in const string array index" 40; return 0; end
             c.tpos = c.tpos + 1
-            idx_s = __u_parse_expr c cbr 1
+            idx_s = __u_parse_index c cbr
             if c.had_err != 0; return 0; end
             c.tpos = cbr + 1
             if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && (__u_tok_eq c (c.tpos + 1) "len" 3) != 0
@@ -7849,8 +8081,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     end
     if (__u_sym_has c c.sconst_map np nl) != 0
       c.tpos = pos + 1
-      dst = __u_alloc_tmp c
-      __u_emit c 1 dst (__u_sym_get c c.sconst_map np nl 0) 0
+      dst = __u_emit_num_lit c (__u_sym_get c c.sconst_map np nl 0)
       c.last_expr_kind = if (__u_sym_has c c.sconst_f64 np nl) != 0 then 17 else 0 end; c.last_str_id = -1
       return dst
     end
@@ -7911,7 +8142,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           return 0
         end
         c.tpos = c.tpos + 1
-        idx_s = __u_parse_expr c close_br 1
+        idx_s = __u_parse_index c close_br
         if c.had_err != 0; return 0; end
         c.tpos = close_br + 1
         dst = __u_alloc_tmp c
@@ -7967,7 +8198,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           end
         end
         c.tpos = c.tpos + 1
-        idx_s = __u_parse_expr c close_br 1
+        idx_s = __u_parse_index c close_br
         if c.had_err != 0; return 0; end
         c.tpos = close_br + 1
         c.last_expr_kind = 0; c.last_str_id = -1
@@ -7998,7 +8229,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           return 0
         end
         c.tpos = c.tpos + 1
-        idx_s = __u_parse_expr c close_br 1
+        idx_s = __u_parse_index c close_br
         if c.had_err != 0; return 0; end
         c.tpos = close_br + 1
         if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0
@@ -8756,6 +8987,18 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           return 0
         end
       end
+      // Float builtins are handled above: what is left takes a float only as an element.
+      for fi in 0..(vec_len ak_fb)
+        if (__u_is_float_kind ak_fb[fi]) == 0 || orig_bid >= 280; continue; end
+        if (orig_bid == 14 || orig_bid == 15) && fi == arity - 1 && (__u_elem_float_kind c ak_fb[0]) != 0; continue; end
+        if orig_bid == 14 || orig_bid == 15; __u_err_float_elem c ak_fb[fi] 0 ak_fb[0]; return 0; end
+        em = bytes_new 96
+        bytes_push_u8 em '\''
+        bytes_push em np nl
+        bytes_push em "' takes integers"
+        __u_err_float_int c ak_fb[fi] em
+        return 0
+      end
       sext_w = 0
       if orig_bid == 10
         vn_ew = __u_vec_elem_width c vec_new_vk
@@ -8771,8 +9014,8 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       elif (orig_bid >= 11 && orig_bid <= 17) || orig_bid == 19 || orig_bid == 215
         vw_fb = if (vec_len ak_fb) >= 1 then (__u_vec_elem_width c ak_fb[0]) else 0 end
         vek_fb = if (vec_len ak_fb) >= 1 then (__u_vec_elem_kind c ak_fb[0]) else 0 end
-        if vek_fb == 19 && (orig_bid == 14 || orig_bid == 15) && (vec_len pa_sid) == arity
-          args[arity - 1] = __u_fit_text c args[arity - 1] ak_fb[arity - 1] pa_sid[arity - 1] 19
+        if (vek_fb == 19 || (__u_is_float_kind vek_fb) != 0) && (orig_bid == 14 || orig_bid == 15) && (vec_len pa_sid) == arity
+          args[arity - 1] = __u_fit_text c args[arity - 1] ak_fb[arity - 1] pa_sid[arity - 1] vek_fb
           ak_fb[arity - 1] = c.last_expr_kind
         end
         if vek_fb != 0
@@ -9290,6 +9533,13 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       return 0
     end
     if nl == 15 && (mem_eq np "io_set_nonblock" 15) != 0; c.model_only = 1; end
+    if (map_has c.mixed_names np nl) != 0
+      em = bytes_new 96
+      bytes_push_u8 em '\''
+      bytes_push em np nl
+      bytes_push em "' holds different types in the blocks above: give it one type, or use another name"
+      return __u_err_bytes c em
+    end
     __u_err_tok c "undefined identifier" 20 pos
     return 0
   end
@@ -9424,12 +9674,12 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
         continue
       end
     end
+    if (__u_lit_to_float c rhs rhs_k lhs_k) != 0; rhs_k = lhs_k
+    elif (__u_lit_to_float c lhs lhs_k rhs_k) != 0; lhs_k = rhs_k
+    end
     dst = __u_alloc_tmp c
     if lhs_k == 21 || rhs_k == 21
-      if lhs_k != 21 || rhs_k != 21
-        __u_err c "cannot mix f32 with other types without explicit cast" 53
-        return 0
-      end
+      if lhs_k != 21 || rhs_k != 21; return __u_err_mix c lhs_k rhs_k; end
       fop32 = __u_f32_binop op
       if fop32 == 0
         __u_err c "invalid binary operator for f32" 31
@@ -9440,10 +9690,7 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
       c.last_expr_kind = if fop32 <= 82 then 21 else 0 end
       c.last_str_id = -1
     elif lhs_k == 17 || rhs_k == 17
-      if lhs_k != 17 || rhs_k != 17
-        __u_err c "cannot mix f64 with other types without explicit cast" 53
-        return 0
-      end
+      if lhs_k != 17 || rhs_k != 17; return __u_err_mix c lhs_k rhs_k; end
       fop = __u_f64_binop op
       if fop == 0
         __u_err c "invalid binary operator for f64" 31
@@ -9979,7 +10226,7 @@ fn __u_lin_cf_branch_done (c:__UComp) effects(read,write,alloc)
   end
   return 0
 
-fn __u_lin_cf_branch_start (c:__UComp) effects(read,write)
+fn __u_lin_cf_branch_start (c:__UComp) effects(read,write,alloc)
   lso:vec = c.lin_snap_off
   if (vec_len lso) == 0; return 0; end
   idx = (vec_len lso) - 1
@@ -9992,6 +10239,9 @@ fn __u_lin_cf_branch_start (c:__UComp) effects(read,write)
   end
   __u_nn_snap_restore c
   c.cf_term = 0
+  arm:vec = c.arm_slot; shut:vec = c.shut_slot
+  vec_push shut (vec_pop arm); vec_push shut c.next_slot
+  vec_push arm c.next_slot
   return 0
 
 fn __u_lin_cf_end (c:__UComp, has_else) effects(read,write,alloc)
@@ -10750,6 +11000,7 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
     c.tpos = start_i
     scrut = __u_parse_expr c hdr_end 1
     if c.had_err != 0; return 0; end
+    if (__u_err_float_int c c.last_expr_kind "'match' tests integers, text, enums, Option and Result") != 0; return 0; end
     if c.tpos < hdr_end
       len_s = __u_parse_expr c hdr_end 1
       if c.had_err != 0; return 0; end
@@ -11103,7 +11354,9 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
     __u_append_kind_name c em k
     return __u_err_bytes c em
   end
+  if cfs[d] == 0 && want == 0 && cfnl[d] == 0; __u_check_float_return c k; end
   if cfnl[d] == 0; return 0; end
+  if (__u_retype c cfnp[d] cfnl[d] -1 k d) == -1; return 0; end
   if k == 19
     __u_bind_text c cfnp[d] cfnl[d] lslot lslot 19 -1
   elif (__u_is_narrow_int_kind k) == 0
@@ -11139,9 +11392,15 @@ fn __u_open_each (c:__UComp, src_s, src_k, a_tok, b_tok) effects(read,write,allo
   ap = __u_tok_ptr c a_tok; al = __u_tok_len c a_tok
   bp = if b_tok >= 0 then (__u_tok_ptr c b_tok) else ap end
   bl = if b_tok >= 0 then (__u_tok_len c b_tok) else al end
-  a_s = map_get_i64 c.loc_map ap al -1
-  b_s = map_get_i64 c.loc_map bp bl -1
   over = __u_alloc_tmp c; __u_emit c 2 over src_s 0
+  a_s = -1; b_s = -1
+  if is_map == 0
+    if b_tok >= 0; a_s = __u_bind_loop_var c ap al 0; end
+    b_s = __u_bind_loop_var c bp bl (if src_k == 2 then 0 else (__u_vec_elem_kind c src_k) end)
+  else
+    a_s = __u_bind_loop_var c ap al (if (__u_map_key_kind c src_k) == 0 then 0 else 20 end)
+    if b_tok >= 0; b_s = __u_bind_loop_var c bp bl (__u_map_val_kind c src_k); end
+  end
   end_s = __u_emit_call c (if is_map != 0 then 30 elif (__u_vec_elem_width c src_k) == 1 || (__u_vec_elem_width c src_k) == 2 then 2 else 11 end) over -1
   // The index is its own slot unless the header names it, so the body may assign the element.
   i_s = if is_map == 0 && b_tok >= 0 then a_s else __u_alloc_tmp c end
@@ -11154,7 +11413,6 @@ fn __u_open_each (c:__UComp, src_s, src_k, a_tok, b_tok) effects(read,write,allo
   if is_map == 0
     e_k = if src_k == 2 then 0 else (__u_vec_elem_kind c src_k) end
     __u_emit c 2 b_s (__u_emit_vec_get c over i_s src_k) 0
-    map_set_i64 c.loc_kind bp bl e_k
     __u_set_slot_narrow c b_s e_k
   else
     kp = __u_emit_call c 80 over i_s
@@ -11265,6 +11523,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   cfcd:vec = c.cf_cnt_depth
 
   m_depth = vec_len cfk
+  if (m_depth << 1) != (vec_len c.arm_slot); __u_sync_blocks c; end
   if m_depth > 0 && cfk[m_depth - 1] == 5
     arrow_pos = -1
     _lim_ma = c.tcnt
@@ -11970,6 +12229,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       ll = __u_tok_len c 0
       lkind = __u_parse_type c 2 eq_pos
       if c.had_err != 0; return 0; end
+      if (__u_retype c lp ll -1 lkind m_depth) == -1; return 0; end
       if (__u_tok_kind c (eq_pos + 1)) == 1 && (__u_tok_eq c (eq_pos + 1) "match" 5) != 0
         lslot = map_get_i64 c.loc_map lp ll -1
         if lslot < 0
@@ -12186,13 +12446,14 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             old_s = __u_emit_width_load c base_s off_s fw
           end
           val_w = __u_alloc_tmp c
+          if (__u_lit_to_float c rhs rhs_k fk) != 0; rhs_k = fk; end
           if fk == 21 || rhs_k == 21
-            if fk != 21 || rhs_k != 21; __u_err c "cannot mix f32 with other types without explicit cast" 53; return 0; end
+            if fk != 21 || rhs_k != 21; return __u_err_mix c fk rhs_k; end
             ef_op = __u_f32_binop asgn_cop
             if ef_op == 0; __u_err c "invalid compound operator for f32" 33; return 0; end
             __u_emit c ef_op val_w old_s rhs
           elif fk == 17 || rhs_k == 17
-            if fk != 17 || rhs_k != 17; __u_err c "cannot mix f64 with other types without explicit cast" 53; return 0; end
+            if fk != 17 || rhs_k != 17; return __u_err_mix c fk rhs_k; end
             ef_op = __u_f64_binop asgn_cop
             if ef_op == 0; __u_err c "invalid compound operator for f64" 33; return 0; end
             __u_emit c ef_op val_w old_s rhs
@@ -12240,7 +12501,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             return 0
           end
           c.tpos = open_br + 1
-          idx_s = __u_parse_expr c (asgn_pos - 1) 1
+          idx_s = __u_parse_index c (asgn_pos - 1)
           idx_k = c.last_expr_kind
           idx_sid = c.last_str_id
           if c.had_err != 0; return 0; end
@@ -12252,6 +12513,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             __u_err_tok c "unexpected trailing tokens in index assign" 42 c.tpos
             return 0
           end
+          elem_fk = __u_elem_float_kind c base_k
+          if (__u_lit_to_float c rhs rhs_k elem_fk) != 0; rhs_k = elem_fk; end
+          if asgn_cop == 0 && (__u_err_float_elem c rhs_k elem_fk base_k) != 0; return 0; end
           val_s = rhs
           if (__u_is_map_kind base_k) != 0
             mpair = array i64 2
@@ -12279,6 +12543,11 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
               __u_emit c 28 3 z0 0
               __u_emit c 45 old_m 25 4
               val_s = __u_alloc_tmp c
+              if elem_fk != 0 || (__u_is_float_kind rhs_k) != 0
+                if rhs_k != elem_fk; return __u_err_mix c elem_fk rhs_k; end
+                asgn_cop = if elem_fk == 17 then (__u_f64_binop asgn_cop) else (__u_f32_binop asgn_cop) end
+                if asgn_cop == 0; __u_err c "invalid compound operator for a float" 37; return 0; end
+              end
               __u_emit c asgn_cop val_s old_m rhs
             end
             tmp_m = __u_alloc_tmp c
@@ -12331,8 +12600,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             if asgn_cop != 0
               old_a = __u_emit_width_load c base_s off_w ew_w
               val_s = __u_alloc_tmp c
-              fa_op = if ew_w == 9 then (__u_f32_binop asgn_cop) else asgn_cop end
-              if fa_op == 0; __u_err c "invalid compound operator for f32" 33; return 0; end
+              if rhs_k != elem_fk && (elem_fk != 0 || (__u_is_float_kind rhs_k) != 0); return __u_err_mix c elem_fk rhs_k; end
+              fa_op = if ew_w == 9 then (__u_f32_binop asgn_cop) elif ew_w == 8 then (__u_f64_binop asgn_cop) else asgn_cop end
+              if fa_op == 0; __u_err c "invalid compound operator for a float" 37; return 0; end
               __u_emit c fa_op val_s old_a rhs
             end
             __u_emit_width_store c base_s off_w val_s ew_w
@@ -12378,8 +12648,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             return 0
           end
           vek_ia = if (__u_is_vec_kind base_k) != 0 then (__u_vec_elem_kind c base_k) else 0 end
-          if vek_ia == 19
-            rhs = __u_fit_text c rhs rhs_k c.last_str_id 19
+          if vek_ia == 19 || (__u_is_float_kind vek_ia) != 0
+            rhs = __u_fit_text c rhs rhs_k c.last_str_id vek_ia
             rhs_k = c.last_expr_kind; val_s = rhs
           end
           if vek_ia != 0 && (__u_kinds_compat c vek_ia rhs_k) == 0
@@ -12414,12 +12684,12 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             end
             val_s = __u_alloc_tmp c
             if vek_ia == 21 || rhs_k == 21
-              if vek_ia != 21 || rhs_k != 21; __u_err c "cannot mix f32 with other types without explicit cast" 53; return 0; end
+              if vek_ia != 21 || rhs_k != 21; return __u_err_mix c vek_ia rhs_k; end
               ea_op = __u_f32_binop asgn_cop
               if ea_op == 0; __u_err c "invalid compound operator for f32" 33; return 0; end
               __u_emit c ea_op val_s old_s rhs
             elif base_k == 18 || vek_ia == 17 || rhs_k == 17
-              if (base_k != 18 && vek_ia != 17) || rhs_k != 17; __u_err c "cannot mix f64 with other types without explicit cast" 53; return 0; end
+              if (base_k != 18 && vek_ia != 17) || rhs_k != 17; return __u_err_mix c (if base_k == 18 then 17 else vek_ia end) rhs_k; end
               ea_op = __u_f64_binop asgn_cop
               if ea_op == 0; __u_err c "invalid compound operator for f64" 33; return 0; end
               __u_emit c ea_op val_s old_s rhs
@@ -12521,11 +12791,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         return 0
       end
       old_lk_c = map_get_i64 c.loc_kind lp ll 0
+      if (__u_lit_to_float c rhs inferred_k old_lk_c) != 0; inferred_k = old_lk_c; end
       if old_lk_c == 21 || inferred_k == 21
-        if old_lk_c != 21 || inferred_k != 21
-          __u_err c "cannot mix f32 with other types without explicit cast" 53
-          return 0
-        end
+        if old_lk_c != 21 || inferred_k != 21; return __u_err_mix c old_lk_c inferred_k; end
         el_op = __u_f32_binop cop
         if el_op == 0
           __u_err c "invalid compound operator for f32" 33
@@ -12538,10 +12806,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         return 0
       end
       if old_lk_c == 17 || inferred_k == 17
-        if old_lk_c != 17 || inferred_k != 17
-          __u_err c "cannot mix f64 with other types without explicit cast" 53
-          return 0
-        end
+        if old_lk_c != 17 || inferred_k != 17; return __u_err_mix c old_lk_c inferred_k; end
         el_op = __u_f64_binop cop
         if el_op == 0
           __u_err c "invalid compound operator for f64" 33
@@ -12580,6 +12845,13 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       return 0
     end
     old_lk = map_get_i64 c.loc_kind lp ll 0
+    if was_def_lk != 0 && inferred_k != old_lk
+      rt_k = __u_retype c lp ll rhs (if inferred_k == 0 && c.last_str_id != -1 then 19 else inferred_k end) m_depth
+      if rt_k == -1; return 0; end
+      if rt_k != 19; inferred_k = rt_k; end
+      lslot = map_get_i64 c.loc_map lp ll -1
+      old_lk = map_get_i64 c.loc_kind lp ll 0
+    end
     if was_def_lk != 0 && inferred_k != old_lk && ((__u_tbaa_arr_bit old_lk) != 0 || (__u_tbaa_arr_bit inferred_k) != 0)
       __u_mark_tbaa_unsafe c c.cur_fn_id
     end
@@ -12675,6 +12947,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       was_term_if = c.cf_term
       __u_defer_pop_depth c depth
       __u_lin_pop_depth c depth
+      __u_mb_pop_depth c depth
       __u_lin_cf_end c aux
       if c.had_err != 0; return 0; end
       __u_nn_pop_depth c depth
@@ -12859,6 +13132,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       __u_defer_pop_depth c depth
       __u_lin_pop_depth c depth
+      __u_mb_pop_depth c depth
       if wild == 0
         pvo:vec = c.proto_var_off
         pvc:vec = c.proto_var_cnt
@@ -12912,6 +13186,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       __u_defer_pop_depth c depth
       __u_lin_pop_depth c depth
+      __u_mb_pop_depth c depth
       __u_nn_pop_depth c depth
       c.cf_term = 0
       while (vec_len cfcd) > 0 && cfcd[(vec_len cfcd) - 1] == depth
@@ -12941,6 +13216,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       __u_defer_pop_depth c depth
       __u_lin_pop_depth c depth
+      __u_mb_pop_depth c depth
       c.cf_term = 0
       step_pc = vec_len cv
       while (vec_len cfcd) > 0 && cfcd[(vec_len cfcd) - 1] == depth
@@ -12970,6 +13246,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       __u_defer_pop_depth c depth
       __u_lin_pop_depth c depth
+      __u_mb_pop_depth c depth
       c.cf_term = 0
       step_pc = vec_len cv
       while (vec_len cfcd) > 0 && cfcd[(vec_len cfcd) - 1] == depth
@@ -13095,6 +13372,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     __u_defer_pop_depth c depth
     __u_lin_pop_depth c depth
+    __u_mb_pop_depth c depth
     __u_nn_pop_depth c depth
     __u_lin_cf_branch_done c
     if c.had_err != 0; return 0; end
@@ -13159,6 +13437,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     __u_defer_pop_depth c depth
     __u_lin_pop_depth c depth
+    __u_mb_pop_depth c depth
     __u_nn_pop_depth c depth
     __u_lin_cf_branch_done c
     if c.had_err != 0; return 0; end
@@ -13238,37 +13517,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     if is_cp_idx != 0 || is_cp_only != 0
       idx_s = -1
-      if is_cp_idx != 0
-        ip_f = __u_tok_ptr c 1
-        il_f = __u_tok_len c 1
-        idx_s = map_get_i64 c.loc_map ip_f il_f -1
-        if idx_s >= 0 && (__u_is_ptr_kind (map_get_i64 c.loc_kind ip_f il_f 0)) != 0
-          __u_err c "typed pointer local cannot be used as for-loop variable (counters are i64)" 74
-          return 0
-        end
-        if idx_s < 0
-          idx_s = __u_alloc_tmp c
-          map_set_i64 c.loc_map ip_f il_f idx_s
-        else
-          __u_nn_kill_slot c idx_s
-        end
-        map_set_i64 c.loc_kind ip_f il_f 0
-      end
       cp_tok = if is_cp_idx != 0 then 3 else 1 end
       cp_p = __u_tok_ptr c cp_tok
       cp_l = __u_tok_len c cp_tok
-      ch_s = map_get_i64 c.loc_map cp_p cp_l -1
-      if ch_s >= 0 && (__u_is_ptr_kind (map_get_i64 c.loc_kind cp_p cp_l 0)) != 0
-        __u_err c "typed pointer local cannot be used as for-loop variable (counters are i64)" 74
-        return 0
-      end
-      if ch_s < 0
-        ch_s = __u_alloc_tmp c
-        map_set_i64 c.loc_map cp_p cp_l ch_s
-      else
-        __u_nn_kill_slot c ch_s
-      end
-      map_set_i64 c.loc_kind cp_p cp_l 0
       c.tpos = if is_cp_idx != 0 then 5 else 3 end
       src_s = __u_parse_expr c c.tcnt 1
       if c.had_err != 0; return 0; end
@@ -13309,6 +13560,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_err c "for .. in expects a string, bytes, vec, map, or range (over an array: for i in 0..n)" 84
         return 0
       end
+      if is_cp_idx != 0; idx_s = __u_bind_loop_var c (__u_tok_ptr c 1) (__u_tok_len c 1) 0; end
+      ch_s = __u_bind_loop_var c cp_p cp_l 0
       __u_emit_utf8_for c p_s n_s idx_s ch_s
       return 0
     end
@@ -13325,14 +13578,6 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_err c "narrow local cannot be used as for-loop induction variable (counters are i64)" 77
         return 0
       end
-      if (__u_is_ptr_kind vk_f) != 0
-        __u_err c "typed pointer local cannot be used as for-loop variable (counters are i64)" 74
-        return 0
-      end
-      __u_nn_kill_slot c vs
-    else
-      vs = __u_alloc_tmp c
-      map_set_i64 c.loc_map vp vl vs
     end
     if (__u_tok_eq c 2 "in" 2) != 0
       if dots < 4 || dots + 1 >= c.tcnt
@@ -13342,6 +13587,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       c.tpos = 3
       s_slot = __u_parse_expr c dots 1
       if c.had_err != 0; return 0; end
+      if (__u_err_float_int c c.last_expr_kind "'for' counts integers") != 0; return 0; end
       if c.tpos != dots
         __u_err c "unexpected trailing tokens in 'for' start bound (separate statements with ';')" 78
         return 0
@@ -13350,6 +13596,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       c.tpos = dots + 1 + incl
       e_slot = __u_parse_expr c c.tcnt 1
       if c.had_err != 0; return 0; end
+      if (__u_err_float_int c c.last_expr_kind "'for' counts integers") != 0; return 0; end
       if incl != 0
         c1_e = __u_alloc_tmp c; __u_emit c 1 c1_e 1 0
         last_e = e_slot
@@ -13371,6 +13618,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
     end
     if c.had_err != 0; return 0; end
+    vs = __u_bind_loop_var c vp vl 0
     __u_emit c 2 vs s_slot 0
     end_s = __u_alloc_tmp c
     __u_emit c 2 end_s e_slot 0
@@ -13586,7 +13834,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_err_bytes c em
       return 0
     end
-    if ((__u_is_payload_enum_kind c ret_k) != 0 && c.cur_fn_ret_kind != 0 && ret_k != c.cur_fn_ret_kind) || (c.cur_fn_ret_kind != 0 && (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0) || ((c.cur_fn_ret_kind == 21 || ret_k == 21) && c.cur_fn_ret_kind != ret_k)
+    if ((__u_is_payload_enum_kind c ret_k) != 0 && c.cur_fn_ret_kind != 0 && ret_k != c.cur_fn_ret_kind) || (c.cur_fn_ret_kind != 0 && (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0) || (__u_check_float_return c ret_k) != 0
       em = bytes_new 128
       bytes_push em "return type mismatch: expected "
       __u_append_kind_name c em c.cur_fn_ret_kind
@@ -17700,11 +17948,23 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   end
   __u_defer_reset c
   __u_lin_reset c
-  if is_test != 0 || (c.in_main != 0 && c.stmt_val == 0)
+  if is_test != 0 || (c.in_main != 0 && (c.stmt_val == 0 || (__u_is_float_kind c.val_k) != 0))
     slot = __u_alloc_tmp c
     __u_emit c 1 slot 0 0
   else
-    if c.stmt_val != 0; slot = __u_fit_text c slot c.val_k c.val_sid c.cur_fn_ret_kind; end
+    if c.stmt_val != 0 && c.had_err == 0 && c.cf_term == 0
+      slot = __u_fit_text c slot c.val_k c.val_sid c.cur_fn_ret_kind
+      if (__u_is_float_kind c.last_expr_kind) != 0 || (__u_is_float_kind c.cur_fn_ret_kind) != 0
+        if c.cur_fn_ret_kind != c.last_expr_kind && (__u_check_float_return c c.last_expr_kind) == 0
+          em = bytes_new 128
+          bytes_push em "return type mismatch: expected "
+          __u_append_kind_name c em c.cur_fn_ret_kind
+          bytes_push em ", got "
+          __u_append_kind_name c em c.last_expr_kind
+          __u_err_bytes c em
+        end
+      end
+    end
     slot = __u_emit_narrow c slot c.cur_fn_ret_kind
   end
   pc = __u_emit c 30 slot 0 0
@@ -19085,6 +19345,10 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.loc_map = map_new
   c.loc_kind = map_new
   c.slot_narrow_kind = vec_new 32
+  c.num_lits = vec_new 64
+  c.arm_slot = vec_new 32
+  c.shut_slot = vec_new 32
+  c.mixed_names = map_new
   c.slot_len = vec_new 32
   c.next_slot = 0
   c.last_slot = 0
@@ -20675,6 +20939,10 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       ar = __u_parse_fn_hdr c 1
       if c.had_err != 0; return c; end
       c.next_slot = ar
+      vec_trunc c.num_lits 0
+      vec_trunc c.arm_slot 0
+      vec_trunc c.shut_slot 0
+      map_clear c.mixed_names
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
       __u_emit c 1 c.last_slot is_tx_fn 0
