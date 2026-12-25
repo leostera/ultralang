@@ -1,0 +1,110 @@
+// Regression tests for Issue #41: C99 backend (`ultrac build` without `--native`)
+// MUST fail closed with a clear diagnostic naming the builtin and `--native`
+// instead of silently emitting broken stubs for net, regex, and compression builtins.
+use compiler/ir
+use compiler/c99
+
+fn _c99s_err_has (u:UltraEnv, needle, nlen) -> i64 effects(read)
+  ep = ultra_err_ptr u
+  el = ultra_err_len u
+  if el < nlen; return 0; end
+  return if (mem_find ep el needle nlen) >= 0 then 1 else 0 end
+end
+
+fn _c99s_expect_rejected (src:bytes, bname, blen) effects(read,write,alloc,io,trap)
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+  cs = ultra_emit_c u
+  assert_eq cs 0
+  assert_eq (_c99s_err_has u bname blen) 1
+  assert_eq (_c99s_err_has u "--native" 8) 1
+  return 0
+end
+
+test c99_rejects_stubbed_net_and_poll_builtins
+  b = bytes_new 256
+
+  bytes_clear b
+  bytes_push b "fn main () -> i64 effects(read,write,alloc,io,trap)\n  return tcp_listen 0\nend\n"
+  _c99s_expect_rejected b "tcp_listen" 10
+
+  bytes_clear b
+  bytes_push b "fn main () -> i64 effects(read,write,alloc,io,trap)\n  return tcp_accept 3\nend\n"
+  _c99s_expect_rejected b "tcp_accept" 10
+
+  bytes_clear b
+  bytes_push b "fn main () -> i64 effects(read,write,alloc,io,trap)\n  return tcp_connect \"127.0.0.1\" 80\nend\n"
+  _c99s_expect_rejected b "tcp_connect" 11
+
+  bytes_clear b
+  bytes_push b "fn main () -> i64 effects(read,write,alloc,io,trap)\n  return net_set_nonblock 3\nend\n"
+  _c99s_expect_rejected b "net_set_nonblock" 16
+
+  bytes_clear b
+  bytes_push b "fn main () -> i64 effects(read,write,alloc,io,trap)\n  return net_poll_new\nend\n"
+  _c99s_expect_rejected b "net_poll_new" 12
+
+  bytes_clear b
+  bytes_push b "fn main () -> i64 effects(read,write,alloc,io,trap)\n  return net_poll_add 3 4 1\nend\n"
+  _c99s_expect_rejected b "net_poll_add" 12
+
+  bytes_clear b
+  bytes_push b "fn main () -> i64 effects(read,write,alloc,io,trap)\n  return net_poll_close 3\nend\n"
+  _c99s_expect_rejected b "net_poll_close" 14
+end
+
+test c99_rejects_raw_regex_and_compression_builtin_ids
+  // Verify the C99 fail-closed table directly rejects raw regex (92..94) and
+  // compression (95..96) builtin IDs too (no silent runtime stubs remain).
+  assert_eq (__u_c99_is_unsupported_builtin 92) 1
+  assert_eq (__u_c99_is_unsupported_builtin 93) 1
+  assert_eq (__u_c99_is_unsupported_builtin 94) 1
+  assert_eq (__u_c99_is_unsupported_builtin 95) 1
+  assert_eq (__u_c99_is_unsupported_builtin 96) 1
+  assert_eq (__u_c99_is_unsupported_builtin 97) 1
+  assert_eq (__u_c99_is_unsupported_builtin 102) 0
+  assert_eq (__u_c99_is_unsupported_builtin 103) 1
+  assert_eq (__u_c99_is_unsupported_builtin 107) 1
+
+  // Inject raw op=45 bid=92 (re_compile) and bid=95 (mem_compress) into compiled IR
+  // and verify ultra_emit_c rejects both with exact builtin name + `--native`.
+  base = bytes_new 128
+  bytes_push base "fn main () -> i64 effects(pure)\n  return 0\nend\n"
+
+  u_re:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_re (bytes_as_ptr base) (bytes_len base)) 1
+  cv_re:vec = u_re.code
+  // Replace first instruction (`OP_CONST 0, 0`) with `OP_BUILTIN 0, 92, 0` (re_compile)
+  cv_re[0] = 45; cv_re[1] = 0; cv_re[2] = 92; cv_re[3] = 0
+  assert_eq (ultra_emit_c u_re) 0
+  assert_eq (_c99s_err_has u_re "re_compile" 10) 1
+  assert_eq (_c99s_err_has u_re "--native" 8) 1
+
+  u_cmp:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_cmp (bytes_as_ptr base) (bytes_len base)) 1
+  cv_cmp:vec = u_cmp.code
+  cv_cmp[0] = 45; cv_cmp[1] = 0; cv_cmp[2] = 95; cv_cmp[3] = 0
+  assert_eq (ultra_emit_c u_cmp) 0
+  assert_eq (_c99s_err_has u_cmp "mem_compress" 12) 1
+  assert_eq (_c99s_err_has u_cmp "--native" 8) 1
+end
+
+test c99_test_emit_also_rejects_and_dead_helper_stays_allowed
+  // 1. `ultra_emit_test_c` must also fail closed when a test calls a stubbed builtin
+  bt = bytes_new 128
+  bytes_push bt "test t_net\n  fd = tcp_listen 0\n  assert (fd >= 0)\nend\n"
+  ut:UltraEnv = ultra_new
+  assert_eq (ultra_compile ut (bytes_as_ptr bt) (bytes_len bt)) 1
+  assert_eq (ultra_emit_test_c ut) 0
+  assert_eq (_c99s_err_has ut "tcp_listen" 10) 1
+  assert_eq (_c99s_err_has ut "--native" 8) 1
+
+  // 2. Dead / unreachable helper referencing stubbed builtins does not break C99 emit
+  bd = bytes_new 192
+  bytes_push bd "fn _unused_net () -> i64 effects(read,write,alloc,io,trap)\n  return tcp_listen 0\nend\nfn main () -> i64 effects(pure)\n  return 0\nend\n"
+  ud:UltraEnv = ultra_new
+  assert_eq (ultra_compile ud (bytes_as_ptr bd) (bytes_len bd)) 1
+  cd:bytes = ultra_emit_c ud
+  assert (cd != 0)
+  assert ((bytes_len cd) > 0)
+end
