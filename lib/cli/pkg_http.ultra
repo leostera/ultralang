@@ -1,0 +1,974 @@
+// Pure-Ultra package transport, USTAR/gzip unpacker, content-addressed cache,
+// semver/MVS helpers, and canonical ultra.json / ultra.lock writers (RFD0039).
+// Zero external binaries (no curl, git, tar) and zero new environment variables.
+use compiler/loader
+use compiler/std_pin
+use crypto/sha256
+use net/resolver
+use std/json
+use web/http/chunked
+
+// Exit codes per RFD0039 §3.10:
+const PKG_EXIT_OK        = 0
+const PKG_EXIT_ERR       = 1
+const PKG_EXIT_USAGE     = 2
+const PKG_EXIT_RESOLVE   = 3
+const PKG_EXIT_OFFLINE   = 4
+const PKG_EXIT_INTEGRITY = 5
+
+const PKG_MAX_TGZ_BYTES  = 16777216
+const PKG_MAX_UNPACK_B   = 67108864
+const PKG_MAX_FILES      = 10000
+
+struct PkgUrl
+  scheme: i64   // 1=http, 2=https, 3=file, 0=invalid
+  host: i64     // bytes
+  port: i64
+  path: i64     // bytes (always starts with '/' for http/https; filesystem path for file)
+end
+
+fn pkg_rm_rf (p, l) -> i64 effects(read,write,alloc,io)
+  if l <= 0; return 0; end
+  st = path_stat p l
+  if st == -1; return 0; end
+  if st != -2
+    return if (path_remove p l) == 0 then 1 else 0 end
+  end
+  listing = dir_list_typed p l
+  if listing != 0
+    child = bytes_new 256
+    for_lines lp ll in (bytes_as_ptr listing) (bytes_len listing)
+      if ll < 3; continue; end
+      u = ptr_cast(u8, lp)
+      if u[1] != 9; continue; end
+      np = lp + 2
+      nl = ll - 2
+      if (nl == 1 && (ptr_cast(u8, np)[0]) == '.') || (nl == 2 && (mem_eq np ".." 2) != 0)
+        continue
+      end
+      bytes_clear child
+      bytes_push child p l
+      bytes_push_u8 child '/'
+      bytes_push child np nl
+      if u[0] == 'd'
+        _ = pkg_rm_rf (bytes_as_ptr child) (bytes_len child)
+      else
+        _ = path_remove (bytes_as_ptr child) (bytes_len child)
+      end
+    end
+  end
+  return if (path_remove p l) == 0 then 1 else 0 end
+end
+
+fn pkg_copy_tree (src_p, src_l, dst_p, dst_l, depth:i64) -> i64 effects(read,write,alloc,io)
+  if depth > 32; return 0; end
+  if (dir_create dst_p dst_l) < 0; return 0; end
+  listing = dir_list_typed src_p src_l
+  if listing == 0; return 0; end
+  sfull = bytes_new 256
+  dfull = bytes_new 256
+  for_lines lp ll in (bytes_as_ptr listing) (bytes_len listing)
+    if ll < 3; continue; end
+    u = ptr_cast(u8, lp)
+    if u[1] != 9; return 0; end
+    kind = u[0]
+    np = lp + 2
+    nl = ll - 2
+    if (nl == 1 && (ptr_cast(u8, np)[0]) == '.') || (nl == 2 && (mem_eq np ".." 2) != 0)
+      continue
+    end
+    if kind != 'f' && kind != 'd'
+      return 0
+    end
+    if kind == 'd' && nl == 4 && (mem_eq np ".git" 4) != 0
+      continue
+    end
+    bytes_clear sfull
+    bytes_push sfull src_p src_l
+    bytes_push_u8 sfull '/'
+    bytes_push sfull np nl
+    bytes_clear dfull
+    bytes_push dfull dst_p dst_l
+    bytes_push_u8 dfull '/'
+    bytes_push dfull np nl
+    if kind == 'd'
+      if (pkg_copy_tree (bytes_as_ptr sfull) (bytes_len sfull) (bytes_as_ptr dfull) (bytes_len dfull) (depth + 1)) == 0
+        return 0
+      end
+    else
+      raw = file_read (bytes_as_ptr sfull) (bytes_len sfull)
+      if raw == 0; return 0; end
+      if (file_write (bytes_as_ptr dfull) (bytes_len dfull) (bytes_as_ptr raw) (bytes_len raw)) != 0
+        return 0
+      end
+    end
+  end
+  return 1
+end
+
+fn pkg_parse_url (up, ul) -> PkgUrl effects(read,write,alloc)
+  r = alloc PkgUrl
+  r.scheme = 0
+  r.host = bytes_new 64
+  r.port = 0
+  r.path = bytes_new 128
+  if ul >= 7 && (mem_eq up "file://" 7) != 0
+    r.scheme = 3
+    bytes_push r.path (up + 7) (ul - 7)
+    return r
+  end
+  rest_off = 0
+  if ul >= 7 && (mem_eq up "http://" 7) != 0
+    r.scheme = 1
+    r.port = 80
+    rest_off = 7
+  elif ul >= 8 && (mem_eq up "https://" 8) != 0
+    r.scheme = 2
+    r.port = 443
+    rest_off = 8
+  else
+    return r
+  end
+  u = ptr_cast(u8, up)
+  host_end = rest_off
+  colon = -1
+  while host_end < ul && u[host_end] != '/'
+    if u[host_end] == ':' && colon < 0
+      colon = host_end
+    end
+    host_end += 1
+  end
+  if colon >= 0
+    bytes_push r.host (up + rest_off) (colon - rest_off)
+    p = 0
+    for pi in (colon + 1)..host_end
+      c = u[pi]
+      if c < '0' || c > '9'
+        r.scheme = 0
+        return r
+      end
+      p = p * 10 + (c - '0')
+    end
+    if p <= 0 || p > 65535
+      r.scheme = 0
+      return r
+    end
+    r.port = p
+  else
+    bytes_push r.host (up + rest_off) (host_end - rest_off)
+  end
+  if (bytes_len r.host) == 0
+    r.scheme = 0
+    return r
+  end
+  if host_end < ul
+    bytes_push r.path (up + host_end) (ul - host_end)
+  else
+    bytes_push_u8 r.path '/'
+  end
+  return r
+end
+
+fn _pkg_ci_prefix (p, l, lit_p, lit_l) -> i64 effects(read)
+  if l < lit_l; return 0; end
+  return if (mem_cmp_ci p lit_l lit_p lit_l) == 0 then 1 else 0 end
+end
+
+fn _pkg_trim_ws_slice (p, l, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  u = ptr_cast(u8, p)
+  s = 0
+  e = l
+  while s < e && (u[s] == ' ' || u[s] == '\t' || u[s] == '\r' || u[s] == '\n')
+    s += 1
+  end
+  while e > s && (u[e - 1] == ' ' || u[e - 1] == '\t' || u[e - 1] == '\r' || u[e - 1] == '\n')
+    e -= 1
+  end
+  if e > s
+    bytes_push out (p + s) (e - s)
+  end
+  return 0
+end
+
+// Single-shot pure-Ultra HTTP/1.1 or file:// GET with bounded redirects (<=5) and 16 MiB cap.
+// Transport seam: HTTPS delegates to pure-Ultra TLS 1.3 once lib/net/tls13 lands on main.
+fn _pkg_parse_ipv4 (hp: ptr u8, hl) -> i64 effects(read)
+  if (str_eq hp hl "localhost") != 0
+    return 0x7F000001
+  end
+  if hl < 7 || hl > 15; return -1; end
+  ip = 0
+  oct = 0
+  digits = 0
+  parts = 0
+  for i in 0..hl
+    c = hp[i]
+    if c == '.'
+      if digits == 0 || oct > 255; return -1; end
+      ip = (ip << 8) | oct
+      oct = 0
+      digits = 0
+      parts += 1
+    elif c >= '0' && c <= '9'
+      oct = oct * 10 + (c - '0')
+      digits += 1
+      if digits > 3 || oct > 255; return -1; end
+    else
+      return -1
+    end
+  end
+  if parts != 3 || digits == 0 || oct > 255
+    return -1
+  end
+  return (ip << 8) | oct
+end
+
+// Returns 1 if HTTP response received (status in out_status[0], body in out_body), 0 on transport error.
+fn pkg_http_get (url_p, url_l, _ca_p, _ca_l, out_body:bytes, out_status:i64[], out_err:bytes) -> i64 effects(read,write,alloc,io,trap)
+  bytes_clear out_body
+  bytes_clear out_err
+  out_status[0] = 0
+  cur_url = bytes_new (url_l + 16)
+  bytes_push cur_url url_p url_l
+  prev_https = 0
+
+  for hop in 0..6
+    u:PkgUrl = pkg_parse_url (bytes_as_ptr cur_url) (bytes_len cur_url)
+    if u.scheme == 0
+      bytes_push out_err "invalid URL: " 13
+      bytes_push out_err (bytes_as_ptr cur_url) (bytes_len cur_url)
+      return 0
+    end
+    if u.scheme == 3
+      raw = file_read (bytes_as_ptr u.path) (bytes_len u.path)
+      if raw == 0
+        out_status[0] = 404
+        return 1
+      end
+      if (bytes_len raw) > PKG_MAX_TGZ_BYTES
+        bytes_push out_err "file exceeds 16 MiB archive limit" 33
+        return 0
+      end
+      bytes_push out_body (bytes_as_ptr raw) (bytes_len raw)
+      out_status[0] = 200
+      return 1
+    end
+    if u.scheme == 1 && prev_https != 0
+      bytes_push out_err "refusing insecure redirect from https:// to http://" 51
+      return 0
+    end
+    if u.scheme == 2
+      prev_https = 1
+      // Transport seam for pure-Ultra TLS 1.3 client (`lib/net/tls13.ultra`, T3).
+      bytes_push out_err "HTTPS TLS 1.3 client not yet linked in this build; use --proxy http://127.0.0.1:<port>/pkg, file://<dir>, or --archive <std.tar.gz>" 131
+      return 0
+    end
+
+    // Plain HTTP/1.1 GET over tcp_connect (IPv4 literal, /etc/hosts, or DNS via lib/net/resolver)
+    hp = bytes_as_ptr u.host
+    hl = bytes_len u.host
+    ip_be = _pkg_parse_ipv4 hp hl
+    if ip_be < 0
+      ip_out = array i64 1
+      if (resolve_ipv4 u.host ip_out) == 0
+        ip_be = ip_out[0]
+      else
+        bytes_push out_err "cannot resolve host: " 21
+        bytes_push out_err hp hl
+        return 0
+      end
+    end
+    port = u.port
+    fd = tcp_connect ip_be port
+    if fd < 0
+      bytes_push out_err "cannot connect to " 18
+      bytes_push out_err hp hl
+      bytes_push_u8 out_err ':'
+      bytes_push_i64 out_err port
+      return 0
+    end
+    req = bytes_new 512
+    bytes_push req "GET " 4
+    bytes_push req (bytes_as_ptr u.path) (bytes_len u.path)
+    bytes_push req " HTTP/1.1\r\nHost: " 17
+    bytes_push req hp hl
+    if u.port != 80
+      bytes_push_u8 req ':'
+      bytes_push_i64 req u.port
+    end
+    sver = bytes_new 16
+    ultra_std_version_push sver
+    bytes_push req "\r\nUser-Agent: ultra/" 20
+    bytes_push req (bytes_as_ptr sver) (bytes_len sver)
+    bytes_push req "\r\nAccept: */*\r\nConnection: close\r\n\r\n" 36
+    wrc = io_write fd (bytes_as_ptr req) (bytes_len req)
+    if wrc < 0
+      _ = io_close fd
+      bytes_push out_err "HTTP write failed" 17
+      return 0
+    end
+
+    resp = bytes_new 16384
+    chunk = buf_alloc 16384
+    while 1 == 1
+      n = io_read fd chunk 16384
+      if n == 0
+        break
+      end
+      if n < 0
+        if n == -2
+          continue
+        end
+        _ = io_close fd
+        bytes_push out_err "HTTP read failed" 16
+        return 0
+      end
+      if (bytes_len resp) + n > PKG_MAX_TGZ_BYTES + 65536
+        _ = io_close fd
+        bytes_push out_err "HTTP response exceeds 16 MiB limit" 34
+        return 0
+      end
+      bytes_push resp chunk n
+    end
+    _ = io_close fd
+
+    rp = bytes_as_ptr resp
+    rl = bytes_len resp
+    hdr_end = mem_find rp rl "\r\n\r\n" 4
+    if hdr_end < 0
+      bytes_push out_err "malformed HTTP response (missing header terminator)" 51
+      return 0
+    end
+    // Parse status line: HTTP/1.x NNN ...
+    sp1 = mem_find_u8 rp hdr_end ' '
+    if sp1 < 0 || sp1 + 4 > hdr_end
+      bytes_push out_err "malformed HTTP status line" 26
+      return 0
+    end
+    st_code = 0
+    rpu = ptr_cast(u8, rp)
+    for di in 0..3
+      c = rpu[sp1 + 1 + di]
+      if c < '0' || c > '9'
+        bytes_push out_err "invalid HTTP status code" 24
+        return 0
+      end
+      st_code = st_code * 10 + (c - '0')
+    end
+    out_status[0] = st_code
+
+    // Parse headers
+    is_chunked = 0
+    loc = bytes_new 256
+    ls = 0
+    first_line = 1
+    while ls < hdr_end
+      le = ls
+      while le < hdr_end && rpu[le] != '\n'
+        le += 1
+      end
+      ll = le - ls
+      if ll > 0 && rpu[ls + ll - 1] == '\r'
+        ll -= 1
+      end
+      if first_line == 0 && ll > 0
+        col = mem_find_u8 (rp + ls) ll ':'
+        if col > 0
+          val_b = bytes_new 128
+          _pkg_trim_ws_slice (rp + ls + col + 1) (ll - (col + 1)) val_b
+          if col == 17 && (_pkg_ci_prefix (rp + ls) col "transfer-encoding" 17) != 0
+            if (mem_find (bytes_as_ptr val_b) (bytes_len val_b) "chunked" 7) >= 0
+              is_chunked = 1
+            end
+          elif col == 8 && (_pkg_ci_prefix (rp + ls) col "location" 8) != 0
+            bytes_clear loc
+            bytes_push loc (bytes_as_ptr val_b) (bytes_len val_b)
+          end
+        end
+      end
+      first_line = 0
+      ls = le + 1
+    end
+
+    if (st_code == 301 || st_code == 302 || st_code == 303 || st_code == 307 || st_code == 308) && (bytes_len loc) > 0
+      if hop >= 5
+        bytes_push out_err "too many HTTP redirects" 23
+        return 0
+      end
+      bytes_clear cur_url
+      if (bytes_as_ptr loc)[0] == '/'
+        bytes_push cur_url "http://" 7
+        bytes_push cur_url hp hl
+        if u.port != 80
+          bytes_push_u8 cur_url ':'
+          bytes_push_i64 cur_url u.port
+        end
+        bytes_push cur_url (bytes_as_ptr loc) (bytes_len loc)
+      else
+        bytes_push cur_url (bytes_as_ptr loc) (bytes_len loc)
+      end
+      continue
+    end
+
+    body_off = hdr_end + 4
+    body_len = rl - body_off
+    if is_chunked != 0
+      dec = bytes_new (body_len + 64)
+      drc = http_decode_chunked (rp + body_off) body_len dec
+      if drc < 0
+        bytes_push out_err "invalid chunked HTTP body" 25
+        return 0
+      end
+      if (bytes_len dec) > PKG_MAX_TGZ_BYTES
+        bytes_push out_err "HTTP body exceeds 16 MiB limit" 30
+        return 0
+      end
+      bytes_push out_body (bytes_as_ptr dec) (bytes_len dec)
+    else
+      if body_len > PKG_MAX_TGZ_BYTES
+        bytes_push out_err "HTTP body exceeds 16 MiB limit" 30
+        return 0
+      end
+      if body_len > 0
+        bytes_push out_body (rp + body_off) body_len
+      end
+    end
+    return 1
+  end
+  bytes_push out_err "redirect loop" 13
+  return 0
+end
+
+// Parse octal field in USTAR header (rejects non-octal bytes).
+fn _pkg_tar_octal (p: ptr u8, off, len) -> i64 effects(read)
+  i = 0
+  while i < len && (p[off + i] == ' ' || p[off + i] == 0)
+    i += 1
+  end
+  val = 0
+  while i < len && p[off + i] != 0 && p[off + i] != ' '
+    c = p[off + i]
+    if c < '0' || c > '7'
+      return -1
+    end
+    val = (val << 3) | (c - '0')
+    i += 1
+  end
+  return val
+end
+
+// Validate relative tarball path: rejects empty, leading '/', '\', '..', NUL, control chars.
+fn _pkg_tar_safe_rel (p, l) -> i64 effects(read)
+  if l <= 0; return 0; end
+  u = ptr_cast(u8, p)
+  if u[0] == '/'; return 0; end
+  seg_start = 0
+  for i in 0..(l + 1)
+    if i == l || u[i] == '/'
+      sl = i - seg_start
+      if sl == 0
+        if i < l; return 0; end
+      elif sl == 2 && u[seg_start] == '.' && u[seg_start + 1] == '.'
+        return 0
+      end
+      seg_start = i + 1
+    else
+      c = u[i]
+      if c == '\\' || c < 32
+        return 0
+      end
+    end
+  end
+  return 1
+end
+
+fn _pkg_tar_extract_name (tar_p, off, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  u = ptr_cast(u8, tar_p + off)
+  // USTAR prefix at 345..500
+  plen = 0
+  while plen < 155 && u[345 + plen] != 0
+    plen += 1
+  end
+  nlen = 0
+  while nlen < 100 && u[nlen] != 0
+    nlen += 1
+  end
+  if plen > 0
+    bytes_push out (tar_p + off + 345) plen
+    if u[345 + plen - 1] != '/'
+      bytes_push_u8 out '/'
+    end
+  end
+  if nlen > 0
+    bytes_push out (tar_p + off) nlen
+  end
+  // Strip leading "./" if present
+  while (bytes_len out) >= 2 && (bytes_as_ptr out)[0] == '.' && (bytes_as_ptr out)[1] == '/'
+    tmp = bytes_new ((bytes_len out) - 2)
+    bytes_push tmp ((bytes_as_ptr out) + 2) ((bytes_len out) - 2)
+    bytes_clear out
+    bytes_push out (bytes_as_ptr tmp) (bytes_len tmp)
+  end
+  return 0
+end
+
+// Unpack a gzipped USTAR tarball into `dst_dir` with strict RFD0039 security checks:
+//   - rejects symlinks, hardlinks, device nodes, FIFOs, absolute paths, `..`, `\`
+//   - enforces <= 16 MiB compressed, <= 64 MiB unpacked, <= 10,000 files
+//   - strips single common wrapper directory (e.g. `<mod>@<ver>/` or `std@v0.89/`)
+// Returns 1 on success, 0 on error (message in out_err).
+fn pkg_unpack_targz_to_dir (tgz:bytes, dst_p, dst_l, out_err:bytes) -> i64 effects(read,write,alloc,io,trap)
+  bytes_clear out_err
+  if tgz == 0 || (bytes_len tgz) == 0
+    bytes_push out_err "empty archive" 13
+    return 0
+  end
+  if (bytes_len tgz) > PKG_MAX_TGZ_BYTES
+    bytes_push out_err "compressed archive exceeds 16 MiB limit" 39
+    return 0
+  end
+  tar = mem_decompress (bytes_as_ptr tgz) (bytes_len tgz) 2
+  if tar == 0 || (bytes_len tar) < 512
+    bytes_push out_err "invalid gzip archive" 20
+    return 0
+  end
+  tp = bytes_as_ptr tar
+  tl = bytes_len tar
+  tu = ptr_cast(u8, tp)
+
+  // Pass 1: validate every entry and check if all regular files share a single wrapper prefix
+  nfiles = 0
+  total_sz = 0
+  common_pref = bytes_new 128
+  has_common = 1
+  seen_any_file = 0
+  name_buf = bytes_new 256
+  long_name = bytes_new 256
+  has_long = 0
+  off = 0
+  while off + 512 <= tl
+    // Check 512-byte zero block (EOF marker)
+    all_zero = 1
+    for zi in 0..512
+      if tu[off + zi] != 0
+        all_zero = 0
+        break
+      end
+    end
+    if all_zero != 0
+      break
+    end
+    sz = _pkg_tar_octal tp (off + 124) 12
+    if sz < 0 || off + 512 + sz > tl
+      bytes_push out_err "corrupt tar entry size" 22
+      return 0
+    end
+    tflag = tu[off + 156]
+    blocks = (sz + 511) >> 9
+    next_off = off + 512 + (blocks << 9)
+    if tflag == 'L'
+      // GNU LongLink filename for next entry
+      bytes_clear long_name
+      llen = sz
+      while llen > 0 && tu[off + 512 + llen - 1] == 0
+        llen -= 1
+      end
+      if llen > 0
+        bytes_push long_name (tp + off + 512) llen
+        has_long = 1
+      end
+      off = next_off
+      continue
+    end
+    if tflag == 'x' || tflag == 'g'
+      // PAX extended header — skip safely
+      off = next_off
+      continue
+    end
+    if has_long != 0
+      bytes_clear name_buf
+      bytes_push name_buf (bytes_as_ptr long_name) (bytes_len long_name)
+      has_long = 0
+    else
+      _pkg_tar_extract_name tp off name_buf
+    end
+    // Strip trailing '/' for dirs
+    nl = bytes_len name_buf
+    while nl > 0 && (bytes_as_ptr name_buf)[nl - 1] == '/'
+      nl -= 1
+    end
+    if tflag == '2' || tflag == '1' || tflag == '3' || tflag == '4' || tflag == '6'
+      bytes_push out_err "archive contains forbidden symlink/link/device entry" 52
+      return 0
+    end
+    if tflag != 0 && tflag != '0' && tflag != '5'
+      bytes_push out_err "archive contains unsupported tar entry type" 43
+      return 0
+    end
+    if nl > 0 && (str_eq (bytes_as_ptr name_buf) nl ".") == 0
+      if (_pkg_tar_safe_rel (bytes_as_ptr name_buf) nl) == 0
+        bytes_push out_err "archive contains unsafe path: " 30
+        bytes_push out_err (bytes_as_ptr name_buf) nl
+        return 0
+      end
+      if tflag == 0 || tflag == '0'
+        nfiles += 1
+        total_sz += sz
+        if nfiles > PKG_MAX_FILES || total_sz > PKG_MAX_UNPACK_B
+          bytes_push out_err "archive exceeds unpacked safety limits" 38
+          return 0
+        end
+        sl_pos = mem_find_u8 (bytes_as_ptr name_buf) nl '/'
+        if sl_pos <= 0
+          has_common = 0
+        else
+          if seen_any_file == 0
+            bytes_push common_pref (bytes_as_ptr name_buf) sl_pos
+            seen_any_file = 1
+          elif sl_pos != (bytes_len common_pref) || (mem_eq (bytes_as_ptr name_buf) (bytes_as_ptr common_pref) sl_pos) == 0
+            has_common = 0
+          end
+        end
+      end
+    end
+    off = next_off
+  end
+
+  if seen_any_file == 0
+    bytes_push out_err "archive contains no regular files" 33
+    return 0
+  end
+  // Do NOT strip if the common prefix is itself a bare stdlib package name (e.g. a tar with only `std/...`)
+  if has_common != 0 && (uc_is_known_std_pkg (bytes_as_ptr common_pref) (bytes_len common_pref)) != 0
+    has_common = 0
+  end
+
+  // Pass 2: materialize files into dst_dir
+  if (dir_create dst_p dst_l) < 0
+    bytes_push out_err "cannot create target directory" 30
+    return 0
+  end
+  strip_len = if has_common != 0 then (bytes_len common_pref) + 1 else 0 end
+  full_path = bytes_new 512
+  parent_dir = bytes_new 512
+  has_long = 0
+  off = 0
+  while off + 512 <= tl
+    all_zero = 1
+    for zi in 0..512
+      if tu[off + zi] != 0
+        all_zero = 0
+        break
+      end
+    end
+    if all_zero != 0
+      break
+    end
+    sz = _pkg_tar_octal tp (off + 124) 12
+    tflag = tu[off + 156]
+    blocks = (sz + 511) >> 9
+    next_off = off + 512 + (blocks << 9)
+    if tflag == 'L'
+      bytes_clear long_name
+      llen = sz
+      while llen > 0 && tu[off + 512 + llen - 1] == 0
+        llen -= 1
+      end
+      if llen > 0
+        bytes_push long_name (tp + off + 512) llen
+        has_long = 1
+      end
+      off = next_off
+      continue
+    end
+    if tflag == 'x' || tflag == 'g'
+      off = next_off
+      continue
+    end
+    if has_long != 0
+      bytes_clear name_buf
+      bytes_push name_buf (bytes_as_ptr long_name) (bytes_len long_name)
+      has_long = 0
+    else
+      _pkg_tar_extract_name tp off name_buf
+    end
+    nl = bytes_len name_buf
+    while nl > 0 && (bytes_as_ptr name_buf)[nl - 1] == '/'
+      nl -= 1
+    end
+    if tflag == 0 || tflag == '0'
+      if nl > strip_len
+        rel_p = (bytes_as_ptr name_buf) + strip_len
+        rel_l = nl - strip_len
+        bytes_clear full_path
+        bytes_push full_path dst_p dst_l
+        bytes_push_u8 full_path '/'
+        bytes_push full_path rel_p rel_l
+        uc_dirname (bytes_as_ptr full_path) (bytes_len full_path) parent_dir
+        if (dir_create (bytes_as_ptr parent_dir) (bytes_len parent_dir)) < 0
+          bytes_push out_err "cannot create directory for unpacked file" 41
+          return 0
+        end
+        if (file_write (bytes_as_ptr full_path) (bytes_len full_path) (tp + off + 512) sz) != 0
+          bytes_push out_err "cannot write unpacked file" 26
+          return 0
+        end
+      end
+    end
+    off = next_off
+  end
+  return 1
+end
+
+// Atomically verify and install a `.tar.gz` archive into the content-addressed cache:
+//   <cache>/download/<esc_mod>/@v/<ver>.tar.gz
+//   <cache>/src/h1/<64-hex>/
+//   <cache>/index/<esc_mod>/@v/<ver>.h1
+// Returns: 1 = ok, -5 = integrity/hash mismatch, 0 = other error.
+fn pkg_cache_install_targz (cache_p, cache_l, esc_mod_p, esc_mod_l, ver_p, ver_l, tgz:bytes, exp_sha_p, exp_sha_l, exp_h1_p, exp_h1_l, out_h1:bytes, out_hex:bytes, out_sha:bytes, out_err:bytes) -> i64 effects(read,write,alloc,io,trap)
+  bytes_clear out_h1
+  bytes_clear out_hex
+  bytes_clear out_sha
+  bytes_clear out_err
+  sha:bytes = crypto_sha256_bytes_hex tgz
+  bytes_push out_sha (bytes_as_ptr sha) (bytes_len sha)
+  if exp_sha_l > 0 && (str_eq (bytes_as_ptr sha) (bytes_len sha) exp_sha_p exp_sha_l) == 0
+    bytes_push out_err "tarball sha256 mismatch (expected " 34
+    bytes_push out_err exp_sha_p exp_sha_l
+    bytes_push out_err ", got " 6
+    bytes_push out_err (bytes_as_ptr sha) (bytes_len sha)
+    bytes_push_u8 out_err ')'
+    return -5
+  end
+
+  stage = bytes_new (cache_l + 64)
+  bytes_push stage cache_p cache_l
+  bytes_push stage "/tmp/stage-" 11
+  bytes_push_i64 stage ((clock_ns) & 0x7FFFFFFF)
+  stage_tree = bytes_new ((bytes_len stage) + 16)
+  bytes_push stage_tree (bytes_as_ptr stage) (bytes_len stage)
+  bytes_push stage_tree "/tree" 5
+  if (pkg_unpack_targz_to_dir tgz (bytes_as_ptr stage_tree) (bytes_len stage_tree) out_err) == 0
+    _ = pkg_rm_rf (bytes_as_ptr stage) (bytes_len stage)
+    return 0
+  end
+  if (uc_dirhash_h1 (bytes_as_ptr stage_tree) (bytes_len stage_tree) out_h1 out_hex) == 0
+    _ = pkg_rm_rf (bytes_as_ptr stage) (bytes_len stage)
+    bytes_push out_err "cannot compute h1 directory hash" 32
+    return 0
+  end
+  if exp_h1_l > 0 && (str_eq (bytes_as_ptr out_h1) (bytes_len out_h1) exp_h1_p exp_h1_l) == 0
+    _ = pkg_rm_rf (bytes_as_ptr stage) (bytes_len stage)
+    bytes_push out_err "h1 directory hash mismatch (expected " 37
+    bytes_push out_err exp_h1_p exp_h1_l
+    bytes_push out_err ", got " 6
+    bytes_push out_err (bytes_as_ptr out_h1) (bytes_len out_h1)
+    bytes_push_u8 out_err ')'
+    return -5
+  end
+
+  src_parent = bytes_new (cache_l + 16)
+  bytes_push src_parent cache_p cache_l
+  bytes_push src_parent "/src/h1" 7
+  if (dir_create (bytes_as_ptr src_parent) (bytes_len src_parent)) < 0
+    _ = pkg_rm_rf (bytes_as_ptr stage) (bytes_len stage)
+    bytes_push out_err "cannot create cache src/h1 directory" 36
+    return 0
+  end
+  final_dir = bytes_new (cache_l + 80)
+  bytes_push final_dir (bytes_as_ptr src_parent) (bytes_len src_parent)
+  bytes_push_u8 final_dir '/'
+  bytes_push final_dir (bytes_as_ptr out_hex) (bytes_len out_hex)
+  if (path_stat (bytes_as_ptr final_dir) (bytes_len final_dir)) == -2
+    // Verify existing directory matches exact h1; replace if corrupted
+    if (uc_verify_dir_h1 (bytes_as_ptr final_dir) (bytes_len final_dir) (bytes_as_ptr out_h1) (bytes_len out_h1)) != 1
+      _ = pkg_rm_rf (bytes_as_ptr final_dir) (bytes_len final_dir)
+      _ = path_rename (bytes_as_ptr stage_tree) (bytes_len stage_tree) (bytes_as_ptr final_dir) (bytes_len final_dir)
+    end
+  else
+    if (path_rename (bytes_as_ptr stage_tree) (bytes_len stage_tree) (bytes_as_ptr final_dir) (bytes_len final_dir)) != 0
+      _ = pkg_rm_rf (bytes_as_ptr stage) (bytes_len stage)
+      bytes_push out_err "cannot move unpacked package into cache" 39
+      return 0
+    end
+  end
+  _ = pkg_rm_rf (bytes_as_ptr stage) (bytes_len stage)
+
+  // Save raw download tarball
+  dl_dir = bytes_new (cache_l + esc_mod_l + 24)
+  bytes_push dl_dir cache_p cache_l
+  bytes_push dl_dir "/download/" 10
+  bytes_push dl_dir esc_mod_p esc_mod_l
+  bytes_push dl_dir "/@v" 3
+  _ = dir_create (bytes_as_ptr dl_dir) (bytes_len dl_dir)
+  dl_file = bytes_new ((bytes_len dl_dir) + ver_l + 16)
+  bytes_push dl_file (bytes_as_ptr dl_dir) (bytes_len dl_dir)
+  bytes_push_u8 dl_file '/'
+  bytes_push dl_file ver_p ver_l
+  bytes_push dl_file ".tar.gz" 7
+  _ = file_write (bytes_as_ptr dl_file) (bytes_len dl_file) (bytes_as_ptr tgz) (bytes_len tgz)
+
+  // Save 1-line index pointer -> <64-hex>
+  idx_dir = bytes_new (cache_l + esc_mod_l + 24)
+  bytes_push idx_dir cache_p cache_l
+  bytes_push idx_dir "/index/" 7
+  bytes_push idx_dir esc_mod_p esc_mod_l
+  bytes_push idx_dir "/@v" 3
+  _ = dir_create (bytes_as_ptr idx_dir) (bytes_len idx_dir)
+  idx_file = bytes_new ((bytes_len idx_dir) + ver_l + 16)
+  bytes_push idx_file (bytes_as_ptr idx_dir) (bytes_len idx_dir)
+  bytes_push_u8 idx_file '/'
+  bytes_push idx_file ver_p ver_l
+  bytes_push idx_file ".h1" 3
+  idx_val = bytes_new 72
+  bytes_push idx_val (bytes_as_ptr out_hex) (bytes_len out_hex)
+  bytes_push_u8 idx_val 10
+  _ = file_write (bytes_as_ptr idx_file) (bytes_len idx_file) (bytes_as_ptr idx_val) (bytes_len idx_val)
+  return 1
+end
+
+// Parse version `[v]MAJOR.MINOR[.PATCH][-pre]` into (maj, min, pat, has_pre, pre_off).
+fn _pkg_parse_ver (vp, vl, out_parts:i64[]) -> i64 effects(read,write)
+  u = ptr_cast(u8, vp)
+  i = 0
+  if i < vl && u[i] == 'v'
+    i += 1
+  end
+  out_parts[0] = 0
+  out_parts[1] = 0
+  out_parts[2] = 0
+  out_parts[3] = 0
+  out_parts[4] = vl
+  comp = 0
+  got_digit = 0
+  while i < vl && comp < 3
+    c = u[i]
+    if c >= '0' && c <= '9'
+      out_parts[comp] = out_parts[comp] * 10 + (c - '0')
+      got_digit = 1
+      i += 1
+    elif c == '.'
+      if got_digit == 0; return 0; end
+      comp += 1
+      got_digit = 0
+      i += 1
+    elif c == '-'
+      if got_digit == 0; return 0; end
+      out_parts[3] = 1
+      out_parts[4] = i + 1
+      break
+    else
+      return 0
+    end
+  end
+  if got_digit == 0 || comp < 1
+    return 0
+  end
+  return 1
+end
+
+// Compare two UltraLang/semver versions (supports vMAJOR.MINOR and vMAJOR.MINOR.PATCH[-pre]).
+// Returns <0 if a < b, 0 if equal, >0 if a > b.
+fn pkg_ver_cmp (ap, al, bp, bl) -> i64 effects(read,write,alloc)
+  pa = array i64 5
+  pb = array i64 5
+  oka = _pkg_parse_ver ap al pa
+  okb = _pkg_parse_ver bp bl pb
+  if oka == 0 || okb == 0
+    return mem_cmp ap al bp bl
+  end
+  for k in 0..3
+    if pa[k] < pb[k]; return -1; end
+    if pa[k] > pb[k]; return 1; end
+  end
+  // Release > prerelease
+  if pa[3] == 0 && pb[3] != 0; return 1; end
+  if pa[3] != 0 && pb[3] == 0; return -1; end
+  if pa[3] != 0 && pb[3] != 0
+    return mem_cmp (ap + pa[4]) (al - pa[4]) (bp + pb[4]) (bl - pb[4])
+  end
+  return 0
+end
+
+// Write canonical sorted `ultra.lock` (schema_version=1, 2-space indent, sorted keys, trailing LF).
+fn pkg_write_lock_file (path_p, path_l, lock_h1:map, lock_sha:map, lock_src:map) -> i64 effects(read,write,alloc,io)
+  map_sort lock_h1 0
+  out = bytes_new 1024
+  bytes_push out "{\n  \"schema_version\": 1,\n  \"packages\": {" 40
+  n = map_len lock_h1
+  if n > 0
+    bytes_push_u8 out 10
+  end
+  for i in 0..n
+    kp = map_key_ptr lock_h1 i
+    kl = map_key_len lock_h1 i
+    hp = map_val_ptr lock_h1 i
+    hl = map_val_len lock_h1 i
+    sp = map_get_ptr lock_sha kp kl
+    sl = map_get_len lock_sha kp kl
+    up = map_get_ptr lock_src kp kl
+    ul = map_get_len lock_src kp kl
+    if i > 0
+      bytes_push out ",\n" 2
+    end
+    bytes_push out "    " 4
+    json_write_str out kp kl
+    bytes_push out ": {\n      \"h1\": " 16
+    json_write_str out hp hl
+    bytes_push out ",\n      \"sha256\": " 18
+    json_write_str out sp sl
+    bytes_push out ",\n      \"source\": " 18
+    json_write_str out up ul
+    bytes_push out "\n    }" 6
+  end
+  if n > 0
+    bytes_push out "\n  }\n}\n" 7
+  else
+    bytes_push out "}\n}\n" 4
+  end
+  return if (file_write path_p path_l (bytes_as_ptr out) (bytes_len out)) == 0 then 1 else 0 end
+end
+
+// Write canonical `ultra.json` preserving name/version/ultra/requires/replace/targets.
+fn pkg_write_manifest_file (path_p, path_l, name_p, name_l, ver_p, ver_l, ultra_p, ultra_l, reqs:map, reps:map) -> i64 effects(read,write,alloc,io)
+  map_sort reqs 0
+  map_sort reps 0
+  out = bytes_new 1024
+  bytes_push out "{\n  \"name\": " 12
+  json_write_str out name_p name_l
+  if ver_l > 0
+    bytes_push out ",\n  \"version\": " 15
+    json_write_str out ver_p ver_l
+  end
+  if ultra_l > 0
+    bytes_push out ",\n  \"ultra\": " 13
+    json_write_str out ultra_p ultra_l
+  end
+  bytes_push out ",\n  \"requires\": {" 17
+  rn = map_len reqs
+  if rn > 0; bytes_push_u8 out 10; end
+  for i in 0..rn
+    if i > 0; bytes_push out ",\n" 2; end
+    bytes_push out "    " 4
+    json_write_str out (map_key_ptr reqs i) (map_key_len reqs i)
+    bytes_push out ": " 2
+    json_write_str out (map_val_ptr reqs i) (map_val_len reqs i)
+  end
+  if rn > 0; bytes_push out "\n  }" 4; else; bytes_push_u8 out '}'; end
+  pn = map_len reps
+  if pn > 0
+    bytes_push out ",\n  \"replace\": {\n" 17
+    for i in 0..pn
+      if i > 0; bytes_push out ",\n" 2; end
+      bytes_push out "    " 4
+      json_write_str out (map_key_ptr reps i) (map_key_len reps i)
+      bytes_push out ": " 2
+      json_write_str out (map_val_ptr reps i) (map_val_len reps i)
+    end
+    bytes_push out "\n  }" 4
+  end
+  bytes_push out "\n}\n" 3
+  return if (file_write path_p path_l (bytes_as_ptr out) (bytes_len out)) == 0 then 1 else 0 end
+end

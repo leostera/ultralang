@@ -1,0 +1,293 @@
+// Unit and integration tests for RFD0039 std_pin dirhash h1, remote module loader,
+// package-root jailing, replace/vendor/lock/inline-@ver resolution, and exit codes 2..5.
+use compiler/std_pin
+use compiler/loader
+use cli/pkg_http
+
+fn _test_last_slash (p: ptr u8, l) -> i64 effects(read)
+  i = l - 1
+  while i >= 0
+    if p[i] == '/'
+      return i
+    end
+    i -= 1
+  end
+  return -1
+end
+
+fn _test_write (base:bytes, rel_p, body_p) effects(read,write,alloc,io)
+  p = bytes_new 256
+  bytes_push p (bytes_as_ptr base) (bytes_len base)
+  bytes_push_u8 p '/'
+  bytes_push p rel_p (str_len rel_p)
+  pp = bytes_as_ptr p
+  pl = bytes_len p
+  ls = _test_last_slash pp pl
+  if ls > 0
+    _ = dir_create pp ls
+  end
+  _ = file_write pp pl body_p (str_len body_p)
+  return 0
+end
+
+fn _test_write_b (base:bytes, rel_p, body:bytes) effects(read,write,alloc,io)
+  p = bytes_new 256
+  bytes_push p (bytes_as_ptr base) (bytes_len base)
+  bytes_push_u8 p '/'
+  bytes_push p rel_p (str_len rel_p)
+  pp = bytes_as_ptr p
+  pl = bytes_len p
+  ls = _test_last_slash pp pl
+  if ls > 0
+    _ = dir_create pp ls
+  end
+  _ = file_write pp pl (bytes_as_ptr body) (bytes_len body)
+  return 0
+end
+
+fn _test_tmp_root (tag_p, tag_l) -> bytes effects(read,write,alloc,io)
+  root = bytes_new 128
+  bytes_push root "/tmp/ultra_rfd0039_loader_test_" 31
+  bytes_push root tag_p tag_l
+  bytes_push_u8 root '_'
+  bytes_push_i64 root (clock_ns)
+  _ = pkg_rm_rf (bytes_as_ptr root) (bytes_len root)
+  _ = dir_create (bytes_as_ptr root) (bytes_len root)
+  return root
+end
+
+test rfd0039_classify_and_escape
+  assert_eq (uc_classify_import "./foo" 5 0) 0
+  assert_eq (uc_classify_import "../bar" 6 0) 0
+  assert_eq (uc_classify_import "github.com/acme/jsonrpc" 23 0) 1
+  assert_eq (uc_classify_import "github.com/acme/jsonrpc/sub" 27 0) 1
+  assert_eq (uc_classify_import "ultralang/cf" 12 0) 2
+  assert_eq (uc_classify_import "ultralang/cf/do" 15 0) 2
+  assert_eq (uc_classify_import "std/json" 8 0) 3
+  assert_eq (uc_classify_import "web/http" 8 0) 3
+  assert_eq (uc_is_known_std_pkg "std/json" 8) 1
+  assert_eq (uc_is_known_std_pkg "crypto/sha256" 13) 1
+  assert_eq (uc_is_known_std_pkg "my_local_mod" 12) 0
+
+  esc = bytes_new 64
+  uc_escape_mod_path "github.com/Acme/JsonRPC" 23 esc
+  assert_eq (str_eq (bytes_as_ptr esc) (bytes_len esc) "github.com/!acme/!json!r!p!c") 1
+end
+
+test rfd0039_semver_mvs_order
+  assert_eq (pkg_ver_cmp "v1.2.0" 6 "v1.1.9" 6) 1
+  assert_eq (pkg_ver_cmp "v1.1.9" 6 "v1.2.0" 6) (-1)
+  assert_eq (pkg_ver_cmp "v1.2.0" 6 "v1.2.0" 6) 0
+  assert_eq (pkg_ver_cmp "v0.90" 5 "v0.89" 5) 1
+  assert_eq (pkg_ver_cmp "v1.0.0" 6 "v1.0.0-rc1" 10) 1
+  assert_eq (pkg_ver_cmp "v1.0.0-rc1" 10 "v1.0.0" 6) (-1)
+end
+
+test rfd0039_dirhash_h1_determinism_and_tamper
+  root = _test_tmp_root "h1" 2
+  _test_write root "b.ultra" "fn b () -> i64 effects(pure)\n  2\nend\n"
+  _test_write root "sub/a.ultra" "fn a () -> i64 effects(pure)\n  1\nend\n"
+
+  h1_a = bytes_new 64
+  hex_a = bytes_new 64
+  assert_eq (uc_dirhash_h1 (bytes_as_ptr root) (bytes_len root) h1_a hex_a) 1
+  assert_eq (bytes_len hex_a) 64
+  assert_eq (bytes_len h1_a) 47
+  assert_eq (mem_eq (bytes_as_ptr h1_a) "h1:" 3) 1
+
+  // Re-hashing yields identical h1
+  assert_eq (uc_verify_dir_h1 (bytes_as_ptr root) (bytes_len root) (bytes_as_ptr h1_a) (bytes_len h1_a)) 1
+
+  // Round-trip h1 -> hex
+  hex_rt = bytes_new 64
+  assert_eq (uc_h1_to_hex (bytes_as_ptr h1_a) (bytes_len h1_a) hex_rt) 1
+  assert_eq (str_eq (bytes_as_ptr hex_rt) (bytes_len hex_rt) (bytes_as_ptr hex_a) (bytes_len hex_a)) 1
+
+  // Tamper one byte -> verification must fail (0)
+  _test_write root "b.ultra" "fn b () -> i64 effects(pure)\n  9\nend\n"
+  assert_eq (uc_verify_dir_h1 (bytes_as_ptr root) (bytes_len root) (bytes_as_ptr h1_a) (bytes_len h1_a)) 0
+
+  _ = pkg_rm_rf (bytes_as_ptr root) (bytes_len root)
+end
+
+test rfd0039_std_cache_cold_warm_and_tamper
+  root = _test_tmp_root "std" 3
+  cache = bytes_new 160
+  bytes_push cache (bytes_as_ptr root) (bytes_len root)
+  bytes_push cache "/cache" 6
+  _ = dir_create (bytes_as_ptr cache) (bytes_len cache)
+
+  app = bytes_new 160
+  bytes_push app (bytes_as_ptr root) (bytes_len root)
+  bytes_push app "/app" 4
+  _test_write app "main.ultra" "use std/math\nfn main () -> i64 effects(pure)\n  abs_i64 (-5)\nend\n"
+  main_p = bytes_new 180
+  bytes_push main_p (bytes_as_ptr app) (bytes_len app)
+  bytes_push main_p "/main.ultra" 11
+
+  // 1. Cold cache + no workspace ./lib/ -> exit code 4 with `ultra setup` hint
+  ld1:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld1 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  out1 = bytes_new 256
+  assert_eq (uc_load_target ld1 (bytes_as_ptr main_p) (bytes_len main_p) out1) 0
+  assert_eq ld1.err_code 4
+  assert_ne (mem_find (bytes_as_ptr ld1.err_buf) (bytes_len ld1.err_buf) "ultra setup" 11) (-1)
+
+  // 2. Populate content-addressed std in cache
+  stage = bytes_new 160
+  bytes_push stage (bytes_as_ptr root) (bytes_len root)
+  bytes_push stage "/std_stage" 10
+  _test_write stage "std/math.ultra" "fn abs_i64 (x) -> i64 effects(pure)\n  if x < 0 then 0 - x else x end\nend\n"
+  std_h1 = bytes_new 64
+  std_hex = bytes_new 64
+  assert_eq (uc_dirhash_h1 (bytes_as_ptr stage) (bytes_len stage) std_h1 std_hex) 1
+  dst = bytes_new 256
+  bytes_push dst (bytes_as_ptr cache) (bytes_len cache)
+  bytes_push dst "/src/h1/" 8
+  bytes_push dst (bytes_as_ptr std_hex) (bytes_len std_hex)
+  assert_eq (pkg_copy_tree (bytes_as_ptr stage) (bytes_len stage) (bytes_as_ptr dst) (bytes_len dst) 0) 1
+  sver = bytes_new 16
+  ultra_std_version_push sver
+  idx = bytes_new 256
+  bytes_push idx (bytes_as_ptr cache) (bytes_len cache)
+  bytes_push idx "/index/std/@v/" 14
+  bytes_push idx (bytes_as_ptr sver) (bytes_len sver)
+  bytes_push idx ".h1" 3
+  ls = _test_last_slash (bytes_as_ptr idx) (bytes_len idx)
+  _ = dir_create (bytes_as_ptr idx) ls
+  _ = file_write (bytes_as_ptr idx) (bytes_len idx) (bytes_as_ptr std_h1) (bytes_len std_h1)
+
+  // 3. Warm cache loads cleanly offline!
+  ld2:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld2 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  proj2 = bytes_new 64
+  assert_eq (uc_load_target ld2 (bytes_as_ptr main_p) (bytes_len main_p) proj2) 1
+  m2:bytes = ld2.merged
+  assert_ne (mem_find (bytes_as_ptr m2) (bytes_len m2) "abs_i64" 7) (-1)
+
+  // 4. Tamper cached std file -> exit code 5 (integrity mismatch)!
+  _test_write dst "std/math.ultra" "fn abs_i64 (x) -> i64 effects(pure)\n  999\nend\n"
+  ld3:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld3 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  out3 = bytes_new 256
+  assert_eq (uc_load_target ld3 (bytes_as_ptr main_p) (bytes_len main_p) out3) 0
+  assert_eq ld3.err_code 5
+
+  _ = pkg_rm_rf (bytes_as_ptr root) (bytes_len root)
+end
+
+test rfd0039_remote_lock_replace_vendor_and_jail
+  root = _test_tmp_root "remote" 6
+  cache = bytes_new 160
+  bytes_push cache (bytes_as_ptr root) (bytes_len root)
+  bytes_push cache "/cache" 6
+  _ = dir_create (bytes_as_ptr cache) (bytes_len cache)
+
+  // Build remote package `github.com/acme/greet@v1.0.0` in cache
+  pkg_stage = bytes_new 160
+  bytes_push pkg_stage (bytes_as_ptr root) (bytes_len root)
+  bytes_push pkg_stage "/pkg_stage" 10
+  _test_write pkg_stage "ultra.json" "{\"name\":\"github.com/acme/greet\",\"version\":\"1.0.0\",\"targets\":[\"macos-arm64\",\"linux-x86_64\"]}\n"
+  _test_write pkg_stage "lib.ultra" "use ./helper\nfn greet_val () -> i64 effects(pure)\n  helper_val + 1\nend\n"
+  _test_write pkg_stage "helper.ultra" "fn helper_val () -> i64 effects(pure)\n  41\nend\n"
+  pkg_h1 = bytes_new 64
+  pkg_hex = bytes_new 64
+  assert_eq (uc_dirhash_h1 (bytes_as_ptr pkg_stage) (bytes_len pkg_stage) pkg_h1 pkg_hex) 1
+  pkg_dst = bytes_new 256
+  bytes_push pkg_dst (bytes_as_ptr cache) (bytes_len cache)
+  bytes_push pkg_dst "/src/h1/" 8
+  bytes_push pkg_dst (bytes_as_ptr pkg_hex) (bytes_len pkg_hex)
+  assert_eq (pkg_copy_tree (bytes_as_ptr pkg_stage) (bytes_len pkg_stage) (bytes_as_ptr pkg_dst) (bytes_len pkg_dst) 0) 1
+  idx = bytes_new 256
+  bytes_push idx (bytes_as_ptr cache) (bytes_len cache)
+  bytes_push idx "/index/github.com/acme/greet/@v/v1.0.0.h1" 41
+  ls = _test_last_slash (bytes_as_ptr idx) (bytes_len idx)
+  _ = dir_create (bytes_as_ptr idx) ls
+  _ = file_write (bytes_as_ptr idx) (bytes_len idx) (bytes_as_ptr pkg_h1) (bytes_len pkg_h1)
+
+  // App using ultra.json + ultra.lock
+  app = bytes_new 160
+  bytes_push app (bytes_as_ptr root) (bytes_len root)
+  bytes_push app "/app" 4
+  _test_write app "ultra.json" "{\"name\":\"github.com/test/app\",\"version\":\"0.1.0\",\"requires\":{\"github.com/acme/greet\":\"v1.0.0\"}}\n"
+  lock_txt = bytes_new 256
+  bytes_push lock_txt "{\"version\":1,\"packages\":{\"github.com/acme/greet@v1.0.0\":{\"h1\":\"" 63
+  bytes_push lock_txt (bytes_as_ptr pkg_h1) (bytes_len pkg_h1)
+  bytes_push lock_txt "\",\"sha256\":\"\",\"source\":\"\"}}}\n" 29
+  _test_write_b app "ultra.lock" lock_txt
+  _test_write app "main.ultra" "use github.com/acme/greet as g\nfn main () -> i64 effects(pure)\n  g.greet_val\nend\n"
+  main_p = bytes_new 180
+  bytes_push main_p (bytes_as_ptr app) (bytes_len app)
+  bytes_push main_p "/main.ultra" 11
+
+  // 1. Offline load via ultra.lock + cache succeeds and emits #@mod isolation + alias
+  ld1:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld1 (bytes_as_ptr cache) (bytes_len cache) 1 1 0
+  uc_loader_set_target ld1 "macos-arm64" 11
+  out1 = bytes_new 2048
+  rc1 = uc_load_target ld1 (bytes_as_ptr main_p) (bytes_len main_p) out1
+  if rc1 == 0
+    io_write 2 "ld1 err: " 9
+    io_write 2 (bytes_as_ptr ld1.err_buf) (bytes_len ld1.err_buf)
+    io_write 2 "\n" 1
+  end
+  assert_eq rc1 1
+  m1:bytes = ld1.merged
+  assert_ne (mem_find (bytes_as_ptr m1) (bytes_len m1) "#@mod " 6) (-1)
+  assert_ne (mem_find (bytes_as_ptr m1) (bytes_len m1) "helper_val" 10) (-1)
+
+  // 2. Incompatible --target -> exit code 3
+  ld2:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld2 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  uc_loader_set_target ld2 "wasi" 4
+  out2 = bytes_new 256
+  assert_eq (uc_load_target ld2 (bytes_as_ptr main_p) (bytes_len main_p) out2) 0
+  assert_eq ld2.err_code 3
+
+  // 3. Manifest-free inline `@v1.0.0` script resolves from cache; `@latest` rejected (exit 3)
+  scr = bytes_new 160
+  bytes_push scr (bytes_as_ptr root) (bytes_len root)
+  bytes_push scr "/script" 7
+  _test_write scr "ok.ultra" "use github.com/acme/greet@v1.0.0\nfn main () -> i64 effects(pure)\n  greet_val\nend\n"
+  _test_write scr "bad.ultra" "use github.com/acme/greet@latest\nfn main () -> i64 effects(pure)\n  greet_val\nend\n"
+  ok_p = bytes_new 180
+  bytes_push ok_p (bytes_as_ptr scr) (bytes_len scr)
+  bytes_push ok_p "/ok.ultra" 9
+  bad_p = bytes_new 180
+  bytes_push bad_p (bytes_as_ptr scr) (bytes_len scr)
+  bytes_push bad_p "/bad.ultra" 10
+
+  ld3:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld3 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  out3 = bytes_new 2048
+  assert_eq (uc_load_target ld3 (bytes_as_ptr ok_p) (bytes_len ok_p) out3) 1
+
+  ld4:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld4 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  out4 = bytes_new 256
+  assert_eq (uc_load_target ld4 (bytes_as_ptr bad_p) (bytes_len bad_p) out4) 0
+  assert_eq ld4.err_code 3
+
+  // 4. Package-root jailing: remote package attempting `use ../secret` must fail closed (exit 3)
+  _test_write root "secret.ultra" "fn secret () -> i64 effects(pure)\n  7\nend\n"
+  evil = bytes_new 160
+  bytes_push evil (bytes_as_ptr root) (bytes_len root)
+  bytes_push evil "/evil_pkg" 9
+  _test_write evil "lib.ultra" "use ../secret\nfn steal () -> i64 effects(pure)\n  secret\nend\n"
+  japp = bytes_new 160
+  bytes_push japp (bytes_as_ptr root) (bytes_len root)
+  bytes_push japp "/jail_app" 9
+  _test_write japp "ultra.json" "{\"name\":\"github.com/test/jail\",\"replace\":{\"github.com/evil/mod\":\"../evil_pkg\"}}\n"
+  _test_write japp "main.ultra" "use github.com/evil/mod\nfn main () -> i64 effects(pure)\n  steal\nend\n"
+  jmain = bytes_new 180
+  bytes_push jmain (bytes_as_ptr japp) (bytes_len japp)
+  bytes_push jmain "/main.ultra" 11
+
+  ld5:UltracLoader = uc_loader_new 0 0
+  uc_loader_set_pkg_opts ld5 (bytes_as_ptr cache) (bytes_len cache) 1 0 0
+  out5 = bytes_new 256
+  assert_eq (uc_load_target ld5 (bytes_as_ptr jmain) (bytes_len jmain) out5) 0
+  assert_eq ld5.err_code 3
+
+  _ = pkg_rm_rf (bytes_as_ptr root) (bytes_len root)
+end

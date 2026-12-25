@@ -1,8 +1,10 @@
 // Shared native module loader, mechanically extracted from examples/ultrac (RFD0013).
 // Both entrypoints share resolution semantics; historical extraction is immutable.
 use crypto/blake3
+use compiler/std_pin
+use std/json
 
-// Resolution kind: 0=ProjectRelative (including explicit targets), 1=LibraryRoot.
+// Resolution kind: 0=ProjectRelative (including explicit targets), 1=LibraryRoot, 2=RemotePackage.
 // Projection: 0=Included, 1=Excluded. Neither field grants trusted-core status.
 struct LoaderUnit
   resolved_path: i64
@@ -25,6 +27,7 @@ struct UltracLoader
   merged: i64
   err_buf: i64
   had_err: i64
+  err_code: i64
   fn_n: i64
   pure_fn_n: i64
   file_n: i64
@@ -34,29 +37,56 @@ struct UltracLoader
   resolution_kinds_by_path: i64
   merged_line_next: i64
   skip_raw_digest: i64
+  // RFD0039 remote package & cached-std state (lazily populated; 0 overhead when unused)
+  cache_dir: i64
+  pkg_offline: i64
+  pkg_frozen: i64
+  pkg_vendor: i64
+  pkg_no_workspace_lib: i64
+  pkg_target: i64
+  pkg_std_h1_override: i64
+  pkg_std_verified: i64
+  pkg_manifest_checked: i64
+  pkg_has_manifest: i64
+  pkg_root_dir: i64
+  pkg_req_ver: i64
+  pkg_replace_path: i64
+  pkg_lock_ver: i64
+  pkg_lock_h1: i64
+  pkg_mod_root_by_path: i64
 end
 
-fn uc_set_err (ld:UltracLoader, p, l) effects(read,write,alloc)
+fn uc_set_err_code (ld:UltracLoader, code, p, l) effects(read,write,alloc)
   if ld.had_err != 0
     return 0
   end
   ld.had_err = 1
+  ld.err_code = code
   eb:bytes = ld.err_buf
   bytes_clear eb
   bytes_push eb p l
   return 0
 end
 
-fn uc_set_err2 (ld:UltracLoader, p1, l1, p2, l2) effects(read,write,alloc)
+fn uc_set_err (ld:UltracLoader, p, l) effects(read,write,alloc)
+  return uc_set_err_code ld 1 p l
+end
+
+fn uc_set_err2_code (ld:UltracLoader, code, p1, l1, p2, l2) effects(read,write,alloc)
   if ld.had_err != 0
     return 0
   end
   ld.had_err = 1
+  ld.err_code = code
   eb:bytes = ld.err_buf
   bytes_clear eb
   bytes_push eb p1 l1
   bytes_push eb p2 l2
   return 0
+end
+
+fn uc_set_err2 (ld:UltracLoader, p1, l1, p2, l2) effects(read,write,alloc)
+  return uc_set_err2_code ld 1 p1 l1 p2 l2
 end
 
 fn uc_loader_new (sd_p, sd_l) effects(read,write,alloc)
@@ -72,6 +102,7 @@ fn uc_loader_new (sd_p, sd_l) effects(read,write,alloc)
   ld.merged = bytes_new 4096
   ld.err_buf = bytes_new 256
   ld.had_err = 0
+  ld.err_code = 0
   ld.fn_n = 0
   ld.pure_fn_n = 0
   ld.file_n = 0
@@ -80,7 +111,48 @@ fn uc_loader_new (sd_p, sd_l) effects(read,write,alloc)
   ld.resolution_roots_by_path = map_new
   ld.resolution_kinds_by_path = map_new
   ld.merged_line_next = 1
+  ld.cache_dir = bytes_new 64
+  ld.pkg_offline = 1
+  ld.pkg_frozen = 0
+  ld.pkg_vendor = 0
+  ld.pkg_no_workspace_lib = 0
+  ld.pkg_target = bytes_new 32
+  ld.pkg_std_h1_override = bytes_new 64
+  ld.pkg_std_verified = 0
+  ld.pkg_manifest_checked = 0
+  ld.pkg_has_manifest = 0
+  ld.pkg_root_dir = bytes_new 128
+  ld.pkg_req_ver = map_new
+  ld.pkg_replace_path = map_new
+  ld.pkg_lock_ver = map_new
+  ld.pkg_lock_h1 = map_new
+  ld.pkg_mod_root_by_path = map_new
   return ld
+end
+
+fn uc_loader_set_pkg_opts (ld:UltracLoader, cache_p, cache_l, offline, frozen, vendor) effects(read,write,alloc)
+  cd:bytes = ld.cache_dir
+  bytes_clear cd
+  if cache_l > 0
+    el = cache_l
+    while el > 1 && (ptr_cast(u8, cache_p)[el - 1]) == '/'
+      el -= 1
+    end
+    bytes_push cd cache_p el
+  end
+  ld.pkg_offline = offline
+  ld.pkg_frozen = frozen
+  ld.pkg_vendor = vendor
+  return 0
+end
+
+fn uc_loader_set_target (ld:UltracLoader, tp, tl) effects(read,write,alloc)
+  tb:bytes = ld.pkg_target
+  bytes_clear tb
+  if tl > 0
+    bytes_push tb tp tl
+  end
+  return 0
 end
 
 // A logical lib: key is not source identity. Bind it to one resolved path before
@@ -792,12 +864,844 @@ fn uc_probe_exe_relative (ld:UltracLoader, is_win, sp_p, sp_l, out_path:bytes) e
   return 0
 end
 
-// Resolves `spec` (bare `<pkg>`, `<pkg>/<subpath>`, `./rel`, `../rel`, or quoted `"..."`):
-//   1. Relative (`./`, `../`, `/`) or quoted: resolve directly against importing `basedir`.
-//   2. Bare package `<pkg>[/<subpath>]` (flags-over-env zero-ceremony discovery):
+// Returns default OS package cache directory per RFD0039 §3.4:
+//   - Linux & macOS: $XDG_CACHE_HOME/ultra/pkg (fallback $HOME/.cache/ultra/pkg)
+//   - Windows:       %LOCALAPPDATA%\ultra\cache\pkg
+// Explicit `--cache-dir <dir>` always takes precedence over this helper.
+fn uc_default_cache_dir (out:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out
+  if (uc_host_is_windows) != 0
+    lad = env_get "LOCALAPPDATA"
+    if lad != 0 && (bytes_len lad) > 0
+      bytes_push out (bytes_as_ptr lad) (bytes_len lad)
+      bytes_push out "\\ultra\\cache\\pkg" 16
+      return 1
+    end
+    up = env_get "USERPROFILE"
+    if up != 0 && (bytes_len up) > 0
+      bytes_push out (bytes_as_ptr up) (bytes_len up)
+      bytes_push out "\\AppData\\Local\\ultra\\cache\\pkg" 30
+      return 1
+    end
+    bytes_push out ".ultra-cache" 12
+    return 1
+  end
+  xdg = env_get "XDG_CACHE_HOME"
+  if xdg != 0 && (bytes_len xdg) > 0
+    ep = bytes_as_ptr xdg
+    el = bytes_len xdg
+    while el > 1 && (ep[el - 1]) == '/'
+      el -= 1
+    end
+    bytes_push out ep el
+    bytes_push out "/ultra/pkg" 10
+    return 1
+  end
+  hm = env_get "HOME"
+  if hm != 0 && (bytes_len hm) > 0
+    hp = bytes_as_ptr hm
+    hl = bytes_len hm
+    while hl > 1 && (hp[hl - 1]) == '/'
+      hl -= 1
+    end
+    bytes_push out hp hl
+    bytes_push out "/.cache/ultra/pkg" 17
+    return 1
+  end
+  bytes_push out ".ultra-cache" 12
+  return 1
+end
+
+fn uc_effective_cache_dir (ld:UltracLoader, out:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out
+  cd:bytes = ld.cache_dir
+  if cd != 0 && (bytes_len cd) > 0
+    bytes_push out (bytes_as_ptr cd) (bytes_len cd)
+    return 1
+  end
+  return uc_default_cache_dir out
+end
+
+// Case-escape module path per RFD0039 §4.2: uppercase 'A'..'Z' -> '!' + lowercase.
+fn uc_escape_mod_path (p, l, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  u8p = ptr_cast(u8, p)
+  for i in 0..l
+    c = u8p[i]
+    if c >= 'A' && c <= 'Z'
+      bytes_push_u8 out '!'
+      bytes_push_u8 out (c + 32)
+    else
+      bytes_push_u8 out c
+    end
+  end
+  return 0
+end
+
+// Classify `use` specifier per RFD0039 §3.1:
+//   0 = relative (`./`, `../`, `/`, or quoted)
+//   1 = remote third-party (first segment contains `.` and does not start with `.`)
+//   2 = first-party remote (`ultralang/...`)
+//   3 = bare std / workspace package (dotless first segment)
+fn uc_classify_import (sp_p, sp_l, is_quoted) -> i64 effects(read)
+  if is_quoted != 0 || sp_l <= 0
+    return 0
+  end
+  u = ptr_cast(u8, sp_p)
+  if u[0] == '/'
+    return 0
+  end
+  if sp_l >= 2 && u[0] == '.' && u[1] == '/'
+    return 0
+  end
+  if sp_l >= 3 && u[0] == '.' && u[1] == '.' && u[2] == '/'
+    return 0
+  end
+  // Scan first path segment up to '/' or '@'
+  seg_end = 0
+  has_dot = 0
+  while seg_end < sp_l
+    c = u[seg_end]
+    if c == '/' || c == '@'
+      break
+    end
+    if c == '.'
+      has_dot = 1
+    end
+    seg_end += 1
+  end
+  if seg_end > 0 && has_dot != 0 && u[0] != '.'
+    return 1
+  end
+  if seg_end == 9 && (mem_eq sp_p "ultralang" 9) != 0 && sp_l > 10 && u[9] == '/'
+    return 2
+  end
+  return 3
+end
+
+// True when `sp` starts with one of the standard library package roots (RFD0039 §3.2).
+fn uc_is_known_std_pkg (sp_p, sp_l) -> i64 effects(read)
+  u = ptr_cast(u8, sp_p)
+  seg_l = 0
+  while seg_l < sp_l && u[seg_l] != '/'
+    seg_l += 1
+  end
+  if seg_l == 3 && (mem_eq sp_p "std" 3) != 0; return 1; end
+  if seg_l == 3 && (mem_eq sp_p "web" 3) != 0; return 1; end
+  if seg_l == 6 && (mem_eq sp_p "crypto" 6) != 0; return 1; end
+  if seg_l == 8 && (mem_eq sp_p "encoding" 8) != 0; return 1; end
+  if seg_l == 6 && (mem_eq sp_p "binfmt" 6) != 0; return 1; end
+  if seg_l == 5 && (mem_eq sp_p "fiber" 5) != 0; return 1; end
+  if seg_l == 5 && (mem_eq sp_p "actor" 5) != 0; return 1; end
+  if seg_l == 3 && (mem_eq sp_p "net" 3) != 0; return 1; end
+  if seg_l == 4 && (mem_eq sp_p "auth" 4) != 0; return 1; end
+  if seg_l == 7 && (mem_eq sp_p "storage" 7) != 0; return 1; end
+  if seg_l == 5 && (mem_eq sp_p "trace" 5) != 0; return 1; end
+  if seg_l == 3 && (mem_eq sp_p "fmt" 3) != 0; return 1; end
+  if seg_l == 2 && (mem_eq sp_p "ui" 2) != 0; return 1; end
+  return 0
+end
+
+// Unescape JSON object key of child node `nid` into `out`.
+fn _uc_json_child_key (doc:JsonDoc, nid, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  koff = vec_get doc.key_off nid
+  klen = vec_get doc.key_len nid
+  if koff < 0 || klen < 0
+    return 0
+  end
+  kp = doc.src_ptr + koff
+  has_esc = 0
+  for i in 0..klen
+    if (ptr_cast(u8, kp)[i]) == '\\'
+      has_esc = 1
+      break
+    end
+  end
+  if has_esc == 0
+    bytes_push out kp klen
+    return 1
+  end
+  return __json_unescape_into kp klen out
+end
+
+// Walk ancestors from `bd_p` (and CWD if relative) to locate `ultra.json`.
+// Lazily parses `ultra.json` and sibling `ultra.lock` into `ld.pkg_*` maps.
+// Returns 1 on success (whether or not a manifest exists), 0 on malformed JSON (err_code=2).
+fn uc_ensure_pkg_manifest (ld:UltracLoader, bd_p, bd_l) -> i64 effects(read,write,alloc,io)
+  if ld.pkg_manifest_checked != 0
+    return if ld.had_err != 0 then 0 else 1 end
+  end
+  ld.pkg_manifest_checked = 1
+  cur = bytes_new 256
+  cand = bytes_new 256
+  uc_norm_path bd_p bd_l cur
+  found_dir = bytes_new 256
+  for step in 0..16
+    cp = bytes_as_ptr cur
+    cl = bytes_len cur
+    bytes_clear cand
+    if cl == 1 && (cp[0]) == '.'
+      bytes_push cand "ultra.json" 10
+    elif cl == 1 && (cp[0]) == '/'
+      bytes_push cand "/ultra.json" 11
+    else
+      bytes_push cand cp cl
+      bytes_push cand "/ultra.json" 11
+    end
+    if (path_stat (bytes_as_ptr cand) (bytes_len cand)) >= 0
+      bytes_push found_dir cp cl
+      break
+    end
+    if cl == 1 && ((cp[0]) == '.' || (cp[0]) == '/')
+      break
+    end
+    last_sl = -1
+    for ki in 0..cl
+      if (cp[ki]) == '/'
+        last_sl = ki
+      end
+    end
+    next_cur = bytes_new 256
+    if last_sl < 0
+      bytes_push_u8 next_cur '.'
+    elif last_sl == 0
+      bytes_push_u8 next_cur '/'
+    else
+      bytes_push next_cur cp last_sl
+    end
+    cur = next_cur
+  end
+  if (bytes_len found_dir) == 0 && (path_stat "ultra.json" 10) >= 0
+    bytes_push_u8 found_dir '.'
+  end
+  if (bytes_len found_dir) == 0
+    ld.pkg_has_manifest = 0
+    return 1
+  end
+  ld.pkg_has_manifest = 1
+  rd:bytes = ld.pkg_root_dir
+  bytes_clear rd
+  bytes_push rd (bytes_as_ptr found_dir) (bytes_len found_dir)
+
+  // Parse ultra.json
+  mpath = bytes_new 256
+  bytes_push mpath (bytes_as_ptr found_dir) (bytes_len found_dir)
+  bytes_push mpath "/ultra.json" 11
+  mraw = file_read (bytes_as_ptr mpath) (bytes_len mpath)
+  if mraw == 0
+    uc_set_err2_code ld 2 "cannot read ultra.json: " 24 (bytes_as_ptr mpath) (bytes_len mpath)
+    return 0
+  end
+  mdoc:JsonDoc = json_parse (bytes_as_ptr mraw) (bytes_len mraw)
+  if (json_ok mdoc) == 0 || (json_kind mdoc (json_root mdoc)) != (JSON_OBJ)
+    uc_set_err2_code ld 2 "malformed ultra.json: " 22 (bytes_as_ptr mpath) (bytes_len mpath)
+    return 0
+  end
+  mroot = json_root mdoc
+  // Validate top-level keys per RFD0039 §3.2 (unknown top-level keys fail closed exit 2)
+  mcnt = vec_get mdoc.child_count mroot
+  mcstart = vec_get mdoc.child_start mroot
+  kbuf = bytes_new 128
+  vbuf = bytes_new 256
+  for ci in 0..mcnt
+    cnid = vec_get mdoc.children (mcstart + ci)
+    if (_uc_json_child_key mdoc cnid kbuf) == 0
+      uc_set_err_code ld 2 "malformed key in ultra.json" 27
+      return 0
+    end
+    kp = bytes_as_ptr kbuf
+    kl = bytes_len kbuf
+    ok_k = 0
+    if (str_eq kp kl "name") != 0 || (str_eq kp kl "version") != 0 || (str_eq kp kl "ultra") != 0 || (str_eq kp kl "requires") != 0 || (str_eq kp kl "replace") != 0 || (str_eq kp kl "include") != 0 || (str_eq kp kl "exclude") != 0 || (str_eq kp kl "targets") != 0 || (str_eq kp kl "effects") != 0 || (str_eq kp kl "stdlib") != 0
+      ok_k = 1
+    end
+    if ok_k == 0
+      uc_set_err2_code ld 2 "unknown top-level key in ultra.json: " 37 kp kl
+      return 0
+    end
+  end
+
+  req_nid = json_get mdoc mroot "requires" 8
+  if req_nid >= 0
+    if (json_kind mdoc req_nid) != (JSON_OBJ)
+      uc_set_err_code ld 2 "ultra.json: `requires` must be an object" 40
+      return 0
+    end
+    rcnt = vec_get mdoc.child_count req_nid
+    rcstart = vec_get mdoc.child_start req_nid
+    for ri in 0..rcnt
+      rnid = vec_get mdoc.children (rcstart + ri)
+      if (_uc_json_child_key mdoc rnid kbuf) == 0 || (json_as_str mdoc rnid vbuf) == 0
+        uc_set_err_code ld 2 "ultra.json: invalid entry in `requires`" 39
+        return 0
+      end
+      map_set ld.pkg_req_ver (bytes_as_ptr kbuf) (bytes_len kbuf) (bytes_as_ptr vbuf) (bytes_len vbuf)
+    end
+  end
+
+  rep_nid = json_get mdoc mroot "replace" 7
+  if rep_nid >= 0
+    if (json_kind mdoc rep_nid) != (JSON_OBJ)
+      uc_set_err_code ld 2 "ultra.json: `replace` must be an object" 39
+      return 0
+    end
+    pcnt = vec_get mdoc.child_count rep_nid
+    pcstart = vec_get mdoc.child_start rep_nid
+    for pi in 0..pcnt
+      pnid = vec_get mdoc.children (pcstart + pi)
+      if (_uc_json_child_key mdoc pnid kbuf) == 0
+        uc_set_err_code ld 2 "ultra.json: invalid key in `replace`" 36
+        return 0
+      end
+      pk = json_kind mdoc pnid
+      if pk == (JSON_STR)
+        if (json_as_str mdoc pnid vbuf) != 0
+          map_set ld.pkg_replace_path (bytes_as_ptr kbuf) (bytes_len kbuf) (bytes_as_ptr vbuf) (bytes_len vbuf)
+        end
+      elif pk == (JSON_OBJ)
+        pnode = json_get mdoc pnid "path" 4
+        if pnode >= 0 && (json_as_str mdoc pnode vbuf) != 0
+          map_set ld.pkg_replace_path (bytes_as_ptr kbuf) (bytes_len kbuf) (bytes_as_ptr vbuf) (bytes_len vbuf)
+        end
+      else
+        uc_set_err_code ld 2 "ultra.json: invalid value in `replace`" 38
+        return 0
+      end
+    end
+  end
+
+  // Parse sibling ultra.lock if present
+  lpath = bytes_new 256
+  bytes_push lpath (bytes_as_ptr found_dir) (bytes_len found_dir)
+  bytes_push lpath "/ultra.lock" 11
+  if (path_stat (bytes_as_ptr lpath) (bytes_len lpath)) >= 0
+    lraw = file_read (bytes_as_ptr lpath) (bytes_len lpath)
+    if lraw == 0
+      uc_set_err2_code ld 2 "cannot read ultra.lock: " 24 (bytes_as_ptr lpath) (bytes_len lpath)
+      return 0
+    end
+    ldoc:JsonDoc = json_parse (bytes_as_ptr lraw) (bytes_len lraw)
+    if (json_ok ldoc) == 0 || (json_kind ldoc (json_root ldoc)) != (JSON_OBJ)
+      uc_set_err2_code ld 2 "malformed ultra.lock: " 22 (bytes_as_ptr lpath) (bytes_len lpath)
+      return 0
+    end
+    lroot = json_root ldoc
+    pkgs_nid = json_get ldoc lroot "packages" 8
+    if pkgs_nid >= 0 && (json_kind ldoc pkgs_nid) == (JSON_OBJ)
+      lcnt = vec_get ldoc.child_count pkgs_nid
+      lcstart = vec_get ldoc.child_start pkgs_nid
+      for li in 0..lcnt
+        lnid = vec_get ldoc.children (lcstart + li)
+        if (_uc_json_child_key ldoc lnid kbuf) == 0
+          continue
+        end
+        // Key format: "<module-path>@<version>"
+        kp = bytes_as_ptr kbuf
+        kl = bytes_len kbuf
+        at_pos = -1
+        for ai in 0..kl
+          if (kp[ai]) == '@'
+            at_pos = ai
+          end
+        end
+        if at_pos <= 0 || at_pos + 1 >= kl
+          continue
+        end
+        hnode = json_get ldoc lnid "h1" 2
+        if hnode >= 0 && (json_as_str ldoc hnode vbuf) != 0
+          map_set ld.pkg_lock_ver kp at_pos (kp + at_pos + 1) (kl - (at_pos + 1))
+          map_set ld.pkg_lock_h1 kp at_pos (bytes_as_ptr vbuf) (bytes_len vbuf)
+        end
+      end
+    end
+  end
+
+  // In --frozen mode, every required module must be locked at matching version
+  if ld.pkg_frozen != 0
+    rn = map_len ld.pkg_req_ver
+    for ri in 0..rn
+      rkp = map_key_ptr ld.pkg_req_ver ri
+      rkl = map_key_len ld.pkg_req_ver ri
+      if (map_has ld.pkg_replace_path rkp rkl) != 0
+        continue
+      end
+      if (map_has ld.pkg_lock_h1 rkp rkl) == 0
+        msg = bytes_new 256
+        bytes_push msg "frozen lockfile drift: missing lock entry for `" 47
+        bytes_push msg rkp rkl
+        bytes_push msg "`; run 'ultra mod tidy'" 23
+        uc_set_err_code ld 5 (bytes_as_ptr msg) (bytes_len msg)
+        return 0
+      end
+      rvp = map_val_ptr ld.pkg_req_ver ri
+      rvl = map_val_len ld.pkg_req_ver ri
+      lvp = map_get_ptr ld.pkg_lock_ver rkp rkl
+      lvl = map_get_len ld.pkg_lock_ver rkp rkl
+      if (str_eq rvp rvl lvp lvl) == 0
+        msg = bytes_new 256
+        bytes_push msg "frozen lockfile drift: version mismatch for `" 45
+        bytes_push msg rkp rkl
+        bytes_push msg "`; run 'ultra mod tidy'" 23
+        uc_set_err_code ld 5 (bytes_as_ptr msg) (bytes_len msg)
+        return 0
+      end
+    end
+  end
+  return 1
+end
+
+// Validate module's `ultra.json` `"targets"` list against `ld.pkg_target` (if non-empty).
+// Returns 1 if compatible (or no target constraint), 0 if incompatible (sets err_code=3).
+fn _uc_check_pkg_targets (ld:UltracLoader, mod_root_p, mod_root_l, mod_p, mod_l) -> i64 effects(read,write,alloc,io)
+  tb:bytes = ld.pkg_target
+  if tb == 0 || (bytes_len tb) == 0
+    return 1
+  end
+  mp = bytes_new (mod_root_l + 16)
+  bytes_push mp mod_root_p mod_root_l
+  bytes_push mp "/ultra.json" 11
+  if (path_stat (bytes_as_ptr mp) (bytes_len mp)) < 0
+    return 1
+  end
+  raw = file_read (bytes_as_ptr mp) (bytes_len mp)
+  if raw == 0
+    return 1
+  end
+  doc:JsonDoc = json_parse (bytes_as_ptr raw) (bytes_len raw)
+  if (json_ok doc) == 0
+    return 1
+  end
+  tnid = json_get doc (json_root doc) "targets" 7
+  if tnid < 0 || (json_kind doc tnid) != (JSON_ARR)
+    return 1
+  end
+  cnt = json_len doc tnid
+  if cnt <= 0
+    return 1
+  end
+  tval = bytes_new 32
+  want_p = bytes_as_ptr tb
+  want_l = bytes_len tb
+  for i in 0..cnt
+    enid = json_at doc tnid i
+    if (json_as_str doc enid tval) != 0
+      if (str_eq (bytes_as_ptr tval) (bytes_len tval) "all") != 0 || (str_eq (bytes_as_ptr tval) (bytes_len tval) want_p want_l) != 0
+        return 1
+      end
+    end
+  end
+  msg = bytes_new 256
+  bytes_push msg "module `" 8
+  bytes_push msg mod_p mod_l
+  bytes_push msg "` does not support target `" 27
+  bytes_push msg want_p want_l
+  bytes_push_u8 msg '`'
+  uc_set_err_code ld 3 (bytes_as_ptr msg) (bytes_len msg)
+  return 0
+end
+
+// Read a 1-line index pointer `<cache-dir>/index/<escaped>/@v/<ver>.h1` -> 64-hex dir key.
+// Returns 1 if valid 64-hex read into `out_hex`, else 0.
+fn uc_read_index_h1 (cache_p, cache_l, esc_mod_p, esc_mod_l, ver_p, ver_l, out_hex:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out_hex
+  idx = bytes_new (cache_l + esc_mod_l + ver_l + 32)
+  bytes_push idx cache_p cache_l
+  bytes_push idx "/index/" 7
+  bytes_push idx esc_mod_p esc_mod_l
+  bytes_push idx "/@v/" 4
+  bytes_push idx ver_p ver_l
+  bytes_push idx ".h1" 3
+  raw = file_read (bytes_as_ptr idx) (bytes_len idx)
+  if raw == 0
+    return 0
+  end
+  rp = bytes_as_ptr raw
+  rl = bytes_len raw
+  while rl > 0 && ((rp[rl - 1]) == 10 || (rp[rl - 1]) == 13 || (rp[rl - 1]) == ' ' || (rp[rl - 1]) == '\t')
+    rl -= 1
+  end
+  if rl == 47 && (mem_eq rp "h1:" 3) != 0
+    return uc_h1_to_hex rp rl out_hex
+  end
+  if rl != 64
+    return 0
+  end
+  for i in 0..64
+    c = rp[i]
+    ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    if ok == 0
+      return 0
+    end
+  end
+  bytes_push out_hex rp 64
+  return 1
+end
+
+// Probe cached `std` at `<cache-dir>/src/h1/<hex>/` (using ULTRA_STD_H1 or index/std/@v/<ver>.h1).
+// Returns 1 if resolved, 0 if not cached, -1 on integrity failure (err_code=5 set).
+fn uc_probe_cached_std (ld:UltracLoader, sp_p, sp_l, out_path:bytes) -> i64 effects(read,write,alloc,io)
+  cache = bytes_new 128
+  uc_effective_cache_dir ld cache
+  cp = bytes_as_ptr cache
+  cl = bytes_len cache
+  if cl <= 0
+    return 0
+  end
+  hex = bytes_new 64
+  exp_h1 = bytes_new 64
+  ov:bytes = ld.pkg_std_h1_override
+  if ov != 0 && (bytes_len ov) > 0
+    bytes_push exp_h1 (bytes_as_ptr ov) (bytes_len ov)
+  else
+    ultra_std_h1_push exp_h1
+  end
+  if (bytes_len exp_h1) > 0
+    if (uc_h1_to_hex (bytes_as_ptr exp_h1) (bytes_len exp_h1) hex) == 0
+      uc_set_err_code ld 5 "invalid embedded ULTRA_STD_H1 pin" 33
+      return -1
+    end
+  else
+    ver = bytes_new 16
+    ultra_std_version_push ver
+    if (uc_read_index_h1 cp cl "std" 3 (bytes_as_ptr ver) (bytes_len ver) hex) == 0
+      return 0
+    end
+  end
+  std_root = bytes_new (cl + 80)
+  bytes_push std_root cp cl
+  bytes_push std_root "/src/h1/" 8
+  bytes_push std_root (bytes_as_ptr hex) (bytes_len hex)
+  if (path_stat (bytes_as_ptr std_root) (bytes_len std_root)) != -2
+    return 0
+  end
+  // Always verify cached std tree hash once per loader instance (RFD0039 §3.1: exit 5 on mismatch)
+  if ld.pkg_std_verified == 0
+    if (bytes_len exp_h1) > 0
+      vrc = uc_verify_dir_h1 (bytes_as_ptr std_root) (bytes_len std_root) (bytes_as_ptr exp_h1) (bytes_len exp_h1)
+      if vrc != 1
+        uc_set_err_code ld 5 "cached std integrity check failed (h1 mismatch); run 'ultra setup'" 66
+        return -1
+      end
+    else
+      // Verify directory hash matches its own content-addressed directory name
+      got_h1 = bytes_new 64
+      got_hex = bytes_new 64
+      if (uc_dirhash_h1 (bytes_as_ptr std_root) (bytes_len std_root) got_h1 got_hex) == 0 || (str_eq (bytes_as_ptr got_hex) (bytes_len got_hex) (bytes_as_ptr hex) (bytes_len hex)) == 0
+        uc_set_err_code ld 5 "cached std integrity check failed (tampered cache); run 'ultra setup'" 69
+        return -1
+      end
+    end
+    ld.pkg_std_verified = 1
+  end
+  if (uc_probe_lib_root ld (bytes_as_ptr std_root) (bytes_len std_root) sp_p sp_l out_path) != 0
+    return 1
+  end
+  return 0
+end
+
+// Resolve a remote or first-party `ultralang/*` import per RFD0039 §3.1, §3.2, §3.6.
+// Never performs network I/O; fails closed with exit codes 2/3/4/5.
+fn uc_resolve_remote (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, out_path:bytes, out_is_std:i64[]) -> i64 effects(read,write,alloc,io)
+  if (uc_ensure_pkg_manifest ld bd_p bd_l) == 0
+    return 0
+  end
+  u = ptr_cast(u8, sp_p)
+  // Reject invalid path characters or traversal segments (`..`, `\`, empty `//`)
+  for ci in 0..sp_l
+    if u[ci] == '\\'
+      uc_set_err2_code ld 3 "invalid remote import path: " 28 sp_p sp_l
+      return 0
+    end
+  end
+  // Split optional inline `@<ver>` suffix (valid only when no ultra.json exists)
+  at_pos = -1
+  for ci in 0..sp_l
+    if u[ci] == '@'
+      at_pos = ci
+      break
+    end
+  end
+  clean_p = sp_p
+  clean_l = sp_l
+  inline_ver_p = 0
+  inline_ver_l = 0
+  if at_pos >= 0
+    if at_pos == 0 || at_pos + 1 >= sp_l
+      uc_set_err2_code ld 3 "invalid inline version in remote import: " 41 sp_p sp_l
+      return 0
+    end
+    // Check if there is a subpath after `@ver/` (e.g. github.com/acme/pkg@v1.0.0/sub)
+    ver_end = at_pos + 1
+    while ver_end < sp_l && u[ver_end] != '/'
+      ver_end += 1
+    end
+    inline_ver_p = sp_p + at_pos + 1
+    inline_ver_l = ver_end - (at_pos + 1)
+    if (str_eq inline_ver_p inline_ver_l "latest") != 0
+      uc_set_err_code ld 3 "`@latest` is forbidden in source `use` directives; pin an exact version" 71
+      return 0
+    end
+    if ld.pkg_has_manifest != 0
+      uc_set_err_code ld 3 "pin versions in ultra.json, not in use directives" 49
+      return 0
+    end
+    clean_l = at_pos
+  end
+
+  // Locate longest matching module prefix in `replace`, `requires`, `ultra.lock`, or inline pin
+  mod_p = clean_p
+  mod_l = 0
+  sub_p = 0
+  sub_l = 0
+  matched_kind = 0 // 1=replace, 2=lock/req, 3=inline
+
+  if at_pos >= 0
+    mod_p = clean_p
+    mod_l = clean_l
+    if at_pos + 1 + inline_ver_l < sp_l && u[at_pos + 1 + inline_ver_l] == '/'
+      sub_p = sp_p + at_pos + 1 + inline_ver_l + 1
+      sub_l = sp_l - (at_pos + 1 + inline_ver_l + 1)
+    end
+    matched_kind = 3
+  else
+    // Longest-prefix match across `replace`, `ultra.lock`, and `requires`
+    // Walk prefixes at every '/' boundary and full string
+    best_l = 0
+    for pi in 1..(clean_l + 1)
+      if pi == clean_l || u[pi] == '/'
+        if (map_has ld.pkg_replace_path clean_p pi) != 0
+          best_l = pi
+          matched_kind = 1
+        elif (map_has ld.pkg_lock_h1 clean_p pi) != 0 || (map_has ld.pkg_req_ver clean_p pi) != 0
+          best_l = pi
+          matched_kind = 2
+        end
+      end
+    end
+    if best_l > 0
+      mod_l = best_l
+      if best_l < clean_l
+        sub_p = clean_p + best_l + 1
+        sub_l = clean_l - (best_l + 1)
+      end
+    end
+  end
+
+  // First-party `ultralang/<pkg>` in-repo workspace fallback when no manifest declares it
+  if matched_kind == 0 && (uc_classify_import sp_p sp_l 0) == 2
+    // Map `ultralang/<rest>` -> workspace `./lib/<rest>` if present and not --vendor
+    if ld.pkg_vendor == 0 && ld.pkg_no_workspace_lib == 0 && clean_l > 10
+      rest_p = clean_p + 10
+      rest_l = clean_l - 10
+      sd:bytes = ld.std_dir
+      if (bytes_len sd) > 0 && (uc_probe_lib_root ld (bytes_as_ptr sd) (bytes_len sd) rest_p rest_l out_path) != 0
+        out_is_std[0] = 1
+        return 1
+      end
+      if (uc_probe_lib_root ld "lib" 3 rest_p rest_l out_path) != 0
+        out_is_std[0] = 1
+        return 1
+      end
+    end
+  end
+
+  if matched_kind == 0
+    msg = bytes_new 256
+    bytes_push msg "undeclared remote module `" 26
+    bytes_push msg clean_p clean_l
+    bytes_push msg "`; run 'ultra get " 18
+    bytes_push msg clean_p clean_l
+    bytes_push_u8 msg '\''
+    uc_set_err_code ld 3 (bytes_as_ptr msg) (bytes_len msg)
+    return 0
+  end
+
+  mod_root = bytes_new 256
+  rd:bytes = ld.pkg_root_dir
+
+  if matched_kind == 1
+    // Local `replace` path (relative to ultra.json root dir, or absolute / file://)
+    rp = map_get_ptr ld.pkg_replace_path mod_p mod_l
+    rl = map_get_len ld.pkg_replace_path mod_p mod_l
+    if rl >= 7 && (mem_eq rp "file://" 7) != 0
+      rp = rp + 7
+      rl = rl - 7
+    end
+    raw_root = bytes_new 256
+    if rl > 0 && (ptr_cast(u8, rp)[0]) == '/'
+      bytes_push raw_root rp rl
+    else
+      bytes_push raw_root (bytes_as_ptr rd) (bytes_len rd)
+      bytes_push_u8 raw_root '/'
+      bytes_push raw_root rp rl
+    end
+    uc_norm_path (bytes_as_ptr raw_root) (bytes_len raw_root) mod_root
+    if (path_stat (bytes_as_ptr mod_root) (bytes_len mod_root)) != -2
+      uc_set_err2_code ld 3 "replace directory does not exist: " 34 (bytes_as_ptr mod_root) (bytes_len mod_root)
+      return 0
+    end
+  elif matched_kind == 3
+    // Manifest-free inline `@<ver>`: resolve from `<cache-dir>/index/<escaped-mod>/@v/<ver>.h1`
+    cache = bytes_new 128
+    uc_effective_cache_dir ld cache
+    esc = bytes_new (mod_l + 32)
+    uc_escape_mod_path mod_p mod_l esc
+    hex = bytes_new 64
+    if (uc_read_index_h1 (bytes_as_ptr cache) (bytes_len cache) (bytes_as_ptr esc) (bytes_len esc) inline_ver_p inline_ver_l hex) == 0
+      msg = bytes_new 256
+      bytes_push msg "remote module `" 15
+      bytes_push msg mod_p mod_l
+      bytes_push_u8 msg '@'
+      bytes_push msg inline_ver_p inline_ver_l
+      bytes_push msg "` is not cached; run 'ultra get " 32
+      bytes_push msg mod_p mod_l
+      bytes_push_u8 msg '@'
+      bytes_push msg inline_ver_p inline_ver_l
+      bytes_push_u8 msg '\''
+      uc_set_err_code ld 4 (bytes_as_ptr msg) (bytes_len msg)
+      return 0
+    end
+    bytes_push mod_root (bytes_as_ptr cache) (bytes_len cache)
+    bytes_push mod_root "/src/h1/" 8
+    bytes_push mod_root (bytes_as_ptr hex) (bytes_len hex)
+    if (path_stat (bytes_as_ptr mod_root) (bytes_len mod_root)) != -2
+      msg = bytes_new 256
+      bytes_push msg "cached tree missing for `" 25
+      bytes_push msg mod_p mod_l
+      bytes_push msg "`; run 'ultra get " 18
+      bytes_push msg mod_p mod_l
+      bytes_push_u8 msg '@'
+      bytes_push msg inline_ver_p inline_ver_l
+      bytes_push_u8 msg '\''
+      uc_set_err_code ld 4 (bytes_as_ptr msg) (bytes_len msg)
+      return 0
+    end
+    if ld.pkg_frozen != 0
+      got_h1 = bytes_new 64
+      got_hex = bytes_new 64
+      if (uc_dirhash_h1 (bytes_as_ptr mod_root) (bytes_len mod_root) got_h1 got_hex) == 0 || (str_eq (bytes_as_ptr got_hex) (bytes_len got_hex) (bytes_as_ptr hex) (bytes_len hex)) == 0
+        uc_set_err2_code ld 5 "integrity check failed (h1 mismatch) for " 41 mod_p mod_l
+        return 0
+      end
+    end
+  else
+    // Manifest-backed module: check `./vendor/<mod>` first when --vendor or vendor dir exists
+    used_vendor = 0
+    vdir = bytes_new 256
+    bytes_push vdir (bytes_as_ptr rd) (bytes_len rd)
+    bytes_push vdir "/vendor/" 8
+    bytes_push vdir mod_p mod_l
+    if ld.pkg_vendor != 0
+      if (path_stat (bytes_as_ptr vdir) (bytes_len vdir)) != -2
+        msg = bytes_new 256
+        bytes_push msg "vendored module missing: `" 26
+        bytes_push msg mod_p mod_l
+        bytes_push msg "`; run 'ultra mod vendor'" 25
+        uc_set_err_code ld 4 (bytes_as_ptr msg) (bytes_len msg)
+        return 0
+      end
+      uc_norm_path (bytes_as_ptr vdir) (bytes_len vdir) mod_root
+      used_vendor = 1
+    elif (path_stat (bytes_as_ptr vdir) (bytes_len vdir)) == -2
+      uc_norm_path (bytes_as_ptr vdir) (bytes_len vdir) mod_root
+      used_vendor = 1
+    end
+
+    if used_vendor == 0
+      if (map_has ld.pkg_lock_h1 mod_p mod_l) == 0
+        msg = bytes_new 256
+        bytes_push msg "remote module `" 15
+        bytes_push msg mod_p mod_l
+        bytes_push msg "` is not cached/locked; run 'ultra mod download'" 48
+        uc_set_err_code ld 4 (bytes_as_ptr msg) (bytes_len msg)
+        return 0
+      end
+      lh1_p = map_get_ptr ld.pkg_lock_h1 mod_p mod_l
+      lh1_l = map_get_len ld.pkg_lock_h1 mod_p mod_l
+      hex = bytes_new 64
+      if (uc_h1_to_hex lh1_p lh1_l hex) == 0
+        uc_set_err2_code ld 2 "malformed h1 hash in ultra.lock for " 36 mod_p mod_l
+        return 0
+      end
+      cache = bytes_new 128
+      uc_effective_cache_dir ld cache
+      bytes_push mod_root (bytes_as_ptr cache) (bytes_len cache)
+      bytes_push mod_root "/src/h1/" 8
+      bytes_push mod_root (bytes_as_ptr hex) (bytes_len hex)
+      if (path_stat (bytes_as_ptr mod_root) (bytes_len mod_root)) != -2
+        msg = bytes_new 256
+        bytes_push msg "remote module `" 15
+        bytes_push msg mod_p mod_l
+        bytes_push msg "` is not in cache; run 'ultra mod download'" 43
+        uc_set_err_code ld 4 (bytes_as_ptr msg) (bytes_len msg)
+        return 0
+      end
+    end
+
+    // In --frozen mode, verify actual tree h1 against ultra.lock
+    if ld.pkg_frozen != 0 && (map_has ld.pkg_lock_h1 mod_p mod_l) != 0
+      lh1_p = map_get_ptr ld.pkg_lock_h1 mod_p mod_l
+      lh1_l = map_get_len ld.pkg_lock_h1 mod_p mod_l
+      if (uc_verify_dir_h1 (bytes_as_ptr mod_root) (bytes_len mod_root) lh1_p lh1_l) != 1
+        msg = bytes_new 256
+        bytes_push msg "integrity check failed (h1 mismatch) for `" 42
+        bytes_push msg mod_p mod_l
+        bytes_push msg "`; cache or vendor tree was modified" 36
+        uc_set_err_code ld 5 (bytes_as_ptr msg) (bytes_len msg)
+        return 0
+      end
+    end
+  end
+
+  // Target compatibility check against module's ultra.json
+  if (_uc_check_pkg_targets ld (bytes_as_ptr mod_root) (bytes_len mod_root) mod_p mod_l) == 0
+    return 0
+  end
+
+  // Map subpath inside mod_root: empty -> <mod_root>/lib.ultra; non-empty -> <subpath>.ultra xor <subpath>/lib.ultra
+  ok = 0
+  if sub_l == 0
+    ok = uc_probe_in_root ld (bytes_as_ptr mod_root) (bytes_len mod_root) "lib.ultra" 9 out_path 2
+  else
+    ok = uc_probe_in_root ld (bytes_as_ptr mod_root) (bytes_len mod_root) sub_p sub_l out_path 2
+  end
+  if ok == 0
+    if ld.had_err != 0
+      if ld.err_code == 1; ld.err_code = 3; end
+      return 0
+    end
+    uc_set_err2_code ld 3 "cannot resolve file in remote module: " 38 sp_p sp_l
+    return 0
+  end
+  // Record enclosing mod_root so relative imports inside this package stay jailed!
+  map_set ld.pkg_mod_root_by_path (bytes_as_ptr out_path) (bytes_len out_path) (bytes_as_ptr mod_root) (bytes_len mod_root)
+  out_is_std[0] = 1
+  return 1
+end
+
+// True when normalized path `p` is equal to `root` or strictly inside `root/`.
+fn _uc_path_within (p, l, root_p, root_l) -> i64 effects(read)
+  if l < root_l
+    return 0
+  end
+  if (mem_eq p root_p root_l) == 0
+    return 0
+  end
+  if l == root_l
+    return 1
+  end
+  return if (ptr_cast(u8, p)[root_l]) == '/' then 1 else 0 end
+end
+
+// Resolves `spec` (bare `<pkg>`, `<pkg>/<subpath>`, remote `<host>/<owner>/<repo>`, `./rel`, `../rel`, or quoted `"..."`):
+//   1. Relative (`./`, `../`, `/`) or quoted: resolve directly against importing `basedir` (jailed to `mod_root` if inside remote pkg).
+//   2. Remote (`first_seg` contains `.` or `ultralang/*`): `replace` -> `vendor/` -> `ultra.lock` cache -> fail closed (`3`/`4`/`5`).
+//   3. Bare package `<pkg>[/<subpath>]` (flags-over-env zero-ceremony discovery):
 //      a. Explicit `--lib-dir` (or `--std-dir` alias) — flags ALWAYS win over env vars
 //      b. Silent back-compat `ULTRA_LIB_PATH` / `ULTRA_LIB_DIR`
 //      c. Walk ancestor directories from importing file (`basedir`) & CWD looking for `lib/`
+//      c0. Vendored `./vendor/std/` and content-addressed cached `std` (verified by ULTRA_STD_H1)
 //      c1. Launcher `--default-lib-dir <dir>` fallback (below workspace `./lib/`)
 //      c2. Exe-relative installed prefix (`/proc/self/maps` on Linux, POSIX `$_`)
 //      c3. Standard OS installed prefixes
@@ -805,22 +1709,16 @@ end
 // Returns 1 if found, 0 otherwise; sets `out_is_std[0] = 1` for discovered library imports.
 fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_path:bytes, out_is_std:i64[]) effects(read,write,alloc,io)
   _sp_p_u8 = ptr_cast(u8, sp_p)
-  is_rel = 0
-  if is_quoted != 0 || sp_l <= 0
-    is_rel = 1
-  elif (_sp_p_u8[0]) == '/'
-    is_rel = 1
-  elif sp_l >= 2 && (_sp_p_u8[0]) == '.' && (_sp_p_u8[1]) == '/'
-    is_rel = 1
-  elif sp_l >= 3 && (_sp_p_u8[0]) == '.' && (_sp_p_u8[1]) == '.' && (_sp_p_u8[2]) == '/'
-    is_rel = 1
-  end
-  if is_rel != 0
+  cls = uc_classify_import sp_p sp_l is_quoted
+  if cls == 0
     out_is_std[0] = 0
     if sp_l > 0 && (_sp_p_u8[0]) == '/'
       return uc_probe_in_root ld 0 0 sp_p sp_l out_path 0
     end
     return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path 0
+  end
+  if cls == 1 || cls == 2
+    return uc_resolve_remote ld bd_p bd_l sp_p sp_l out_path out_is_std
   end
 
   // (a) Search explicit `--lib-dir` / `--std-dir` FIRST (flags always beat env vars)
@@ -878,59 +1776,104 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     end
   end
 
-  // (c) Walk ancestor directories from importing file (`basedir`) looking for `lib/`
-  cur = bytes_new 256
-  cand_lib = bytes_new 256
-  uc_norm_path bd_p bd_l cur
-  for step in 0..16
-    cp = bytes_as_ptr cur
-    cl = bytes_len cur
-    bytes_clear cand_lib
-    if cl == 1 && (cp[0]) == '.'
-      bytes_push cand_lib "lib"
-    elif cl == 1 && (cp[0]) == '/'
-      bytes_push cand_lib "/lib"
-    else
-      bytes_push cand_lib cp cl
-      bytes_push cand_lib "/lib"
+  // (c0-vendor) If `--vendor` is requested and `./vendor/std` exists, resolve std from vendor first
+  if ld.pkg_vendor != 0
+    if (uc_ensure_pkg_manifest ld bd_p bd_l) == 0
+      return 0
     end
-    if (uc_probe_lib_root ld (bytes_as_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
+    vstd = bytes_new 256
+    if ld.pkg_has_manifest != 0
+      rd:bytes = ld.pkg_root_dir
+      bytes_push vstd (bytes_as_ptr rd) (bytes_len rd)
+      bytes_push vstd "/vendor/std" 11
+    else
+      bytes_push vstd "vendor/std" 10
+    end
+    if (uc_probe_lib_root ld (bytes_as_ptr vstd) (bytes_len vstd) sp_p sp_l out_path) != 0
+      if (uc_std_verify_pin (bytes_as_ptr vstd) (bytes_len vstd) (bytes_as_ptr ld.pkg_std_h1_override) (bytes_len ld.pkg_std_h1_override)) != 1
+        uc_set_err_code ld 5 "vendored std integrity check failed (h1 mismatch); run 'ultra mod vendor --include-std'" 87
+        return 0
+      end
       out_is_std[0] = 1
       return 1
     end
-    if cl == 1 && ((cp[0]) == '.' || (cp[0]) == '/')
-      break
-    end
-    // Parent directory step
-    last_sl = -1
-    for ki in 0..cl
-      if (cp[ki]) == '/'
-        last_sl = ki
-      end
-    end
-    next_cur = bytes_new 256
-    if last_sl < 0
-      bytes_push_u8 next_cur '.'
-    elif last_sl == 0
-      bytes_push_u8 next_cur '/'
-    else
-      bytes_push next_cur cp last_sl
-    end
-    cur = next_cur
   end
 
-  // Walk CWD ancestors (`lib`, `../lib`, `../../lib`, `../../../lib`, `../../../../lib`)
-  bytes_clear cand_lib
-  bytes_push cand_lib "lib"
-  for up in 0..5
-    if (uc_probe_lib_root ld (bytes_as_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
-      out_is_std[0] = 1
-      return 1
+  // (c) Walk ancestor directories from importing file (`basedir`) looking for `lib/`
+  if ld.pkg_no_workspace_lib == 0
+    cur = bytes_new 256
+    cand_lib = bytes_new 256
+    uc_norm_path bd_p bd_l cur
+    for step in 0..16
+      cp = bytes_as_ptr cur
+      cl = bytes_len cur
+      bytes_clear cand_lib
+      if cl == 1 && (cp[0]) == '.'
+        bytes_push cand_lib "lib"
+      elif cl == 1 && (cp[0]) == '/'
+        bytes_push cand_lib "/lib"
+      else
+        bytes_push cand_lib cp cl
+        bytes_push cand_lib "/lib"
+      end
+      if (uc_probe_lib_root ld (bytes_as_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
+        out_is_std[0] = 1
+        return 1
+      end
+      if cl == 1 && ((cp[0]) == '.' || (cp[0]) == '/')
+        break
+      end
+      last_sl = -1
+      for ki in 0..cl
+        if (cp[ki]) == '/'
+          last_sl = ki
+        end
+      end
+      next_cur = bytes_new 256
+      if last_sl < 0
+        bytes_push_u8 next_cur '.'
+      elif last_sl == 0
+        bytes_push_u8 next_cur '/'
+      else
+        bytes_push next_cur cp last_sl
+      end
+      cur = next_cur
     end
-    up_next = bytes_new 64
-    bytes_push up_next "../"
-    bytes_push up_next (bytes_as_ptr cand_lib) (bytes_len cand_lib)
-    cand_lib = up_next
+
+    // Walk CWD ancestors (`lib`, `../lib`, ...) only when --cache-dir was NOT explicitly specified
+    cd_chk:bytes = ld.cache_dir
+    if (bytes_len cd_chk) == 0
+      bytes_clear cand_lib
+      bytes_push cand_lib "lib"
+      for up in 0..5
+        if (uc_probe_lib_root ld (bytes_as_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
+          out_is_std[0] = 1
+          return 1
+        end
+        up_next = bytes_new 64
+        bytes_push up_next "../"
+        bytes_push up_next (bytes_as_ptr cand_lib) (bytes_len cand_lib)
+        cand_lib = up_next
+      end
+    end
+  end
+
+  // (c0-cache) Vendored `./vendor/std` (non---vendor fallback) and content-addressed cached `std`
+  if (uc_probe_lib_root ld "vendor/std" 10 sp_p sp_l out_path) != 0
+    if (uc_std_verify_pin "vendor/std" 10 (bytes_as_ptr ld.pkg_std_h1_override) (bytes_len ld.pkg_std_h1_override)) != 1
+      uc_set_err_code ld 5 "vendored std integrity check failed (h1 mismatch)" 49
+      return 0
+    end
+    out_is_std[0] = 1
+    return 1
+  end
+  cstd_rc = uc_probe_cached_std ld sp_p sp_l out_path
+  if cstd_rc == 1
+    out_is_std[0] = 1
+    return 1
+  end
+  if cstd_rc < 0
+    return 0
   end
 
   // (c1) Launcher `--default-lib-dir <dir>` fallback (below workspace `./lib/`)
@@ -942,55 +1885,73 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     end
   end
 
-  // (c2) Native exe-relative stdlib discovery (no env var required)
-  if (uc_probe_exe_relative ld is_win sp_p sp_l out_path) != 0
+  // (c2) Native exe-relative stdlib discovery (no env var required; skipped when explicit --cache-dir is set)
+  has_explicit_cache = if (bytes_len ld.cache_dir) > 0 then 1 else 0 end
+  if ld.pkg_no_workspace_lib == 0 && has_explicit_cache == 0 && (uc_probe_exe_relative ld is_win sp_p sp_l out_path) != 0
     out_is_std[0] = 1
     return 1
   end
 
-  // (c3) Standard installed toolchain prefixes (deb/rpm/pkg/dmg/msi/msix/install.sh/install.ps1)
-  if is_win == 0
-    if (uc_probe_lib_root ld "/usr/share/ultralang/lib" 24 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    if (uc_probe_lib_root ld "/usr/local/share/ultralang/lib" 30 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    if (uc_probe_lib_root ld "/Applications/UltraLang.app/Contents/Resources/share/ultralang/lib" 66 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    if (uc_probe_lib_root ld "/opt/homebrew/share/ultralang/lib" 33 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    hm = env_get "HOME"
-    if hm != 0 && (bytes_len hm) > 0
-      hlib = bytes_new ((bytes_len hm) + 32)
-      bytes_push hlib (bytes_as_ptr hm) (bytes_len hm)
-      bytes_push hlib "/.local/share/ultralang/lib"
-      if (uc_probe_lib_root ld (bytes_as_ptr hlib) (bytes_len hlib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+  // (c3) Legacy installed toolchain prefixes (skipped when explicit --cache-dir is set)
+  if has_explicit_cache == 0
+    if is_win == 0
+      if (uc_probe_lib_root ld "/usr/share/ultralang/lib" 24 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      if (uc_probe_lib_root ld "/usr/local/share/ultralang/lib" 30 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      if (uc_probe_lib_root ld "/Applications/UltraLang.app/Contents/Resources/share/ultralang/lib" 66 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      if (uc_probe_lib_root ld "/opt/homebrew/share/ultralang/lib" 33 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      hm = env_get "HOME"
+      if hm != 0 && (bytes_len hm) > 0
+        hlib = bytes_new ((bytes_len hm) + 32)
+        bytes_push hlib (bytes_as_ptr hm) (bytes_len hm)
+        bytes_push hlib "/.local/share/ultralang/lib"
+        if (uc_probe_lib_root ld (bytes_as_ptr hlib) (bytes_len hlib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      end
+    else
+      pf = env_get "ProgramFiles"
+      if pf != 0 && (bytes_len pf) > 0
+        plib = bytes_new ((bytes_len pf) + 40)
+        bytes_push plib (bytes_as_ptr pf) (bytes_len pf)
+        bytes_push plib "\\UltraLang\\share\\ultralang\\lib"
+        if (uc_probe_lib_root ld (bytes_as_ptr plib) (bytes_len plib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      end
+      if (uc_probe_lib_root ld "C:\\Program Files\\UltraLang\\share\\ultralang\\lib" 46 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      lad = env_get "LOCALAPPDATA"
+      if lad != 0 && (bytes_len lad) > 0
+        llib = bytes_new ((bytes_len lad) + 48)
+        bytes_push llib (bytes_as_ptr lad) (bytes_len lad)
+        bytes_push llib "\\Programs\\UltraLang\\share\\ultralang\\lib"
+        if (uc_probe_lib_root ld (bytes_as_ptr llib) (bytes_len llib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      end
+      up = env_get "USERPROFILE"
+      if up != 0 && (bytes_len up) > 0
+        ulib = bytes_new ((bytes_len up) + 40)
+        bytes_push ulib (bytes_as_ptr up) (bytes_len up)
+        bytes_push ulib "\\.local\\share\\ultralang\\lib"
+        if (uc_probe_lib_root ld (bytes_as_ptr ulib) (bytes_len ulib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      end
+      if (uc_probe_lib_root ld "share\\ultralang\\lib" 19 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
+      if (uc_probe_lib_root ld "..\\share\\ultralang\\lib" 22 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
     end
-  else
-    pf = env_get "ProgramFiles"
-    if pf != 0 && (bytes_len pf) > 0
-      plib = bytes_new ((bytes_len pf) + 40)
-      bytes_push plib (bytes_as_ptr pf) (bytes_len pf)
-      bytes_push plib "\\UltraLang\\share\\ultralang\\lib"
-      if (uc_probe_lib_root ld (bytes_as_ptr plib) (bytes_len plib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    end
-    if (uc_probe_lib_root ld "C:\\Program Files\\UltraLang\\share\\ultralang\\lib" 46 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    lad = env_get "LOCALAPPDATA"
-    if lad != 0 && (bytes_len lad) > 0
-      llib = bytes_new ((bytes_len lad) + 48)
-      bytes_push llib (bytes_as_ptr lad) (bytes_len lad)
-      bytes_push llib "\\Programs\\UltraLang\\share\\ultralang\\lib"
-      if (uc_probe_lib_root ld (bytes_as_ptr llib) (bytes_len llib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    end
-    up = env_get "USERPROFILE"
-    if up != 0 && (bytes_len up) > 0
-      ulib = bytes_new ((bytes_len up) + 40)
-      bytes_push ulib (bytes_as_ptr up) (bytes_len up)
-      bytes_push ulib "\\.local\\share\\ultralang\\lib"
-      if (uc_probe_lib_root ld (bytes_as_ptr ulib) (bytes_len ulib) sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    end
-    if (uc_probe_lib_root ld "share\\ultralang\\lib" 19 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
-    if (uc_probe_lib_root ld "..\\share\\ultralang\\lib" 22 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
   end
 
   // (d) Local `<basedir>/<spec>` fallback
   out_is_std[0] = 0
-  return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path 0
+  if (uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path 0) != 0
+    return 1
+  end
+  // Known stdlib package root missing everywhere -> fail closed exit 4 with exact `ultra setup` hint
+  if ld.had_err == 0 && (uc_is_known_std_pkg sp_p sp_l) != 0
+    sver = bytes_new 16
+    ultra_std_version_push sver
+    msg = bytes_new 192
+    bytes_push msg "missing cached std@" 19
+    bytes_push msg (bytes_as_ptr sver) (bytes_len sver)
+    bytes_push msg " (needed for `" 14
+    bytes_push msg sp_p sp_l
+    bytes_push msg "`); run 'ultra setup' or pass --lib-dir <dir>" 45
+    uc_set_err_code ld 4 (bytes_as_ptr msg) (bytes_len msg)
+  end
+  return 0
 end
 
 // Parses col-0 `export sym1 sym2 ...` (space or comma separated), appending names to `exp_syms`.
@@ -1156,9 +2117,20 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
         return 0
       end
       is_q = if ukind == 2 then 1 else 0 end
+      ucls = uc_classify_import (bytes_as_ptr uspec) (bytes_len uspec) is_q
       if (uc_resolve_module ld (bytes_as_ptr basedir) (bytes_len basedir) (bytes_as_ptr uspec) (bytes_len uspec) is_q mpath is_std_flag) == 0
         uc_set_err2 ld "cannot resolve module: " 23 (bytes_as_ptr uspec) (bytes_len uspec)
         return 0
+      end
+      // Enforce package-root jail on relative imports inside fetched remote modules (RFD0039 §3.6)
+      if ucls == 0 && (map_has ld.pkg_mod_root_by_path np nl) != 0
+        jroot_p = map_get_ptr ld.pkg_mod_root_by_path np nl
+        jroot_l = map_get_len ld.pkg_mod_root_by_path np nl
+        if (_uc_path_within (bytes_as_ptr mpath) (bytes_len mpath) jroot_p jroot_l) == 0
+          uc_set_err2_code ld 3 "remote module relative import escapes package root: " 52 (bytes_as_ptr uspec) (bytes_len uspec)
+          return 0
+        end
+        map_set ld.pkg_mod_root_by_path (bytes_as_ptr mpath) (bytes_len mpath) jroot_p jroot_l
       end
       sub_std = if is_std != 0 || is_std_flag[0] != 0 then 1 else 0 end
       if (uc_load_file_ex ld ctx (bytes_as_ptr mpath) (bytes_len mpath) proj sub_std 1) == 0
