@@ -1,6 +1,6 @@
 # RFD 0039: Go-Style Remote Packages by URL (`ultra.json`, `ultra get`, `ultra mod`, Pure-Ultra TLS 1.3, `/pkg/*`, Compiler-Only Releases)
 
-- **Status:** Draft (Awaiting Review — Design Only, No Implementation Yet)
+- **Status:** Accepted (Plan of Record — Zero Open Questions Remaining)
 - **Target Milestone:** `v0.91` (built on `v0.90` single-binary `ultra` per `RFD0038`)
 - **Date:** 2026-12-25
 - **Related:** `RFD0013` (Native CLI), `RFD0017` (Capability-Sealed Temp Artifacts), `RFD0038` (Single-Binary `ultra` CLI)
@@ -22,7 +22,9 @@
 | **Cloudflare library (`./lib/cf`)** | First-class remote package `ultralang/cf` (`/pkg/ultralang/cf/@v/<ver>.tar.gz`, including tiny `workerd` JS glue/shim); zero CF code inside `ultra` or release archives |
 | **Proxy Worker & default policy** | Separate Cloudflare Worker `sites/ultra-pkg-proxy/` routed on `ultra.leostera.dev/pkg/*`, deployed via `XDG_CONFIG_HOME="$HOME/.config" cf deploy . --profile personal`. Default `--proxy https://ultra.leostera.dev/pkg,direct` in Phase 1 |
 | **Cache path** | `--cache-dir <dir>` overrides default XDG `$XDG_CACHE_HOME/ultra/pkg` (fallback `$HOME/.cache/ultra/pkg`) on Linux + macOS, `%LOCALAPPDATA%\ultra\cache\pkg` on Windows |
-| **Transport (zero external deps)** | **100% pure-Ultra TLS 1.3 + HTTP/1.1 client** in `lib/` + HTTPS host archive/API adapters (zero `curl`, zero `git`, zero `dl_open`, 100% static Linux ELF) |
+| **Transport (zero external deps)** | **100% pure-Ultra TLS 1.3 + HTTP/1.1 client** in `lib/` + HTTPS host archive/API adapters (zero `curl`, zero `git`, zero `dl_open`, 100% static Linux ELF); **strict TLS 1.3-only** (no TLS 1.2 fallback, documented for private mirrors) |
+| **TLS trust store & crypto scope** | Embedded zlib-compressed Mozilla NSS server-auth CA bundle (~40 KiB in `ultra`, refreshed at release cut) + `--ca-bundle <pem>` override (zero OS trust-store FFI). Phase 1a ships both cipher suites (`TLS_AES_128_GCM_SHA256` + `TLS_CHACHA20_POLY1305_SHA256`) and both signature families (ECDSA P-256 + RSA-PSS/PKCS#1 v1.5) |
+| **Private repo auth & phasing** | Phase 1a/1b split is the **plan of record**: Phase 1a is public-only; Phase 1b adds direct HTTPS host adapters + optional private repo auth via explicit `--auth-file <path>` flag (flags-over-env, zero secret env vars) |
 
 ---
 
@@ -443,10 +445,10 @@ All commands live in the single `ultra` binary with explicit flags (flags-over-e
 ```text
 ultra setup [--cache-dir <dir>] [--proxy <url|direct|off>] [--archive <std.tar.gz>] [--ca-bundle <pem>]
 ultra mod init <module-path>
-ultra get <module-path>[@<ver|sha|latest>] [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>] [--offline]
-ultra get <script.ultra> [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>]
-ultra mod tidy [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>] [--offline]
-ultra mod download [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>] [--frozen]
+ultra get <module-path>[@<ver|sha|latest>] [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>] [--auth-file <path>] [--offline]
+ultra get <script.ultra> [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>] [--auth-file <path>]
+ultra mod tidy [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>] [--auth-file <path>] [--offline]
+ultra mod download [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--ca-bundle <pem>] [--auth-file <path>] [--frozen]
 ultra mod verify [--cache-dir <dir>] [--vendor]
 ultra mod vendor [--cache-dir <dir>] [--include-std]
 ultra mod cache-gc [--cache-dir <dir>] [--keep-std <ver,...>] [--dry-run]
@@ -459,6 +461,7 @@ ultra mod graph
   --vendor              Resolve remote modules (and vendor/std if present) exclusively from ./vendor/
   --cache-dir <dir>     Override default OS module cache directory
   --ca-bundle <pem>     Override or augment embedded CA root bundle for TLS 1.3 verification
+  --auth-file <path>    (Phase 1b) Read credentials for private --direct hosts from file (flags-over-env; zero secret env vars)
   --lib-dir <dir>       Override stdlib/local library search root (always beats cache & silent back-compat env)
 ```
 
@@ -486,17 +489,18 @@ ultra mod graph
 - No dynamic runtime package loading (`import()` over HTTP at runtime).
 - No new user-facing `ULTRA_*` environment knobs without CLI flag equivalents (`check-env-flags.mjs --strict-no-gaps` stays at 0 gaps).
 
-**Explicit Phased Split (honest scoping of pure-Ultra TLS 1.3):**
+**Phased Split (Plan of Record — Zero `curl`/`git` in Every Phase):**
 
-Pure-Ultra TLS 1.3 + X.509 + crypto (~3,350 LOC) makes a single monolithic Phase 1 PR too large to verify cleanly. Splitting Phase 1 into **1a** and **1b** keeps every milestone shippable with zero `curl`/`git` fallback at any step:
+The **Phase 1a / Phase 1b split is the accepted plan of record**, keeping pure-Ultra TLS 1.3 + package management cleanly verifiable with zero `curl`/`git` fallback at any step:
 
-- **Phase 1a — Pure-Ultra TLS 1.3 + Proxy/Tarball Fetch + Compiler-Only `std` (`v0.91`):**
-  - Crypto & TLS: `lib/crypto/{rand,hkdf,x25519,chacha20_poly1305,aes_gcm,p256,rsa,x509,ca_roots}.ultra`, `lib/net/tls/client.ultra`, `lib/web/http/client.ultra` (RFC 8448 & RFC 7748/8439/5116 test vectors green).
+- **Phase 1a — Pure-Ultra TLS 1.3 + Proxy/Tarball Fetch + Compiler-Only `std` (`v0.91`, public repos):**
+  - Crypto & TLS (T1/T2 build tracks): `lib/crypto/{rand,hkdf,x25519,chacha20_poly1305,aes_gcm,p256,rsa,x509,ca_roots}.ultra` (both `TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`; both ECDSA P-256 and RSA-PSS/PKCS#1 v1.5; embedded ~40 KiB zlib-compressed Mozilla NSS CA bundle), `lib/net/tls/client.ultra` (strict TLS 1.3-only), `lib/web/http/client.ultra` (RFC 8448 & RFC 7748/8439/5116 test vectors green).
   - Proxy Worker: `sites/ultra-pkg-proxy/` deployed to `ultra.leostera.dev/pkg/*` (R2 write-once cache + edge Cache API + upstream VCS ingest).
   - Package core: `ultra.json` + `ultra.lock` (via `lib/std/json.ultra`), compiler-pinned `std` (`lib/compiler/std_pin.ultra`), `ultralang/cf` (`lib/cf/ultra.json`), domain-qualified `use`, MVS, `h1:` dirhash, XDG content-addressed cache, single-file `@ver` support.
   - CLI & compiler-only releases: `ultra setup`, `ultra get` (via default `--proxy https://ultra.leostera.dev/pkg`, `http://`, `file://`), `ultra mod init|download|tidy|verify|graph`, `--offline`/`--fetch`/`--frozen`/`--vendor`/`--cache-dir`/`--ca-bundle`, and compiler-only release migration (`cut.sh`, `release.yml`, `install.{sh,ps1}`, `pkg.ultra`, `ultraboot`, `verify-packaging.sh`).
-- **Phase 1b — Direct HTTPS Git-Host Resolution + Vendoring & Cache GC (`v0.91` follow-up or `v0.92`):**
+- **Phase 1b — Direct HTTPS Git-Host Resolution, Private Auth (`--auth-file`), Vendoring & Cache GC (`v0.91` follow-up or `v0.92`):**
   - Direct HTTPS origin adapters (`github.com` `api.github.com` + `codeload.github.com`, `gitlab.com`, `codeberg.org`) enabling `--proxy direct`, `--direct <glob>`, and `,direct` fallback with zero `git` binary.
+  - Private repo auth via explicit `--auth-file <path>` flag (flags-over-env, zero secret env tokens).
   - `ultra mod vendor [--include-std]` and `ultra mod cache-gc`.
 - **Phase 2 (`v0.92+`):**
   - HTML `<meta name="ultra-import">` vanity domains, `/pkg/index` + `--sumdb`, `/pkg/releases/*` CDN mirror integration in `install.sh`/`install.ps1`, optional TLS 1.3 PSK session resumption, `ultra mod why` / `ultra mod edit`.
@@ -618,11 +622,14 @@ All tests run with **zero internet access** using local loopback servers and det
 
 ---
 
-## 6. Open Questions for Review
+## 6. Resolution Log (Zero Open Questions Remaining)
 
-*(All prior open questions — flat imports + optional `as`, single-file `@ver`, separate proxy Worker, installer default `ultra setup` with `--no-std`, strict 1:1 `std` pin + `cache-gc`, default `--proxy`, XDG macOS/Linux cache path, and pure-Ultra TLS 1.3 — are resolved above.)*
+All design questions are settled and adopted into the plan of record:
 
-1. **TLS trust store:** Confirm embedding the zlib-compressed Mozilla NSS server-auth root CA bundle (~40 KiB in `ultra`, refreshed at release cut, overridable via `--ca-bundle <pem>`) over reading OS-specific trust stores (which differ across Linux distros and require Keychain/CryptoAPI FFI on macOS/Windows).
-2. **TLS 1.3-only for private mirrors (`--direct`):** Confirm strict TLS 1.3-only (RFC 8446, no TLS 1.2 fallback) is acceptable for corporate/internal mirrors and `--direct` hosts (all modern hosts — Cloudflare, GitHub, GitLab, Codeberg, nginx/Caddy/Envoy — support TLS 1.3).
-3. **Phase 1a cipher & signature scope:** Ship both `TLS_AES_128_GCM_SHA256` + `TLS_CHACHA20_POLY1305_SHA256` and both ECDSA P-256 + RSA-PSS/PKCS#1 v1.5 in Phase 1a (recommended so `ultra` connects cleanly to Cloudflare, GitHub, GitLab, and Codeberg from day one), or ship ChaCha20 + P-256 first for `ultra.leostera.dev` only and add AES-128-GCM + RSA in Phase 1b?
-4. **Private repo auth (`--direct`) without `git`:** For private GitHub/GitLab repos in Phase 1b+, should auth use an explicit `--auth-file <path>` flag (flags-over-env, zero secret env vars) or stay public-repos-only in Phase 1?
+1. **TLS trust store (Settled):** Embed the zlib-compressed Mozilla NSS server-auth root CA bundle (~40 KiB in `ultra`, refreshed at release cut) with explicit `--ca-bundle <pem>` runtime override; zero OS trust-store FFI.
+2. **Strict TLS 1.3-only (Settled):** RFC 8446 only, zero TLS 1.2 fallback — documented as a requirement for corporate/private mirrors and `--direct` hosts.
+3. **Phase 1a cipher & signature scope (Settled):** Phase 1a ships both cipher suites (`TLS_AES_128_GCM_SHA256` + `TLS_CHACHA20_POLY1305_SHA256`) and both signature families (ECDSA P-256 + RSA-PSS/PKCS#1 v1.5) for full Cloudflare, GitHub, GitLab, and Codeberg interop from day one (aligned with active T1/T2 build tracks).
+4. **Private repo auth & phasing (Settled):** Phase 1a/1b split is the plan of record. Phase 1a is public-only; Phase 1b adds direct HTTPS host adapters and private repo auth via explicit `--auth-file <path>` flag (flags-over-env, zero secret env vars).
+5. **Prior settled items:** Flat remote imports + optional `as <alias>`; inline `@v1.2.0` for manifest-free scripts; `ultra.json` + canonical JSON `ultra.lock`; separate Cloudflare Worker `sites/ultra-pkg-proxy/` on `ultra.leostera.dev/pkg/*`; compiler-only release with strict 1:1 embedded `std` hash pin + `ultra mod cache-gc`; `install.sh`/`install.ps1` run `ultra setup` by default (`--no-std`/`-NoStd` opt-out); default `--proxy https://ultra.leostera.dev/pkg,direct`; XDG `~/.cache/ultra/pkg` on Linux + macOS; `ultralang/cf` shipped as a normal remote package; pure-Ultra TLS 1.3 + HTTP/1.1 with zero `curl`/`git`.
+
+*(Only implementation-time details pending parallel track handoffs: `lib/cf` Wasm/workerd ABI from spike `3360706a`/`8ae103a7`, and existing crypto API reconciliation from audit `71df2e0c`.)*
