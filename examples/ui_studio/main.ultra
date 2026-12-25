@@ -7,8 +7,7 @@ use ui/app/cli_helpers
 use ui/sem
 use ui/canvas
 use ui/app/runner
-use ui/app/driver_macos
-use ui/app/a11y_bridge
+use ui/app/desktop_app
 use ui/app/bundle
 use ui/menu
 use ui/platform/macos
@@ -694,7 +693,7 @@ fn studio_dump_a11y (sc:UiScene) -> i64 effects(read,write,alloc,io)
   return sem.count
 end
 
-fn main () -> i64 effects(read,write,alloc,io,trap)
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
   want_headless = ui_cli_has_flag "--headless-render"
   h_ix = ui_cli_arg_index "--headless-render"
   headless_p = if h_ix >= 0 && (ptr_cast(u8, arg_ptr h_ix))[0] != 45 then (arg_ptr h_ix) else 0 end
@@ -743,53 +742,65 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
   end
 
   if want_live != 0
-    if (ui_macos_available) == 0; println "ui_studio --live: macOS AppKit unavailable on this host (use --headless-render)"; return 0; end
-    rm:UiMacRunner = ui_mac_runner_new
-    if rm == 0; println "ui_studio --live: no WindowServer session"; return 0; end
-    ui_macos_menu_install_standard_app rm.plat "UltraLang Studio" 16
-    wid = ui_mac_runner_open_window rm "UltraLang Studio" 16 960 620 1
-    if wid <= 0; ui_mac_runner_free rm; return 1; end
-    slot = ui_runner_find_window rm.runner wid
-    mw:UiMacWindow = ui_mac_runner_window rm wid
-    ui_macos_view_install_tracking_area mw
+    app = ui_app_open "UltraLang Studio" 16
+    if app == 0; println "ui_studio --live: no live display server on this host (use --headless-render)"; return 0; end
+    be = ui_app_backend app
+    if be == UI_APP_BACKEND_MACOS && app.mac != 0
+      ui_macos_menu_install_standard_app app.mac.plat "UltraLang Studio" 16
+    end
+    wid = ui_app_open_window app "UltraLang Studio" 16 960 620 1
+    if wid <= 0; _ = ui_app_close app; return 1; end
+    _ = ui_app_a11y_attach app
+    r = ui_app_runner app
+    slot = ui_runner_find_window r wid
+    if be == UI_APP_BACKEND_MACOS && app.mac != 0
+      mw:UiMacWindow = ui_mac_runner_window app.mac wid
+      if mw != 0; ui_macos_view_install_tracking_area mw; end
+    end
     st_l = studio_state_new slot.scene.clock
-    if rm.metal_bridge != 0
+    if be == UI_APP_BACKEND_MACOS && app.mac != 0 && app.mac.metal_bridge != 0
       st_l.renderer_is_metal = 1; ui_toast_dismiss st_l.tq 1; sc_toast_push st_l.tq "Studio ready (Metal 2x)" UI_TONE_SUCCESS 4000 0
+    elif (be == UI_APP_BACKEND_LINUX && app.lin != 0 && app.lin.use_vulkan != 0) || (be == UI_APP_BACKEND_WINDOWS && app.win != 0 && app.win.use_vulkan != 0)
+      st_l.renderer_is_metal = 2; ui_toast_dismiss st_l.tq 1; sc_toast_push st_l.tq "Studio ready (Vulkan)" UI_TONE_SUCCESS 4000 0
     end
     st_l.section = sec; st_l.prev_section = sec
-    st_l.theme_mode = if use_sys != 0 then (if (ui_macos_is_dark_appearance rm.plat) != 0 then UI_THEME_DARK else UI_THEME_LIGHT end) else thm end
-    st_l.reduce_motion = rm.reduce_motion
+    st_l.theme_mode = if use_sys != 0 then (ui_app_system_theme_mode app) else thm end
+    st_l.reduce_motion = ui_app_reduce_motion app
     studio_render slot.scene st_l
-    if rm.metal_bridge != 0; studio_apply_metal_glass rm.metal_bridge st_l; end
-    slot.dirty = 1; ui_mac_runner_present_all rm; ui_macos_sync_scene_a11y mw slot.scene
+    if be == UI_APP_BACKEND_MACOS && app.mac != 0 && app.mac.metal_bridge != 0
+      studio_apply_metal_glass app.mac.metal_bridge st_l
+    end
+    slot.dirty = 1; _ = ui_app_present app; _ = ui_app_a11y_sync app wid
 
     t_start = clock_ns; limit_ns = if live_ms > 0 then (live_ms * 1000000) else 0 end
-    while (ui_runner_alive_count rm.runner) > 0 && rm.runner.quit_requested == 0
+    while (ui_runner_alive_count r) > 0 && r.quit_requested == 0
       if limit_ns > 0 && (clock_ns - t_start) >= limit_ns; break; end
       want_anim = if (st_l.section == SEC_OVERVIEW || st_l.section == SEC_MOTION || st_l.momentum.in_momentum != 0) && st_l.reduce_motion == 0 then 1 else 0 end
-      ui_mac_runner_set_animating rm want_anim
-      max_w = if limit_ns > 0 then ((f64_from_i64 (limit_ns - (clock_ns - t_start))) * 1.0e-9) else -1.0 end
-      if limit_ns > 0 && max_w <= 0.0; break; end
-      ev_n = ui_mac_runner_step_event_driven rm max_w
+      _ = ui_app_set_animating app want_anim
+      rem_ms = if limit_ns > 0 then ((limit_ns - (clock_ns - t_start)) / 1000000) else -1 end
+      if limit_ns > 0 && rem_ms <= 0; break; end
+      ev_n = ui_app_step_event_driven app rem_ms
       dirty = if ev_n > 0 then 1 else slot.dirty end
       st_l.scroll_y = st_l.momentum.scroll_y
       if (studio_drain_cmds slot.scene st_l) > 0; dirty = 1; end
       if want_anim != 0 && slot.dirty != 0; ui_clock_step slot.scene.clock (1.0 / 60.0); dirty = 1; end
       if dirty != 0
         studio_render slot.scene st_l
-        if rm.metal_bridge != 0; studio_apply_metal_glass rm.metal_bridge st_l; end
-        slot.dirty = 1; ui_mac_runner_present_all rm; ui_macos_sync_scene_a11y mw slot.scene
+        if be == UI_APP_BACKEND_MACOS && app.mac != 0 && app.mac.metal_bridge != 0
+          studio_apply_metal_glass app.mac.metal_bridge st_l
+        end
+        slot.dirty = 1; _ = ui_app_present app; _ = ui_app_a11y_sync app wid
       end
     end
-    ui_mac_runner_set_animating rm 0; ui_mac_runner_print_stats rm; ui_mac_runner_free rm
+    _ = ui_app_set_animating app 0; _ = ui_app_print_stats app; _ = ui_app_close app
     return 0
   end
 
-  if use_sys != 0 && (ui_macos_available) != 0
-    mp_t = ui_macos_open
-    if mp_t != 0
-      thm = if (ui_macos_is_dark_appearance mp_t) != 0 then UI_THEME_DARK else UI_THEME_LIGHT end
-      ui_macos_close mp_t
+  if use_sys != 0
+    probe_t = ui_app_open "UltraLang Studio" 16
+    if probe_t != 0
+      thm = ui_app_system_theme_mode probe_t
+      _ = ui_app_close probe_t
     end
   end
 
@@ -899,19 +910,8 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
     if saved_mtl == 0; ui_png_save_fb sc.fb shot_p shot_l; println "Wrote SW PNG ({sc.fb.width}x{sc.fb.height})."; end
   end
 
-  if want_stats != 0 && (ui_macos_available) != 0
-    rm:UiMacRunner = ui_mac_runner_new
-    if rm != 0
-      wid = ui_mac_runner_open_window rm "UltraLang Studio" 16 960 620 1
-      if wid > 0
-        slot = ui_runner_find_window rm.runner wid
-        st_l = studio_state_new slot.scene.clock; st_l.section = st.section; st_l.theme_mode = st.theme_mode
-        studio_render slot.scene st_l
-        if rm.metal_bridge != 0; studio_apply_metal_glass rm.metal_bridge st_l; end
-        slot.dirty = 1; ui_mac_runner_present_all rm; ui_mac_runner_step_event_driven rm 0.01; ui_mac_runner_print_stats rm
-      end
-      ui_mac_runner_free rm
-    end
+  if want_stats != 0
+    _ = ui_app_present_scene_once "UltraLang Studio" 16 sc 960 620 1
   end
 
   if aud.issue_count != 0 || la.missing_labels != 0 || la.duplicate_ids != 0 || la.unreachable_focus != 0; return 1; end
