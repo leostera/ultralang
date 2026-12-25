@@ -878,7 +878,300 @@ fn _ins_write_signature (u:UltraEnv, fid, eff_mask, out:bytes) effects(read,writ
   return 0
 end
 
-fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_ret_orig:i64[], s_bad_pmask:i64[], s_dead:i64[], r_elig:i64[], r_codes:i64[], r_d1:i64[], r_d2:i64[], out:bytes) effects(read,write,alloc,trap)
+fn _ins_is_ident_ch (ch) -> i64 effects(pure)
+  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+    return 1
+  end
+  return 0
+end
+
+// Linear single-pass indexer over `u.raw_src` mapping each function id to its 1-based
+// module-local header line and byte span `[fn_src_start[fid], fn_src_end[fid])`.
+fn _ins_index_fn_lines (u:UltraEnv, fn_hdr_line:i64[], fn_src_start:i64[], fn_src_end:i64[]) effects(read,write,alloc)
+  nf = u.fn_count
+  if nf <= 0; return 0; end
+  if u.raw_src == 0; return 0; end
+  raw:bytes = u.raw_src
+  rp = bytes_as_ptr raw
+  rl = bytes_len raw
+  if rl <= 0; return 0; end
+
+  cur_mod = 0
+  local_line = 0
+  prev_fid = -1
+  mname = bytes_new 64
+  pos = 0
+  while pos < rl
+    ls = pos
+    while pos < rl && rp[pos] != 10
+      pos += 1
+    end
+    le = pos
+    if pos < rl && rp[pos] == 10
+      pos += 1
+    end
+    ll = le - ls
+
+    // Skip `#@mod` / `#@alias` / `#@import` / `#@export` bundle headers (not part of module line count).
+    if ll >= 2 && rp[ls] == '#' && rp[ls + 1] == '@'
+      if ll >= 6 && (mem_eq (rp + ls) "#@mod " 6) != 0
+        if prev_fid >= 0
+          fn_src_end[prev_fid] = ls
+          prev_fid = -1
+        end
+        mid = 0
+        j = ls + 6
+        while j < le && rp[j] >= '0' && rp[j] <= '9'
+          mid = mid * 10 + (rp[j] - '0')
+          j += 1
+        end
+        cur_mod = mid
+        local_line = 0
+      end
+      continue
+    end
+    local_line += 1
+
+    // Skip leading indentation (only top-level declarations start at column 0..2).
+    p = ls
+    while p < le && (rp[p] == ' ' || rp[p] == 9)
+      p += 1
+    end
+    if p >= le; continue; end
+
+    // Skip inline annotations like `@reclaim `, `@noalloc `, `pub `, `kernel `, `export `.
+    while p < le
+      rem = le - p
+      if rp[p] == '@'
+        while p < le && rp[p] != ' ' && rp[p] != 9; p += 1; end
+        while p < le && (rp[p] == ' ' || rp[p] == 9); p += 1; end
+        continue
+      end
+      if rem >= 4 && (mem_eq (rp + p) "pub " 4) != 0; p += 4; continue; end
+      if rem >= 7 && (mem_eq (rp + p) "kernel " 7) != 0; p += 7; continue; end
+      if rem >= 7 && (mem_eq (rp + p) "export " 7) != 0; p += 7; continue; end
+      break
+    end
+
+    rem = le - p
+    if rem >= 3 && (mem_eq (rp + p) "fn " 3) != 0
+      if prev_fid >= 0
+        fn_src_end[prev_fid] = ls
+        prev_fid = -1
+      end
+      p += 3
+      while p < le && (rp[p] == ' ' || rp[p] == 9); p += 1; end
+      ns = p
+      while p < le && (_ins_is_ident_ch rp[p]) != 0; p += 1; end
+      nl = p - ns
+      if nl > 0
+        fid = map_get_i64 u.fn_map (rp + ns) nl (-1)
+        if (fid < 0 || fid >= nf) && cur_mod > 0
+          bytes_clear mname
+          bytes_push mname "__m"
+          bytes_push_i64 mname cur_mod
+          bytes_push_u8 mname '_'
+          bytes_push mname (rp + ns) nl
+          fid = map_get_i64 u.fn_map (bytes_as_ptr mname) (bytes_len mname) (-1)
+        end
+        if fid >= 0 && fid < nf
+          fn_hdr_line[fid] = local_line
+          fn_src_start[fid] = ls
+          fn_src_end[fid] = rl
+          prev_fid = fid
+        end
+      end
+    elif rem >= 5 && (mem_eq (rp + p) "test " 5) != 0
+      if prev_fid >= 0
+        fn_src_end[prev_fid] = ls
+        prev_fid = -1
+      end
+    end
+  end
+  return 0
+end
+
+// Searches `raw[start..end]` for a token-boundary match of `needle`, ignoring `//` comments
+// and string literals. Writes matched offset+line into `out_pos` (`[off, line]`) and returns 1.
+fn _ins_scan_ident_line (rp: ptr u8, start_off, end_off, start_line, np: ptr u8, nl, out_pos:i64[]) -> i64 effects(read,write)
+  if nl <= 0 || start_off >= end_off; return 0; end
+  p = start_off
+  ln = start_line
+  in_str = 0
+  in_cmt = 0
+  while p < end_off
+    ch = rp[p]
+    if ch == 10
+      ln += 1
+      in_cmt = 0
+      in_str = 0
+      p += 1
+      continue
+    end
+    if in_cmt != 0
+      p += 1
+      continue
+    end
+    if in_str != 0
+      if ch == 92 && p + 1 < end_off
+        p += 2
+        continue
+      end
+      if ch == '"'
+        in_str = 0
+      end
+      p += 1
+      continue
+    end
+    if ch == '"'
+      in_str = 1
+      p += 1
+      continue
+    end
+    if ch == '/' && p + 1 < end_off && rp[p + 1] == '/'
+      in_cmt = 1
+      p += 2
+      continue
+    end
+    if p + nl <= end_off && rp[p] == np[0]
+      prev_ok = if p == start_off || (_ins_is_ident_ch rp[p - 1]) == 0 then 1 else 0 end
+      next_ok = if p + nl == end_off || (_ins_is_ident_ch rp[p + nl]) == 0 then 1 else 0 end
+      if prev_ok != 0 && next_ok != 0 && (mem_eq (rp + p) np nl) != 0
+        out_pos[0] = p + nl
+        out_pos[1] = ln
+        return 1
+      end
+    end
+    p += 1
+  end
+  return 0
+end
+
+fn _ins_find_site_line (u:UltraEnv, body_start, body_end, hdr_line, np: ptr u8, nl, bid, cursor:i64[]) -> i64 effects(read,write,alloc)
+  if hdr_line <= 0 || u.raw_src == 0 || body_start >= body_end
+    return hdr_line
+  end
+  raw:bytes = u.raw_src
+  rp = bytes_as_ptr raw
+  // Strip private module mangling prefix `__m<digits>_` when searching source text.
+  sp = np
+  sl = nl
+  if sl > 4 && (mem_eq sp "__m" 3) != 0
+    k = 3
+    while k < sl && sp[k] >= '0' && sp[k] <= '9'; k += 1; end
+    if k > 3 && k < sl && sp[k] == '_'
+      sp = sp + (k + 1)
+      sl = sl - (k + 1)
+    end
+  end
+  // Advance from cursor first so repeated alloc sites map to distinct lines.
+  if (_ins_scan_ident_line rp cursor[0] body_end cursor[1] sp sl cursor) != 0
+    return cursor[1]
+  end
+  // Handle syntax sugar (`alloc Struct` -> buf_alloc/37, `array ...` -> arr_alloc/44).
+  if bid == 37
+    if (_ins_scan_ident_line rp cursor[0] body_end cursor[1] (ptr_cast(u8, "alloc")) 5 cursor) != 0
+      return cursor[1]
+    end
+  elif bid == 44 || bid == 247
+    if (_ins_scan_ident_line rp cursor[0] body_end cursor[1] (ptr_cast(u8, "array")) 5 cursor) != 0
+      return cursor[1]
+    end
+  end
+  // Retry from function body start if IR order shifted relative to source order.
+  tmp_pos = array i64 2
+  if (_ins_scan_ident_line rp body_start body_end hdr_line sp sl tmp_pos) != 0
+    return tmp_pos[1]
+  end
+  if bid == 37
+    if (_ins_scan_ident_line rp body_start body_end hdr_line (ptr_cast(u8, "alloc")) 5 tmp_pos) != 0
+      return tmp_pos[1]
+    end
+  elif bid == 44 || bid == 247
+    if (_ins_scan_ident_line rp body_start body_end hdr_line (ptr_cast(u8, "array")) 5 tmp_pos) != 0
+      return tmp_pos[1]
+    end
+  end
+  return hdr_line
+end
+
+fn _ins_write_alloc_sites (u:UltraEnv, lo, hi, s_kind:i64[], hdr_line, body_start, body_end, out:bytes) effects(read,write,alloc)
+  cv:vec = u.code
+  feff:vec = u.fn_effects
+  nf = u.fn_count
+  tmp = bytes_new 64
+  cursor = array i64 2
+  cursor[0] = body_start
+  cursor[1] = hdr_line
+
+  bytes_push out ",\"alloc_sites\":["
+  wrote = 0
+  pc = lo
+  ii = 0
+  while pc < hi
+    op = cv[pc]
+    if op == 45
+      bid = cv[pc + 2]
+      if ((__u_builtin_effects bid) & 4) != 0 || bid == 247
+        if wrote != 0; bytes_push_u8 out ','; end
+        wrote = 1
+        bytes_clear tmp
+        _ins_push_builtin_name tmp bid
+        ln = _ins_find_site_line u body_start body_end hdr_line (bytes_as_ptr tmp) (bytes_len tmp) bid cursor
+        bytes_push_u8 out '{'
+        json_write_kv_i64 out "ir" 2 ii 0
+        json_write_kv_i64 out "pc" 2 pc 1
+        json_write_kv_i64 out "op" 2 45 1
+        json_write_kv_str out "op_name" 7 "BUILTIN" 7 1
+        json_write_kv_str out "kind" 4 "builtin" 7 1
+        json_write_kv_str out "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 1
+        json_write_kv_i64 out "builtin_id" 10 bid 1
+        if ln > 0
+          json_write_kv_i64 out "line" 4 ln 1
+        else
+          bytes_push out ",\"line\":null"
+        end
+        bytes_push_u8 out '}'
+      end
+    elif op == 29
+      cal = cv[pc + 2]
+      if cal >= 0 && cal < nf
+        ce_raw = if feff != 0 && cal < (vec_len feff) then feff[cal] else 0 end
+        ce_mask = if ce_raw > 0 then (ce_raw - 1) else 0 end
+        if s_kind[cal] == 3 || (ce_mask & 4) != 0
+          if wrote != 0; bytes_push_u8 out ','; end
+          wrote = 1
+          bytes_clear tmp
+          _ins_push_fn_name u cal tmp
+          ln = _ins_find_site_line u body_start body_end hdr_line (bytes_as_ptr tmp) (bytes_len tmp) (-1) cursor
+          bytes_push_u8 out '{'
+          json_write_kv_i64 out "ir" 2 ii 0
+          json_write_kv_i64 out "pc" 2 pc 1
+          json_write_kv_i64 out "op" 2 29 1
+          json_write_kv_str out "op_name" 7 "CALL" 4 1
+          json_write_kv_str out "kind" 4 "callee" 6 1
+          json_write_kv_str out "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 1
+          json_write_kv_i64 out "callee_id" 9 cal 1
+          bytes_clear tmp
+          _ins_reclaim_cat_name tmp s_kind[cal]
+          json_write_kv_str out "reclaim_category" 16 (bytes_as_ptr tmp) (bytes_len tmp) 1
+          if ln > 0
+            json_write_kv_i64 out "line" 4 ln 1
+          else
+            bytes_push out ",\"line\":null"
+          end
+          bytes_push_u8 out '}'
+        end
+      end
+    end
+    pc += 4
+    ii += 1
+  end
+  bytes_push_u8 out ']'
+  return 0
+end
+
+fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_ret_orig:i64[], s_bad_pmask:i64[], s_dead:i64[], r_elig:i64[], r_codes:i64[], r_d1:i64[], r_d2:i64[], fn_hdr_line:i64[], fn_src_start:i64[], fn_src_end:i64[], out:bytes) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
@@ -931,6 +1224,12 @@ fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_
 
   bytes_push out ",\"effects\":"
   _ins_write_effects_arr out eff_mask
+
+  // Declared function contracts (`@reclaim`, `@noalloc`).
+  bytes_push out ",\"contracts\":{"
+  json_write_kv_bool out "reclaim" 7 (ultra_fn_is_reclaim_annotated u fid) 0
+  json_write_kv_bool out "noalloc" 7 (ultra_fn_is_noalloc_annotated u fid) 1
+  bytes_push_u8 out '}'
 
   fb = ultra_fn_frame_bytes u fid
   json_write_kv_i64 out "stack_frame_bytes" 17 fb 1
@@ -986,6 +1285,9 @@ fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_
   end
   bytes_push_u8 out '}'
 
+  // Per-function allocation sites (allocating builtins + allocating callees with IR index and line).
+  _ins_write_alloc_sites u lo hi s_kind fn_hdr_line[fid] fn_src_start[fid] fn_src_end[fid] out
+
   // range.ultra facts: intervals [lo, hi], zmask, sound constant omask, symbolic bounds
   rr:UltraRangeResult = ultra_range_analyze_fn u fid u.fn_effects
   bytes_push out ",\"range\":{"
@@ -1010,6 +1312,7 @@ fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_
     in_lo:i64[] = rr.in_lo
     in_hi:i64[] = rr.in_hi
     in_zmask:i64[] = rr.in_zmask
+    in_omask:i64[] = rr.in_omask
     in_sym_h:i64[] = rr.in_sym_h
     in_sym_k:i64[] = rr.in_sym_k
     in_sym_off:i64[] = rr.in_sym_off
@@ -1035,11 +1338,12 @@ fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_
           sv_lo = in_lo[idx]
           sv_hi = in_hi[idx]
           sv_zm = in_zmask[idx]
+          sv_om = in_omask[idx]
           sv_sh = if (hm & 1) != 0 then in_sym_h[idx] else -1 end
           sv_sk = if (hm & 1) != 0 then in_sym_k[idx] else 0 end
           sv_so = if (hm & 1) != 0 then in_sym_off[idx] else 0 end
-          // Emit every live slot that carries a non-top fact (interval, zmask, or symbolic bound).
-          if sv_lo == min_i64 && sv_hi == max_i64 && sv_zm == 0 && sv_sh < 0
+          // Emit every live slot that carries a non-top fact (interval, zmask, omask, or symbolic bound).
+          if sv_lo == min_i64 && sv_hi == max_i64 && sv_zm == 0 && sv_om == 0 && sv_sh < 0
             continue
           end
           if wrote_slot != 0; bytes_push_u8 out ','; end
@@ -1051,8 +1355,6 @@ fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_
           bytes_clear tmp
           _ins_push_hex_u64 tmp sv_zm
           json_write_kv_str out "zmask" 5 (bytes_as_ptr tmp) (bytes_len tmp) 1
-          // Sound known-one bitmask: exact for constants (lo == hi), conservative 0 otherwise.
-          sv_om = if sv_lo == sv_hi then sv_lo else 0 end
           bytes_clear tmp
           _ins_push_hex_u64 tmp sv_om
           json_write_kv_str out "omask" 5 (bytes_as_ptr tmp) (bytes_len tmp) 1
@@ -1174,6 +1476,12 @@ fn ultra_inspect_emit_json (u:UltraEnv, src_p: ptr u8, src_l, fn_p: ptr u8, fn_l
   r_rc = __ul_compute_reclaim_summaries_raw u.code u.fn_pc u.fn_end_pc u.fn_locals u.fn_arity nf r_elig r_codes r_d1 r_d2
   u.reclaim_cache = r_rc
 
+  // Index 1-based function lines and source spans once for alloc_sites line attribution.
+  fn_hdr_line = array i64 tn
+  fn_src_start = array i64 tn
+  fn_src_end = array i64 tn
+  _ins_index_fn_lines u fn_hdr_line fn_src_start fn_src_end
+
   // Filter function list.
   fids = vec_new (if fn_l > 0 then 1 else tn end)
   if fn_l > 0
@@ -1209,7 +1517,7 @@ fn ultra_inspect_emit_json (u:UltraEnv, src_p: ptr u8, src_l, fn_p: ptr u8, fn_l
   n_emit = vec_len fids
   for fi in 0..n_emit
     if fi > 0; bytes_push_u8 out ','; end
-    _ins_emit_fn_json u fids[fi] arch want_ir want_asm s_kind s_ret_orig s_bad_pmask s_dead r_elig r_codes r_d1 r_d2 out
+    _ins_emit_fn_json u fids[fi] arch want_ir want_asm s_kind s_ret_orig s_bad_pmask s_dead r_elig r_codes r_d1 r_d2 fn_hdr_line fn_src_start fn_src_end out
   end
   bytes_push out "]}\n"
   return 1

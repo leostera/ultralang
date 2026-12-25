@@ -334,3 +334,98 @@ test inspect_json_recursion_nullable_ptr_sym_and_mutator_disq
   mp_d = json_get doc mp_r "disqualifying_op" 16
   assert_eq (_ij_str_eq doc (json_get doc mp_d "reason" 6) (ptr_cast(u8, "mutates_param_or_external")) 25) 1
 end
+
+test inspect_json_alloc_sites_and_contracts
+  src = bytes_new 4096
+  bytes_push src "@noalloc\n"
+  bytes_push src "fn pure_odd (a: i64, b: i64) -> i64 effects(pure)\n"
+  bytes_push src "  v = (a | 1)\n"
+  bytes_push src "  if b > 0\n"
+  bytes_push src "    return v + b\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return v\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn make_buf (n: i64) -> bytes effects(read,write,alloc)\n"
+  bytes_push src "  b = bytes_new 16\n"
+  bytes_push src "  bytes_push_u8 b (n & 255)\n"
+  bytes_push src "  return b\n"
+  bytes_push src "end\n\n"
+  bytes_push src "@reclaim\n"
+  bytes_push src "fn checked_scratch (n: i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  b = make_buf n\n"
+  bytes_push src "  v = vec_new 4\n"
+  bytes_push src "  vec_push v (bytes_len b)\n"
+  bytes_push src "  return vec_len v\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  out = bytes_new 4096
+  assert_eq (ultra_inspect_emit_json u (ptr_cast(u8, "alloc.ultra")) 11 (ptr_cast(u8, "")) 0 (TD_ARCH_ARM64) 0 0 0 out) 1
+  assert_eq (json_is_valid (bytes_as_ptr out) (bytes_len out)) 1
+
+  doc:JsonDoc = json_parse (bytes_as_ptr out) (bytes_len out)
+  assert_eq (json_ok doc) 1
+  root = json_root doc
+  fns = json_get doc root "functions" 9
+  assert_eq (json_len doc fns) 3
+
+  // 1. pure_odd: 0 alloc_sites, contracts = {reclaim: false, noalloc: true}, non-constant in_omask bit 0 set
+  f_pa = _ij_find_fn doc fns (ptr_cast(u8, "pure_odd")) 8
+  assert (f_pa >= 0)
+  pa_c = json_get doc f_pa "contracts" 9
+  assert_eq (json_as_bool doc (json_get doc pa_c "reclaim" 7)) 0
+  assert_eq (json_as_bool doc (json_get doc pa_c "noalloc" 7)) 1
+  assert_eq (json_len doc (json_get doc f_pa "alloc_sites" 11)) 0
+  pa_facts = json_get doc (json_get doc f_pa "range" 5) "facts" 5
+  found_omask = 0
+  n_pbb = json_len doc pa_facts
+  for bi in 0..n_pbb
+    slots = json_get doc (json_at doc pa_facts bi) "slots" 5
+    ns = json_len doc slots
+    for si in 0..ns
+      sl = json_at doc slots si
+      if (_ij_str_eq doc (json_get doc sl "omask" 5) (ptr_cast(u8, "0x0000000000000001")) 18) != 0
+        found_omask = 1
+      end
+    end
+  end
+  assert_eq found_omask 1
+
+  // 2. make_buf: 2 builtin alloc_sites (bytes_new @ line 11, bytes_push_u8 @ line 12)
+  f_mb = _ij_find_fn doc fns (ptr_cast(u8, "make_buf")) 8
+  assert (f_mb >= 0)
+  mb_sites = json_get doc f_mb "alloc_sites" 11
+  assert_eq (json_len doc mb_sites) 2
+  s0 = json_at doc mb_sites 0
+  assert_eq (_ij_str_eq doc (json_get doc s0 "kind" 4) (ptr_cast(u8, "builtin")) 7) 1
+  assert_eq (_ij_str_eq doc (json_get doc s0 "op_name" 7) (ptr_cast(u8, "BUILTIN")) 7) 1
+  assert_eq (_ij_str_eq doc (json_get doc s0 "name" 4) (ptr_cast(u8, "bytes_new")) 9) 1
+  assert_eq (json_as_i64 doc (json_get doc s0 "builtin_id" 10) (-1)) 1
+  assert_eq (json_as_i64 doc (json_get doc s0 "line" 4) (-1)) 11
+  s1 = json_at doc mb_sites 1
+  assert_eq (_ij_str_eq doc (json_get doc s1 "name" 4) (ptr_cast(u8, "bytes_push_u8")) 13) 1
+  assert_eq (json_as_i64 doc (json_get doc s1 "line" 4) (-1)) 12
+
+  // 3. checked_scratch: @reclaim contract true, 3 alloc_sites (callee make_buf @ line 18, vec_new @ line 19, vec_push @ line 20)
+  f_cs = _ij_find_fn doc fns (ptr_cast(u8, "checked_scratch")) 15
+  assert (f_cs >= 0)
+  cs_c = json_get doc f_cs "contracts" 9
+  assert_eq (json_as_bool doc (json_get doc cs_c "reclaim" 7)) 1
+  assert_eq (json_as_bool doc (json_get doc cs_c "noalloc" 7)) 0
+  cs_sites = json_get doc f_cs "alloc_sites" 11
+  assert_eq (json_len doc cs_sites) 3
+  c0 = json_at doc cs_sites 0
+  assert_eq (_ij_str_eq doc (json_get doc c0 "kind" 4) (ptr_cast(u8, "callee")) 6) 1
+  assert_eq (_ij_str_eq doc (json_get doc c0 "op_name" 7) (ptr_cast(u8, "CALL")) 4) 1
+  assert_eq (_ij_str_eq doc (json_get doc c0 "name" 4) (ptr_cast(u8, "make_buf")) 8) 1
+  assert_eq (_ij_str_eq doc (json_get doc c0 "reclaim_category" 16) (ptr_cast(u8, "fresh_builder")) 13) 1
+  assert_eq (json_as_i64 doc (json_get doc c0 "line" 4) (-1)) 18
+  c1 = json_at doc cs_sites 1
+  assert_eq (_ij_str_eq doc (json_get doc c1 "name" 4) (ptr_cast(u8, "vec_new")) 7) 1
+  assert_eq (json_as_i64 doc (json_get doc c1 "line" 4) (-1)) 19
+  c2 = json_at doc cs_sites 2
+  assert_eq (_ij_str_eq doc (json_get doc c2 "name" 4) (ptr_cast(u8, "vec_push")) 8) 1
+  assert_eq (json_as_i64 doc (json_get doc c2 "line" 4) (-1)) 20
+end
