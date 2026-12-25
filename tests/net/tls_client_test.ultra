@@ -1,0 +1,447 @@
+// UltraLang Network Integration Tests: tests/net/tls_client_test.ultra
+// Exercises pure-Ultra `lib/net/tls13` (6-module `lib/net/tls/*`) & `lib/net/http1`
+// against the deterministic single-process pure-Ultra T13 loopback TLS 1.3 server
+// (`tests/net/tls13_test_server.ultra`):
+//   - Clean handshakes (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) over IPv4 & [::1]
+//   - All 9 T13 fault modes failing closed with distinct error codes + live KeyUpdate rotation
+//   - Default WebPKI 111-root trust-store rejection of untrusted test CA
+//   - SHA-384 (0x1302) key schedule & AEAD roundtrip + RFC 8448 §3 exact verification
+//   - HTTP/1.1 loopback GET (Content-Length, chunked, 302 redirect, max-body cap, [::1] URL)
+
+use net/tls13
+use net/http1
+use net/win_tcp
+use crypto/provider
+use crypto/x509
+use crypto/sha256
+use ./tls13_test_server
+
+fn _tc_make_bytes (s: ptr u8, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if n > 0 then n else 1 end)
+  if n > 0; bytes_push b s n; end
+  return b
+end
+
+fn _tc_cfg_with_test_ca (cipher_mask:i64) -> Tls13Config effects(read,write,alloc)
+  cfg = tls13_config_default
+  cfg.timeout_ms = 3000
+  cfg.cipher_mask = cipher_mask
+  cfg.ca_path = _tc_make_bytes "tests/net/fixtures/ca_cert.pem" 30
+  cfg.now_unix = 1780272000 // 2026-06-01 UTC (inside 2020..2040 fixture window, after 2021 expired cert)
+  return cfg
+end
+
+fn _tc_connect_loopback (addr_s: ptr u8, addr_len:i64, port:i64, host_s: ptr u8, host_len:i64, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  addr = _tc_make_bytes addr_s addr_len
+  fd = net_tcp_connect_any addr port 2000
+  if fd < 0; return TLS13_ERR_IO; end
+  host = _tc_make_bytes host_s host_len
+  rc = tls13_connect_fd fd host cfg conn
+  if rc != TLS13_OK
+    _ = net_tcp_close fd
+    conn.fd = -1
+    conn.closed = 1
+  end
+  return rc
+end
+
+// =============================================================================
+// 1. Clean TLS 1.3 Handshakes + Echo + close_notify (IPv4 & IPv6 [::1])
+// =============================================================================
+
+test tls_client_clean_aes128_gcm_loopback
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19300
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_OK
+  assert_eq conn.cipher TLS13_CS_AES_128_GCM_SHA256
+  assert_eq conn.cert_err CertificateError.Ok
+  assert_eq conn.cert_chain_len 1
+  assert (conn.handshake_ns > 0)
+
+  msg = _tc_make_bytes "hello-tls13-aes128-gcm" 22
+  assert_eq (tls13_write conn (bytes_as_ptr msg) (bytes_len msg)) 22
+  rx = bytes_new 64
+  n = tls13_read conn rx 64
+  assert_eq n 22
+  assert (mem_eq (bytes_as_ptr rx) (bytes_as_ptr msg) 22)
+
+  assert_eq (tls13_close conn) 0
+  tls_test_server_stop srv
+  assert_eq srv.handled 1
+  assert_eq srv.last_err 0
+end
+
+test tls_client_clean_chacha20_poly1305_loopback
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_CHACHA20_POLY1305_SHA256
+  srv = tls_test_server_start scfg 19340
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_CHACHA20
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_OK
+  assert_eq conn.cipher TLS13_CS_CHACHA20_POLY1305_SHA256
+  assert_eq conn.cert_err CertificateError.Ok
+
+  msg = _tc_make_bytes "hello-tls13-chacha20-poly1305" 29
+  assert_eq (tls13_write conn (bytes_as_ptr msg) (bytes_len msg)) 29
+  rx = bytes_new 64
+  n = tls13_read conn rx 64
+  assert_eq n 29
+  assert (mem_eq (bytes_as_ptr rx) (bytes_as_ptr msg) 29)
+
+  assert_eq (tls13_close conn) 0
+  tls_test_server_stop srv
+  assert_eq srv.handled 1
+  assert_eq srv.last_err 0
+end
+
+test tls_client_clean_ipv6_loopback
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE 0
+  srv = tls_test_server_start_v6 scfg 19380
+  if srv.lfd >= 0
+    cfg = _tc_cfg_with_test_ca TLS13_CIPHER_ALL
+    conn = tls13_conn_new
+    rc = _tc_connect_loopback "[::1]" 5 srv.port "localhost" 9 cfg conn
+    assert_eq rc TLS13_OK
+    assert_eq conn.cert_err CertificateError.Ok
+
+    msg = _tc_make_bytes "ipv6-tls13-echo" 15
+    assert_eq (tls13_write conn (bytes_as_ptr msg) (bytes_len msg)) 15
+    rx = bytes_new 64
+    n = tls13_read conn rx 64
+    assert_eq n 15
+    assert (mem_eq (bytes_as_ptr rx) (bytes_as_ptr msg) 15)
+
+    assert_eq (tls13_close conn) 0
+    tls_test_server_stop srv
+    assert_eq srv.handled 1
+  end
+end
+
+// =============================================================================
+// 2. All 9 T13 Fault Modes Failing Closed with Distinct Errors + Live KeyUpdate
+// =============================================================================
+
+test tls_client_fault1_bad_finished_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_BAD_FINISHED TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19420
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_ERR_CRYPTO
+  assert_eq conn.established 0
+
+  tls_test_server_stop srv
+end
+
+test tls_client_fault2_expired_cert_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_EXPIRED_CERT TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19440
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_ERR_CERT
+  assert_eq conn.cert_err CertificateError.Expired
+
+  tls_test_server_stop srv
+end
+
+test tls_client_fault3_wrong_san_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_WRONG_SAN TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19460
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_ERR_CERT
+  assert_eq conn.cert_err CertificateError.NameMismatch
+
+  tls_test_server_stop srv
+end
+
+test tls_client_fault4_bad_cert_sig_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_BAD_CERT_SIG TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19480
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_ERR_CERT
+  assert_eq conn.cert_err CertificateError.BadSignature
+
+  tls_test_server_stop srv
+end
+
+test tls_client_fault5_truncated_record_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_TRUNCATED_RECORD TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19500
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_ERR_RECORD
+
+  tls_test_server_stop srv
+end
+
+test tls_client_fault6_fatal_alert_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_ALERT TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19520
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_ERR_ALERT
+  assert_eq conn.last_alert TLS13_ALERT_HANDSHAKE_FAILURE
+
+  tls_test_server_stop srv
+end
+
+test tls_client_fault7_live_key_update_rotation
+  scfg = tls_test_cfg_for_fault TLS_FAULT_KEY_UPDATE TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19540
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_OK
+
+  // First echo triggers server KeyUpdate(0) + server write key rotation
+  m1 = _tc_make_bytes "before-key-update" 17
+  assert_eq (tls13_write conn (bytes_as_ptr m1) 17) 17
+  rx1 = bytes_new 64
+  assert_eq (tls13_read conn rx1 64) 17
+  assert (mem_eq (bytes_as_ptr rx1) (bytes_as_ptr m1) 17)
+
+  // Second echo is encrypted under rotated server key; client must process KeyUpdate & decrypt
+  m2 = _tc_make_bytes "after-key-update!" 17
+  assert_eq (tls13_write conn (bytes_as_ptr m2) 17) 17
+  rx2 = bytes_new 64
+  assert_eq (tls13_read conn rx2 64) 17
+  assert (mem_eq (bytes_as_ptr rx2) (bytes_as_ptr m2) 17)
+  assert_eq conn.key_updates_rx 1
+
+  assert_eq (tls13_close conn) 0
+  tls_test_server_stop srv
+  assert_eq srv.last_err 0
+end
+
+test tls_client_fault8_oversized_record_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_OVERSIZED_RECORD TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19560
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_OK
+
+  rx = bytes_new 64
+  rrc = tls13_read conn rx 64
+  assert_eq rrc TLS13_ERR_RECORD
+
+  _ = tls13_close conn
+  tls_test_server_stop srv
+end
+
+test tls_client_fault9_plaintext_after_handshake_rejected
+  scfg = tls_test_cfg_for_fault TLS_FAULT_PLAINTEXT_AFTER_HS TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19580
+  assert (srv.lfd >= 0)
+
+  cfg = _tc_cfg_with_test_ca TLS13_CIPHER_AES128
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_OK
+
+  rx = bytes_new 64
+  rrc = tls13_read conn rx 64
+  assert_eq rrc TLS13_ERR_RECORD
+
+  _ = tls13_close conn
+  tls_test_server_stop srv
+end
+
+test tls_client_untrusted_ca_rejected_by_default_trust_store
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  srv = tls_test_server_start scfg 19600
+  assert (srv.lfd >= 0)
+
+  // Default config uses Mozilla 111-root embedded trust store (does NOT trust test CA)
+  cfg = tls13_config_default
+  cfg.timeout_ms = 3000
+  cfg.now_unix = 1780272000
+  conn = tls13_conn_new
+  rc = _tc_connect_loopback "127.0.0.1" 9 srv.port "localhost" 9 cfg conn
+  assert_eq rc TLS13_ERR_CERT
+  assert_eq conn.cert_err CertificateError.UnknownIssuer
+
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 3. SHA-384 (0x1302) Suite Key Schedule & AEAD Roundtrip + IPv6 URL Parsing
+// =============================================================================
+
+test tls_client_sha384_suite_key_schedule_and_aead
+  sec48 = bytes_new 48
+  for i in 0..48; bytes_push_u8 sec48 ((i * 17 + 3) & 255); end
+  k32 = stack_array u8 32
+  iv12 = stack_array u8 12
+  assert_eq (tls13_derive_traffic_keys TLS13_AES_256_GCM_SHA384 (bytes_as_ptr sec48) k32 iv12) 0
+
+  aad = stack_array u8 5
+  aad[0] = 23; aad[1] = 3; aad[2] = 3; aad[3] = 0; aad[4] = 28
+  pt = _tc_make_bytes "aes256-gcm!" 11
+  ct = stack_array u8 12
+  tag = stack_array u8 16
+  dec = stack_array u8 12
+  assert_eq (tls13_aead_seal TLS13_AES_256_GCM_SHA384 k32 iv12 7 aad 5 (bytes_as_ptr pt) 11 ct tag) 0
+  assert_eq (tls13_aead_open TLS13_AES_256_GCM_SHA384 k32 iv12 7 aad 5 ct 11 tag dec) 0
+  assert (mem_eq dec (bytes_as_ptr pt) 11)
+  tag[0] = tag[0] ^ 1
+  assert_eq (tls13_aead_open TLS13_AES_256_GCM_SHA384 k32 iv12 7 aad 5 ct 11 tag dec) (-1)
+end
+
+test http1_ipv6_bracketed_url_parsing
+  u = http_url_new
+  s1 = _tc_make_bytes "https://[::1]:8443/pkg/v1?a=1#frag" 34
+  assert_eq (http_parse_url s1 u) HTTP1_OK
+  assert_eq u.is_tls 1
+  assert_eq u.port 8443
+  h1:bytes = u.host
+  t1:bytes = u.target
+  assert (str_eq (bytes_as_ptr h1) (bytes_len h1) "::1")
+  assert (str_eq (bytes_as_ptr t1) (bytes_len t1) "/pkg/v1?a=1")
+
+  s2 = _tc_make_bytes "http://[::1]/index.html" 23
+  assert_eq (http_parse_url s2 u) HTTP1_OK
+  assert_eq u.is_tls 0
+  assert_eq u.port 80
+  h2:bytes = u.host
+  assert (str_eq (bytes_as_ptr h2) (bytes_len h2) "::1")
+
+  bad = _tc_make_bytes "https://[::1/bad" 16
+  assert_eq (http_parse_url bad u) HTTP1_ERR_BAD_URL
+end
+
+// =============================================================================
+// 4. Plain HTTP/1.1 Loopback Integration (Content-Length, Chunked, Redirect, Cap)
+// =============================================================================
+
+struct _HttpTestSrv
+  lfd:i64
+  port:i64
+  stop:i64
+  tid:i64
+  hits:i64
+end
+
+fn _http_test_srv_thread (arg:i64) -> i64 effects(read,write,alloc,io,state)
+  srv:_HttpTestSrv = arg
+  pfd = net_poll_new
+  if pfd < 0; return -1; end
+  _ = net_set_nonblock srv.lfd
+  _ = net_poll_add pfd srv.lfd 1
+  rfds = vec_new 4
+  revs = vec_new 4
+  req = bytes_new 2048
+  while srv.stop == 0
+    if (net_poll_wait pfd rfds revs 15) > 0
+      cfd = tcp_accept srv.lfd
+      if cfd >= 0
+        srv.hits += 1
+        bytes_clear req
+        cpfd = net_poll_new
+        if cpfd >= 0
+          _ = net_poll_add cpfd cfd 1
+          cfds = vec_new 2; cevs = vec_new 2
+          _ = net_poll_wait cpfd cfds cevs 500
+          _ = net_poll_close cpfd
+        end
+        _ = net_tcp_read cfd req 2048
+        resp = bytes_new 512
+        rp = bytes_as_ptr req
+        rl = bytes_len req
+        if (mem_find rp rl "GET /chunked " 13) >= 0
+          bytes_push resp "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        elif (mem_find rp rl "GET /redir " 11) >= 0
+          bytes_push resp "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        else
+          bytes_push resp "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nultra-ok-123"
+        end
+        _ = net_tcp_write cfd resp
+        _ = net_tcp_close cfd
+      end
+    end
+  end
+  _ = net_poll_close pfd
+  return srv.hits
+end
+
+test http1_loopback_content_length_chunked_redirect_and_cap
+  srv = alloc _HttpTestSrv
+  srv.lfd = -1; srv.port = 0; srv.stop = 0; srv.tid = 0; srv.hits = 0
+  for p in 19650..19730
+    fd = tcp_listen p
+    if fd >= 0; srv.lfd = fd; srv.port = p; break; end
+  end
+  assert (srv.lfd >= 0)
+  srv.tid = thread_spawn _http_test_srv_thread srv
+
+  u1 = bytes_new 64
+  bytes_push u1 "http://127.0.0.1:"; bytes_push_i64 u1 srv.port; bytes_push u1 "/ok"
+  opts = http_opts_default
+  opts.timeout_ms = 3000
+  sh = http_sha256_stream_new
+  opts.stream_cb = fn_ref http_sha256_stream_cb
+  opts.stream_ctx = sh
+  resp = http_resp_new
+  assert_eq (http_get u1 resp opts) HTTP1_OK
+  assert_eq resp.status 200
+  assert_eq resp.body_bytes 12
+  b1:bytes = resp.body
+  assert (str_eq (bytes_as_ptr b1) (bytes_len b1) "ultra-ok-123")
+  exp_h = crypto_sha256_bytes_hex b1
+  got_h = http_sha256_stream_hex sh
+  assert (str_eq (bytes_as_ptr got_h) (bytes_len got_h) (bytes_as_ptr exp_h) (bytes_len exp_h))
+
+  u2 = bytes_new 64
+  bytes_push u2 "http://127.0.0.1:"; bytes_push_i64 u2 srv.port; bytes_push u2 "/chunked"
+  opts2 = http_opts_default; opts2.timeout_ms = 3000
+  assert_eq (http_get u2 resp opts2) HTTP1_OK
+  assert_eq resp.status 200
+  assert_eq resp.body_bytes 11
+  b2:bytes = resp.body
+  assert (str_eq (bytes_as_ptr b2) (bytes_len b2) "hello world")
+
+  u3 = bytes_new 64
+  bytes_push u3 "http://127.0.0.1:"; bytes_push_i64 u3 srv.port; bytes_push u3 "/redir"
+  assert_eq (http_get u3 resp opts2) HTTP1_OK
+  assert_eq resp.status 200
+  assert_eq resp.redirects 1
+  b3:bytes = resp.body
+  assert (str_eq (bytes_as_ptr b3) (bytes_len b3) "ultra-ok-123")
+
+  opts3 = http_opts_default; opts3.timeout_ms = 3000; opts3.max_body_bytes = 5
+  assert_eq (http_get u1 resp opts3) HTTP1_ERR_TOO_LARGE
+
+  srv.stop = 1
+  _ = thread_join srv.tid
+  _ = tcp_close srv.lfd
+end

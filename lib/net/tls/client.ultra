@@ -61,6 +61,10 @@ struct Tls13Conn
   closed:i64
   last_err:i64
   last_alert:i64
+  cert_err:i64
+  cert_chain_len:i64
+  key_updates_rx:i64
+  key_updates_tx:i64
   handshake_ns:i64
   hs_bytes_tx:i64
   hs_bytes_rx:i64
@@ -84,6 +88,10 @@ fn tls13_conn_new () -> Tls13Conn effects(read,write,alloc)
   c.closed = 0
   c.last_err = TLS13_OK
   c.last_alert = -1
+  c.cert_err = 0
+  c.cert_chain_len = 0
+  c.key_updates_rx = 0
+  c.key_updates_tx = 0
   c.handshake_ns = 0
   c.hs_bytes_tx = 0
   c.hs_bytes_rx = 0
@@ -219,7 +227,9 @@ fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn
       if mtype != TLS13_HS_CERTIFICATE; return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE; end
       rc = tls_parse_certificate_msg msg certs
       if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+      conn.cert_chain_len = vec_len certs
       rc = tls_verify_server_cert ver certs host eff_cfg.now_unix
+      conn.cert_err = ver.last_cert_err
       if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
       _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
       conn.state = TlsHandshakeState.ExpectCertificateVerify
@@ -268,6 +278,7 @@ fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn
       cap:bytes = ks.c_ap_secret
       _ = tls_cipher_state_set rd.cipher conn.cipher sap
       _ = tls_cipher_state_set wr.cipher conn.cipher cap
+      rd.established = 1
       conn.state = TlsHandshakeState.Traffic
     else
       return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE
@@ -366,7 +377,69 @@ fn tls13_read (conn:Tls13Conn, out_buf:bytes, max_len:i64) -> i64 effects(read,w
       end
       return take
     elif ctype == TLS13_REC_HANDSHAKE
-      // Post-handshake NewSessionTicket (4) and KeyUpdate (24) ignored cleanly
+      // Post-handshake messages: skip NewSessionTicket (4), execute RFC 8446 §4.6.3 KeyUpdate (24)
+      rlen = bytes_len rec
+      pos = 0
+      while pos < rlen
+        if pos + 4 > rlen
+          conn.last_err = TLS13_ERR_HANDSHAKE
+          return TLS13_ERR_HANDSHAKE
+        end
+        mtype = rec[pos]
+        mlen = (rec[pos + 1] << 16) | (rec[pos + 2] << 8) | rec[pos + 3]
+        if pos + 4 + mlen > rlen
+          conn.last_err = TLS13_ERR_HANDSHAKE
+          return TLS13_ERR_HANDSHAKE
+        end
+        if mtype == TLS13_HS_NEW_SESSION_TICKET
+          pos += 4 + mlen
+          continue
+        elif mtype == TLS13_HS_KEY_UPDATE
+          if mlen != 1
+            conn.last_err = TLS13_ERR_HANDSHAKE
+            return TLS13_ERR_HANDSHAKE
+          end
+          req_upd = rec[pos + 4]
+          if req_upd != 0 && req_upd != 1
+            conn.last_err = TLS13_ERR_HANDSHAKE
+            return TLS13_ERR_HANDSHAKE
+          end
+          ks = conn.ks
+          hl = ks.hash_len
+          sap:bytes = ks.s_ap_secret
+          next_s = stack_array u8 48
+          if (tls13_update_traffic_secret_suite conn.cipher next_s (bytes_as_ptr sap)) != hl
+            conn.last_err = TLS13_ERR_CRYPTO
+            return TLS13_ERR_CRYPTO
+          end
+          sp = bytes_as_ptr sap
+          for ki in 0..hl; sp[ki] = next_s[ki]; end
+          _ = tls_cipher_state_set rd.cipher conn.cipher sap
+          conn.key_updates_rx += 1
+          if req_upd == 1
+            ku = stack_array u8 5
+            ku[0] = TLS13_HS_KEY_UPDATE
+            ku[1] = 0; ku[2] = 0; ku[3] = 1; ku[4] = 0
+            wrc = tls_record_write conn.transport conn.writer TLS13_REC_HANDSHAKE ku 5 deadline
+            if wrc != TLS13_OK; conn.last_err = wrc; return wrc; end
+            cap:bytes = ks.c_ap_secret
+            next_c = stack_array u8 48
+            if (tls13_update_traffic_secret_suite conn.cipher next_c (bytes_as_ptr cap)) != hl
+              conn.last_err = TLS13_ERR_CRYPTO
+              return TLS13_ERR_CRYPTO
+            end
+            cp = bytes_as_ptr cap
+            for ki in 0..hl; cp[ki] = next_c[ki]; end
+            _ = tls_cipher_state_set conn.writer.cipher conn.cipher cap
+            conn.key_updates_tx += 1
+          end
+          pos += 4 + mlen
+          continue
+        else
+          conn.last_err = TLS13_ERR_HANDSHAKE
+          return TLS13_ERR_HANDSHAKE
+        end
+      end
       continue
     elif ctype == TLS13_REC_ALERT
       if (bytes_len rec) >= 2 && rec[1] == TLS13_ALERT_CLOSE_NOTIFY
