@@ -313,10 +313,14 @@ struct UiWinPlatform
   fn_BitBlt:                      i64
   fn_StretchBlt:                  i64
   fn_SetStretchBltMode:           i64
-  // dwmapi.dll & comdlg32.dll (optional)
+  // dwmapi.dll, comdlg32.dll, shcore.dll & uxtheme.dll (optional)
+  h_uxtheme:                      i64
+  fn_SetProcessDpiAwareness:      i64
   fn_DwmSetWindowAttribute:       i64
   fn_GetOpenFileNameW:            i64
   fn_GetSaveFileNameW:            i64
+  fn_SetPreferredAppMode:         i64
+  fn_FlushMenuThemes:             i64
   // Reusable scratch buffers (zero per-frame allocs)
   w16_scratch: bytes // 4096 B UTF-16LE scratch
   msg_buf:     bytes // 48 B WinMsg scratch
@@ -798,6 +802,7 @@ fn ui_win_open () -> UiWinPlatform effects(read,write,alloc,io,state)
   p.h_shcore   = dl_open("shcore.dll")
   p.h_dwmapi   = dl_open("dwmapi.dll")
   p.h_comdlg32 = dl_open("comdlg32.dll")
+  p.h_uxtheme  = dl_open("uxtheme.dll")
   p.hinstance  = dl_open(0)
   p.is_mock    = 0
 
@@ -860,19 +865,29 @@ fn ui_win_open () -> UiWinPlatform effects(read,write,alloc,io,state)
   p.fn_StretchBlt         = dl_sym(hg, "StretchBlt")
   p.fn_SetStretchBltMode  = dl_sym(hg, "SetStretchBltMode")
 
+  p.fn_SetProcessDpiAwareness = if p.h_shcore != 0 then dl_sym(p.h_shcore, "SetProcessDpiAwareness") else 0 end
   p.fn_DwmSetWindowAttribute = if p.h_dwmapi != 0 then dl_sym(p.h_dwmapi, "DwmSetWindowAttribute") else 0 end
   p.fn_GetOpenFileNameW      = if p.h_comdlg32 != 0 then dl_sym(p.h_comdlg32, "GetOpenFileNameW") else 0 end
   p.fn_GetSaveFileNameW      = if p.h_comdlg32 != 0 then dl_sym(p.h_comdlg32, "GetSaveFileNameW") else 0 end
+  // uxtheme.dll ordinals 135 (SetPreferredAppMode) & 136 (FlushMenuThemes) for dark Win32 popup menus
+  p.fn_SetPreferredAppMode   = if p.h_uxtheme != 0 then dl_sym(p.h_uxtheme, 135) else 0 end
+  p.fn_FlushMenuThemes       = if p.h_uxtheme != 0 then dl_sym(p.h_uxtheme, 136) else 0 end
 
   if p.fn_RegisterClassExW == 0 || p.fn_CreateWindowExW == 0 || p.fn_DefWindowProcW == 0
     return 0
   end
 
-  // Single-init Per-Monitor-V2 DPI awareness (never called twice!)
+  // Single-init Per-Monitor-V2 DPI awareness (fallback to shcore!SetProcessDpiAwareness(2))
   if _uiwin_dpi_init == 0
     _uiwin_dpi_init = 1
+    dpi_ok = 0
     if p.fn_SetProcessDpiAwarenessCtx != 0
-      ffi_call(p.fn_SetProcessDpiAwarenessCtx, _DPI_AWARENESS_PMV2)
+      if ((ffi_call(p.fn_SetProcessDpiAwarenessCtx, _DPI_AWARENESS_PMV2)) & 0xFFFFFFFF) != 0
+        dpi_ok = 1
+      end
+    end
+    if dpi_ok == 0 && p.fn_SetProcessDpiAwareness != 0
+      ffi_call(p.fn_SetProcessDpiAwareness, 2)
     end
   end
 
@@ -936,11 +951,15 @@ fn ui_win_open () -> UiWinPlatform effects(read,write,alloc,io,state)
 
   sys_dpi = 96
   if p.fn_GetDpiForSystem != 0
-    d = ffi_call(p.fn_GetDpiForSystem)
+    d = (ffi_call(p.fn_GetDpiForSystem)) & 0xFFFFFFFF
     if d >= 48 && d <= 960; sys_dpi = d; end
   end
   p.dpi_scale = (f64_from_i64 sys_dpi) / 96.0
   p.dark_mode = 1
+  if p.fn_SetPreferredAppMode != 0
+    ffi_call(p.fn_SetPreferredAppMode, 1) // AllowDark
+    if p.fn_FlushMenuThemes != 0; ffi_call(p.fn_FlushMenuThemes); end
+  end
   return p
 end
 
@@ -1047,7 +1066,7 @@ fn ui_win_window_create (p:UiWinPlatform, title_p: ptr? u8, title_len:i64, width
     ffi_call(p.fn_SetWindowLongPtrW, hwnd, _GWLP_USERDATA, w)
   end
   if p.fn_GetDpiForWindow != 0
-    wd = ffi_call(p.fn_GetDpiForWindow, hwnd)
+    wd = (ffi_call(p.fn_GetDpiForWindow, hwnd)) & 0xFFFFFFFF
     if wd >= 48 && wd <= 960
       w.dpi = wd
       w.scale = (f64_from_i64 wd) / 96.0
@@ -1069,6 +1088,10 @@ end
 fn ui_win_set_dark_mode (w:UiWinWindow, enabled:i64) -> i64 effects(read,write,alloc,io)
   if w == 0 || w.hwnd == 0 || w.plat == 0; return UI_ERR_INVALID_ARG; end
   p:UiWinPlatform = w.plat
+  if p.fn_SetPreferredAppMode != 0
+    ffi_call(p.fn_SetPreferredAppMode, (if enabled != 0 then 1 else 0 end))
+    if p.fn_FlushMenuThemes != 0; ffi_call(p.fn_FlushMenuThemes); end
+  end
   if p.fn_DwmSetWindowAttribute == 0; return UI_ERR_UNSUPPORTED; end
   val_b = bytes_new 4
   v = if enabled != 0 then 1 else 0 end

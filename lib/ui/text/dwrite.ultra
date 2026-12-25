@@ -391,10 +391,35 @@ fn __uidw_tr_noop (_self:i64) -> i64 effects(pure)
   return 0
 end
 
-// `IDWriteTextRenderer::DrawGlyphRun` Win64 COM callback.
-// Win64 passes `baselineOriginX`/`Y` in XMM2/XMM3 and `measuringMode`/`glyphRun` on stack
-// slots 4 & 5 (`[RBP+48]`/`[RBP+56]`), which `ffi_callback_ref` forwards into `mmode` & `grun`.
-fn __uidw_tr_draw_glyph_run (_self:i64, client_ctx:i64, _r8:i64, _r9:i64, mmode:i64, grun:i64) -> i64 effects(read,write,alloc,io)
+// `IDWriteTextRenderer::DrawGlyphRun` COM callback (shared implementation for x64 & ARM64):
+//   - Win64 x86_64: `baselineOriginX`/`Y` occupy XMM2/XMM3, pushing `measuringMode`/`glyphRun` to args 4/5.
+//   - Windows ARM64 (AAPCS64): `baselineOriginX`/`Y` use s0/s1 independently, so `measuringMode`/`glyphRun` arrive in x2/x3 (args 2/3).
+fn ui_dwrite_arch_is_arm64_from_sysinfo (w_proc_arch: i64) -> i64 effects(pure)
+  return if (w_proc_arch & 0xFFFF) == 12 then 1 else 0 end
+end
+
+reg _uidw_arch_checked = 0
+reg _uidw_arch_arm64 = 0
+
+fn __uidw_detect_win_arm64 () -> i64 effects(read,write,alloc,io,state)
+  if (reg_get _uidw_arch_checked) != 0
+    return reg_get _uidw_arch_arm64
+  end
+  reg_set _uidw_arch_checked 1
+  hk = dl_open("kernel32.dll")
+  if hk == 0; return 0; end
+  f_gsi = dl_sym(hk, "GetSystemInfo")
+  if f_gsi == 0; return 0; end
+  si = bytes_new 64
+  for i in 0..64; bytes_push_u8 si 0; end
+  ffi_call(f_gsi, (bytes_as_ptr si))
+  arch_id = si[0] | (si[1] << 8)
+  is_a64 = ui_dwrite_arch_is_arm64_from_sysinfo arch_id
+  reg_set _uidw_arch_arm64 is_a64
+  return is_a64
+end
+
+fn __uidw_tr_draw_glyph_run_impl (client_ctx:i64, mmode:i64, grun:i64) -> i64 effects(read,write,alloc,io)
   if client_ctx == 0 || grun == 0; return 0; end
   st:_UiDWriteDrawState = client_ctx
   run:UiDWriteShapedRun = st.run
@@ -479,6 +504,14 @@ fn __uidw_tr_draw_glyph_run (_self:i64, client_ctx:i64, _r8:i64, _r9:i64, mmode:
   return 0
 end
 
+fn __uidw_tr_draw_glyph_run (_self:i64, client_ctx:i64, _r8:i64, _r9:i64, mmode:i64, grun:i64) -> i64 effects(read,write,alloc,io)
+  return __uidw_tr_draw_glyph_run_impl client_ctx mmode grun
+end
+
+fn __uidw_tr_draw_glyph_run_arm64 (_self:i64, client_ctx:i64, mmode:i64, grun:i64) -> i64 effects(read,write,alloc,io)
+  return __uidw_tr_draw_glyph_run_impl client_ctx mmode grun
+end
+
 reg _uidw_cb_qi = 0
 reg _uidw_cb_addref = 0
 reg _uidw_cb_release = 0
@@ -504,7 +537,14 @@ fn __uidw_ensure_renderer (c:UiDWriteCtx) -> i64 effects(read,write,alloc,io,sta
   cb_pp = reg_get _uidw_cb_ppd
   if cb_pp == 0; cb_pp = ffi_callback_ref(__uidw_tr_ppd); reg_set _uidw_cb_ppd cb_pp; end
   cb_dg = reg_get _uidw_cb_dgr
-  if cb_dg == 0; cb_dg = ffi_callback_ref(__uidw_tr_draw_glyph_run); reg_set _uidw_cb_dgr cb_dg; end
+  if cb_dg == 0
+    if (__uidw_detect_win_arm64) != 0
+      cb_dg = ffi_callback_ref(__uidw_tr_draw_glyph_run_arm64)
+    else
+      cb_dg = ffi_callback_ref(__uidw_tr_draw_glyph_run)
+    end
+    reg_set _uidw_cb_dgr cb_dg
+  end
   cb_np = reg_get _uidw_cb_noop
   if cb_np == 0; cb_np = ffi_callback_ref(__uidw_tr_noop); reg_set _uidw_cb_noop cb_np; end
   if cb_qi == 0 || cb_ar == 0 || cb_rl == 0 || cb_sn == 0 || cb_xf == 0 || cb_pp == 0 || cb_dg == 0 || cb_np == 0
