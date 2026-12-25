@@ -17,7 +17,8 @@
 3. **Version selection:** **Minimal Version Selection (MVS)** with Semantic Import Versioning (`v2+` suffix `/v2`, `/v3`), supporting both three-part semver (`v1.2.3`) and UltraLang two-part (`v0.90`) tags plus commit SHAs.
 4. **Explicit build-time `net` capability & content-addressed cache:** `ultra build`/`run`/`test`/`check` **never** touch the network (fail closed with exit `4` if uncached). Only explicit `ultra get` / `ultra mod download` / `ultra mod tidy` fetch into an immutable, SHA-256 content-addressed cache (`--cache-dir <dir>` overrides OS default; zero new required env vars).
 5. **Integrity & supply chain:** Every fetch and `--frozen` build verifies deterministic `h1:` directory hashes, rejects symlinks and path traversal, and executes **zero** install/build scripts.
-6. **Phased transport:** Phase 1 uses pure-Ultra `http://` + `file://` + `lib/encoding/zlib` + tar + `lib/crypto/sha256`, delegating only `https://`/git transport inside explicit `ultra get`/`mod download` to OS `curl`/`git` so the single `ultra` binary remains static ELF on Linux and 100% `ultraboot`-compatible; Phase 3 adds pure-Ultra TLS 1.3.
+6. **Package proxy & CDN (`https://ultra.leostera.dev/pkg/*`):** A Cloudflare Worker + R2 immutable read-through cache (deployed via `XDG_CONFIG_HOME="$HOME/.config" cf deploy . --profile personal`, identical to the site) serving content-addressed blobs, version lists, `.mod`/`.info` metadata, normalized `.tar.gz`/`.zip` module archives, and optional stdlib/installer mirrors. Clients default to `--proxy https://ultra.leostera.dev/pkg,direct` (bypassable via `--proxy direct`, `--direct <glob>`, or `--offline`) and **always** verify SHA-256 + `h1:` hashes client-side.
+7. **Phased transport:** Phase 1 uses pure-Ultra `http://` + `file://` + `lib/encoding/zlib` + tar + `lib/crypto/sha256`, delegating only `https://`/git transport inside explicit `ultra get`/`mod download` to OS `curl`/`git` so the single `ultra` binary remains static ELF on Linux and 100% `ultraboot`-compatible; Phase 3 adds pure-Ultra TLS 1.3.
 
 ---
 
@@ -254,10 +255,10 @@ All commands live in the single `ultra` binary (no `ultrac` split; all options a
 
 ```text
 ultra mod init <module-path>
-ultra get <module-path>[@<ver|sha|latest>] [--cache-dir <dir>] [--proxy <url>] [--offline]
-ultra get <script.ultra> [--cache-dir <dir>] [--proxy <url>]
-ultra mod tidy [--cache-dir <dir>] [--proxy <url>] [--offline]
-ultra mod download [--cache-dir <dir>] [--proxy <url>] [--frozen]
+ultra get <module-path>[@<ver|sha|latest>] [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--offline]
+ultra get <script.ultra> [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>]
+ultra mod tidy [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--offline]
+ultra mod download [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob,...>] [--frozen]
 ultra mod verify [--cache-dir <dir>] [--vendor]
 ultra mod vendor [--cache-dir <dir>]
 ultra mod graph
@@ -293,41 +294,137 @@ ultra mod graph
 - No new user-facing `ULTRA_*` environment knobs without CLI flag equivalents (`check-env-flags.mjs --strict-no-gaps` stays at 0 gaps).
 
 **Phased rollout:**
-- **Phase 1 (MVP — `v0.91`):** `ultra.mod`, `ultra.lock`, domain-qualified `use`, MVS, `h1:` dirhash, content-addressed cache, `ultra get` + `ultra mod init|download|tidy|verify|vendor|graph`, `--offline`/`--frozen`/`--vendor`/`--cache-dir`, pure-Ultra `file://` + `http://` + OS `curl`/`git` for `https://`, single-file `@ver` support.
-- **Phase 2 (`v0.92`):** Go-style module proxy (`--proxy`), HTML `<meta name="ultra-import">` vanity domains, optional checksum transparency log (`--sumdb`), `ultra mod why` / `ultra mod edit`.
-- **Phase 3 (`v0.93+`):** Pure-Ultra TLS 1.3 client (`lib/crypto/tls`) to drop the `curl` subprocess for `https://` tarballs.
+- **Phase 1 (MVP — `v0.91`):** `ultra.mod`, `ultra.lock`, domain-qualified `use`, MVS, `h1:` dirhash, content-addressed cache, `ultra get` + `ultra mod init|download|tidy|verify|vendor|graph`, `--offline`/`--frozen`/`--vendor`/`--cache-dir`/`--proxy`/`--direct`, pure-Ultra `file://` + `http://` + OS `curl`/`git` for `https://`, single-file `@ver` support, and the Cloudflare Worker proxy/cache at `https://ultra.leostera.dev/pkg/*` (R2 + edge Cache API).
+- **Phase 2 (`v0.92`):** HTML `<meta name="ultra-import">` vanity domains, `/pkg/index` feed + optional checksum transparency log (`--sumdb`), `/pkg/std/@v/*` and `/pkg/releases/*` CDN mirror integration in `install.sh`/`install.ps1`, `ultra mod why` / `ultra mod edit`.
+- **Phase 3 (`v0.93+`):** Pure-Ultra TLS 1.3 client (`lib/crypto/tls`) to drop the `curl` subprocess for `https://` tarballs and proxy fetches.
 
 ---
 
-## 4. Cost, Risk & Verification Plan
+## 4. Proxy & CDN (`https://ultra.leostera.dev/pkg/*`)
 
-### 4.1 Estimated Implementation Cost & Binary Impact
+To give users fast global downloads, protection against upstream repo deletion or tag force-pushes, and cheap MVS metadata resolution without cloning entire git histories, UltraLang ships a read-through **package proxy & CDN** at **`https://ultra.leostera.dev/pkg/*`**.
 
-| Module / Component | Est. LOC (Pure Ultra) | Responsibility |
+### 4.1 Deployment & Architecture (Cloudflare Worker + R2 + Edge Cache)
+
+- **Hosting & deployment:** Runs as a Cloudflare Worker mounted on route `ultra.leostera.dev/pkg/*` (either as a dedicated Worker `sites/ultra-pkg-proxy/` on the existing `ultra.leostera.dev` zone or as a `/pkg/*` handler inside `sites/ultra.leostera.dev/`), deployed identically to the site via the Cloudflare CLI OAuth profile (zero `CLOUDFLARE_API_TOKEN`):
+  ```sh
+  XDG_CONFIG_HOME="$HOME/.config" cf deploy . --profile personal
+  ```
+- **Three-tier storage hierarchy:**
+  1. **L1 — Cloudflare Edge Cache (`caches.default`):** Sub-20ms PoP-local hits for immutable tarballs, `.mod`/`.info` metadata, and content-addressed blobs.
+  2. **L2 — Cloudflare R2 (`ultra-pkg-cache` bucket):** Durable, write-once object store with zero egress fees. Stores normalized archives (`mod/<escaped-mod>/@v/<ver>.{info,mod,tar.gz,zip}`) and raw content-addressed blobs (`blobs/sha256/<64-hex>`).
+  3. **L3 — Upstream VCS Origin:** Public Git hosts (`github.com`, `gitlab.com`, `codeberg.org`, and Phase-2 `<meta name="ultra-import">` hosts) fetched **once** on cold cache miss, normalized, hashed, and persisted write-once to R2.
+
+### 4.2 URL Surface
+
+Uppercase ASCII letters in `<mod>` are case-escaped as `!<lower>` (e.g., `github.com/Acme/Foo` -> `github.com/!acme/!foo`) so URLs and R2/local cache keys remain collision-free on case-insensitive filesystems (macOS APFS, Windows NTFS).
+
+| Endpoint | Response | Mutability / TTL | Purpose |
+|---|---|---|---|
+| `GET /pkg/<mod>/@v/list` | `text/plain` (newline-separated sorted versions) | Mutable (`max-age=300, stale-while-revalidate=600`) | Version discovery for `ultra get <mod>@latest` |
+| `GET /pkg/<mod>/@latest` | `application/json` (`{version, time, h1, tar_sha256}`) | Mutable (`max-age=300, stale-while-revalidate=600`) | Fast single-RTT `@latest` resolution |
+| `GET /pkg/<mod>/@v/<ver>.info` | `application/json` (`{version, time, h1, tar_sha256, origin, commit}`) | **Immutable** (`max-age=31536000, immutable`) | Exact provenance & hashes for `ultra.lock` |
+| `GET /pkg/<mod>/@v/<ver>.mod` | `text/plain` (module's `ultra.mod`, or synthetic `module <mod>\n`) | **Immutable** (`max-age=31536000, immutable`) | Fast MVS graph resolution without downloading full tarballs |
+| `GET /pkg/<mod>/@v/<ver>.tar.gz` | `application/gzip` (canonical normalized USTAR tarball) | **Immutable** (`max-age=31536000, immutable`) | Primary archive format (native pure-Ultra `lib/encoding/zlib`) |
+| `GET /pkg/<mod>/@v/<ver>.zip` | `application/zip` (identical normalized file tree) | **Immutable** (`max-age=31536000, immutable`) | Optional ZIP mirror for Windows/external tooling |
+| `GET /pkg/blobs/sha256/<64-hex>` | `application/octet-stream` (exact raw artifact bytes) | **Immutable** (`max-age=31536000, immutable`) | Content-addressed fetch directly from locked `sha256:` digest |
+| `GET /pkg/index?since=<RFC3339>&limit=<N>` | `application/x-ndjson` (`{path, version, h1, timestamp}` lines) | Append-only (`max-age=60`) | Auditable discovery feed & future transparency log |
+| `GET /pkg/std/@v/<vMAJOR.MINOR>.tar.gz` | `application/gzip` (`lib/**` snapshot for UltraLang release) | **Immutable** (`max-age=31536000, immutable`) | Versioned stdlib mirror (optional offline/IDE/Wasm playground use) |
+| `GET /pkg/releases/<vMAJOR.MINOR>/<asset>` | Release tarball / installer / `SHA256SUMS` | **Immutable** (`max-age=31536000, immutable`) | Read-through CDN mirror of GitHub Releases for `install.sh` / `install.ps1` |
+
+**Archive normalization on ingest:** When the Worker fetches an upstream tarball from GitHub/GitLab/Codeberg on cache miss, it strips the host-specific top-level prefix (`<repo>-<tag>/`), rejects symlinks/hardlinks/device nodes/`..` paths, sorts entries lexicographically, zeroes mtime/uid/gid, re-packs a deterministic USTAR `.tar.gz` rooted at `<mod>@<ver>/`, computes both `tar_sha256` and `h1:`, and writes `blobs/sha256/<tar_sha256>` + `mod/<escaped-mod>/@v/<ver>.{tar.gz,mod,info}` to R2.
+
+### 4.3 Cache Semantics, Cache Keys & Immutability
+
+- **Cache keys:** Canonical normalized URL with query parameters stripped (except `since`/`limit` on `/pkg/index`). `HEAD` shares keys with `GET`.
+- **Headers on immutable endpoints (`.info`, `.mod`, `.tar.gz`, `.zip`, `/pkg/blobs/sha256/*`, `/pkg/std/*`, `/pkg/releases/*`):**
+  - `Cache-Control: public, max-age=31536000, immutable`
+  - `ETag: "sha256:<64-hex>"` (honors `If-None-Match` -> `304 Not Modified`)
+  - `X-Ultra-DirHash: h1:<base64>` and `X-Ultra-Sha256: <64-hex>` (on archive endpoints)
+  - `X-Content-Type-Options: nosniff`
+- **Write-once R2 immutability:** Objects are committed with `R2Bucket.put(key, body, { onlyIf: { etagDoesNotMatch: "*" } })`. Once `<mod>@<ver>` is cached, the Worker **never** overwrites it — downstream builds keep working even if upstream deletes the repository or force-pushes a tag.
+- **Origin-fetch coalescing:** Concurrent cold misses for the same `<mod>@<ver>` coalesce via a short-lived Durable Object / lock key so 100 parallel CI jobs trigger only **1** upstream fetch.
+- **Negative caching:** Upstream `404` / `410` responses cache for `60s` (`Cache-Control: public, max-age=60`) so typos cannot amplify upstream traffic while newly published tags appear within one minute.
+
+### 4.4 Client Resolution: Proxy vs Direct VCS
+
+Clients select proxy behavior exclusively via CLI flags (flags-over-env; no new required `ULTRA_*` env knob):
+
+- **Default:** `--proxy https://ultra.leostera.dev/pkg,direct` (comma-separated fallback list).
+- **`--proxy direct`:** Skip the proxy and fetch directly from origin VCS.
+- **`--proxy off`** (or **`--offline`**): Forbid all network access (local cache / `vendor/` only).
+- **`--direct <glob[,...]>`:** Comma-separated module-path globs that bypass the proxy completely (e.g. `--direct github.com/mycorp/*,git.internal/*` for private repositories; never sends private module names to `ultra.leostera.dev`).
+
+**Resolution flow for `use github.com/x/y` (or single-file `use github.com/x/y@v1.2.0`):**
+
+1. **During `ultra build | run | test | check`:** Neither proxy nor origin VCS is contacted. Resolution reads strictly from `replace` -> `vendor/` -> verified local `<cache-dir>/src/h1/<hex>` (exit `4` if uncached).
+2. **During explicit `ultra get github.com/x/y@v1.2.0` or `ultra mod download`:**
+   - If `github.com/x/y` matches `--direct` or `--proxy direct`: fetch directly from origin VCS, unpack, compute `h1:`, install into `<cache-dir>`.
+   - Otherwise, query proxy first:
+     a. **Metadata/MVS phase:** `GET /pkg/github.com/x/y/@v/v1.2.0.mod` (cheap, few hundred bytes) to build the transitive MVS graph.
+     b. **Artifact phase:**
+        - If `ultra.lock` already pins `sha256:<hex>`, fetch `GET /pkg/blobs/sha256/<hex>` (direct content-addressed L1/L2 hit) or `GET /pkg/github.com/x/y/@v/v1.2.0.tar.gz`.
+        - If proxy returns `404` or `410` and `,direct` is configured in `--proxy`, fall back to direct VCS. Never silently fall back on `5xx` or hash mismatch.
+     c. **Client verification phase:** Client hashes raw archive bytes (`sha256:`), unpacks in pure Ultra, recomputes `h1:` locally, compares against `ultra.lock` (if locked) and proxy's `X-Ultra-DirHash` header (fail closed exit `5` on any discrepancy), then atomically commits to `<cache-dir>/src/h1/<hex>/`.
+
+### 4.5 Integrity (Untrusted Proxy Model)
+
+The proxy is treated as a **performance and availability cache, not a root of trust**:
+
+- The Worker verifies and normalizes archives at ingest and attaches `ETag: "sha256:<hex>"`, `X-Ultra-Sha256`, and `X-Ultra-DirHash: h1:...`.
+- Every `ultra` client **independently recomputes** both `sha256(tarball)` and `h1(unpacked_tree)` using pure-Ultra `lib/crypto/sha256` and rejects any mismatch against `ultra.lock` (exit `5`).
+- A compromised proxy or CDN node **cannot** tamper with any locked dependency or silently substitute code. (Phase 2's optional `--sumdb` transparency log extends this guarantee to first-time `ultra get` fetches as well.)
+
+### 4.6 Abuse Prevention & Worker Resource Limits
+
+| Threat | Guardrail at `ultra.leostera.dev/pkg/*` |
+|---|---|
+| SSRF / internal network probing | Strict public-host validation; reject IPs, `localhost`, `.local`, `.internal`, RFC 1918/4193/6598 ranges, non-HTTPS origins, and non-443 ports before `fetch()` |
+| Tar bombs / storage exhaustion | Hard caps at ingest: `<= 16 MiB` compressed tarball, `<= 64 MiB` unpacked, `<= 10,000` files, `<= 64 KiB` `ultra.mod`, `<= 3` redirect hops, `15s` origin timeout |
+| Cold-miss amplification / origin DoS | Per-IP Worker Rate Limiting: `600 req/min` on L1/L2 cache hits; `20 cold origin fetches/min` (`200/day`) on misses; single-flight coalescing per `<mod>@<ver>` |
+| Path injection / R2 key pollution | Strict module-path & version regex validation at edge (`400 Bad Request` before touching R2/origin) |
+| Malicious / DMCA takedowns | Small KV/config denylist of `<mod>` or `<mod>@<ver>` returning `410 Gone` without mutating unaffected R2 objects |
+
+### 4.7 Offline, Vendoring & Shared Stdlib / Installer Mirrors
+
+- **Offline & vendored builds:** `ultra mod vendor` writes verified modules into `./vendor/`, and `--offline --frozen --vendor` compiles with zero proxy dependency. `ultraboot` CI never contacts `ultra.leostera.dev/pkg/*`.
+- **Reusing the same proxy for stdlib & installers:**
+  - `/pkg/std/@v/<vMAJOR.MINOR>.tar.gz` lets standalone tooling, Wasm playgrounds, or container builds fetch an exact immutable stdlib snapshot by hash (`sha256:`).
+  - `/pkg/releases/<vMAJOR.MINOR>/<asset>` mirrors GitHub Release tarballs, `SHA256SUMS`, and native installers into R2 + Cloudflare edge cache so `install.sh` / `install.ps1` avoid GitHub API rate limits and get fast global edge downloads while keeping identical `SHA256SUMS` verification.
+
+---
+
+## 5. Cost, Risk & Verification Plan
+
+### 5.1 Estimated Implementation Cost & Binary Impact
+
+| Module / Component | Est. LOC | Responsibility |
 |---|---:|---|
-| `lib/pkg/modfile.ultra` | ~250 | `ultra.mod` + `ultra.lock` parser, validator, canonical writer |
-| `lib/pkg/mvs.ultra` | ~200 | Semver + two-part comparator, pseudo-versions, MVS solver |
-| `lib/pkg/dirhash.ultra` | ~180 | Deterministic `h1:` SHA-256 tree hash, symlink/traversal/size guards |
-| `lib/pkg/fetch.ultra` | ~450 | Cache layout, atomic unpack (`lib/encoding/zlib` + tar), `file://` + `http://` + `curl`/`git` adapter |
-| `lib/cli/mod_cmd.ultra` | ~350 | `ultra get` and `ultra mod *` CLI routes + exit codes |
-| `lib/compiler/loader.ultra` (delta) | ~120 | Domain-path classification, `replace`/`vendor`/cache lookup, `mod_root` jail |
-| **Total** | **~1,550 LOC** | **Est. +45–65 KiB (+1.0–1.4%) on single `ultra` binary (~4.74 MB -> ~4.80 MB)** |
+| `lib/pkg/modfile.ultra` | ~250 (Ultra) | `ultra.mod` + `ultra.lock` parser, validator, canonical writer |
+| `lib/pkg/mvs.ultra` | ~200 (Ultra) | Semver + two-part comparator, pseudo-versions, MVS solver |
+| `lib/pkg/dirhash.ultra` | ~180 (Ultra) | Deterministic `h1:` SHA-256 tree hash, symlink/traversal/size guards |
+| `lib/pkg/fetch.ultra` | ~480 (Ultra) | Cache layout, proxy client (`--proxy`/`--direct`), atomic unpack (`lib/encoding/zlib` + tar), `file://` + `http://` + `curl`/`git` adapter |
+| `lib/cli/mod_cmd.ultra` | ~350 (Ultra) | `ultra get` and `ultra mod *` CLI routes + exit codes |
+| `lib/compiler/loader.ultra` (delta) | ~120 (Ultra) | Domain-path classification, `replace`/`vendor`/cache lookup, `mod_root` jail |
+| `sites/ultra-pkg-proxy/` (Cloudflare Worker) | ~450 (TS) | `/pkg/*` Worker router, R2 write-once cache, tarball normalizer, `h1:` hasher, SSRF/size/rate guards, `cloudflare.config.ts` |
+| **Total (compiler binary)** | **~1,580 LOC Ultra** | **Est. +45–65 KiB (+1.0–1.4%) on single `ultra` binary (~4.74 MB -> ~4.80 MB)** |
 
 **Runtime & token overhead:**
 - **Zero-cost when unused:** Single `path_stat("ultra.mod")` walk short-circuits when no remote `use` is present (`< 50 µs`, `0 B` extra RSS).
 - **Program token cost:** `0` added syntax tokens; measured via `evals` suite once implemented.
 - **Policy guards:** `0` undocumented env vars (`check-env-flags.mjs --strict-no-gaps`), `0` legacy pointers (`--deny-legacy-ptrs`), `S2 == S3` byte identity preserved.
 
-### 4.2 Risks & Mitigations
+### 5.2 Risks & Mitigations
 
 | Risk | Mitigation |
 |---|---|
-| Malicious tarball (`../` traversal, symlink escape, tar bomb) | Pure-Ultra unpacker rejects absolute paths, `..`, symlinks, hardlinks, and enforces 64 MiB / 10,000-file caps before `path_rename` |
-| Silent mutation of upstream git tag (tag force-push) | `ultra.lock` pins both `h1:` tree hash and raw `sha256:` archive hash; mismatch aborts with exit `5` |
+| Malicious tarball (`../` traversal, symlink escape, tar bomb) | Both proxy ingest and pure-Ultra client unpacker reject absolute paths, `..`, symlinks, hardlinks, and enforce 16 MiB compressed / 64 MiB unpacked / 10,000-file caps |
+| Silent mutation of upstream git tag (tag force-push) | R2 write-once immutability + `ultra.lock` pinning both `h1:` and `sha256:`; mismatch aborts client with exit `5` |
+| Proxy outage or compromise | Clients fall back to `,direct` on 404/410 (or switch to `--proxy direct` / `--vendor`); client-side `h1:` verification prevents a compromised proxy from injecting code into locked builds |
 | HTTPS tool unavailability on minimal Windows/Linux hosts | Windows 10/11+, macOS, and standard Linux ship `curl`; `--vendor` and `--cache-dir` + `file://`/`http://` require zero external tools; Phase 3 adds pure-Ultra TLS 1.3 |
 | Unaliased symbol collisions across third-party packages | Per-module `mod_id` isolates `_private` and `export`; caller collisions fail closed with actionable `as <alias>` diagnostic |
 
-### 4.3 Concrete Automated Verification Plan (100% Offline in CI)
+### 5.3 Concrete Automated Verification Plan (100% Offline in CI)
 
 All tests run with **zero internet access** using local fixtures and a pure-Ultra loopback HTTP server (`lib/net/server` + `lib/web/http`):
 
@@ -336,21 +433,26 @@ All tests run with **zero internet access** using local fixtures and a pure-Ultr
    - Semver + two-part (`v0.90` == `v0.90.0`) + pseudo-version ordering; MVS diamond & transitive upgrade tests.
    - `h1:` known-answer vectors cross-verified against Go's `dirhash.Hash1`.
    - Security negative tests: tarball with `../escape.ultra`, symlink entry, oversized header, and `use ../../escape` inside a fetched module (all must fail closed).
-2. **Local HTTP + `file://` end-to-end integration test:**
-   - Pure-Ultra HTTP server on `127.0.0.1:<ephemeral>` serves real `.tar.gz` modules (`modA v1.0.0`, `modA v1.1.0`, `modA/v2 v2.0.0`, `modB v1.0.0` requiring `modA v1.1.0`).
-   - Runs `ultra mod init` -> `ultra get` -> `ultra mod tidy` -> `ultra mod verify` -> `ultra build` (native + `--target=wasm`) -> executes built binary and asserts exact output.
-3. **Offline, `--frozen`, tamper, and vendor proofs:**
+2. **Local proxy + direct HTTP/`file://` end-to-end integration test:**
+   - Pure-Ultra HTTP mock proxy on `127.0.0.1:<ephemeral>` implements `/pkg/<mod>/@v/{list,<ver>.info,<ver>.mod,<ver>.tar.gz}` and `/pkg/blobs/sha256/<hex>` for `modA v1.0.0`, `modA v1.1.0`, `modA/v2 v2.0.0`, `modB v1.0.0` (requiring `modA v1.1.0`).
+   - Exercises `ultra mod init` -> `ultra get --proxy http://127.0.0.1:<port>/pkg,direct` -> `ultra mod tidy` -> `ultra mod verify` -> `ultra build` (native + `--target=wasm`) -> executes built binary and asserts exact output.
+   - Verifies `--direct <glob>` skips the mock proxy (0 proxy hits logged) and proxy tamper injection (corrupted tarball bytes with forged `X-Ultra-DirHash`) fails client-side with exit `5`.
+3. **Worker unit/integration tests (Miniflare / local Worker runner):**
+   - Verifies R2 write-once immutability (`onlyIf`), `Cache-Control: immutable` + `ETag` `304`, case-escaping (`!a`), SSRF IP rejection (`400`/`403`), oversized archive rejection (`413`), and rate-limit enforcement (`429`).
+4. **Offline, `--frozen`, tamper, and vendor proofs:**
    - Flip 1 byte in `<cache-dir>/src/h1/<hex>/lib.ultra` -> `ultra mod verify` and `ultra build --frozen` exit `5`.
    - Empty `<cache-dir>` -> `ultra build --offline` exits `4` with remediation hint.
    - `ultra mod vendor` + delete `<cache-dir>` -> `ultra build --offline --frozen --vendor` exits `0` and produces identical output.
-4. **Measured gates before landing Phase 1:**
-   - Record before/after `ultra` binary size, cold vs warm compile ms, peak RSS, `S2 == S3` byte identity, `ultraboot` 3-OS offline pass, `check-env-flags.mjs --strict-no-gaps`, and `evals` generation-token score on a remote-package task.
+5. **Measured gates before landing Phase 1:**
+   - Record before/after `ultra` binary size, cold vs warm compile ms, peak RSS, `S2 == S3` byte identity, `ultraboot` 3-OS offline pass, `check-env-flags.mjs --strict-no-gaps`, Worker p50/p95 cache-hit latency, and `evals` generation-token score on a remote-package task.
 
 ---
 
-## 5. Open Questions for Review
+## 6. Open Questions for Review
 
 1. **Unaliased vs mandatory alias for remote imports:** Should `use github.com/acme/jsonrpc` import exported symbols flat (matching `use std/math`), auto-alias to the last path segment (`jsonrpc.encode`, matching Go), or keep flat-by-default with optional `as <alias>`? *(Current recommendation: flat-by-default + optional `as <alias>` for consistency with local `use std/math`, or auto-alias if Go parity is preferred.)*
 2. **Single-file `@ver` escape hatch:** Keep inline `use github.com/acme/jsonrpc@v1.2.0` for manifest-free scripts, or require `ultra.mod` unconditionally?
-3. **Cache directory on macOS:** Standardize on `$HOME/.cache/ultra/mod` (XDG across Linux & macOS) or macOS-native `$HOME/Library/Caches/ultra/mod`?
-4. **HTTPS in Phase 1:** Confirm `curl`/`git` subprocess inside explicit `ultra get`/`ultra mod download` is acceptable for Phase 1 while keeping `ultra build`/`run`/`test`/`ultraboot` 100% static and offline, or prioritize pure-Ultra TLS 1.3 first.
+3. **Proxy Worker layout:** Deploy `ultra.leostera.dev/pkg/*` as a separate route Worker (`sites/ultra-pkg-proxy/` with its own `cloudflare.config.ts`) or as a `/pkg/*` handler inside `sites/ultra.leostera.dev/`? *(Separate route Worker isolates R2/rate-limit bindings and deploys independently of static site builds.)*
+4. **Default `--proxy` policy:** Enable `--proxy https://ultra.leostera.dev/pkg,direct` by default in Phase 1 (with `--direct <glob>` for private repos), or make the proxy opt-in until stress-tested?
+5. **macOS cache path:** Standardize on `$HOME/.cache/ultra/mod` (XDG across Linux & macOS) or macOS-native `$HOME/Library/Caches/ultra/mod`?
+6. **Phase 1 HTTPS transport:** Confirm isolated OS `curl`/`git` inside explicit `ultra get`/`ultra mod download` is acceptable for Phase 1 while keeping `ultra build`/`run`/`test`/`ultraboot` 100% static and offline, or prioritize pure-Ultra TLS 1.3 first.
