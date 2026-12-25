@@ -1,15 +1,19 @@
-// Pure-UltraLang X.509 v3 Parser, Trust Store Lookup, Hostname Matcher, SPKI Pinning & Chain Verifier
+// Pure-UltraLang X.509 v3 Parser, Trust Store, SPKI Pinning & `rustls-webpki`-Style ServerVerifier
 // (`lib/crypto/x509.ultra`, RFD0039 Track T2)
 //
-// Zero external dependencies (`ext:0`), compiles cleanly for native + Wasm/WASI.
+// Original pure-UltraLang implementation (`ext:0`, native + Wasm/WASI) modeled on the
+// `rustls-webpki` / `rustls::client::WebPkiServerVerifier` architecture and error taxonomy
+// (ISC/Apache-2.0/MIT compatible; no Rust source derived or copied).
+//
 // Strict RFC 5280 / RFC 6125 fail-closed verification:
-//   - Parses DER X.509 certificates (v1/v2/v3, tbsCertificate, signatureAlgorithm,
-//     issuer/subject, validity NotBefore/NotAfter epoch secs, SPKI for ECDSA P-256/P-384,
-//     RSA 2048..4096 PKCS#1 v1.5 + RSA-PSS, Ed25519; SAN dNSName, BasicConstraints CA+pathlen,
-//     KeyUsage, EKU serverAuth, SKI, AKI)
-//   - Hostname matching via SAN dNSName only (RFC 6125 strict single-label wildcard)
-//   - Chain building to trusted root with validity, CA/pathlen/KU/EKU, and signature checks
-//   - SHA-256(SPKI) host pinning (`spki_pin_sha256`, `spki_pin_check`)
+//   - `CertificateError` enum (`Ok`, `Expired`, `NotValidYet`, `UnknownIssuer`, `BadSignature`,
+//     `NameMismatch`, `NotCa`, `PathLenExceeded`, `BadEku`, `BadKeyUsage`, `ChainTooDeep`,
+//     `UnsupportedAlgorithm`, `CriticalExtension`, `PinMismatch`, `Malformed`, `CaUsedAsEndEntity`)
+//   - `ServerName` (`DNS` with strict single-label wildcard + `IP` v4/v6 SAN `iPAddress`)
+//   - `ServerVerifier` with pluggable `verify_sig(alg, spki, msg, sig)` callback (`fn_ref`/`call_ind`)
+//     and built-in pure-Ultra default verifier (ECDSA P-256/P-384, RSA PKCS#1 v1.5 & PSS, Ed25519)
+//   - `server_verifier_verify_server_cert` & `server_verifier_verify_tls13_sig` (RFC 8446 §4.4.3)
+//   - SHA-256(SPKI) host pinning (`spki_pin_sha256`, `spki_pin_check`, `server_verifier_set_spki_pin`)
 
 use crypto/asn1
 use crypto/pem
@@ -18,7 +22,28 @@ use crypto/ecdsa
 use crypto/sha256
 use crypto/sha512
 
-// ---- Verification Verdict Codes ----
+// ---- Explicit `rustls::CertificateError`-Style Enum ----
+
+enum CertificateError
+  Ok                   = 0
+  Expired              = 1
+  NotValidYet          = 2
+  UnknownIssuer        = 3
+  BadSignature         = 4
+  NameMismatch         = 5
+  NotCa                = 6
+  PathLenExceeded      = 7
+  BadEku               = 8
+  BadKeyUsage          = 9
+  ChainTooDeep         = 10
+  UnsupportedAlgorithm = 11
+  CriticalExtension    = 12
+  PinMismatch          = 13
+  Malformed            = 14
+  CaUsedAsEndEntity    = 15
+end
+
+// ---- Legacy Integer Verdict Codes (backwards-compatible with `x509_verify_chain`) ----
 
 const X509_OK                = 0
 const X509_ERR_PARSE         = -1
@@ -35,6 +60,64 @@ const X509_ERR_KEY_USAGE     = -11
 const X509_ERR_DEPTH         = -12
 const X509_ERR_CRITICAL_EXT  = -13
 const X509_ERR_PIN_MISMATCH  = -14
+
+fn cert_error_is_ok (err: i64) -> i64 effects(pure)
+  return if err == CertificateError.Ok then 1 else 0 end
+end
+
+fn cert_error_to_legacy_code (err: i64) -> i64 effects(pure)
+  match err CertificateError
+    CertificateError.Ok                   => return X509_OK
+    CertificateError.Expired              => return X509_ERR_EXPIRED
+    CertificateError.NotValidYet          => return X509_ERR_NOT_YET_VALID
+    CertificateError.UnknownIssuer        => return X509_ERR_UNTRUSTED
+    CertificateError.BadSignature         => return X509_ERR_BAD_SIG
+    CertificateError.NameMismatch         => return X509_ERR_HOSTNAME
+    CertificateError.NotCa                => return X509_ERR_NOT_CA
+    CertificateError.PathLenExceeded      => return X509_ERR_PATHLEN
+    CertificateError.BadEku               => return X509_ERR_EKU
+    CertificateError.BadKeyUsage          => return X509_ERR_KEY_USAGE
+    CertificateError.ChainTooDeep         => return X509_ERR_DEPTH
+    CertificateError.UnsupportedAlgorithm => return X509_ERR_UNSUP_ALG
+    CertificateError.CriticalExtension    => return X509_ERR_CRITICAL_EXT
+    CertificateError.PinMismatch          => return X509_ERR_PIN_MISMATCH
+    CertificateError.Malformed            => return X509_ERR_PARSE
+    CertificateError.CaUsedAsEndEntity    => return X509_ERR_PARSE
+  end
+  return X509_ERR_PARSE
+end
+
+fn cert_error_name (err: i64) -> ptr effects(read)
+  match err CertificateError
+    CertificateError.Ok                   => return "ok"
+    CertificateError.Expired              => return "expired"
+    CertificateError.NotValidYet          => return "not_valid_yet"
+    CertificateError.UnknownIssuer        => return "unknown_issuer"
+    CertificateError.BadSignature         => return "bad_signature"
+    CertificateError.NameMismatch         => return "name_mismatch"
+    CertificateError.NotCa                => return "not_ca"
+    CertificateError.PathLenExceeded      => return "pathlen_exceeded"
+    CertificateError.BadEku               => return "bad_eku"
+    CertificateError.BadKeyUsage          => return "bad_key_usage"
+    CertificateError.ChainTooDeep         => return "chain_too_deep"
+    CertificateError.UnsupportedAlgorithm => return "unsupported_algorithm"
+    CertificateError.CriticalExtension    => return "critical_extension"
+    CertificateError.PinMismatch          => return "pin_mismatch"
+    CertificateError.Malformed            => return "malformed"
+    CertificateError.CaUsedAsEndEntity    => return "ca_used_as_end_entity"
+  end
+  return "malformed"
+end
+
+// ---- `rustls_pki_types::ServerName`-Style Server Identity ----
+
+const SERVER_NAME_DNS = 1
+const SERVER_NAME_IP  = 2
+
+struct ServerName
+  kind: i64
+  val:  bytes
+end
 
 // ---- Algorithm Identifiers ----
 
@@ -98,6 +181,7 @@ struct X509Cert
   has_eku:         i64
   eku_server_auth: i64
   san_dns:         vec    // vec of `bytes` (dNSName entries)
+  san_ips:         vec    // vec of `bytes` (iPAddress 4B IPv4 / 16B IPv6 entries)
   ski_off:         i64
   ski_len:         i64
   aki_off:         i64
@@ -108,6 +192,15 @@ end
 
 struct X509TrustStore
   roots: vec // vec of `X509Cert`
+end
+
+// ---- `rustls::client::WebPkiServerVerifier`-Style Verifier ----
+
+struct ServerVerifier
+  roots:         X509TrustStore
+  verify_sig_cb: i64   // optional fn_ref(alg_spec, spki_der:bytes, msg:bytes, sig:bytes) -> i64 (1=ok,0=bad); 0 => built-in
+  spki_pin:      bytes // optional 32-byte SHA-256(SPKI) leaf pin (0 => disabled)
+  require_eku:   i64   // 1 => require id-kp-serverAuth on leaf (default WebPKI policy)
 end
 
 // ---- Byte-Slice & OID Comparison Helpers ----
@@ -450,6 +543,12 @@ fn _x509_parse_extensions (ext_seq_c: Asn1Cursor, cert: X509Cert) -> i64 effects
           nm = bytes_new gn.val_len
           bytes_push nm (ptr_add dp gn.val_off) gn.val_len
           vec_push cert.san_dns nm
+        elif gn.tag == ASN1_TAG_CTX7_P // iPAddress [7] OCTET STRING (4B IPv4 or 16B IPv6)
+          if gn.val_len == 4 || gn.val_len == 16
+            ipb = bytes_new gn.val_len
+            bytes_push ipb (ptr_add dp gn.val_off) gn.val_len
+            vec_push cert.san_ips ipb
+          end
         end
       end
 
@@ -504,6 +603,7 @@ fn x509_parse_der (der_p: ptr? u8, der_len: i64, out_err: i64[]) -> X509Cert eff
   cert.sig_pss_salt = -1
   cert.pathlen      = -1
   cert.san_dns      = vec_new 4
+  cert.san_ips      = vec_new 2
 
   root = alloc Asn1Cursor
   top = alloc Asn1Cursor
@@ -686,9 +786,158 @@ fn x509_match_hostname (cert: X509Cert, host: ptr? u8, host_len: i64) -> i64 eff
   return 0
 end
 
+// Construct a validated DNS `ServerName` (1..253 printable non-whitespace ASCII bytes, no NUL).
+fn server_name_dns (host: ptr? u8, host_len: i64) -> ServerName effects(read,write,alloc)
+  if host == 0 || host_len <= 0 || host_len > 253; return 0; end
+  hp:ptr u8 = host
+  for i in 0..host_len
+    c = hp[i]
+    if c <= 32 || c >= 127; return 0; end
+  end
+  b = bytes_new host_len
+  bytes_push b hp host_len
+  sn = alloc ServerName
+  sn.kind = SERVER_NAME_DNS
+  sn.val  = b
+  return sn
+end
+
+// Construct an IP `ServerName` from raw 4-byte IPv4 or 16-byte IPv6 address bytes.
+fn server_name_ip (ip_p: ptr? u8, ip_len: i64) -> ServerName effects(read,write,alloc)
+  if ip_p == 0 || (ip_len != 4 && ip_len != 16); return 0; end
+  b = bytes_new ip_len
+  bytes_push b ip_p ip_len
+  sn = alloc ServerName
+  sn.kind = SERVER_NAME_IP
+  sn.val  = b
+  return sn
+end
+
+fn server_name_ip4 (b0: i64, b1: i64, b2: i64, b3: i64) -> ServerName effects(read,write,alloc)
+  b = bytes_new 4
+  bytes_push_u8 b (b0 & 0xFF)
+  bytes_push_u8 b (b1 & 0xFF)
+  bytes_push_u8 b (b2 & 0xFF)
+  bytes_push_u8 b (b3 & 0xFF)
+  sn = alloc ServerName
+  sn.kind = SERVER_NAME_IP
+  sn.val  = b
+  return sn
+end
+
+// Return 1 if `sn` (`DNS` or `IP`) matches any SAN `dNSName` / `iPAddress` in `cert`, else 0.
+fn x509_match_server_name (cert: X509Cert, sn: ServerName) -> i64 effects(read)
+  if cert == 0 || sn == 0 || sn.val == 0; return 0; end
+  if sn.kind == SERVER_NAME_DNS
+    return x509_match_hostname cert (bytes_as_ptr sn.val) (bytes_len sn.val)
+  elif sn.kind == SERVER_NAME_IP
+    if cert.san_ips == 0; return 0; end
+    target_p = bytes_as_ptr sn.val
+    target_l = bytes_len sn.val
+    n = vec_len cert.san_ips
+    for i in 0..n
+      ipb:bytes = cert.san_ips[i]
+      if (_x509_bytes_eq (bytes_as_ptr ipb) (bytes_len ipb) target_p target_l) != 0
+        return 1
+      end
+    end
+    return 0
+  end
+  return 0
+end
+
+// ---- Pluggable Signature Verification Callback (`verify_sig(alg_spec, spki_der, msg, sig)`) ----
+
+// Pack `(sig_alg, pss_salt_len)` into a single `alg_spec` i64 for the 4-arg callback interface:
+//   - Low 8 bits: `X509_SIG_*`
+//   - High bits (>0): `pss_salt_len + 1` (0 => default salt length == hash_len)
+fn x509_pack_alg_spec (sig_alg: i64, pss_salt: i64) -> i64 effects(pure)
+  base = sig_alg & 0xFF
+  if pss_salt >= 0
+    return base | ((pss_salt + 1) << 8)
+  end
+  return base
+end
+
+// Map RFC 8446 §4.2.3 TLS 1.3 `SignatureScheme` to `X509_SIG_*` (0 if unsupported).
+fn x509_tls13_scheme_to_sig_alg (scheme: i64) -> i64 effects(pure)
+  if scheme == 0x0403; return X509_SIG_ECDSA_SHA256; end
+  if scheme == 0x0503; return X509_SIG_ECDSA_SHA384; end
+  if scheme == 0x0804; return X509_SIG_RSA_PSS_SHA256; end
+  if scheme == 0x0805; return X509_SIG_RSA_PSS_SHA384; end
+  if scheme == 0x0806; return X509_SIG_RSA_PSS_SHA512; end
+  if scheme == 0x0807; return X509_SIG_ED25519; end
+  return X509_SIG_UNKNOWN
+end
+
+// Built-in pure-Ultra `verify_sig(alg_spec, spki_der, msg, sig)` callback matching the
+// `rustls-webpki` signature-verification callback contract. Returns 1 if valid, 0 if invalid.
+// Stateless (`effects(read,write,alloc)`), so it can be passed directly via `fn_ref`.
+fn x509_default_verify_sig (alg_spec: i64, spki_der: bytes, msg: bytes, sig: bytes) -> i64 effects(read,write,alloc)
+  if spki_der == 0 || msg == 0 || sig == 0; return 0; end
+  sig_alg  = alg_spec & 0xFF
+  salt_enc = alg_spec >> 8
+  pss_salt = if salt_enc > 0 then (salt_enc - 1) else -1 end
+
+  // Parse SubjectPublicKeyInfo DER into a temporary X509Cert carrier
+  tmp_issuer = alloc X509Cert
+  tmp_issuer.der = spki_der
+  sc = alloc Asn1Cursor
+  if (asn1_cursor_init sc (bytes_as_ptr spki_der) 0 (bytes_len spki_der)) != ASN1_OK; return 0; end
+  if (_x509_parse_spki sc tmp_issuer) != X509_OK || (asn1_cursor_at_end sc) == 0; return 0; end
+
+  id = bytes_as_ptr spki_der
+  msg_p = bytes_as_ptr msg
+  msg_l = bytes_len msg
+  sig_p = bytes_as_ptr sig
+  sig_l = bytes_len sig
+
+  if sig_alg == X509_SIG_ECDSA_SHA256
+    if tmp_issuer.key_alg == X509_KEY_EC_P256
+      return ecdsa_p256_verify_der (ptr_add id tmp_issuer.pub_off) tmp_issuer.pub_len msg_p msg_l sig_p sig_l
+    elif tmp_issuer.key_alg == X509_KEY_EC_P384
+      dg = bytes_new 32
+      if (crypto_sha256_raw msg_p msg_l dg) != 32; return 0; end
+      return ecdsa_p384_verify_hash_der (ptr_add id tmp_issuer.pub_off) tmp_issuer.pub_len (bytes_as_ptr dg) 32 sig_p sig_l
+    end
+    return 0
+  elif sig_alg == X509_SIG_ECDSA_SHA384
+    if tmp_issuer.key_alg == X509_KEY_EC_P384
+      return ecdsa_p384_verify_der (ptr_add id tmp_issuer.pub_off) tmp_issuer.pub_len msg_p msg_l sig_p sig_l
+    elif tmp_issuer.key_alg == X509_KEY_EC_P256
+      dg = bytes_new 48
+      if (sha384_raw msg_p msg_l dg) != 48; return 0; end
+      return ecdsa_p256_verify_hash_der (ptr_add id tmp_issuer.pub_off) tmp_issuer.pub_len (bytes_as_ptr dg) 48 sig_p sig_l
+    end
+    return 0
+  elif sig_alg == X509_SIG_ED25519
+    if tmp_issuer.key_alg != X509_KEY_ED25519; return 0; end
+    return ed25519_verify (ptr_add id tmp_issuer.pub_off) tmp_issuer.pub_len msg_p msg_l sig_p sig_l
+  elif sig_alg == X509_SIG_RSA_SHA256
+    if tmp_issuer.key_alg != X509_KEY_RSA; return 0; end
+    return rsa_verify_pkcs1v15 RSA_HASH_SHA256 (ptr_add id tmp_issuer.rsa_n_off) tmp_issuer.rsa_n_len (ptr_add id tmp_issuer.rsa_e_off) tmp_issuer.rsa_e_len msg_p msg_l sig_p sig_l
+  elif sig_alg == X509_SIG_RSA_SHA384
+    if tmp_issuer.key_alg != X509_KEY_RSA; return 0; end
+    return rsa_verify_pkcs1v15 RSA_HASH_SHA384 (ptr_add id tmp_issuer.rsa_n_off) tmp_issuer.rsa_n_len (ptr_add id tmp_issuer.rsa_e_off) tmp_issuer.rsa_e_len msg_p msg_l sig_p sig_l
+  elif sig_alg == X509_SIG_RSA_SHA512
+    if tmp_issuer.key_alg != X509_KEY_RSA; return 0; end
+    return rsa_verify_pkcs1v15 RSA_HASH_SHA512 (ptr_add id tmp_issuer.rsa_n_off) tmp_issuer.rsa_n_len (ptr_add id tmp_issuer.rsa_e_off) tmp_issuer.rsa_e_len msg_p msg_l sig_p sig_l
+  elif sig_alg == X509_SIG_RSA_PSS_SHA256
+    if tmp_issuer.key_alg != X509_KEY_RSA; return 0; end
+    return rsa_verify_pss RSA_HASH_SHA256 pss_salt (ptr_add id tmp_issuer.rsa_n_off) tmp_issuer.rsa_n_len (ptr_add id tmp_issuer.rsa_e_off) tmp_issuer.rsa_e_len msg_p msg_l sig_p sig_l
+  elif sig_alg == X509_SIG_RSA_PSS_SHA384
+    if tmp_issuer.key_alg != X509_KEY_RSA; return 0; end
+    return rsa_verify_pss RSA_HASH_SHA384 pss_salt (ptr_add id tmp_issuer.rsa_n_off) tmp_issuer.rsa_n_len (ptr_add id tmp_issuer.rsa_e_off) tmp_issuer.rsa_e_len msg_p msg_l sig_p sig_l
+  elif sig_alg == X509_SIG_RSA_PSS_SHA512
+    if tmp_issuer.key_alg != X509_KEY_RSA; return 0; end
+    return rsa_verify_pss RSA_HASH_SHA512 pss_salt (ptr_add id tmp_issuer.rsa_n_off) tmp_issuer.rsa_n_len (ptr_add id tmp_issuer.rsa_e_off) tmp_issuer.rsa_e_len msg_p msg_l sig_p sig_l
+  end
+  return 0
+end
+
 // ---- Cryptographic Signature Verification (child signed by issuer) ----
 
-fn x509_verify_sig (child: X509Cert, issuer: X509Cert) -> i64 effects(read,write,alloc,state)
+fn x509_verify_sig (child: X509Cert, issuer: X509Cert) -> i64 effects(read,write,alloc)
   if child == 0 || issuer == 0; return 0; end
   cd = bytes_as_ptr child.der
   id = bytes_as_ptr issuer.der
@@ -820,12 +1069,63 @@ fn x509_trust_store_find (st: X509TrustStore, subj_p: ptr? u8, subj_len: i64, ak
   return fallback
 end
 
-// ---- Full X.509 Chain Verification ----
+// ---- `ServerVerifier` (`rustls-webpki` Entry Points) & Chain Verification ----
 
-fn _x509_check_time (cert: X509Cert, now_secs: i64) -> i64 effects(read)
-  if now_secs < cert.not_before; return X509_ERR_NOT_YET_VALID; end
-  if now_secs > cert.not_after; return X509_ERR_EXPIRED; end
-  return X509_OK
+fn server_verifier_new (roots: X509TrustStore) -> ServerVerifier effects(read,write,alloc)
+  v = alloc ServerVerifier
+  v.roots         = roots
+  v.verify_sig_cb = 0
+  v.spki_pin      = 0
+  v.require_eku   = 1
+  return v
+end
+
+// Construct a `ServerVerifier` with a custom 4-arg signature verification callback:
+//   `fn cb (alg_spec: i64, spki_der: bytes, msg: bytes, sig: bytes) -> i64` (1=valid, 0=invalid).
+fn server_verifier_with_sig_cb (roots: X509TrustStore, verify_sig_cb: i64) -> ServerVerifier effects(read,write,alloc)
+  v = server_verifier_new roots
+  v.verify_sig_cb = verify_sig_cb
+  return v
+end
+
+// Attach an expected 32-byte raw SHA-256(SPKI) leaf pin to `v`. Returns 1 on success, 0 on bad pin.
+fn server_verifier_set_spki_pin (v: ServerVerifier, pin32: ptr? u8, pin_len: i64) -> i64 effects(read,write,alloc)
+  if v == 0 || pin32 == 0 || pin_len != 32; return 0; end
+  b = bytes_new 32
+  bytes_push b pin32 32
+  v.spki_pin = b
+  return 1
+end
+
+fn _x509_slice_bytes (src: bytes, off: i64, len: i64) -> bytes effects(read,write,alloc)
+  out = bytes_new (if len > 0 then len else 1 end)
+  if src != 0 && len > 0
+    bytes_push out (ptr_add (bytes_as_ptr src) off) len
+  end
+  return out
+end
+
+fn _sv_verify_cert_sig (v: ServerVerifier, child: X509Cert, issuer: X509Cert) -> i64 effects(read,write,alloc)
+  if v != 0 && v.verify_sig_cb != 0
+    alg_spec = x509_pack_alg_spec child.sig_alg child.sig_pss_salt
+    spki_b   = _x509_slice_bytes issuer.der issuer.spki_off issuer.spki_len
+    tbs_b    = _x509_slice_bytes child.der  child.tbs_off   child.tbs_len
+    sig_b    = _x509_slice_bytes child.der  child.sig_off   child.sig_len
+    return call_ind v.verify_sig_cb alg_spec spki_b tbs_b sig_b
+  end
+  return x509_verify_sig child issuer
+end
+
+fn _x509_parse_err_to_cert_err (rc: i64) -> i64 effects(pure)
+  if rc == X509_ERR_CRITICAL_EXT; return CertificateError.CriticalExtension; end
+  if rc == X509_ERR_UNSUP_ALG; return CertificateError.UnsupportedAlgorithm; end
+  return CertificateError.Malformed
+end
+
+fn _x509_check_time_err (cert: X509Cert, now_secs: i64) -> i64 effects(read)
+  if now_secs < cert.not_before; return CertificateError.NotValidYet; end
+  if now_secs > cert.not_after; return CertificateError.Expired; end
+  return CertificateError.Ok
 end
 
 fn _x509_name_eq_issuer_subject (child: X509Cert, issuer: X509Cert) -> i64 effects(read)
@@ -841,54 +1141,69 @@ fn _x509_aki_matches_ski (child: X509Cert, issuer: X509Cert) -> i64 effects(read
   return _x509_bytes_eq (ptr_add cd child.aki_off) child.aki_len (ptr_add id issuer.ski_off) issuer.ski_len
 end
 
-fn _x509_check_ca_constraints (ca: X509Cert, is_root: i64, inter_below: i64, now_secs: i64) -> i64 effects(read)
-  tc = _x509_check_time ca now_secs
-  if tc != X509_OK; return tc; end
+fn _x509_check_ca_constraints_err (ca: X509Cert, is_root: i64, inter_below: i64, now_secs: i64) -> i64 effects(read)
+  tc = _x509_check_time_err ca now_secs
+  if tc != CertificateError.Ok; return tc; end
   // v3 CAs (and all intermediates) MUST have BasicConstraints CA=true
   if is_root == 0 || ca.version >= 2
-    if ca.has_bc == 0 || ca.is_ca == 0; return X509_ERR_NOT_CA; end
+    if ca.has_bc == 0 || ca.is_ca == 0; return CertificateError.NotCa; end
   end
   if ca.has_ku != 0 && (ca.ku_bits & X509_KU_KEY_CERT_SIGN) == 0
-    return X509_ERR_KEY_USAGE
+    return CertificateError.BadKeyUsage
   end
   if is_root == 0 && ca.has_eku != 0 && ca.eku_server_auth == 0
-    return X509_ERR_EKU
+    return CertificateError.BadEku
   end
   if ca.has_pathlen != 0 && inter_below > ca.pathlen
-    return X509_ERR_PATHLEN
+    return CertificateError.PathLenExceeded
   end
-  return X509_OK
+  return CertificateError.Ok
 end
 
-// Verify a TLS server certificate chain:
-//   - `leaf_der`: DER-encoded leaf certificate (`bytes`)
-//   - `intermediates`: `vec` of DER-encoded intermediate certificates (`bytes`, may be null/empty)
-//   - `store`: `X509TrustStore` of trusted root CAs
-//   - `hostname`, `host_len`: expected DNS hostname (matched strictly against leaf SAN dNSName)
-//   - `now_secs`: current Unix epoch timestamp in seconds
-// Returns `X509_OK` (0) on full cryptographic & policy success, or a negative `X509_ERR_*` code.
-fn x509_verify_chain (leaf_der: bytes, intermediates: vec, store: X509TrustStore, hostname: ptr? u8, host_len: i64, now_secs: i64) -> i64 effects(read,write,alloc,state)
-  if leaf_der == 0 || store == 0; return X509_ERR_PARSE; end
+// `rustls::client::WebPkiServerVerifier::verify_server_cert`-style entry point.
+// Verifies `end_entity` + `intermediates` against `v.roots`, `server_name`, `now_secs`,
+// optional `v.spki_pin`, and signature verifier (`v.verify_sig_cb` or built-in pure-Ultra default).
+// Returns a `CertificateError` discriminant (`CertificateError.Ok` == 0 on success).
+fn server_verifier_verify_server_cert (v: ServerVerifier, end_entity: bytes, intermediates: vec, server_name: ServerName, now_secs: i64) -> i64 effects(read,write,alloc)
+  if v == 0 || v.roots == 0 || end_entity == 0; return CertificateError.Malformed; end
 
   err = array i64 1
-  leaf = x509_parse_der (bytes_as_ptr leaf_der) (bytes_len leaf_der) err
-  if leaf == 0; return err[0]; end
+  leaf = x509_parse_der (bytes_as_ptr end_entity) (bytes_len end_entity) err
+  if leaf == 0; return _x509_parse_err_to_cert_err err[0]; end
 
-  // 1. Leaf validity window
-  tc = _x509_check_time leaf now_secs
-  if tc != X509_OK; return tc; end
-
-  // 2. Leaf EKU must authorize serverAuth (strict WebPKI / TLS server policy)
-  if leaf.eku_server_auth == 0
-    return X509_ERR_EKU
+  // 1. Reject CA certificates misused as end-entity server certs (`webpki::Error::CaUsedAsEndEntity`)
+  if leaf.is_ca != 0
+    return CertificateError.CaUsedAsEndEntity
   end
 
-  // 3. Leaf hostname must match SAN dNSName
-  if (x509_match_hostname leaf hostname host_len) == 0
-    return X509_ERR_HOSTNAME
+  // 2. Leaf validity window (`now_secs` supplied by caller; never calls monotonic `clock_ns`)
+  tc = _x509_check_time_err leaf now_secs
+  if tc != CertificateError.Ok; return tc; end
+
+  // 3. Leaf EKU (`id-kp-serverAuth`) & KeyUsage (digitalSignature / keyEncipherment)
+  if v.require_eku != 0 && leaf.eku_server_auth == 0
+    return CertificateError.BadEku
+  end
+  if leaf.has_eku != 0 && leaf.eku_server_auth == 0
+    return CertificateError.BadEku
+  end
+  if leaf.has_ku != 0 && (leaf.ku_bits & (X509_KU_DIGITAL_SIG | X509_KU_KEY_ENCIPHER)) == 0
+    return CertificateError.BadKeyUsage
   end
 
-  // 4. Pre-parse supplied intermediates
+  // 4. ServerName match strictly against SAN `dNSName` / `iPAddress` (never Subject CN)
+  if server_name == 0 || (x509_match_server_name leaf server_name) == 0
+    return CertificateError.NameMismatch
+  end
+
+  // 5. Optional SHA-256(SPKI) leaf pin check
+  if v.spki_pin != 0 && (bytes_len v.spki_pin) == 32
+    if (spki_pin_check leaf (bytes_as_ptr v.spki_pin) 32) == 0
+      return CertificateError.PinMismatch
+    end
+  end
+
+  // 6. Pre-parse supplied intermediates
   n_inter = if intermediates != 0 then (vec_len intermediates) else 0 end
   parsed_inter = vec_new (if n_inter > 0 then n_inter else 1 end)
   used = array i64 (if n_inter > 0 then n_inter else 1 end)
@@ -896,43 +1211,44 @@ fn x509_verify_chain (leaf_der: bytes, intermediates: vec, store: X509TrustStore
     used[i] = 0
     id_b:bytes = intermediates[i]
     ic = x509_parse_der (bytes_as_ptr id_b) (bytes_len id_b) err
-    if ic == 0; return err[0]; end
+    if ic == 0; return _x509_parse_err_to_cert_err err[0]; end
     vec_push parsed_inter ic
   end
 
-  // 5. Build chain from `leaf` up to a trusted root in `store`
+  // 7. Build chain from `leaf` up to a trusted root in `v.roots`
+  store = v.roots
   cur:X509Cert = leaf
   inter_below = 0 // number of intermediate CAs strictly below the candidate issuer
   n_roots = x509_trust_store_count store
-  last_sig_err = 0
-  last_policy_err = 0
+  last_sig_err = CertificateError.Ok
+  last_policy_err = CertificateError.Ok
 
   for step in 0..(X509_MAX_CHAIN_DEPTH + 1)
     if cur.sig_alg == X509_SIG_UNKNOWN
-      return X509_ERR_UNSUP_ALG
+      return CertificateError.UnsupportedAlgorithm
     end
 
-    // 5a. Check if any trusted root in `store` directly signs `cur`
+    // 7a. Check if any trusted root in `store` directly signs `cur`
     for ri in 0..n_roots
       root:X509Cert = store.roots[ri]
       if (_x509_name_eq_issuer_subject cur root) == 0; continue; end
       if (_x509_aki_matches_ski cur root) == 0; continue; end
-      if (x509_verify_sig cur root) != 0
-        rc_ca = _x509_check_ca_constraints root 1 inter_below now_secs
-        if rc_ca == X509_OK
-          return X509_OK
+      if (_sv_verify_cert_sig v cur root) != 0
+        rc_ca = _x509_check_ca_constraints_err root 1 inter_below now_secs
+        if rc_ca == CertificateError.Ok
+          return CertificateError.Ok
         end
         last_policy_err = rc_ca
       else
-        last_sig_err = X509_ERR_BAD_SIG
+        last_sig_err = CertificateError.BadSignature
       end
     end
 
     if step >= X509_MAX_CHAIN_DEPTH
-      return X509_ERR_DEPTH
+      return CertificateError.ChainTooDeep
     end
 
-    // 5b. Find next unvisited intermediate CA signing `cur`
+    // 7b. Find next unvisited intermediate CA signing `cur`
     found_idx = -1
     for ii in 0..n_inter
       if used[ii] != 0; continue; end
@@ -955,25 +1271,57 @@ fn x509_verify_chain (leaf_der: bytes, intermediates: vec, store: X509TrustStore
     end
 
     if found_idx < 0
-      if last_policy_err != 0; return last_policy_err; end
-      if last_sig_err != 0; return last_sig_err; end
-      return X509_ERR_UNTRUSTED
+      if last_policy_err != CertificateError.Ok; return last_policy_err; end
+      if last_sig_err != CertificateError.Ok; return last_sig_err; end
+      return CertificateError.UnknownIssuer
     end
 
     used[found_idx] = 1
     next_ca:X509Cert = parsed_inter[found_idx]
-    rc_ca = _x509_check_ca_constraints next_ca 0 inter_below now_secs
-    if rc_ca != X509_OK
+    rc_ca = _x509_check_ca_constraints_err next_ca 0 inter_below now_secs
+    if rc_ca != CertificateError.Ok
       return rc_ca
     end
-    if (x509_verify_sig cur next_ca) == 0
-      return X509_ERR_BAD_SIG
+    if (_sv_verify_cert_sig v cur next_ca) == 0
+      return CertificateError.BadSignature
     end
     cur = next_ca
     inter_below = inter_below + 1
   end
 
-  return X509_ERR_DEPTH
+  return CertificateError.ChainTooDeep
+end
+
+// `rustls::client::ServerCertVerifier::verify_tls13_signature`-style entry point for RFC 8446
+// `CertificateVerify`: verifies `sig` over `msg` using `end_entity`'s SPKI and TLS 1.3 `scheme`.
+// Returns `CertificateError.Ok` on success, or `Malformed` / `UnsupportedAlgorithm` / `BadSignature`.
+fn server_verifier_verify_tls13_sig (v: ServerVerifier, scheme: i64, end_entity: bytes, msg: bytes, sig: bytes) -> i64 effects(read,write,alloc)
+  if v == 0 || end_entity == 0 || msg == 0 || sig == 0; return CertificateError.Malformed; end
+  sig_alg = x509_tls13_scheme_to_sig_alg scheme
+  if sig_alg == X509_SIG_UNKNOWN; return CertificateError.UnsupportedAlgorithm; end
+  err = array i64 1
+  leaf = x509_parse_der (bytes_as_ptr end_entity) (bytes_len end_entity) err
+  if leaf == 0; return _x509_parse_err_to_cert_err err[0]; end
+
+  alg_spec = x509_pack_alg_spec sig_alg -1
+  spki_b   = _x509_slice_bytes leaf.der leaf.spki_off leaf.spki_len
+  ok = 0
+  if v.verify_sig_cb != 0
+    ok = call_ind v.verify_sig_cb alg_spec spki_b msg sig
+  else
+    ok = x509_default_verify_sig alg_spec spki_b msg sig
+  end
+  return if ok != 0 then CertificateError.Ok else CertificateError.BadSignature end
+end
+
+// Convenience wrapper matching the original `x509_verify_chain` signature (returns `X509_OK` / `X509_ERR_*`).
+fn x509_verify_chain (leaf_der: bytes, intermediates: vec, store: X509TrustStore, hostname: ptr? u8, host_len: i64, now_secs: i64) -> i64 effects(read,write,alloc)
+  if leaf_der == 0 || store == 0; return X509_ERR_PARSE; end
+  sn = server_name_dns hostname host_len
+  if sn == 0; return X509_ERR_HOSTNAME; end
+  v = server_verifier_new store
+  ce = server_verifier_verify_server_cert v leaf_der intermediates sn now_secs
+  return cert_error_to_legacy_code ce
 end
 
 // ---- Inline Unit Tests ----

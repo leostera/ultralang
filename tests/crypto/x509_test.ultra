@@ -191,3 +191,99 @@ test x509_trust_store_and_verify_timing
   t1 = clock_ns
   assert (t1 >= t0)
 end
+
+// ---- `rustls-webpki` ServerVerifier, Pluggable Callback, IP ServerName & TLS 1.3 Sig Tests ----
+
+fn _custom_verify_sig_cb (alg_spec: i64, spki_der: bytes, msg: bytes, sig: bytes) -> i64 effects(read,write,alloc)
+  return x509_default_verify_sig alg_spec spki_der msg sig
+end
+
+fn _reject_verify_sig_cb (alg_spec: i64, spki_der: bytes, msg: bytes, sig: bytes) -> i64 effects(pure)
+  _ = alg_spec; _ = spki_der; _ = msg; _ = sig
+  return 0
+end
+
+// 10. `ServerVerifier` enum verdicts, CA-used-as-end-entity, SPKI pin mismatch, and custom callback
+test webpki_server_verifier_and_pluggable_sig_cb
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  leaf  = _load_pem_cert_der "tests/crypto/fixtures/p256_leaf.pem" 35
+  inters = vec_new 2
+  vec_push inters inter
+
+  sn_ok  = server_name_dns "ultra.leostera.dev" 18
+  sn_bad = server_name_dns "wrong.example.org" 17
+
+  // Default verifier: enum verdicts
+  v_def = server_verifier_new st
+  assert_eq (server_verifier_verify_server_cert v_def leaf inters sn_ok FIX_NOW_VALID) CertificateError.Ok
+  assert_eq (server_verifier_verify_server_cert v_def leaf inters sn_ok FIX_NOW_EXPIRED) CertificateError.Expired
+  assert_eq (server_verifier_verify_server_cert v_def leaf inters sn_ok FIX_NOW_BEFORE) CertificateError.NotValidYet
+  assert_eq (server_verifier_verify_server_cert v_def leaf inters sn_bad FIX_NOW_VALID) CertificateError.NameMismatch
+  // CA cert presented as end-entity -> CaUsedAsEndEntity
+  assert_eq (server_verifier_verify_server_cert v_def inter inters sn_ok FIX_NOW_VALID) CertificateError.CaUsedAsEndEntity
+
+  // Pluggable 4-arg verify_sig(alg_spec, spki_der, msg, sig) callback via fn_ref/call_ind
+  // Both direct `fn_ref x509_default_verify_sig` and user wrapper `fn_ref _custom_verify_sig_cb` work!
+  v_cb1 = server_verifier_with_sig_cb st (fn_ref x509_default_verify_sig)
+  assert_eq (server_verifier_verify_server_cert v_cb1 leaf inters sn_ok FIX_NOW_VALID) CertificateError.Ok
+  v_cb2 = server_verifier_with_sig_cb st (fn_ref _custom_verify_sig_cb)
+  assert_eq (server_verifier_verify_server_cert v_cb2 leaf inters sn_ok FIX_NOW_VALID) CertificateError.Ok
+
+  // Rejecting callback fails closed with BadSignature
+  v_rej = server_verifier_with_sig_cb st (fn_ref _reject_verify_sig_cb)
+  assert_eq (server_verifier_verify_server_cert v_rej leaf inters sn_ok FIX_NOW_VALID) CertificateError.BadSignature
+
+  // SPKI pin check integrated into ServerVerifier
+  err = array i64 1
+  lc = x509_parse_der (bytes_as_ptr leaf) (bytes_len leaf) err
+  pin = bytes_new 32
+  assert_eq (spki_pin_sha256 lc pin) 32
+  assert_eq (server_verifier_set_spki_pin v_def (bytes_as_ptr pin) 32) 1
+  assert_eq (server_verifier_verify_server_cert v_def leaf inters sn_ok FIX_NOW_VALID) CertificateError.Ok
+  pin[0] = pin[0] ^ 0xFF
+  assert_eq (server_verifier_set_spki_pin v_def (bytes_as_ptr pin) 32) 1
+  assert_eq (server_verifier_verify_server_cert v_def leaf inters sn_ok FIX_NOW_VALID) CertificateError.PinMismatch
+end
+
+// 11. `ServerName` IP SAN matching (IPv4 127.0.0.1 + DNS SAN)
+test webpki_server_name_ip_san
+  st = _store_with_pem "tests/crypto/fixtures/ip_san_root.pem" 37
+  leaf = _load_pem_cert_der "tests/crypto/fixtures/ip_san_leaf.pem" 37
+  empty = vec_new 1
+  v = server_verifier_new st
+
+  ip_ok  = server_name_ip4 127 0 0 1
+  ip_bad = server_name_ip4 127 0 0 2
+  dns_ok = server_name_dns "ip.example.org" 14
+
+  assert_eq (server_verifier_verify_server_cert v leaf empty ip_ok  FIX_NOW_VALID) CertificateError.Ok
+  assert_eq (server_verifier_verify_server_cert v leaf empty ip_bad FIX_NOW_VALID) CertificateError.NameMismatch
+  assert_eq (server_verifier_verify_server_cert v leaf empty dns_ok FIX_NOW_VALID) CertificateError.Ok
+end
+
+// 12. `server_verifier_verify_tls13_sig` (RFC 8446 CertificateVerify glue via SPKI + callback)
+test webpki_verify_tls13_signature_glue
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter_der = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  leaf_der  = _load_pem_cert_der "tests/crypto/fixtures/p256_leaf.pem" 35
+  err = array i64 1
+  leaf_c = x509_parse_der (bytes_as_ptr leaf_der) (bytes_len leaf_der) err
+  assert leaf_c != 0
+
+  // Use leaf's TBS + DER signature (signed by inter's P-256 key) to exercise TLS 1.3 0x0403 verification
+  msg = bytes_new leaf_c.tbs_len
+  bytes_push msg (ptr_add (bytes_as_ptr leaf_c.der) leaf_c.tbs_off) leaf_c.tbs_len
+  sig = bytes_new leaf_c.sig_len
+  bytes_push sig (ptr_add (bytes_as_ptr leaf_c.der) leaf_c.sig_off) leaf_c.sig_len
+
+  v = server_verifier_with_sig_cb st (fn_ref _custom_verify_sig_cb)
+  assert_eq (server_verifier_verify_tls13_sig v 0x0403 inter_der msg sig) CertificateError.Ok
+
+  // Unsupported legacy RSA-PKCS1-SHA1 scheme (0x0201) -> UnsupportedAlgorithm
+  assert_eq (server_verifier_verify_tls13_sig v 0x0201 inter_der msg sig) CertificateError.UnsupportedAlgorithm
+
+  // Tampered message -> BadSignature
+  msg[0] = msg[0] ^ 0xFF
+  assert_eq (server_verifier_verify_tls13_sig v 0x0403 inter_der msg sig) CertificateError.BadSignature
+end
