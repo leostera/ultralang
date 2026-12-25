@@ -358,6 +358,15 @@ export function buildAllPackages({ root, version, outDir, commit, time }) {
     }
   }
 
+  const stdPinSnippet = [
+    `  // ULTRA_STD_VERSION`,
+    `  bytes_push out "${version}" ${Buffer.byteLength(version, "utf8")}`,
+    `  // ULTRA_STD_H1`,
+    `  bytes_push out "${stdResult.h1}" ${Buffer.byteLength(stdResult.h1, "utf8")}`,
+    `  // ULTRA_STD_SHA256`,
+    `  bytes_push out "${stdResult.tar_sha256}" ${Buffer.byteLength(stdResult.tar_sha256, "utf8")}`,
+  ].join("\n");
+
   const pins = {
     schema_version: 1,
     version,
@@ -365,15 +374,40 @@ export function buildAllPackages({ root, version, outDir, commit, time }) {
     time,
     std: stdResult,
     cf: cfResult,
-    std_pin_ultra: [
-      `const ULTRA_STD_VERSION = "${version}"`,
-      `const ULTRA_STD_H1      = "${stdResult.h1}"`,
-      `const ULTRA_STD_SHA256  = "${stdResult.tar_sha256}"`,
-    ].join("\n"),
+    std_pin_ultra: stdPinSnippet,
   };
 
   fs.writeFileSync(path.join(outDir, "pins.json"), `${JSON.stringify(pins, null, 2)}\n`, "utf8");
   return pins;
+}
+
+function stampStdPinFile(pinFilePath, pins) {
+  if (!fs.existsSync(pinFilePath)) {
+    fail(`--stamp target not found: ${pinFilePath}`);
+  }
+  const orig = fs.readFileSync(pinFilePath, "utf8");
+  const replacements = [
+    { marker: "ULTRA_STD_VERSION", value: pins.version },
+    { marker: "ULTRA_STD_H1", value: pins.std.h1 },
+    { marker: "ULTRA_STD_SHA256", value: pins.std.tar_sha256 },
+  ];
+  let updated = orig;
+  for (const { marker, value } of replacements) {
+    const byteLen = Buffer.byteLength(value, "utf8");
+    const re = new RegExp(
+      `([ \\t]*// ${marker}\\r?\\n[ \\t]*bytes_push out )"[^"]*" \\d+`,
+      "g"
+    );
+    const matches = [...updated.matchAll(re)];
+    if (matches.length !== 1) {
+      fail(
+        `${pinFilePath}: expected exactly 1 '// ${marker}' bytes_push marker, found ${matches.length}`
+      );
+    }
+    updated = updated.replace(re, `$1"${value}" ${byteLen}`);
+  }
+  fs.writeFileSync(pinFilePath, updated, "utf8");
+  return { path: pinFilePath, changed: updated !== orig };
 }
 
 function runSelfTest() {
@@ -425,7 +459,40 @@ function runSelfTest() {
     }
     if (!rejectedLink) throw new Error("failed to reject symlink in package tree");
 
-    console.log("build-pkgs.mjs --self-test PASS (determinism, std/cf split, worker_shim.mjs, patch-tag rejection, symlink rejection)");
+    // 4. --stamp deterministic round-trip & idempotency
+    const fakePin = path.join(tmp, "std_pin.ultra");
+    fs.writeFileSync(
+      fakePin,
+      [
+        "fn ultra_std_version_push (out:bytes) effects(read,write,alloc)",
+        "  // ULTRA_STD_VERSION",
+        '  bytes_push out "v0.89" 5',
+        "  return 0",
+        "end",
+        "fn ultra_std_h1_push (out:bytes) effects(read,write,alloc)",
+        "  // ULTRA_STD_H1",
+        '  bytes_push out "" 0',
+        "  return 0",
+        "end",
+        "fn ultra_std_sha256_push (out:bytes) effects(read,write,alloc)",
+        "  // ULTRA_STD_SHA256",
+        '  bytes_push out "" 0',
+        "  return 0",
+        "end",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    const s1 = stampStdPinFile(fakePin, p1);
+    if (!s1.changed) throw new Error("--stamp should report changed=true on first stamp");
+    const stamped1 = fs.readFileSync(fakePin, "utf8");
+    if (!stamped1.includes(`bytes_push out "v0.90" 5`)) throw new Error("--stamp missing version");
+    if (!stamped1.includes(`bytes_push out "${p1.std.h1}" 47`)) throw new Error("--stamp missing h1");
+    if (!stamped1.includes(`bytes_push out "${p1.std.tar_sha256}" 64`)) throw new Error("--stamp missing sha256");
+    const s2 = stampStdPinFile(fakePin, p1);
+    if (s2.changed) throw new Error("--stamp is not idempotent");
+
+    console.log("build-pkgs.mjs --self-test PASS (determinism, std/cf split, worker_shim.mjs, patch-tag rejection, symlink rejection, --stamp idempotency)");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -438,6 +505,7 @@ function parseArgs(argv) {
     outDir: "",
     commit: "0000000000000000000000000000000000000000",
     time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    stampPath: "",
     selfTest: false,
     json: false,
   };
@@ -448,11 +516,12 @@ function parseArgs(argv) {
     else if (a === "--out" && i + 1 < argv.length) opts.outDir = path.resolve(argv[++i]);
     else if (a === "--commit" && i + 1 < argv.length) opts.commit = argv[++i];
     else if (a === "--time" && i + 1 < argv.length) opts.time = argv[++i];
+    else if (a === "--stamp" && i + 1 < argv.length) opts.stampPath = path.resolve(argv[++i]);
     else if (a === "--json") opts.json = true;
     else if (a === "--self-test") opts.selfTest = true;
     else if (a === "-h" || a === "--help") {
       console.log(
-        "Usage: node tools/release/build-pkgs.mjs --version <vMAJOR.MINOR> --out <dir> [--root <repo>] [--commit <sha>] [--time <RFC3339>] [--json] [--self-test]"
+        "Usage: node tools/release/build-pkgs.mjs --version <vMAJOR.MINOR> --out <dir> [--root <repo>] [--commit <sha>] [--time <RFC3339>] [--stamp <path/to/std_pin.ultra>] [--json] [--self-test]"
       );
       process.exit(0);
     } else {
@@ -472,8 +541,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!opts.outDir) fail("--out <dir> is required");
 
   const pins = buildAllPackages(opts);
+  let stampInfo = null;
+  if (opts.stampPath) {
+    stampInfo = stampStdPinFile(opts.stampPath, pins);
+  }
   if (opts.json) {
-    console.log(JSON.stringify(pins, null, 2));
+    console.log(JSON.stringify(stampInfo ? { ...pins, stamped: stampInfo } : pins, null, 2));
   } else {
     console.log(`=== UltraLang Package Build (${pins.version}) ===`);
     console.log(
@@ -493,7 +566,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       console.log(`ultralang/cf: skipped (${pins.cf.reason})`);
     }
     console.log("");
-    console.log("# Pins for lib/compiler/std_pin.ultra (owned by std_pin track — not edited by build-pkgs.mjs):");
-    console.log(pins.std_pin_ultra);
+    if (stampInfo) {
+      console.log(`Stamped ${stampInfo.path} (changed=${stampInfo.changed})`);
+    } else {
+      console.log("# Pins for lib/compiler/std_pin.ultra (pass --stamp <file> at release cut to rewrite):");
+      console.log(pins.std_pin_ultra);
+    }
   }
 }

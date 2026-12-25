@@ -50,6 +50,7 @@ done
 [ -n "$PKG_DIR" ] || { printf 'upload-pkgs.sh error: --pkg-dir is required\n' >&2; exit 2; }
 PKG_TREE="${PKG_DIR%/}/pkg"
 [ -d "$PKG_TREE" ] || { printf 'upload-pkgs.sh error: %s not found\n' "$PKG_TREE" >&2; exit 1; }
+PKG_TREE="$(CDPATH= cd -- "$PKG_TREE" && pwd -P)"
 
 if [ -z "$ROOT" ]; then
   SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
@@ -64,13 +65,6 @@ content_type_for() {
     *.ultra.json|*.info|*/@latest) printf 'application/json' ;;
     */list) printf 'text/plain; charset=utf-8' ;;
     *) printf 'application/octet-stream' ;;
-  esac
-}
-
-cache_control_for() {
-  case "$1" in
-    */list|*/@latest) printf 'public, max-age=300, stale-while-revalidate=600' ;;
-    *) printf 'public, max-age=31536000, immutable' ;;
   esac
 }
 
@@ -97,17 +91,19 @@ while IFS= read -r rel; do
   [ -n "$rel" ] || continue
   abs="${PKG_TREE}/${rel}"
   ct="$(content_type_for "$rel")"
-  cc="$(cache_control_for "$rel")"
   if [ "$MODE" = "dry-run" ]; then
-    printf '  [dry-run] XDG_CONFIG_HOME="$HOME/.config" cf r2 object put "%s/%s" --file "%s" --content-type "%s" --cache-control "%s" --profile "%s"\n' \
-      "$BUCKET" "$rel" "$abs" "$ct" "$cc" "$PROFILE"
+    printf '  [dry-run] (cd "%s" && XDG_CONFIG_HOME="$HOME/.config" cf r2 objects put "%s" --bucket-name "%s" --file "%s" --content-type "%s" --profile "%s")\n' \
+      "$PROXY_DIR" "$rel" "$BUCKET" "$abs" "$ct" "$PROFILE"
   else
-    XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}" \
-      cf r2 object put "${BUCKET}/${rel}" \
-        --file "$abs" \
-        --content-type "$ct" \
-        --cache-control "$cc" \
-        --profile "$PROFILE"
+    (
+      cd "$PROXY_DIR" && \
+        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}" \
+        cf r2 objects put "$rel" \
+          --bucket-name "$BUCKET" \
+          --file "$abs" \
+          --content-type "$ct" \
+          --profile "$PROFILE" >/dev/null
+    )
     printf '  OK   uploaded %s/%s (%s)\n' "$BUCKET" "$rel" "$ct"
   fi
 done < "$TMP_LIST"
