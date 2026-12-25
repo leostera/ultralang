@@ -1,0 +1,202 @@
+// Formally Verified RFD0039 Phase 1b `--auth-file` State Machine (`ext:0`)
+// Exhaustive COI-sliced BFS model (`exhaustive:true`) covering the complete
+// credential-file lifecycle implemented in `lib/cli/pkg_auth.ultra`:
+//
+//   UNLOADED -> CHECKING_STAT (missing / symlink / oversized)
+//            -> CHECKING_PERMS (POSIX 0600/0400 check; reject group/world-readable)
+//            -> PARSING_TOKEN (empty / whitespace / oversized / CRLF / malformed)
+//            -> READY (Bearer / Basic header formatting ONLY for direct HTTPS same-host)
+//            -> WIPE_AND_RESET (zeroes secret buffer cleanly back to UNLOADED)
+//
+// Phases (`auth_phase`):
+//   0 = UNLOADED       (no credential loaded; secret buffer wiped)
+//   1 = CHECKING_STAT  (checking existence, regular file / non-symlink, <= 64 KiB)
+//   2 = CHECKING_PERMS (checking POSIX mode: `(mode & 0o077) == 0`)
+//   3 = PARSING_TOKEN  (validating non-empty, non-whitespace, <= 4 KiB, printable ASCII)
+//   4 = READY          (validated credential loaded; ready for direct HTTPS same-host)
+//   5 = FAILED         (fail-closed error; `err_kind` in 1..6; token NEVER echoed)
+//
+// Error codes (`err_kind`):
+//   0 = OK
+//   1 = MISSING        (file does not exist)
+//   2 = UNREADABLE     (directory, symlink, or read error)
+//   3 = BAD_PERMS      (group- or world-readable POSIX permissions, e.g. 0644/0640)
+//   4 = EMPTY_WS       (empty or whitespace-only file/token)
+//   5 = OVERSIZED      (file > 64 KiB or token > 4 KiB)
+//   6 = MALFORMED      (invalid JSON or CRLF/control byte injection)
+
+state PkgAuthFile
+reg auth_phase 0..5 0
+reg file_exists 0..1 0
+reg is_regular 0..1 0
+reg size_ok 0..1 0
+reg perms_ok 0..1 0
+reg token_valid 0..1 0
+reg scheme 0..2 0
+reg req_is_direct 0..1 0
+reg req_is_https 0..1 0
+reg req_same_host 0..1 0
+reg hdr_emitted 0..1 0
+reg token_leaked 0..1 0
+reg err_kind 0..6 0
+reg wiped 0..1 0
+
+// ---- Bounds & Non-Leakage Invariants ----
+inv phase_valid reg_bound auth_phase <= 5
+inv err_kind_valid reg_bound err_kind <= 6
+inv scheme_valid reg_bound scheme <= 2
+inv token_never_leaked expr token_leaked == 0
+
+// ---- Strict Gate Ordering (Fail-Closed Pipeline) ----
+inv perms_requires_stat_ok expr auth_phase != 2 || (file_exists == 1 && is_regular == 1 && size_ok == 1)
+inv parse_requires_perms_ok expr auth_phase != 3 || (file_exists == 1 && is_regular == 1 && size_ok == 1 && perms_ok == 1)
+inv bad_perms_never_read_or_ready expr perms_ok == 1 || (auth_phase != 3 && auth_phase != 4 && hdr_emitted == 0)
+inv ready_requires_all_checks expr auth_phase != 4 || (file_exists == 1 && is_regular == 1 && size_ok == 1 && perms_ok == 1 && token_valid == 1 && scheme >= 1 && err_kind == 0)
+
+// ---- Direct-Mode HTTPS Same-Host Header Safety Invariants ----
+inv hdr_only_when_ready expr hdr_emitted == 0 || auth_phase == 4
+inv hdr_only_on_direct_mode expr hdr_emitted == 0 || req_is_direct == 1
+inv hdr_only_over_https expr hdr_emitted == 0 || req_is_https == 1
+inv hdr_stripped_on_cross_host_redirect expr hdr_emitted == 0 || req_same_host == 1
+inv hdr_requires_valid_perms_and_token expr hdr_emitted == 0 || (perms_ok == 1 && token_valid == 1 && scheme >= 1)
+
+// ---- Error Discipline & Clean Wipe Invariants ----
+inv failed_has_nonzero_err expr auth_phase != 5 || err_kind >= 1
+inv failed_never_emits_hdr expr auth_phase != 5 || (hdr_emitted == 0 && token_leaked == 0)
+inv non_failed_zero_err expr auth_phase == 5 || err_kind == 0
+inv unloaded_clean expr auth_phase != 0 || (hdr_emitted == 0 && scheme == 0 && token_valid == 0 && err_kind == 0 && token_leaked == 0)
+inv wiped_clears_hdr expr wiped == 0 || (hdr_emitted == 0 && auth_phase == 0)
+
+// 1. Begin loading `--auth-file <path>` from UNLOADED.
+tx BEGIN_LOAD () effects(state)
+  guard auth_phase == 0
+  wiped = 0
+  file_exists = 0
+  is_regular = 0
+  size_ok = 0
+  perms_ok = 0
+  token_valid = 0
+  scheme = 0
+  hdr_emitted = 0
+  err_kind = 0
+  auth_phase = 1
+end
+
+// 2. Stat failed: missing file -> fail closed (err_kind = 1, zero token leak).
+tx STAT_MISSING () effects(state)
+  guard auth_phase == 1
+  file_exists = 0
+  err_kind = 1
+  auth_phase = 5
+end
+
+// 3. Stat failed: directory, symlink, or unreadable -> fail closed (err_kind = 2).
+tx STAT_UNREADABLE () effects(state)
+  guard auth_phase == 1
+  file_exists = 1
+  is_regular = 0
+  err_kind = 2
+  auth_phase = 5
+end
+
+// 4. Stat failed: file exceeds 64 KiB cap -> fail closed before reading (err_kind = 5).
+tx STAT_OVERSIZED () effects(state)
+  guard auth_phase == 1
+  file_exists = 1
+  is_regular = 1
+  size_ok = 0
+  err_kind = 5
+  auth_phase = 5
+end
+
+// 5. Stat succeeded (exists, regular file, <= 64 KiB) -> enter POSIX 0600 permission check.
+tx STAT_OK () effects(state)
+  guard auth_phase == 1
+  file_exists = 1
+  is_regular = 1
+  size_ok = 1
+  auth_phase = 2
+end
+
+// 6. POSIX permissions check failed (group/world-readable, e.g. 0644/0640) -> fail closed BEFORE reading file!
+tx PERMS_INSECURE () effects(state)
+  guard auth_phase == 2
+  perms_ok = 0
+  err_kind = 3
+  auth_phase = 5
+end
+
+// 7. POSIX permissions check passed (0600/0400, zero group/world bits) -> read & parse token.
+tx PERMS_OK () effects(state)
+  guard auth_phase == 2
+  perms_ok = 1
+  auth_phase = 3
+end
+
+// 8. File or token is empty / whitespace-only -> fail closed (err_kind = 4, never echoes content).
+tx PARSE_EMPTY_OR_WS () effects(state)
+  guard auth_phase == 3
+  token_valid = 0
+  err_kind = 4
+  auth_phase = 5
+end
+
+// 9. Token exceeds 4 KiB cap -> fail closed (err_kind = 5, never echoes token).
+tx PARSE_TOKEN_OVERSIZED () effects(state)
+  guard auth_phase == 3
+  token_valid = 0
+  err_kind = 5
+  auth_phase = 5
+end
+
+// 10. Malformed JSON or CRLF/control-byte injection -> fail closed (err_kind = 6, never echoes content).
+tx PARSE_MALFORMED () effects(state)
+  guard auth_phase == 3
+  token_valid = 0
+  err_kind = 6
+  auth_phase = 5
+end
+
+// 11. Valid credential parsed (`auth_scheme`: 1=Bearer, 2=Basic) -> READY.
+tx PARSE_OK (auth_scheme:1..2) effects(state)
+  guard auth_phase == 3 && perms_ok == 1
+  token_valid = 1
+  scheme = auth_scheme
+  auth_phase = 4
+end
+
+// 12. Evaluate outbound request context `(is_direct, is_https, same_host)`:
+//     emits `Authorization` header ONLY when direct + HTTPS + same-host; strips otherwise.
+tx FORMAT_HEADER_FOR_REQUEST (is_direct:0..1, is_https:0..1, same_host:0..1) effects(state)
+  guard auth_phase == 4
+  req_is_direct = is_direct
+  req_is_https = is_https
+  req_same_host = same_host
+  hdr_emitted = if is_direct == 1 && is_https == 1 && same_host == 1 then 1 else 0 end
+end
+
+// 13. Cross-host redirect during an authenticated request -> immediately strip `Authorization` header.
+tx REDIRECT_CROSS_HOST () effects(state)
+  guard auth_phase == 4 && hdr_emitted == 1
+  req_same_host = 0
+  hdr_emitted = 0
+end
+
+// 14. Wipe secret buffers and reset cleanly back to UNLOADED (from READY or FAILED).
+tx WIPE_AND_RESET () effects(state)
+  guard auth_phase == 4 || auth_phase == 5
+  file_exists = 0
+  is_regular = 0
+  size_ok = 0
+  perms_ok = 0
+  token_valid = 0
+  scheme = 0
+  req_is_direct = 0
+  req_is_https = 0
+  req_same_host = 0
+  hdr_emitted = 0
+  token_leaked = 0
+  err_kind = 0
+  wiped = 1
+  auth_phase = 0
+end

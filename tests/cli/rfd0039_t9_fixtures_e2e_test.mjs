@@ -240,11 +240,16 @@ try {
   const rep16 = await runUltra(['run', '--offline', '--cache-dir', cacheDir, 'main.ultra'], { cwd: repDir });
   assert.equal(rep16.status, 0, `local-replace failed: ${rep16.stderr}`);
 
-  // 18. `--auth-file` flag plumbing: valid file accepted, missing file fails closed exit 2
+  // 18. `--auth-file` flag plumbing: 0600 valid file accepted, 0644 insecure perms & missing file fail closed exit 2 without leaking token
   const authPath = path.join(tmpRoot, 'auth.json');
-  fs.writeFileSync(authPath, '{"github.com":"dummy-token"}\n');
+  fs.writeFileSync(authPath, '{"github.com":"super-secret-sentinel-token-999"}\n', { mode: 0o644 });
+  fs.chmodSync(authPath, 0o644);
+  const authPermBad = await runUltra(['setup', '--no-std', '--auth-file', authPath], { cwd: tmpRoot });
+  assert.equal(authPermBad.status, 2, `--auth-file 0644 must exit 2, got ${authPermBad.status}: ${authPermBad.stderr}`);
+  assert.ok(!authPermBad.stderr.includes('super-secret-sentinel-token-999'), 'error must never leak token');
+  fs.chmodSync(authPath, 0o600);
   const authOk = await runUltra(['setup', '--no-std', '--auth-file', authPath], { cwd: tmpRoot });
-  assert.equal(authOk.status, 0, `--auth-file valid failed: ${authOk.stderr}`);
+  assert.equal(authOk.status, 0, `--auth-file 0600 valid failed: ${authOk.stderr}`);
   const authBad = await runUltra(['setup', '--no-std', '--auth-file', path.join(tmpRoot, 'nope.json')], { cwd: tmpRoot });
   assert.equal(authBad.status, 2, `--auth-file missing must exit 2, got ${authBad.status}`);
 

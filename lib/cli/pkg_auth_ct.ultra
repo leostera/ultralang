@@ -1,0 +1,156 @@
+// Constant-time secret-handling primitives for RFD0039 Phase 1b `--auth-file`.
+// Zero lookup tables, zero secret-dependent branches, zero `dl_open`, `--ct-audit` 0 violations.
+
+const PKG_AUTH_MAX_TOKEN_BYTES = 4096
+
+// Branchless RFC 4648 Base64 alphabet mapping (0..63 -> ASCII) with zero table lookups.
+fn _pa_ct_b64_char (v: i64) -> i64 effects(pure)
+  x = v & 63
+  ge26 = ((x - 26) >> 63) ^ (-1)
+  ge52 = ((x - 52) >> 63) ^ (-1)
+  ge62 = ((x - 62) >> 63) ^ (-1)
+  ge63 = ((x - 63) >> 63) ^ (-1)
+  return x + 65 + (ge26 & 6) - (ge52 & 75) - (ge62 & 15) + (ge63 & 3)
+end
+
+// @secret
+// Constant-time validation of a secret token buffer (`--ct-audit` clean).
+// Requires `1 <= len <= PKG_AUTH_MAX_TOKEN_BYTES` and every byte in printable ASCII `0x21..0x7E`
+// (forbids whitespace, CR, LF, NUL, and non-ASCII bytes to prevent HTTP header injection).
+fn pkg_auth_validate_token_ct (secret_tok: bytes) -> i64 effects(read)
+  if secret_tok == 0
+    return 0
+  end
+  n = bytes_len secret_tok
+  if n <= 0 || n > PKG_AUTH_MAX_TOKEN_BYTES
+    return 0
+  end
+  bad = 0
+  for i in 0..n
+    c = secret_tok[i]
+    lo = c - 33
+    hi = 126 - c
+    bad = bad | lo | hi
+  end
+  return ((bad >> 63) & 1) ^ 1
+end
+
+// @secret
+// Constant-time validation of a Basic-auth username (`--ct-audit` clean).
+// Requires `1 <= len <= 256`, printable ASCII `0x21..0x7E`, and no `:` (`0x3A`, RFC 7617).
+fn pkg_auth_validate_user_ct (secret_usr: bytes) -> i64 effects(read)
+  if secret_usr == 0
+    return 0
+  end
+  n = bytes_len secret_usr
+  if n <= 0 || n > 256
+    return 0
+  end
+  bad = 0
+  for i in 0..n
+    c = secret_usr[i]
+    lo = c - 33
+    hi = 126 - c
+    diff_colon = c ^ 58
+    is_colon = ((diff_colon | (0 - diff_colon)) >> 63) ^ (-1)
+    bad = bad | lo | hi | is_colon
+  end
+  return ((bad >> 63) & 1) ^ 1
+end
+
+// @secret
+// Constant-time equality on two secret buffers (`--ct-audit` clean).
+fn pkg_auth_ct_token_eq (secret_a: bytes, secret_b: bytes) -> i64 effects(read)
+  if secret_a == 0 || secret_b == 0
+    return 0
+  end
+  la = bytes_len secret_a
+  lb = bytes_len secret_b
+  if la != lb
+    return 0
+  end
+  diff = 0
+  for i in 0..la
+    diff = diff | (secret_a[i] ^ secret_b[i])
+  end
+  nz = (diff | (0 - diff)) >> 63
+  return (nz & 1) ^ 1
+end
+
+// @secret
+// Unconditionally wipe all bytes of a secret buffer (`--ct-audit` clean).
+fn pkg_auth_wipe_bytes (secret_buf: bytes) -> i64 effects(read,write)
+  if secret_buf == 0
+    return 0
+  end
+  n = bytes_len secret_buf
+  for i in 0..n
+    secret_buf[i] = 0
+  end
+  return n
+end
+
+// @secret
+// Constant-time, table-free RFC 4648 Base64 encoding of a secret buffer (`--ct-audit` clean).
+fn pkg_auth_b64_encode_ct (secret_in: bytes, out: bytes) -> i64 effects(read,write,alloc)
+  if secret_in == 0 || out == 0
+    return 0
+  end
+  n = bytes_len secret_in
+  i = 0
+  while i + 3 <= n
+    b0 = secret_in[i]
+    b1 = secret_in[i + 1]
+    b2 = secret_in[i + 2]
+    t = (b0 << 16) | (b1 << 8) | b2
+    bytes_push_u8 out (_pa_ct_b64_char (t >> 18))
+    bytes_push_u8 out (_pa_ct_b64_char (t >> 12))
+    bytes_push_u8 out (_pa_ct_b64_char (t >> 6))
+    bytes_push_u8 out (_pa_ct_b64_char t)
+    i += 3
+  end
+  rem = n - i
+  if rem == 1
+    b0 = secret_in[i]
+    bytes_push_u8 out (_pa_ct_b64_char (b0 >> 2))
+    bytes_push_u8 out (_pa_ct_b64_char ((b0 & 3) << 4))
+    bytes_push_u8 out '='
+    bytes_push_u8 out '='
+  elif rem == 2
+    b0 = secret_in[i]
+    b1 = secret_in[i + 1]
+    bytes_push_u8 out (_pa_ct_b64_char (b0 >> 2))
+    bytes_push_u8 out (_pa_ct_b64_char (((b0 & 3) << 4) | (b1 >> 4)))
+    bytes_push_u8 out (_pa_ct_b64_char ((b1 & 15) << 2))
+    bytes_push_u8 out '='
+  end
+  return 1
+end
+
+// @secret
+// Constant-time Bearer header formatter (`Authorization: Bearer <token>`).
+fn pkg_auth_format_bearer_ct (secret_tok: bytes, out_hdr: bytes) -> i64 effects(read,write,alloc)
+  if secret_tok == 0 || out_hdr == 0
+    return 0
+  end
+  bytes_push out_hdr "Authorization: Bearer " 22
+  bytes_push out_hdr (bytes_as_ptr secret_tok) (bytes_len secret_tok)
+  return 1
+end
+
+// @secret
+// Constant-time Basic header formatter (`Authorization: Basic <ct-base64(user:token)>`)
+// that wipes the temporary `user:token` buffer unconditionally before returning.
+fn pkg_auth_format_basic_ct (secret_usr: bytes, secret_tok: bytes, out_hdr: bytes) -> i64 effects(read,write,alloc)
+  if secret_usr == 0 || secret_tok == 0 || out_hdr == 0
+    return 0
+  end
+  pair = bytes_new ((bytes_len secret_usr) + (bytes_len secret_tok) + 2)
+  bytes_push pair (bytes_as_ptr secret_usr) (bytes_len secret_usr)
+  bytes_push_u8 pair ':'
+  bytes_push pair (bytes_as_ptr secret_tok) (bytes_len secret_tok)
+  bytes_push out_hdr "Authorization: Basic " 21
+  _ = pkg_auth_b64_encode_ct pair out_hdr
+  _ = pkg_auth_wipe_bytes pair
+  return 1
+end

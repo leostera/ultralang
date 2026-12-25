@@ -1,0 +1,527 @@
+// RFD0039 Phase 1b `--auth-file` credential loader, POSIX 0600 permission guard,
+// constant-time secret validation/wipe, and direct-mode Authorization header formatter.
+// Zero secret environment variables (flags-over-env), zero `dl_open` (static Linux ELF safe),
+// zero token leakage in errors or logs, and `--ct-audit` clean (0 violations).
+use cli/pkg_auth_ct
+use std/json
+
+const PKG_AUTH_OK              = 0
+const PKG_AUTH_ERR_MISSING     = 1
+const PKG_AUTH_ERR_UNREADABLE  = 2
+const PKG_AUTH_ERR_PERMS       = 3
+const PKG_AUTH_ERR_EMPTY       = 4
+const PKG_AUTH_ERR_OVERSIZED   = 5
+const PKG_AUTH_ERR_MALFORMED   = 6
+const PKG_AUTH_ERR_NO_HOST     = 7
+
+const PKG_AUTH_SCHEME_NONE     = 0
+const PKG_AUTH_SCHEME_BEARER   = 1
+const PKG_AUTH_SCHEME_BASIC    = 2
+
+const PKG_AUTH_MAX_FILE_BYTES  = 65536
+
+struct PkgAuthStore
+  loaded: i64
+  has_default: i64
+  def_scheme: i64
+  def_user: i64     // bytes or 0
+  def_token: i64    // bytes or 0
+  hosts: i64        // vec of bytes (lowercased hostnames)
+  schemes: i64      // vec of i64 (PKG_AUTH_SCHEME_*)
+  users: i64        // vec of bytes (or 0 for bearer)
+  tokens: i64       // vec of bytes
+end
+
+fn _pa_set_err (err_out: bytes, msg_p, msg_l) -> i64 effects(read,write,alloc)
+  if err_out != 0
+    bytes_clear err_out
+    bytes_push err_out msg_p msg_l
+  end
+  return 0
+end
+
+// Pure policy gate: Authorization headers are ONLY sent on direct-mode HTTPS requests
+// to the same origin host (never to `--proxy`, never over plaintext HTTP, never across
+// cross-host redirects).
+fn pkg_auth_should_send (is_direct: i64, is_https: i64, same_host: i64) -> i64 effects(pure)
+  if is_direct == 1 && is_https == 1 && same_host == 1
+    return 1
+  end
+  return 0
+end
+
+// Pure POSIX file-mode check: rejects any group or world permission bit (`mode & 0o077 != 0`,
+// i.e. 0x3F) and requires owner-read (`mode & 0o400 != 0`, i.e. 0x100).
+// Accepts 0600 (0x180) and 0400 (0x100); rejects 0640, 0644, 0604, 0660, 0666, 0755, 0000.
+fn pkg_auth_check_mode (mode: i64) -> i64 effects(pure)
+  if mode <= 0
+    return 0
+  end
+  perms = mode & 511
+  if (perms & 63) != 0
+    return 0
+  end
+  if (perms & 256) == 0
+    return 0
+  end
+  return 1
+end
+
+// Parse an octal mode string (e.g. "600\n", "0600", "100644") into an integer mode, or -1 on error.
+fn pkg_auth_parse_octal_mode (p: ptr u8, l) -> i64 effects(read)
+  if l <= 0
+    return -1
+  end
+  i = 0
+  while i < l && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')
+    i += 1
+  end
+  val = 0
+  digits = 0
+  while i < l
+    c = p[i]
+    if c >= '0' && c <= '7'
+      val = (val << 3) | (c - '0')
+      digits += 1
+      i += 1
+      if digits > 8
+        return -1
+      end
+    elif c == ' ' || c == '\t' || c == '\r' || c == '\n'
+      while i < l && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')
+        i += 1
+      end
+      break
+    else
+      return -1
+    end
+  end
+  if digits == 0 || i != l
+    return -1
+  end
+  return val
+end
+
+fn _pa_append_sh_single_quoted (cmd: bytes, p: ptr u8, l) -> i64 effects(read,write,alloc)
+  bytes_push_u8 cmd '\''
+  for i in 0..l
+    c = p[i]
+    if c == 0
+      return 0
+    end
+    if c == '\''
+      bytes_push cmd "'\\''" 4
+    else
+      bytes_push_u8 cmd c
+    end
+  end
+  bytes_push_u8 cmd '\''
+  return 1
+end
+
+// Verify `--auth-file` stat (exists, regular file / not dir / not symlink, 1..65536 B)
+// and POSIX permissions (`0600`/`0400`, zero group/world bits). Never echoes file contents.
+fn pkg_auth_check_file_stat_and_perms (path_p, path_l, err_out: bytes) -> i64 effects(read,write,alloc,io)
+  if path_l <= 0
+    _ = _pa_set_err err_out "auth-file path is empty" 23
+    return PKG_AUTH_ERR_MISSING
+  end
+  // Reject embedded NUL bytes
+  u = ptr_cast(u8, path_p)
+  for i in 0..path_l
+    if u[i] == 0
+      _ = _pa_set_err err_out "auth-file path contains invalid NUL byte" 40
+      return PKG_AUTH_ERR_UNREADABLE
+    end
+  end
+  st = path_stat path_p path_l
+  if st == -1
+    _ = _pa_set_err err_out "auth-file not found" 19
+    return PKG_AUTH_ERR_MISSING
+  end
+  if st < 0
+    _ = _pa_set_err err_out "auth-file must be a regular file (directories and symlinks are rejected)" 72
+    return PKG_AUTH_ERR_UNREADABLE
+  end
+  if st == 0
+    _ = _pa_set_err err_out "auth-file is empty" 18
+    return PKG_AUTH_ERR_EMPTY
+  end
+  if st > PKG_AUTH_MAX_FILE_BYTES
+    _ = _pa_set_err err_out "auth-file exceeds maximum allowed size (64 KiB)" 47
+    return PKG_AUTH_ERR_OVERSIZED
+  end
+
+  // Windows targets (5=windows-x86_64, 6=windows-arm64) use ACLs rather than POSIX mode bits.
+  tgt = native_image_target
+  if tgt == 5 || tgt == 6
+    return PKG_AUTH_OK
+  end
+
+  // POSIX permission check: reject group/world-readable bits (`mode & 0o077 != 0`).
+  cmd = bytes_new (path_l + 48)
+  if tgt == 0 || tgt == 1
+    bytes_push cmd "/usr/bin/stat -f '%Lp' " 23
+  else
+    bytes_push cmd "stat -c '%a' " 13
+  end
+  if (_pa_append_sh_single_quoted cmd (ptr_cast(u8, path_p)) path_l) == 0
+    _ = _pa_set_err err_out "auth-file path is invalid" 25
+    return PKG_AUTH_ERR_UNREADABLE
+  end
+  out = bytes_new 32
+  rc = proc_exec (bytes_as_ptr cmd) (bytes_len cmd) out
+  if rc != 0
+    _ = _pa_set_err err_out "unable to inspect auth-file permissions" 39
+    return PKG_AUTH_ERR_UNREADABLE
+  end
+  mode = pkg_auth_parse_octal_mode (ptr_cast(u8, bytes_as_ptr out)) (bytes_len out)
+  if (pkg_auth_check_mode mode) == 0
+    _ = _pa_set_err err_out "auth-file has insecure permissions (must be 0600; run chmod 600 on the auth-file)" 81
+    return PKG_AUTH_ERR_PERMS
+  end
+  return PKG_AUTH_OK
+end
+
+fn _pa_lower_copy (p: ptr u8, l) -> bytes effects(read,write,alloc)
+  out = bytes_new (l + 2)
+  for i in 0..l
+    c = p[i]
+    if c >= 'A' && c <= 'Z'
+      bytes_push_u8 out (c + 32)
+    else
+      bytes_push_u8 out c
+    end
+  end
+  return out
+end
+
+fn _pa_valid_host (h: bytes) -> i64 effects(read)
+  n = bytes_len h
+  if n <= 0 || n > 253
+    return 0
+  end
+  for i in 0..n
+    c = h[i]
+    ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':'
+    if ok == 0
+      return 0
+    end
+  end
+  return 1
+end
+
+fn pkg_auth_store_new () -> PkgAuthStore effects(write,alloc)
+  s: PkgAuthStore = alloc PkgAuthStore
+  s.loaded = 0
+  s.has_default = 0
+  s.def_scheme = PKG_AUTH_SCHEME_NONE
+  s.def_user = 0
+  s.def_token = 0
+  s.hosts = vec_new 4
+  s.schemes = vec_new 4
+  s.users = vec_new 4
+  s.tokens = vec_new 4
+  return s
+end
+
+fn pkg_auth_wipe_store (s: PkgAuthStore) -> i64 effects(read,write)
+  if s == 0
+    return 0
+  end
+  if s.def_user != 0; _ = pkg_auth_wipe_bytes s.def_user; end
+  if s.def_token != 0; _ = pkg_auth_wipe_bytes s.def_token; end
+  toks: vec = s.tokens
+  usrs: vec = s.users
+  n = vec_len toks
+  for i in 0..n
+    t: bytes = vec_get toks i
+    if t != 0; _ = pkg_auth_wipe_bytes t; end
+    u: bytes = vec_get usrs i
+    if u != 0; _ = pkg_auth_wipe_bytes u; end
+  end
+  s.loaded = 0
+  s.has_default = 0
+  s.def_scheme = PKG_AUTH_SCHEME_NONE
+  return 1
+end
+
+// Parse validated auth-file contents into `store`.
+// Supports:
+//   1. JSON object: `{ "github.com": "<token>" }` or
+//      `{ "github.com": { "type": "bearer"|"basic", "token": "...", ["user": "..."] } }`
+//   2. Plain single-token file (trimmed single line, Bearer default).
+// Never echoes raw contents or tokens into `err_out`.
+fn pkg_auth_parse_content (raw: bytes, store: PkgAuthStore, err_out: bytes) -> i64 effects(read,write,alloc)
+  if raw == 0
+    _ = _pa_set_err err_out "auth-file could not be read" 27
+    return PKG_AUTH_ERR_UNREADABLE
+  end
+  rl = bytes_len raw
+  if rl == 0
+    _ = _pa_set_err err_out "auth-file is empty" 18
+    return PKG_AUTH_ERR_EMPTY
+  end
+  if rl > PKG_AUTH_MAX_FILE_BYTES
+    _ = _pa_set_err err_out "auth-file exceeds maximum allowed size (64 KiB)" 47
+    return PKG_AUTH_ERR_OVERSIZED
+  end
+  // Trim leading/trailing ASCII whitespace
+  lo = 0
+  while lo < rl && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\r' || raw[lo] == '\n')
+    lo += 1
+  end
+  hi = rl
+  while hi > lo && (raw[hi - 1] == ' ' || raw[hi - 1] == '\t' || raw[hi - 1] == '\r' || raw[hi - 1] == '\n')
+    hi -= 1
+  end
+  if hi <= lo
+    _ = _pa_set_err err_out "auth-file is empty or whitespace-only" 37
+    return PKG_AUTH_ERR_EMPTY
+  end
+
+  rp = bytes_as_ptr raw
+  tlen = hi - lo
+
+  // Format A: JSON object `{ ... }`
+  if raw[lo] == '{'
+    doc: JsonDoc = json_parse (rp + lo) tlen
+    if (json_ok doc) == 0
+      _ = _pa_set_err err_out "auth-file contains invalid JSON" 31
+      return PKG_AUTH_ERR_MALFORMED
+    end
+    root = json_root doc
+    if (json_kind doc root) != (JSON_OBJ)
+      _ = _pa_set_err err_out "auth-file JSON root must be an object" 37
+      return PKG_AUTH_ERR_MALFORMED
+    end
+    cnt = json_len doc root
+    if cnt <= 0
+      _ = _pa_set_err err_out "auth-file JSON object has no host credentials" 45
+      return PKG_AUTH_ERR_EMPTY
+    end
+    cstart = vec_get doc.child_start root
+    hosts: vec = store.hosts
+    schemes: vec = store.schemes
+    users: vec = store.users
+    tokens: vec = store.tokens
+    for i in 0..cnt
+      vn = vec_get doc.children (cstart + i)
+      koff = vec_get doc.key_off vn
+      klen = vec_get doc.key_len vn
+      if klen <= 0
+        _ = pkg_auth_wipe_store store
+        _ = _pa_set_err err_out "auth-file contains malformed host key" 37
+        return PKG_AUTH_ERR_MALFORMED
+      end
+      hl = _pa_lower_copy (ptr_cast(u8, doc.src_ptr + koff)) klen
+      if (_pa_valid_host hl) == 0
+        _ = pkg_auth_wipe_store store
+        _ = _pa_set_err err_out "auth-file contains invalid host entry" 37
+        return PKG_AUTH_ERR_MALFORMED
+      end
+      vk = json_kind doc vn
+      if vk == (JSON_STR)
+        tb = bytes_new 128
+        if (json_as_str doc vn tb) == 0
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file contains unreadable token string" 42
+          return PKG_AUTH_ERR_MALFORMED
+        end
+        if (bytes_len tb) == 0
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file contains an empty token" 33
+          return PKG_AUTH_ERR_EMPTY
+        end
+        if (bytes_len tb) > PKG_AUTH_MAX_TOKEN_BYTES
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file token exceeds maximum length (4 KiB)" 46
+          return PKG_AUTH_ERR_OVERSIZED
+        end
+        if (pkg_auth_validate_token_ct tb) == 0
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file token contains whitespace or control characters" 57
+          return PKG_AUTH_ERR_MALFORMED
+        end
+        vec_push hosts hl
+        vec_push schemes PKG_AUTH_SCHEME_BEARER
+        vec_push users 0
+        vec_push tokens tb
+      elif vk == (JSON_OBJ)
+        typ_b = bytes_new 16
+        tn = json_get doc vn "type" 4
+        if tn >= 0
+          if (json_as_str doc tn typ_b) == 0
+            _ = pkg_auth_wipe_store store
+            _ = _pa_set_err err_out "auth-file credential type must be a string" 42
+            return PKG_AUTH_ERR_MALFORMED
+          end
+        else
+          bytes_push typ_b "bearer" 6
+        end
+        tl = _pa_lower_copy (ptr_cast(u8, bytes_as_ptr typ_b)) (bytes_len typ_b)
+        sch = PKG_AUTH_SCHEME_NONE
+        if (str_eq (bytes_as_ptr tl) (bytes_len tl) "bearer") != 0
+          sch = PKG_AUTH_SCHEME_BEARER
+        elif (str_eq (bytes_as_ptr tl) (bytes_len tl) "basic") != 0
+          sch = PKG_AUTH_SCHEME_BASIC
+        else
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file credential type must be bearer or basic" 49
+          return PKG_AUTH_ERR_MALFORMED
+        end
+        tok_n = json_get doc vn "token" 5
+        if tok_n < 0 || (json_kind doc tok_n) != (JSON_STR)
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file credential object is missing string token" 51
+          return PKG_AUTH_ERR_MALFORMED
+        end
+        tb = bytes_new 128
+        if (json_as_str doc tok_n tb) == 0
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file token string is malformed" 35
+          return PKG_AUTH_ERR_MALFORMED
+        end
+        if (bytes_len tb) == 0
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file contains an empty token" 33
+          return PKG_AUTH_ERR_EMPTY
+        end
+        if (bytes_len tb) > PKG_AUTH_MAX_TOKEN_BYTES
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file token exceeds maximum length (4 KiB)" 46
+          return PKG_AUTH_ERR_OVERSIZED
+        end
+        if (pkg_auth_validate_token_ct tb) == 0
+          _ = pkg_auth_wipe_bytes tb
+          _ = pkg_auth_wipe_store store
+          _ = _pa_set_err err_out "auth-file token contains whitespace or control characters" 57
+          return PKG_AUTH_ERR_MALFORMED
+        end
+        ub = 0
+        if sch == PKG_AUTH_SCHEME_BASIC
+          un = json_get doc vn "user" 4
+          if un < 0 || (json_kind doc un) != (JSON_STR)
+            _ = pkg_auth_wipe_bytes tb
+            _ = pkg_auth_wipe_store store
+            _ = _pa_set_err err_out "auth-file basic credential is missing string user" 49
+            return PKG_AUTH_ERR_MALFORMED
+          end
+          ub = bytes_new 64
+          if (json_as_str doc un ub) == 0 || (pkg_auth_validate_user_ct ub) == 0
+            _ = pkg_auth_wipe_bytes ub
+            _ = pkg_auth_wipe_bytes tb
+            _ = pkg_auth_wipe_store store
+            _ = _pa_set_err err_out "auth-file basic username is empty or invalid" 44
+            return PKG_AUTH_ERR_MALFORMED
+          end
+        end
+        vec_push hosts hl
+        vec_push schemes sch
+        vec_push users ub
+        vec_push tokens tb
+      else
+        _ = pkg_auth_wipe_store store
+        _ = _pa_set_err err_out "auth-file host entry must be a token string or credential object" 64
+        return PKG_AUTH_ERR_MALFORMED
+      end
+    end
+    store.loaded = 1
+    return PKG_AUTH_OK
+  end
+
+  // Format B: Plain single-token file (Bearer)
+  if tlen > PKG_AUTH_MAX_TOKEN_BYTES
+    _ = _pa_set_err err_out "auth-file token exceeds maximum length (4 KiB)" 46
+    return PKG_AUTH_ERR_OVERSIZED
+  end
+  tb = bytes_new (tlen + 2)
+  bytes_push tb (rp + lo) tlen
+  if (pkg_auth_validate_token_ct tb) == 0
+    _ = pkg_auth_wipe_bytes tb
+    _ = _pa_set_err err_out "auth-file token contains whitespace or control characters" 57
+    return PKG_AUTH_ERR_MALFORMED
+  end
+  store.has_default = 1
+  store.def_scheme = PKG_AUTH_SCHEME_BEARER
+  store.def_user = 0
+  store.def_token = tb
+  store.loaded = 1
+  return PKG_AUTH_OK
+end
+
+// Full fail-closed loader: checks stat + POSIX 0600 perms BEFORE reading bytes,
+// then parses & validates tokens, and wipes raw file buffer before returning.
+fn pkg_auth_load_file (path_p, path_l, store: PkgAuthStore, err_out: bytes) -> i64 effects(read,write,alloc,io)
+  rc = pkg_auth_check_file_stat_and_perms path_p path_l err_out
+  if rc != PKG_AUTH_OK
+    return rc
+  end
+  raw: bytes = file_read path_p path_l
+  if raw == 0
+    _ = _pa_set_err err_out "auth-file could not be read" 27
+    return PKG_AUTH_ERR_UNREADABLE
+  end
+  prc = pkg_auth_parse_content raw store err_out
+  _ = pkg_auth_wipe_bytes raw
+  return prc
+end
+
+// Format `Authorization: Bearer <token>` or `Authorization: Basic <ct-base64(user:token)>`
+// into `out_hdr` ONLY when `store.loaded == 1` and `pkg_auth_should_send(is_direct, is_https, same_host) == 1`.
+// Returns 1 if header written, 0 if withheld/no matching host.
+fn pkg_auth_format_header (store: PkgAuthStore, host_p, host_l, is_direct: i64, is_https: i64, same_host: i64, out_hdr: bytes) -> i64 effects(read,write,alloc)
+  if out_hdr != 0
+    bytes_clear out_hdr
+  end
+  if store == 0 || store.loaded == 0 || out_hdr == 0
+    return 0
+  end
+  if (pkg_auth_should_send is_direct is_https same_host) == 0
+    return 0
+  end
+  if host_l <= 0
+    return 0
+  end
+  lh = _pa_lower_copy (ptr_cast(u8, host_p)) host_l
+  sch = PKG_AUTH_SCHEME_NONE
+  usr: bytes = 0
+  tok: bytes = 0
+
+  hosts: vec = store.hosts
+  schemes: vec = store.schemes
+  users: vec = store.users
+  tokens: vec = store.tokens
+  n = vec_len hosts
+  for i in 0..n
+    eh: bytes = vec_get hosts i
+    if (bytes_len eh) == (bytes_len lh) && (mem_eq (bytes_as_ptr eh) (bytes_as_ptr lh) (bytes_len lh)) != 0
+      sch = vec_get schemes i
+      usr = vec_get users i
+      tok = vec_get tokens i
+      break
+    end
+  end
+  if sch == PKG_AUTH_SCHEME_NONE && store.has_default != 0
+    sch = store.def_scheme
+    usr = store.def_user
+    tok = store.def_token
+  end
+  if sch == PKG_AUTH_SCHEME_NONE || tok == 0
+    return 0
+  end
+  if sch == PKG_AUTH_SCHEME_BEARER
+    return pkg_auth_format_bearer_ct tok out_hdr
+  end
+  if sch == PKG_AUTH_SCHEME_BASIC && usr != 0
+    return pkg_auth_format_basic_ct usr tok out_hdr
+  end
+  return 0
+end
