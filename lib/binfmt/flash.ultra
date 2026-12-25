@@ -1,0 +1,574 @@
+// Flashable MCU output formats: raw .bin, Intel HEX (I32HEX), and Microsoft UF2
+// (picotool / elf2uf2 compatible 512-byte blocks with 256-byte flash pages).
+// Pure UltraLang, zero external tools (`ext:0`).
+
+fn FLASH_FMT_ELF () -> i64 effects(pure)
+  return 0
+end
+fn FLASH_FMT_BIN () -> i64 effects(pure)
+  return 1
+end
+fn FLASH_FMT_HEX () -> i64 effects(pure)
+  return 2
+end
+fn FLASH_FMT_UF2 () -> i64 effects(pure)
+  return 3
+end
+
+fn UF2_FAMILY_NONE () -> i64 effects(pure)
+  return 0
+end
+fn UF2_FAMILY_RP2040 () -> i64 effects(pure)
+  return 0xE48BFF56
+end
+fn UF2_FAMILY_STM32F4 () -> i64 effects(pure)
+  return 0x57755A57
+end
+fn UF2_FAMILY_ESP32C3 () -> i64 effects(pure)
+  return 0xD42BA06C
+end
+fn UF2_FAMILY_NRF51 () -> i64 effects(pure)
+  return 0x16573617
+end
+
+fn UF2_MAGIC0 () -> i64 effects(pure)
+  return 0x0A324655
+end
+fn UF2_MAGIC1 () -> i64 effects(pure)
+  return 0x9E5D5157
+end
+fn UF2_MAGIC_END () -> i64 effects(pure)
+  return 0x0AB16F30
+end
+fn UF2_FLAG_FAMILY_ID () -> i64 effects(pure)
+  return 0x00002000
+end
+
+fn flash_format_parse (p, l) -> i64 effects(read)
+  if (str_eq p l "elf") != 0
+    return FLASH_FMT_ELF
+  end
+  if (str_eq p l "bin") != 0 || (str_eq p l "raw") != 0
+    return FLASH_FMT_BIN
+  end
+  if (str_eq p l "hex") != 0 || (str_eq p l "ihex") != 0
+    return FLASH_FMT_HEX
+  end
+  if (str_eq p l "uf2") != 0
+    return FLASH_FMT_UF2
+  end
+  return -1
+end
+
+fn _fl_u16_le (p, off) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  return b0 | (b1 << 8)
+end
+
+fn _fl_u32_le (p, off) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn _fl_push_u32_le (b, v) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+fn _fl_hex_digit (n) -> i64 effects(pure)
+  d = n & 15
+  if d < 10
+    return 48 + d
+  end
+  return 55 + d
+end
+
+fn _fl_push_hex8 (b, v) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (_fl_hex_digit (v >> 4))
+  bytes_push_u8 b (_fl_hex_digit v)
+  return 0
+end
+
+fn _fl_push_hex16 (b, v) -> i64 effects(read,write,alloc)
+  _fl_push_hex8 b ((v >> 8) & 255)
+  _fl_push_hex8 b (v & 255)
+  return 0
+end
+
+fn _fl_parse_hex_nibble (ch) -> i64 effects(pure)
+  if ch >= 48 && ch <= 57
+    return ch - 48
+  end
+  if ch >= 65 && ch <= 70
+    return ch - 55
+  end
+  if ch >= 97 && ch <= 102
+    return ch - 87
+  end
+  return -1
+end
+
+fn _fl_parse_hex_byte (p, off) -> i64 effects(read)
+  hi = _fl_parse_hex_nibble (ptr_read_u8 p off)
+  lo = _fl_parse_hex_nibble (ptr_read_u8 p (off + 1))
+  if hi < 0 || lo < 0
+    return -1
+  end
+  return (hi << 4) | lo
+end
+
+// Extract flat binary image from a 32-bit little-endian ELF's PT_LOAD segments.
+// Populates `out_bin` with contiguous flat bytes starting at `min_paddr`, and
+// pushes `[min_paddr, e_entry]` into `meta_vec` (if non-zero).
+// Returns 1 on success, 0 on malformed/empty ELF32.
+fn elf32_extract_flat (elf_buf, out_bin, meta_vec) -> i64 effects(read,write,alloc)
+  elen = bytes_len elf_buf
+  if elen < 52
+    return 0
+  end
+  ep = bytes_ptr elf_buf
+  if (ptr_read_u8 ep 0) != 127 || (ptr_read_u8 ep 1) != 69 || (ptr_read_u8 ep 2) != 76 || (ptr_read_u8 ep 3) != 70
+    return 0
+  end
+  // EI_CLASS == 1 (ELF32), EI_DATA == 1 (LSB)
+  if (ptr_read_u8 ep 4) != 1 || (ptr_read_u8 ep 5) != 1
+    return 0
+  end
+  e_entry = _fl_u32_le ep 24
+  e_phoff = _fl_u32_le ep 28
+  e_phentsize = _fl_u16_le ep 42
+  e_phnum = _fl_u16_le ep 44
+  if e_phnum <= 0 || e_phentsize < 32
+    return 0
+  end
+  if e_phoff + e_phnum * e_phentsize > elen
+    return 0
+  end
+  have_load = 0
+  min_addr = 0
+  max_end = 0
+  pi = 0
+  while pi < e_phnum
+    po = e_phoff + pi * e_phentsize
+    p_type = _fl_u32_le ep po
+    p_off = _fl_u32_le ep (po + 4)
+    p_vaddr = _fl_u32_le ep (po + 8)
+    p_paddr = _fl_u32_le ep (po + 12)
+    p_filesz = _fl_u32_le ep (po + 16)
+    if p_type == 1 && p_filesz > 0
+      if p_off + p_filesz > elen
+        return 0
+      end
+      addr = p_paddr
+      if addr == 0 && p_vaddr != 0
+        addr = p_vaddr
+      end
+      seg_end = addr + p_filesz
+      if have_load == 0
+        min_addr = addr
+        max_end = seg_end
+        have_load = 1
+      else
+        if addr < min_addr
+          min_addr = addr
+        end
+        if seg_end > max_end
+          max_end = seg_end
+        end
+      end
+    end
+    pi = pi + 1
+  end
+  if have_load == 0
+    return 0
+  end
+  span = max_end - min_addr
+  if span <= 0 || span > 16777216
+    return 0
+  end
+  // Zero-fill flat span in out_bin
+  zi = 0
+  while zi < span
+    bytes_push_u8 out_bin 0
+    zi = zi + 1
+  end
+  op = bytes_ptr out_bin
+  pi = 0
+  while pi < e_phnum
+    po = e_phoff + pi * e_phentsize
+    p_type = _fl_u32_le ep po
+    p_off = _fl_u32_le ep (po + 4)
+    p_vaddr = _fl_u32_le ep (po + 8)
+    p_paddr = _fl_u32_le ep (po + 12)
+    p_filesz = _fl_u32_le ep (po + 16)
+    if p_type == 1 && p_filesz > 0
+      addr = p_paddr
+      if addr == 0 && p_vaddr != 0
+        addr = p_vaddr
+      end
+      dst_off = addr - min_addr
+      mem_copy (op + dst_off) (ep + p_off) p_filesz
+    end
+    pi = pi + 1
+  end
+  if meta_vec != 0
+    vec_push meta_vec min_addr
+    vec_push meta_vec e_entry
+  end
+  return 1
+end
+
+fn flash_emit_bin_from_elf32 (elf_buf, out_bin) -> i64 effects(read,write,alloc)
+  return elf32_extract_flat elf_buf out_bin 0
+end
+
+// Emit Intel HEX (I32HEX) for raw bytes `[data_p .. data_p + data_len)` at `base_addr`.
+// If `entry_addr >= 0`, emits a Start Linear Address (type 05) record before EOF.
+fn flash_emit_ihex (data_p, data_len, base_addr, entry_addr, out_hex) -> i64 effects(read,write,alloc)
+  if data_len < 0 || base_addr < 0
+    return 0
+  end
+  cur_hi = -1
+  off = 0
+  while off < data_len
+    addr = base_addr + off
+    hi = (addr >> 16) & 65535
+    lo = addr & 65535
+    if hi != cur_hi && (hi != 0 || cur_hi != -1)
+      // Type 04: Extended Linear Address
+      hi_h = (hi >> 8) & 255
+      hi_l = hi & 255
+      cs4 = (0 - (2 + 0 + 0 + 4 + hi_h + hi_l)) & 255
+      bytes_push_u8 out_hex 58
+      _fl_push_hex8 out_hex 2
+      _fl_push_hex16 out_hex 0
+      _fl_push_hex8 out_hex 4
+      _fl_push_hex16 out_hex hi
+      _fl_push_hex8 out_hex cs4
+      bytes_push_u8 out_hex 10
+      cur_hi = hi
+    end
+    // Never cross a 64 KiB boundary inside one data record
+    chunk = data_len - off
+    if chunk > 16
+      chunk = 16
+    end
+    rem64k = 65536 - lo
+    if chunk > rem64k
+      chunk = rem64k
+    end
+    sum = chunk + ((lo >> 8) & 255) + (lo & 255) + 0
+    bytes_push_u8 out_hex 58
+    _fl_push_hex8 out_hex chunk
+    _fl_push_hex16 out_hex lo
+    _fl_push_hex8 out_hex 0
+    ci = 0
+    while ci < chunk
+      bv = ptr_read_u8 data_p (off + ci)
+      _fl_push_hex8 out_hex bv
+      sum = sum + bv
+      ci = ci + 1
+    end
+    cs = (0 - sum) & 255
+    _fl_push_hex8 out_hex cs
+    bytes_push_u8 out_hex 10
+    off = off + chunk
+  end
+  if entry_addr >= 0
+    // Type 05: Start Linear Address
+    e3 = (entry_addr >> 24) & 255
+    e2 = (entry_addr >> 16) & 255
+    e1 = (entry_addr >> 8) & 255
+    e0 = entry_addr & 255
+    cs5 = (0 - (4 + 0 + 0 + 5 + e3 + e2 + e1 + e0)) & 255
+    bytes_push_u8 out_hex 58
+    _fl_push_hex8 out_hex 4
+    _fl_push_hex16 out_hex 0
+    _fl_push_hex8 out_hex 5
+    _fl_push_hex8 out_hex e3
+    _fl_push_hex8 out_hex e2
+    _fl_push_hex8 out_hex e1
+    _fl_push_hex8 out_hex e0
+    _fl_push_hex8 out_hex cs5
+    bytes_push_u8 out_hex 10
+  end
+  // Type 01: EOF (:00000001FF\n)
+  bytes_push out_hex ":00000001FF\n" 12
+  return 1
+end
+
+// Parse and verify an Intel HEX stream, checking every record checksum and structure.
+// Writes contiguous flat bytes to `out_data` and pushes `[base_addr, entry_addr]`
+// into `meta_vec` (if non-zero; entry_addr = -1 if no type-05 record).
+// Returns 1 on valid Intel HEX ending in EOF, 0 on any corruption/truncation.
+fn flash_parse_ihex (hex_p, hex_len, out_data, meta_vec) -> i64 effects(read,write,alloc)
+  if hex_len <= 0
+    return 0
+  end
+  pos = 0
+  upper_addr = 0
+  have_base = 0
+  base_addr = 0
+  cur_end = 0
+  entry_addr = -1
+  saw_eof = 0
+  while pos < hex_len
+    // Skip CR/LF/spaces
+    ch = ptr_read_u8 hex_p pos
+    if ch == 10 || ch == 13 || ch == 32 || ch == 9
+      pos = pos + 1
+      continue
+    end
+    if saw_eof != 0
+      return 0
+    end
+    if ch != 58
+      return 0
+    end
+    pos = pos + 1
+    // Need at least 10 hex chars (LL AAAA TT CC)
+    if pos + 10 > hex_len
+      return 0
+    end
+    ll = _fl_parse_hex_byte hex_p pos
+    ah = _fl_parse_hex_byte hex_p (pos + 2)
+    al = _fl_parse_hex_byte hex_p (pos + 4)
+    rt = _fl_parse_hex_byte hex_p (pos + 6)
+    if ll < 0 || ah < 0 || al < 0 || rt < 0
+      return 0
+    end
+    rec_hex_len = 8 + ll * 2 + 2
+    if pos + rec_hex_len > hex_len
+      return 0
+    end
+    addr16 = (ah << 8) | al
+    sum = ll + ah + al + rt
+    // Verify checksum over payload + checksum byte
+    di = 0
+    while di < ll
+      bv = _fl_parse_hex_byte hex_p (pos + 8 + di * 2)
+      if bv < 0
+        return 0
+      end
+      sum = sum + bv
+      di = di + 1
+    end
+    chk = _fl_parse_hex_byte hex_p (pos + 8 + ll * 2)
+    if chk < 0
+      return 0
+    end
+    if ((sum + chk) & 255) != 0
+      return 0
+    end
+    if rt == 0
+      full_addr = upper_addr | addr16
+      if have_base == 0
+        base_addr = full_addr
+        cur_end = full_addr
+        have_base = 1
+      else
+        if full_addr < cur_end
+          return 0
+        end
+        gap = full_addr - cur_end
+        if gap > 16777216
+          return 0
+        end
+        gi = 0
+        while gi < gap
+          bytes_push_u8 out_data 0
+          gi = gi + 1
+        end
+        cur_end = full_addr
+      end
+      di = 0
+      while di < ll
+        bv = _fl_parse_hex_byte hex_p (pos + 8 + di * 2)
+        bytes_push_u8 out_data bv
+        di = di + 1
+      end
+      cur_end = cur_end + ll
+    elif rt == 1
+      if ll != 0
+        return 0
+      end
+      saw_eof = 1
+    elif rt == 4
+      if ll != 2 || addr16 != 0
+        return 0
+      end
+      u1 = _fl_parse_hex_byte hex_p (pos + 8)
+      u0 = _fl_parse_hex_byte hex_p (pos + 10)
+      upper_addr = ((u1 << 8) | u0) << 16
+    elif rt == 5
+      if ll != 4 || addr16 != 0
+        return 0
+      end
+      e3 = _fl_parse_hex_byte hex_p (pos + 8)
+      e2 = _fl_parse_hex_byte hex_p (pos + 10)
+      e1 = _fl_parse_hex_byte hex_p (pos + 12)
+      e0 = _fl_parse_hex_byte hex_p (pos + 14)
+      entry_addr = (e3 << 24) | (e2 << 16) | (e1 << 8) | e0
+    else
+      return 0
+    end
+    pos = pos + rec_hex_len
+  end
+  if saw_eof == 0
+    return 0
+  end
+  if meta_vec != 0
+    vec_push meta_vec base_addr
+    vec_push meta_vec entry_addr
+  end
+  return 1
+end
+
+// Emit Microsoft UF2 (512-byte blocks, 256-byte flash page payloads, picotool/elf2uf2
+// convention: payloadSize = 256 with zero-padded final page, flags = 0x2000 when
+// family_id != 0).
+fn flash_emit_uf2 (data_p, data_len, base_addr, family_id, out_uf2) -> i64 effects(read,write,alloc)
+  if data_len < 0 || base_addr < 0
+    return 0
+  end
+  num_blocks = (data_len + 255) / 256
+  if num_blocks <= 0
+    num_blocks = 1
+  end
+  flags = 0
+  if family_id != 0
+    flags = UF2_FLAG_FAMILY_ID
+  end
+  bi = 0
+  while bi < num_blocks
+    off = bi * 256
+    chunk = data_len - off
+    if chunk > 256
+      chunk = 256
+    end
+    if chunk < 0
+      chunk = 0
+    end
+    _fl_push_u32_le out_uf2 (UF2_MAGIC0)
+    _fl_push_u32_le out_uf2 (UF2_MAGIC1)
+    _fl_push_u32_le out_uf2 flags
+    _fl_push_u32_le out_uf2 (base_addr + off)
+    _fl_push_u32_le out_uf2 256
+    _fl_push_u32_le out_uf2 bi
+    _fl_push_u32_le out_uf2 num_blocks
+    _fl_push_u32_le out_uf2 family_id
+    // Copy payload bytes (up to 256), zero-pad remaining to 476 bytes
+    if chunk > 0
+      bytes_push out_uf2 (data_p + off) chunk
+    end
+    pad = 476 - chunk
+    pi = 0
+    while pi < pad
+      bytes_push_u8 out_uf2 0
+      pi = pi + 1
+    end
+    _fl_push_u32_le out_uf2 (UF2_MAGIC_END)
+    bi = bi + 1
+  end
+  return 1
+end
+
+// Validate a Microsoft UF2 stream strictly against UF2 + picotool/elf2uf2 rules.
+// Appends decoded payload bytes to `out_data` (if non-zero) and pushes
+// `[base_addr, family_id, num_blocks, flags]` to `meta_vec` (if non-zero).
+// Returns 1 on valid UF2, 0 on any violation.
+fn flash_validate_uf2 (uf2_p, uf2_len, out_data, meta_vec) -> i64 effects(read,write,alloc)
+  if uf2_len < 512 || (uf2_len & 511) != 0
+    return 0
+  end
+  num_blocks = uf2_len / 512
+  base_addr = 0
+  exp_addr = 0
+  family_id = 0
+  flags0 = 0
+  bi = 0
+  while bi < num_blocks
+    bo = bi * 512
+    m0 = _fl_u32_le uf2_p bo
+    m1 = _fl_u32_le uf2_p (bo + 4)
+    fl = _fl_u32_le uf2_p (bo + 8)
+    taddr = _fl_u32_le uf2_p (bo + 12)
+    psize = _fl_u32_le uf2_p (bo + 16)
+    bno = _fl_u32_le uf2_p (bo + 20)
+    nblk = _fl_u32_le uf2_p (bo + 24)
+    fam = _fl_u32_le uf2_p (bo + 28)
+    mend = _fl_u32_le uf2_p (bo + 508)
+    if m0 != (UF2_MAGIC0) || m1 != (UF2_MAGIC1) || mend != (UF2_MAGIC_END)
+      return 0
+    end
+    if bno != bi || nblk != num_blocks
+      return 0
+    end
+    if psize <= 0 || psize > 476
+      return 0
+    end
+    if bi == 0
+      base_addr = taddr
+      exp_addr = taddr
+      family_id = fam
+      flags0 = fl
+    else
+      if taddr != exp_addr || fam != family_id || fl != flags0
+        return 0
+      end
+    end
+    if (fl & (UF2_FLAG_FAMILY_ID)) != 0
+      if fam == 0
+        return 0
+      end
+    end
+    // Verify unused data bytes [psize .. 476) are zero
+    zi = psize
+    while zi < 476
+      if (ptr_read_u8 uf2_p (bo + 32 + zi)) != 0
+        return 0
+      end
+      zi = zi + 1
+    end
+    if out_data != 0
+      bytes_push out_data (uf2_p + bo + 32) psize
+    end
+    exp_addr = exp_addr + psize
+    bi = bi + 1
+  end
+  if meta_vec != 0
+    vec_push meta_vec base_addr
+    vec_push meta_vec family_id
+    vec_push meta_vec num_blocks
+    vec_push meta_vec flags0
+  end
+  return 1
+end
+
+fn flash_emit_ihex_from_elf32 (elf_buf, out_hex) -> i64 effects(read,write,alloc)
+  flat = bytes_new 4096
+  meta = vec_new 4
+  if (elf32_extract_flat elf_buf flat meta) == 0
+    return 0
+  end
+  base_addr = vec_get meta 0
+  entry_addr = vec_get meta 1
+  return flash_emit_ihex (bytes_ptr flat) (bytes_len flat) base_addr entry_addr out_hex
+end
+
+fn flash_emit_uf2_from_elf32 (elf_buf, family_id, out_uf2) -> i64 effects(read,write,alloc)
+  flat = bytes_new 4096
+  meta = vec_new 4
+  if (elf32_extract_flat elf_buf flat meta) == 0
+    return 0
+  end
+  base_addr = vec_get meta 0
+  return flash_emit_uf2 (bytes_ptr flat) (bytes_len flat) base_addr family_id out_uf2
+end

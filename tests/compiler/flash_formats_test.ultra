@@ -1,0 +1,127 @@
+// Tests for flashable MCU output formats: raw .bin, Intel HEX (I32HEX), and Microsoft UF2.
+
+use compiler/ir
+use compiler/boards
+use compiler/cortex_m4_bare
+use compiler/riscv32_bare
+use binfmt/flash
+
+test flash_format_parse_and_families
+  assert_eq (flash_format_parse "elf" 3) (FLASH_FMT_ELF)
+  assert_eq (flash_format_parse "bin" 3) (FLASH_FMT_BIN)
+  assert_eq (flash_format_parse "raw" 3) (FLASH_FMT_BIN)
+  assert_eq (flash_format_parse "hex" 3) (FLASH_FMT_HEX)
+  assert_eq (flash_format_parse "ihex" 4) (FLASH_FMT_HEX)
+  assert_eq (flash_format_parse "uf2" 3) (FLASH_FMT_UF2)
+  assert_eq (flash_format_parse "srec" 4) -1
+  assert_eq (board_uf2_family (BOARD_RP2040)) 0xE48BFF56
+  assert_eq (board_uf2_family (BOARD_STM32F4)) 0x57755A57
+  assert_eq (board_uf2_family (BOARD_ESP32_C3)) 0xD42BA06C
+  assert_eq (board_uf2_family (BOARD_MPS2_AN385)) 0
+end
+
+test flash_ihex_roundtrip_and_adversarial
+  src = "fn main () effects(io,trap)\n  println 42\n  exit 0\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  elf = bytes_new 2048
+  err = bytes_new 128
+  assert_eq (ultra_emit_cortex_m4_board u (BOARD_STM32F4) elf err) 1
+  raw = bytes_new 2048
+  meta = vec_new 4
+  assert_eq (elf32_extract_flat elf raw meta) 1
+  assert_eq (vec_get meta 0) 0x08000000
+  assert (bytes_len raw) > 32
+  hex = bytes_new 4096
+  assert_eq (mcu_format_convert elf (BOARD_STM32F4) (FLASH_FMT_HEX) hex err) 1
+  // Verify Extended Linear Address 04 record for 0x0800xxxx
+  assert_eq (mem_eq (bytes_ptr hex) ":020000040800F2\n" 16) 1
+  // Round-trip parse and verify byte-identical recovery
+  dec = bytes_new 2048
+  hmeta = vec_new 4
+  assert_eq (flash_parse_ihex (bytes_ptr hex) (bytes_len hex) dec hmeta) 1
+  assert_eq (vec_get hmeta 0) 0x08000000
+  assert_eq (vec_get hmeta 1) (vec_get meta 1)
+  assert_eq (bytes_len dec) (bytes_len raw)
+  assert_eq (mem_eq (bytes_ptr dec) (bytes_ptr raw) (bytes_len raw)) 1
+  // Adversarial: corrupt a single checksum byte -> must reject
+  bad = bytes_new (bytes_len hex)
+  bytes_push bad (bytes_ptr hex) (bytes_len hex)
+  bp = bytes_ptr bad
+  orig_c = ptr_read_u8 bp 14
+  new_c = if orig_c == 70 then 48 else 70 end
+  ptr_write_u8 bp 14 new_c
+  dec_bad = bytes_new 2048
+  assert_eq (flash_parse_ihex bp (bytes_len bad) dec_bad 0) 0
+  // Adversarial: truncated before EOF -> must reject
+  assert_eq (flash_parse_ihex (bytes_ptr hex) ((bytes_len hex) - 12) dec_bad 0) 0
+end
+
+test flash_uf2_picotool_layout_and_adversarial
+  src = "fn fib (n:i64) -> i64 effects(pure)\n  if n <= 1; return n; end\n  return (fib (n - 1)) + (fib (n - 2))\nend\nfn main () effects(io,trap)\n  println (fib 10)\n  exit 0\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  elf = bytes_new 4096
+  err = bytes_new 128
+  assert_eq (ultra_emit_cortex_m4_board u (BOARD_RP2040) elf err) 1
+  raw = bytes_new 4096
+  assert_eq (mcu_format_convert elf (BOARD_RP2040) (FLASH_FMT_BIN) raw err) 1
+  uf2 = bytes_new 4096
+  assert_eq (mcu_format_convert elf (BOARD_RP2040) (FLASH_FMT_UF2) uf2 err) 1
+  // Multiple of 512 bytes, > 1 block
+  assert ((bytes_len uf2) >= 1024)
+  assert_eq ((bytes_len uf2) & 511) 0
+  // Validate UF2 layout strictly
+  dec = bytes_new 4096
+  umeta = vec_new 8
+  assert_eq (flash_validate_uf2 (bytes_ptr uf2) (bytes_len uf2) dec umeta) 1
+  assert_eq (vec_get umeta 0) 0x10000100
+  assert_eq (vec_get umeta 1) 0xE48BFF56
+  assert_eq (vec_get umeta 2) ((bytes_len uf2) / 512)
+  assert_eq (vec_get umeta 3) 0x00002000
+  // Payload prefix matches raw flat image exactly, trailing page padding is zero
+  assert ((bytes_len dec) >= (bytes_len raw))
+  assert_eq (mem_eq (bytes_ptr dec) (bytes_ptr raw) (bytes_len raw)) 1
+  zi = bytes_len raw
+  while zi < (bytes_len dec)
+    assert_eq (ptr_read_u8 (bytes_ptr dec) zi) 0
+    zi = zi + 1
+  end
+  // Adversarial: corrupt UF2 end magic -> reject
+  bad = bytes_new (bytes_len uf2)
+  bytes_push bad (bytes_ptr uf2) (bytes_len uf2)
+  ptr_write_u8 (bytes_ptr bad) 508 0
+  assert_eq (flash_validate_uf2 (bytes_ptr bad) (bytes_len bad) 0 0) 0
+  // Adversarial: non-zero byte in unused data[256..476) -> reject
+  bad2 = bytes_new (bytes_len uf2)
+  bytes_push bad2 (bytes_ptr uf2) (bytes_len uf2)
+  ptr_write_u8 (bytes_ptr bad2) (32 + 300) 1
+  assert_eq (flash_validate_uf2 (bytes_ptr bad2) (bytes_len bad2) 0 0) 0
+  // Adversarial: truncated by 1 byte -> reject
+  assert_eq (flash_validate_uf2 (bytes_ptr uf2) ((bytes_len uf2) - 1) 0 0) 0
+end
+
+test flash_rv32_bin_hex_uf2_convert
+  src = "fn main () effects(io,trap)\n  println 7\n  exit 0\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  elf = bytes_new 4096
+  err = bytes_new 128
+  assert_eq (ultra_emit_riscv32_board u (BOARD_ESP32_C3) elf err) 1
+  bin = bytes_new 4096
+  hex = bytes_new 8192
+  uf2 = bytes_new 8192
+  assert_eq (mcu_format_convert elf (BOARD_ESP32_C3) (FLASH_FMT_BIN) bin err) 1
+  assert_eq (mcu_format_convert elf (BOARD_ESP32_C3) (FLASH_FMT_HEX) hex err) 1
+  assert_eq (mcu_format_convert elf (BOARD_ESP32_C3) (FLASH_FMT_UF2) uf2 err) 1
+  hdec = bytes_new 4096
+  hmeta = vec_new 4
+  assert_eq (flash_parse_ihex (bytes_ptr hex) (bytes_len hex) hdec hmeta) 1
+  assert_eq (vec_get hmeta 0) 0x40380000
+  assert_eq (bytes_len hdec) (bytes_len bin)
+  assert_eq (mem_eq (bytes_ptr hdec) (bytes_ptr bin) (bytes_len bin)) 1
+  umeta = vec_new 4
+  assert_eq (flash_validate_uf2 (bytes_ptr uf2) (bytes_len uf2) 0 umeta) 1
+  assert_eq (vec_get umeta 0) 0x40380000
+  assert_eq (vec_get umeta 1) 0xD42BA06C
+end
