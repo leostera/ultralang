@@ -177,6 +177,7 @@ struct __UComp
   loc_map: i64
   loc_kind: i64
   slot_narrow_kind: i64
+  slot_len: i64        // per slot: the slot holding the length of the slice kept there, or 0
   next_slot: i64
   last_slot: i64
   last_expr_kind: i64
@@ -202,6 +203,15 @@ struct __UComp
   in_main: i64
   stmt_val: i64        // the statement just compiled was an expression
   prev_stmt_val: i64
+  val_k: i64           // kind and string id of that expression, and of the one before
+  val_sid: i64
+  prev_val_k: i64
+  prev_val_sid: i64
+  prev_term: i64       // the previous statement left the block (return, break, ...)
+  cf_rk: i64           // per open block: joined kind of its arms, or -1 before the first
+  cf_np: i64           // per open block: name its value is assigned to
+  cf_nl: i64
+  cf_dk: i64           // per open block: type its value must have, or 0
   cf_nn_len: i64
   nn_sc_depth: i64
   nn_fld_cnt: i64
@@ -2851,6 +2861,16 @@ fn __u_get_slot_narrow (c:__UComp, slot) effects(read)
   if slot < (vec_len sv); return sv[slot]; end
   return 0
 
+fn __u_set_slot_len (c:__UComp, slot, ls) effects(read,write,alloc)
+  sv:vec = c.slot_len
+  while (vec_len sv) <= slot; vec_push sv 0; end
+  sv[slot] = ls
+  return 0
+
+fn __u_get_slot_len (c:__UComp, slot) effects(read)
+  sv:vec = c.slot_len
+  return if slot >= 0 && slot < (vec_len sv) then sv[slot] else 0 end
+
 fn __u_emit_narrow (c:__UComp, val_s, k) effects(read,write,alloc)
   w = __u_narrow_kind_to_width k
   if w == 0; return val_s; end
@@ -4370,6 +4390,47 @@ fn __u_text_sid (c:__UComp, slot, k, sid) effects(read,write,alloc)
   __u_emit c 45 ls 71 1
   return 0 - 1000 - ls
 
+// A str is NUL-terminated, a slice is not: a slice stored as str becomes its own copy.
+fn __u_slice_to_str (c:__UComp, slot, sid) effects(read,write,alloc)
+  if sid > -1000; return slot; end
+  ls = 0 - (sid + 1000)
+  c1 = __u_alloc_tmp c; __u_emit c 1 c1 1 0
+  sz = __u_alloc_tmp c; __u_emit c 3 sz ls c1
+  ps = __u_alloc_tmp c
+  __u_emit c 28 0 sz 0
+  __u_emit c 45 ps 37 1
+  __u_emit c 28 0 ps 0
+  __u_emit c 28 1 slot 0
+  __u_emit c 28 2 ls 0
+  __u_emit c 45 (__u_alloc_tmp c) 58 3
+  c0 = __u_alloc_tmp c; __u_emit c 1 c0 0 0
+  __u_emit c 28 0 ps 0
+  __u_emit c 28 1 ls 0
+  __u_emit c 28 2 c0 0
+  __u_emit c 45 (__u_alloc_tmp c) 41 3
+  return ps
+
+// Records that local `lp` in `lslot` now holds the text value rhs. A slice keeps its length in a
+// companion slot. Once a variable has one, every later text stored in it sets that length too,
+// because the assignment may be conditional. Returns the slot to copy into lslot.
+fn __u_bind_text (c:__UComp, lp, ll, lslot, rhs, k, sid) effects(read,write,alloc)
+  old_k = map_get_i64 c.loc_kind lp ll 0
+  len_s = if old_k == 20 then (__u_get_slot_len c lslot) else 0 end
+  if sid <= -1000 && old_k == 19; return __u_slice_to_str c rhs sid; end
+  if sid > -1000 && len_s == 0
+    map_set_i64 c.loc_kind lp ll 19
+    return rhs
+  end
+  pair = array i64 2
+  __u_expand_slice c rhs (__u_text_sid c rhs k sid) pair
+  if len_s == 0
+    len_s = __u_alloc_tmp c
+    __u_set_slot_len c lslot len_s
+  end
+  __u_emit c 2 len_s pair[1] 0
+  map_set_i64 c.loc_kind lp ll 20
+  return rhs
+
 // Kind of an inline-if branch: a literal joins as str, so the result still prints as text.
 fn __u_branch_kind (c:__UComp) effects(read)
   return if c.last_expr_kind == 0 && c.last_str_id >= 0 then 19 else c.last_expr_kind end
@@ -5370,6 +5431,7 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
         args[ai] = bp_a
       end
     end
+    if exp_k == 19 && got_ak == 20; args[ai] = __u_slice_to_str c args[ai] asids[ai]; end
     exp_w = __u_narrow_kind_to_width exp_k
     if exp_w != 0
       if a_ts[ai] >= 0 && (__u_check_const_width c a_ts[ai] a_te[ai] exp_w) == 0
@@ -5538,6 +5600,10 @@ fn __u_emit_enum_ctor (c:__UComp, eid, vidx, end_pos) effects(read,write,alloc,t
         _bp_ec = __u_alloc_tmp c; __u_emit c 45 _bp_ec 6 3
         args[ai] = bn_ec
         got_k = 1
+      end
+      if exp_k == 19 && got_k == 0 && got_sid != -1
+        args[ai] = __u_slice_to_str c args[ai] got_sid
+        got_k = 19
       end
       if (__u_enum_field_compat c exp_k got_k) == 0
         em = bytes_new 128
@@ -7238,6 +7304,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         __u_lin_consume c vp_c vl_c
         if c.had_err != 0; return 0; end
       end
+      if vk_c == 0; val_c = __u_slice_to_str c val_c c.last_str_id; end
       sz16 = __u_alloc_tmp c; __u_emit c 1 sz16 16 0
       __u_emit c 28 0 sz16 0
       pair_s = __u_alloc_tmp c; __u_emit c 45 pair_s 37 1
@@ -7304,6 +7371,10 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       c.last_var_ptr = np; c.last_var_len = nl
       c.last_is_err_ctor = 0
       c.tpos = pos + 1
+      if lkind == 20
+        len_sl = __u_get_slot_len c lslot
+        if len_sl != 0; return __u_apply_postfix c lslot 0 (0 - 1000 - len_sl) end_pos 0; end
+      end
       return __u_apply_postfix c lslot lkind -1 end_pos 0
     end
     if (map_has c.ct_var_map np nl) != 0
@@ -8257,8 +8328,8 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       val_ts = -1
       val_te = -1
       is_paren_fb = __u_is_call_paren c arg_start end_pos
+      pa_sid = vec_new 8
       if is_paren_fb != 0
-        pa_sid = vec_new 8
         npa = __u_parse_paren_args c arg_start end_pos args ak_fb pa_sid
         if npa < 0 || c.had_err != 0; return 0; end
         if (bid == 1 || bid == 10 || bid == 37) && npa == 2
@@ -8320,6 +8391,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
             val_ts = ts_fb; val_te = c.tpos
           end
           vec_push args aslot
+          vec_push pa_sid c.last_str_id
           vec_push ak_fb (__u_eff_kind c.last_expr_kind c.last_str_id)
         end
         if (bid == 1 || bid == 10 || bid == 37) && arity == 1 && ak_fb[0] >= 100 && (__u_can_start_arg c c.tpos end_pos) != 0
@@ -8377,6 +8449,9 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
             __u_append_kind_name c em ak_fb[2]
             __u_err_bytes c em
             return 0
+          end
+          if vek_fb == 19 && (orig_bid == 14 || orig_bid == 15) && (vec_len pa_sid) == arity
+            args[arity - 1] = __u_slice_to_str c args[arity - 1] pa_sid[arity - 1]
           end
           if orig_bid == 15 && (vec_len ak_fb) >= 2 && (__u_kinds_compat c vek_fb ak_fb[1]) == 0
             em = bytes_new 96
@@ -10080,11 +10155,76 @@ fn __u_emit_utf8_for (c:__UComp, p_s, n_s, idx_s, ch_s) effects(read,write,alloc
 // `main` exits with its last expression, also from inside an if branch or match arm. Any other
 // last statement (print, assignment, loop) exits 0 instead of with a leftover value.
 fn __u_mark_stmt_block (c:__UComp, is_stmt) effects(read,write,alloc)
-  if c.in_main == 0; return 0; end
   cfk:vec = c.cf_kind
-  cfs:vec = c.cf_stmt
-  while (vec_len cfs) < (vec_len cfk); vec_push cfs 0; end
-  if (vec_len cfk) > 0; cfs[(vec_len cfk) - 1] = is_stmt; end
+  cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk; cfnp:vec = c.cf_np; cfnl:vec = c.cf_nl; cfdk:vec = c.cf_dk
+  while (vec_len cfs) < (vec_len cfk); vec_push cfs 0; vec_push cfr -1; vec_push cfnp 0; vec_push cfnl 0; vec_push cfdk 0; end
+  if (vec_len cfk) > 0
+    d = (vec_len cfk) - 1
+    cfs[d] = is_stmt; cfr[d] = -1; cfnp[d] = 0; cfnl[d] = 0; cfdk[d] = 0
+  end
+  return 0
+
+// Like __u_mark_stmt_block for `lp = if ..`, `lp:want = match ..` and `return match ..`.
+fn __u_mark_value_block (c:__UComp, lp, ll, want) effects(read,write,alloc)
+  __u_mark_stmt_block c 0
+  cfk:vec = c.cf_kind; cfnp:vec = c.cf_np; cfnl:vec = c.cf_nl; cfdk:vec = c.cf_dk
+  d = (vec_len cfk) - 1
+  if d >= 0; cfnp[d] = lp; cfnl[d] = ll; cfdk[d] = want; end
+  return 0
+
+// Stores the finished arm's value in dst and joins its kind into the block's.
+fn __u_store_branch (c:__UComp, depth, dst) effects(read,write,alloc)
+  vs = __u_branch_slot c depth
+  cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk
+  if c.prev_term == 0 && depth <= (vec_len cfs)
+    d = depth - 1
+    k = if c.prev_stmt_val != 0 then c.prev_val_k else 0 end
+    sid = if c.prev_stmt_val != 0 && k == 0 then c.prev_val_sid else -1 end
+    if sid <= -1000 && (cfs[d] == 0 || c.cur_fn_ret_kind == 19); vs = __u_slice_to_str c vs sid; k = 19; end
+    if sid >= 0; k = 19; end
+    jk = cfr[d]
+    if jk != -1 && jk != k
+      if cfs[d] == 0 && (jk == 17 || jk == 21 || k == 17 || k == 21)
+        em = bytes_new 96
+        bytes_push em "arms have different types: "
+        __u_append_kind_name c em jk
+        bytes_push em " and "
+        __u_append_kind_name c em k
+        __u_err_bytes c em
+        return 0
+      end
+      k = 0
+    end
+    cfr[d] = k
+  end
+  __u_emit c 2 dst vs 0
+  return 0
+
+// Closes a block used as a value: its joined kind becomes the kind of the variable it is assigned to.
+fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
+  c.val_k = 0; c.val_sid = -1
+  cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk; cfnp:vec = c.cf_np; cfnl:vec = c.cf_nl; cfdk:vec = c.cf_dk
+  if depth > (vec_len cfs); return 0; end
+  d = depth - 1
+  k = cfr[d]
+  if k == 0 || k == -1; return 0; end
+  c.val_k = k
+  want = cfdk[d]
+  is_text_or_float = if k == 17 || k == 19 || k == 21 || want == 17 || want == 19 || want == 21 then 1 else 0 end
+  if want != 0 && is_text_or_float != 0 && (__u_kinds_compat c want k) == 0
+    em = bytes_new 96
+    bytes_push em "type mismatch in block value: expected "
+    __u_append_kind_name c em want
+    bytes_push em ", got "
+    __u_append_kind_name c em k
+    return __u_err_bytes c em
+  end
+  if cfnl[d] == 0; return 0; end
+  if k == 19
+    __u_bind_text c cfnp[d] cfnl[d] lslot lslot 19 -1
+  elif (__u_is_narrow_int_kind k) == 0
+    map_set_i64 c.loc_kind cfnp[d] cfnl[d] k
+  end
   return 0
 
 fn __u_branch_slot (c:__UComp, depth) effects(read,write,alloc)
@@ -10102,7 +10242,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   if c.tcnt == 0 || c.had_err != 0
     return 0
   end
-  c.prev_stmt_val = c.stmt_val
+  c.prev_stmt_val = c.stmt_val; c.prev_val_k = c.val_k; c.prev_val_sid = c.val_sid
+  c.prev_term = c.cf_term
   c.stmt_val = 0
   cv:vec = c.code
   cfk:vec = c.cf_kind
@@ -10145,7 +10286,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_mb_pop_depth c m_depth
         __u_lin_cf_branch_done c
         if c.had_err != 0; return 0; end
-        __u_emit c 2 cfl[m_depth - 1] (__u_branch_slot c m_depth) 0
+        __u_store_branch c m_depth cfl[m_depth - 1]
         jmp_end = __u_emit c 26 0 0 0
         vec_push cfej jmp_end
         vec_push cfed m_depth
@@ -10623,7 +10764,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       seen:bytes = pm_seens[pidx]
       env_s = pm_envs[pidx]
       if cfa[m_depth - 1] != 0
-        __u_emit c 2 cfl[m_depth - 1] (__u_branch_slot c m_depth) 0
+        __u_store_branch c m_depth cfl[m_depth - 1]
         jmp_end = __u_emit c 26 0 0 0
         vec_push cfej jmp_end
         vec_push cfed m_depth
@@ -10918,7 +11059,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         map_set_i64 c.loc_kind lp ll lkind
         __u_set_slot_narrow c lslot lkind
         __u_open_match c (eq_pos + 2) lslot
-        __u_mark_stmt_block c 0
+        __u_mark_value_block c lp 0 lkind
         return 0
       end
       if (__u_tok_kind c (eq_pos + 1)) == 1 && (__u_tok_eq c (eq_pos + 1) "if" 2) != 0 && (__u_has_top_then c (eq_pos + 2)) == 0
@@ -10931,7 +11072,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         map_set_i64 c.loc_kind lp ll lkind
         __u_set_slot_narrow c lslot lkind
         __u_open_if c (eq_pos + 2) lslot 0
-        __u_mark_stmt_block c 0
+        __u_mark_value_block c lp 0 lkind
         return 0
       end
       c.tpos = eq_pos + 1
@@ -10958,6 +11099,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       if (__u_tbaa_arr_bit lkind) != 0 && rhs_k != lkind
         __u_mark_tbaa_unsafe c c.cur_fn_id
       end
+      if lkind == 19; rhs = __u_slice_to_str c rhs (if rhs_k == 20 then c.last_str_id else -1 end); end
       if rhs_vl > 0 && (__u_is_linear_kind c rhs_k) != 0 && !(rhs_vl == ll && (mem_eq rhs_vp lp ll) != 0)
         __u_lin_consume c rhs_vp rhs_vl
         if c.had_err != 0; return 0; end
@@ -11072,6 +11214,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_err_bytes c em
           return 0
         end
+        if fk == 19 && rhs_k == 20; rhs = __u_slice_to_str c rhs c.last_str_id; end
         if asgn_cop == 0 && (__u_tbaa_arr_bit fk) != 0
           if rhs_k != fk || (__u_slot_tbaa_dirty c rhs) != 0
             c.tbaa_global_unsafe = 1
@@ -11309,6 +11452,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             __u_err_bytes c em
             return 0
           end
+          if vek_ia == 19 && rhs_k == 20; val_s = __u_slice_to_str c rhs c.last_str_id; end
           if asgn_cop == 0 && (__u_is_vec_kind base_k) != 0 && vek_ia != 21
             vw_ia = __u_vec_elem_width c base_k
             if vw_ia != 0 && (__u_check_const_width c (asgn_pos + 1) c.tcnt vw_ia) == 0
@@ -11388,7 +11532,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         map_set_i64 c.loc_map lp ll lslot
       end
       __u_open_match c 3 lslot
-      __u_mark_stmt_block c 0
+      __u_mark_value_block c lp ll 0
       return 0
     end
     if is_eq != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_eq c 2 "if" 2) != 0 && (__u_has_top_then c 3) == 0
@@ -11398,7 +11542,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         map_set_i64 c.loc_map lp ll lslot
       end
       __u_open_if c 3 lslot 0
-      __u_mark_stmt_block c 0
+      __u_mark_value_block c lp ll 0
       return 0
     end
     c.tpos = 2
@@ -11535,17 +11679,15 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         return 0
       end
       if (__u_is_ptr_kind old_lk) != 0; __u_nn_kill_slot c lslot; end
+    elif inferred_k == 19 && old_lk == 20
+      rhs = __u_bind_text c lp ll lslot rhs 19 -1
     elif inferred_k != 0
       if (__u_is_narrow_int_kind inferred_k) == 0 && !(inferred_k == 2 && old_lk >= 2000000 && old_lk < 3000000) && !(inferred_k == 3 && old_lk >= 3000000 && old_lk < 4000000)
         map_set_i64 c.loc_kind lp ll inferred_k
       end
-    elif c.last_str_id >= 0
-      if old_lk == 0 || old_lk == 19 || old_lk == 20
-        map_set_i64 c.loc_kind lp ll 19
-      end
-    elif c.last_str_id <= -1000
-      if old_lk == 0 || old_lk == 19 || old_lk == 20
-        map_set_i64 c.loc_kind lp ll 20
+    elif c.last_str_id != -1
+      if old_lk == 0 || old_lk == 19 || old_lk == 20 || old_lk == 23
+        rhs = __u_bind_text c lp ll lslot rhs 0 c.last_str_id
       end
     elif (__u_is_aref_kind old_lk) != 0 || old_lk == 19 || old_lk == 20
       map_set_i64 c.loc_kind lp ll 0
@@ -11573,7 +11715,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     vs = vec_pop cfv
     aux = vec_pop cfa
     if kind == 1
-      __u_emit c 2 vs (__u_branch_slot c depth) 0
+      __u_store_branch c depth vs
       if c.cf_term == 0
         __u_lin_check_exit c depth 0 0 0
         if c.had_err != 0; return 0; end
@@ -11623,6 +11765,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_emit c 2 vs nv_if 0
         end
       end
+      __u_end_value_block c depth vs
       c.last_slot = vs; c.stmt_val = 1
       return 0
     end
@@ -11709,7 +11852,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_lin_cf_end c is_exh_m
       if c.had_err != 0; return 0; end
       if aux != 0
-        __u_emit c 2 lpc (__u_branch_slot c depth) 0
+        __u_store_branch c depth lpc
       end
       end_pc = vec_len cv
       if jpc >= 0
@@ -11726,8 +11869,10 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           lpc = __u_emit_narrow c lpc nk_m
         end
         __u_emit c 2 mret lpc 0
+        __u_end_value_block c depth mret
         c.last_slot = mret; c.stmt_val = 1
       elif mret == -2
+        __u_end_value_block c depth lpc
         __u_lin_check_exit c 0 0 0 0
         if c.had_err != 0; return 0; end
         __u_emit_defers c 0 0
@@ -11737,6 +11882,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         c.cf_term = 1
         c.last_slot = lpc; c.stmt_val = 1
       else
+        __u_end_value_block c depth lpc
         c.last_slot = lpc; c.stmt_val = 1
       end
       return 0
@@ -11786,7 +11932,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         end
       end
       if aux != 0
-        __u_emit c 2 lpc (__u_branch_slot c depth) 0
+        __u_store_branch c depth lpc
       end
       end_pc = vec_len cv
       if jpc >= 0
@@ -11995,7 +12141,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     __u_nn_pop_depth c depth
     __u_lin_cf_branch_done c
     if c.had_err != 0; return 0; end
-    __u_emit c 2 cfv[depth - 1] (__u_branch_slot c depth) 0
+    __u_store_branch c depth cfv[depth - 1]
     jmp_end = __u_emit c 26 0 0 0
     vec_push cfej jmp_end
     vec_push cfed depth
@@ -12059,7 +12205,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     __u_nn_pop_depth c depth
     __u_lin_cf_branch_done c
     if c.had_err != 0; return 0; end
-    __u_emit c 2 cfv[depth - 1] (__u_branch_slot c depth) 0
+    __u_store_branch c depth cfv[depth - 1]
     jmp_end = __u_emit c 26 0 0 0
     vec_push cfej jmp_end
     vec_push cfed depth
@@ -12287,6 +12433,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     if ll_s < 0; ll_s = __u_alloc_tmp c; map_set_i64 c.loc_map llp lll ll_s; end
     c.tpos = 4
     src_a = __u_parse_atom c c.tcnt
+    src_k = c.last_expr_kind; src_sid = c.last_str_id
     if c.had_err != 0; return 0; end
     p_s = __u_alloc_tmp c
     n_s = __u_alloc_tmp c
@@ -12300,10 +12447,17 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_emit c 2 p_s src_a 0
       __u_emit c 2 n_s src_b 0
     else
-      __u_emit c 28 0 src_a 0
-      __u_emit c 45 p_s 3 1
-      __u_emit c 28 0 src_a 0
-      __u_emit c 45 n_s 2 1
+      if src_sid == -1 && (src_k == 0 || src_k == 1)
+        __u_emit c 28 0 src_a 0
+        __u_emit c 45 p_s 3 1
+        __u_emit c 28 0 src_a 0
+        __u_emit c 45 n_s 2 1
+      else
+        pr_fl = array i64 2
+        if (__u_expand_slice_checked c src_a src_sid src_k pr_fl) == 0; return 0; end
+        __u_emit c 2 p_s pr_fl[0] 0
+        __u_emit c 2 n_s pr_fl[1] 0
+      end
     end
     pos_s = __u_alloc_tmp c
     __u_emit c 1 pos_s 0 0
@@ -12432,12 +12586,12 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     if (__u_tok_kind c 1) == 1 && (__u_tok_eq c 1 "match" 5) != 0
       __u_open_match c 2 -2
-      __u_mark_stmt_block c 0
+      __u_mark_value_block c 0 0 c.cur_fn_ret_kind
       return 0
     end
     if (__u_tok_kind c 1) == 1 && (__u_tok_eq c 1 "if" 2) != 0 && (__u_has_top_then c 2) == 0
       __u_open_if c 2 -1 1
-      __u_mark_stmt_block c 0
+      __u_mark_value_block c 0 0 c.cur_fn_ret_kind
       return 0
     end
     c.tpos = 1
@@ -12446,6 +12600,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     rs = __u_parse_expr c c.tcnt 1
     c.expected_kind = 0
     ret_k = c.last_expr_kind
+    if c.cur_fn_ret_kind == 19 && ret_k == 0; rs = __u_slice_to_str c rs c.last_str_id; end
     ret_vp = c.last_var_ptr; ret_vl = c.last_var_len
     ret_iec = c.last_is_err_ctor
     if c.had_err != 0; return 0; end
@@ -12887,6 +13042,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   end
   // The byte count io_write returns is not an exit status.
   c.stmt_val = if (__u_tok_eq c 0 "io_write" 8) != 0 then 0 else 1 end
+  c.val_k = c.last_expr_kind; c.val_sid = c.last_str_id
   if (__u_is_result_kind c.last_expr_kind) != 0
     __u_err c "unused Result<T, E> value (handle with match, '?', or bind with '_ = ...')" 74
     return 0
@@ -16610,6 +16766,7 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
     slot = __u_alloc_tmp c
     __u_emit c 1 slot 0 0
   else
+    if c.cur_fn_ret_kind == 19 && c.stmt_val != 0 && c.val_k == 0; slot = __u_slice_to_str c slot c.val_sid; end
     slot = __u_emit_narrow c slot c.cur_fn_ret_kind
   end
   pc = __u_emit c 30 slot 0 0
@@ -17990,6 +18147,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.loc_map = map_new
   c.loc_kind = map_new
   c.slot_narrow_kind = vec_new 32
+  c.slot_len = vec_new 32
   c.next_slot = 0
   c.last_slot = 0
   c.last_expr_kind = 0
@@ -18012,6 +18170,8 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.cf_nn_pool = vec_new 16
   c.cf_nn_off = vec_new 8
   c.cf_stmt = vec_new 8
+  c.cf_rk = vec_new 8; c.cf_np = vec_new 8; c.cf_nl = vec_new 8; c.cf_dk = vec_new 8
+  c.val_k = 0; c.val_sid = -1; c.prev_val_k = 0; c.prev_val_sid = -1; c.prev_term = 0
   c.in_main = 0; c.stmt_val = 0; c.prev_stmt_val = 0
   c.cf_nn_len = vec_new 8
   c.nn_sc_depth = 0
@@ -19452,6 +19612,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       map_clear c.loc_map
       map_clear c.loc_kind
       vec_clear c.slot_narrow_kind
+      vec_clear c.slot_len
       vec_clear cfk
       vec_clear cfj
       vec_clear cfl
@@ -19533,6 +19694,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       map_clear c.loc_map
       map_clear c.loc_kind
       vec_clear c.slot_narrow_kind
+      vec_clear c.slot_len
       vec_clear cfk
       vec_clear cfj
       vec_clear cfl
