@@ -1,0 +1,133 @@
+// Formal Model Spec: RFC 9112 HTTP/1.1 Parser + Chunked Transfer-Encoding Decoder
+// Mirrors `lib/web/http/{parser,chunked}.ultra`.
+//
+// Phases (`phase`):
+//   0 = StartLine   (parsing request-line / status-line; or reset on error)
+//   1 = Headers     (parsing header fields, bounded by HTTP_MAX_HEADERS = 4)
+//   2 = BodyCL      (fixed Content-Length body framing, cl_rem bytes left)
+//   3 = ChunkSize   (parsing hex chunk-size line)
+//   4 = ChunkData   (reading chunk_rem > 0 octets + trailing CRLF)
+//   5 = Done        (complete message; terminal, never reverts)
+//
+// `err` (0..1): terminal parse error (resets message via `http_msg_reset` and halts).
+
+state Http1ParserChunked
+reg phase 0..5 0
+reg prev_phase 0..5 0
+reg err 0..1 0
+reg is_http11 0..1 0
+reg hdr_count 0..4 0
+reg has_cl 0..1 0
+reg has_te 0..1 0
+reg has_host 0..1 0
+reg cl_rem 0..3 0
+reg chunk_rem 0..3 0
+reg chunk_zero_seen 0..1 0
+
+// Safety invariants (11 total)
+inv phase_valid reg_bound phase <= 5
+inv hdr_count_bounded reg_bound hdr_count <= 4
+inv no_cl_te_smuggling expr err == 1 || (has_cl == 0 || has_te == 0)
+inv http11_requires_host_for_body expr (phase < 2 || err == 1) || (is_http11 == 0 || has_host == 1)
+inv body_cl_requires_cl_only expr phase != 2 || (has_cl == 1 && has_te == 0 && err == 0)
+inv chunked_requires_te_only expr (phase != 3 && phase != 4) || (has_te == 1 && has_cl == 0 && err == 0)
+inv chunk_data_nonzero_rem expr phase != 4 || chunk_rem > 0
+inv done_zero_remaining expr (phase != 5 || err == 1) || (cl_rem == 0 && chunk_rem == 0 && (has_te == 0 || chunk_zero_seen == 1))
+inv done_never_reverts expr prev_phase != 5 || phase == 5
+inv error_resets_message expr err == 0 || (phase == 0 && hdr_count == 0 && cl_rem == 0 && chunk_rem == 0)
+inv startline_clean expr (phase != 0 || err == 1) || (hdr_count == 0 && has_cl == 0 && has_te == 0 && has_host == 0 && cl_rem == 0 && chunk_rem == 0)
+
+// --- Start-line transitions ---
+
+tx PARSE_START_LINE (v11:0..1) effects(state)
+  guard phase == 0 && err == 0
+  prev_phase = 0
+  is_http11 = v11
+  phase = 1
+
+// --- Header transitions (strict RFC 9112 + anti-smuggling) ---
+
+tx PARSE_HEADER_GENERIC () effects(state)
+  guard phase == 1 && err == 0 && hdr_count < 4
+  hdr_count += 1
+
+tx PARSE_HEADER_HOST () effects(state)
+  guard phase == 1 && err == 0 && hdr_count < 4 && has_host == 0
+  hdr_count += 1
+  has_host = 1
+
+tx PARSE_HEADER_CL (cl:0..3) effects(state)
+  guard phase == 1 && err == 0 && hdr_count < 4 && has_cl == 0 && has_te == 0
+  hdr_count += 1
+  has_cl = 1
+  cl_rem = cl
+
+tx PARSE_HEADER_TE_CHUNKED () effects(state)
+  guard phase == 1 && err == 0 && hdr_count < 4 && has_te == 0 && has_cl == 0
+  hdr_count += 1
+  has_te = 1
+
+// Reject CL+TE smuggling, duplicate Host, >max_hdrs, or malformed header -> http_msg_reset + terminal error
+tx REJECT_MALFORMED_OR_SMUGGLED () effects(state)
+  guard (phase == 0 || phase == 1 || phase == 3 || phase == 4) && err == 0
+  prev_phase = phase
+  phase = 0
+  hdr_count = 0
+  has_cl = 0
+  has_te = 0
+  has_host = 0
+  cl_rem = 0
+  chunk_rem = 0
+  chunk_zero_seen = 0
+  err = 1
+
+// End of header block (`\r\n\r\n`)
+tx FINISH_HEADERS_NO_BODY () effects(state)
+  guard phase == 1 && err == 0 && has_te == 0 && cl_rem == 0 && (is_http11 == 0 || has_host == 1)
+  prev_phase = 1
+  phase = 5
+
+tx FINISH_HEADERS_TO_CL_BODY () effects(state)
+  guard phase == 1 && err == 0 && has_cl == 1 && has_te == 0 && cl_rem > 0 && (is_http11 == 0 || has_host == 1)
+  prev_phase = 1
+  phase = 2
+
+tx FINISH_HEADERS_TO_CHUNKED () effects(state)
+  guard phase == 1 && err == 0 && has_te == 1 && has_cl == 0 && (is_http11 == 0 || has_host == 1)
+  prev_phase = 1
+  phase = 3
+
+// --- Fixed Content-Length body transitions ---
+
+tx READ_CL_BYTE () effects(state)
+  guard phase == 2 && err == 0 && cl_rem > 0
+  cl_rem -= 1
+
+tx FINISH_CL_BODY () effects(state)
+  guard phase == 2 && err == 0 && cl_rem == 0
+  prev_phase = 2
+  phase = 5
+
+// --- Chunked Transfer-Encoding transitions ---
+
+tx PARSE_CHUNK_NONZERO (csz:1..3) effects(state)
+  guard phase == 3 && err == 0 && chunk_zero_seen == 0
+  prev_phase = 3
+  chunk_rem = csz
+  phase = 4
+
+tx READ_CHUNK_BYTE () effects(state)
+  guard phase == 4 && err == 0 && chunk_rem > 1
+  chunk_rem -= 1
+
+tx FINISH_CHUNK_DATA () effects(state)
+  guard phase == 4 && err == 0 && chunk_rem == 1
+  prev_phase = 4
+  chunk_rem = 0
+  phase = 3
+
+tx PARSE_CHUNK_ZERO_DONE () effects(state)
+  guard phase == 3 && err == 0 && chunk_rem == 0
+  prev_phase = 3
+  chunk_zero_seen = 1
+  phase = 5

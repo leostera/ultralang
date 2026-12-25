@@ -1,0 +1,175 @@
+// Formal Model Spec: TLS 1.3 Client Handshake + Record Deframer
+// Mirrors `lib/net/tls/{handshake,client,key_schedule,record}.ultra` (RFC 8446).
+//
+// Handshake phases (`hs_state`, matching `TlsHandshakeState` 1-to-1):
+//   0 = Start
+//   1 = ExpectServerHello
+//   2 = ExpectServerHelloAfterHrr
+//   3 = ExpectEncryptedExtensions
+//   4 = ExpectCertificate
+//   5 = ExpectCertificateVerify
+//   6 = ExpectFinished
+//   7 = Traffic
+//   8 = Closed
+//   9 = Error
+//
+// Key schedule epochs (`key_epoch`):
+//   0 = Plaintext (before ServerHello)
+//   1 = HandshakeKeys (after ServerHello + X25519 + ks_advance_handshake)
+//   2 = ApplicationKeys (after ServerFinished verified + ClientFinished sent + ks_advance_application)
+//
+// Record deframer phases (`rec_phase`):
+//   0 = NeedHeader  (rec_hdr_state: 0=empty, 1=partial <5B, 2=full 5B header)
+//   1 = NeedBody    (rec_body_got <= rec_len <= 2; no over-read)
+//   2 = Ready       (complete record validated & decrypted if rec_encrypted == 1)
+
+state Tls13HandshakeRecord
+reg hs_state 0..9 0
+reg key_epoch 0..2 0
+reg hrr_seen 0..1 0
+reg ks_hs_done 0..1 0
+reg ks_app_done 0..1 0
+reg cert_ok 0..1 0
+reg cert_sig_ok 0..1 0
+reg sf_ok 0..1 0
+reg cf_sent 0..1 0
+reg app_tx 0..1 0
+reg app_rx 0..1 0
+reg tx_seq 0..2 0
+reg rx_seq 0..2 0
+reg rec_phase 0..2 0
+reg rec_hdr_state 0..2 0
+reg rec_len 0..2 0
+reg rec_body_got 0..2 0
+reg rec_encrypted 0..1 0
+
+// Handshake & key-schedule safety invariants (13 total)
+inv hs_state_valid reg_bound hs_state <= 9
+inv epoch_valid reg_bound key_epoch <= 2
+inv pre_sh_plaintext expr hs_state > 2 || (key_epoch == 0 && ks_hs_done == 0 && ks_app_done == 0 && cert_ok == 0 && sf_ok == 0 && cf_sent == 0)
+inv enc_hs_uses_hs_keys expr (hs_state < 3 || hs_state > 6) || (key_epoch == 1 && ks_hs_done == 1 && ks_app_done == 0)
+inv traffic_uses_app_keys expr hs_state != 7 || (key_epoch == 2 && ks_hs_done == 1 && ks_app_done == 1 && cert_ok == 1 && cert_sig_ok == 1 && sf_ok == 1 && cf_sent == 1)
+inv no_app_data_before_traffic expr (app_tx == 0 && app_rx == 0) || (hs_state == 7 || hs_state == 8 || hs_state == 9)
+inv app_data_requires_full_auth expr (app_tx == 0 && app_rx == 0) || (key_epoch == 2 && cert_ok == 1 && cert_sig_ok == 1 && sf_ok == 1 && cf_sent == 1)
+inv hrr_at_most_once expr hs_state != 2 || hrr_seen == 1
+inv ks_app_implies_ks_hs expr ks_app_done == 0 || ks_hs_done == 1
+inv cert_sig_implies_cert expr cert_sig_ok == 0 || cert_ok == 1
+inv sf_implies_cert_sig expr sf_ok == 0 || cert_sig_ok == 1
+inv rec_no_overread expr rec_body_got <= rec_len
+inv rec_body_needs_full_hdr expr rec_phase == 0 || rec_hdr_state == 2
+inv rec_enc_needs_keys expr rec_encrypted == 0 || key_epoch >= 1
+
+// --- Handshake transactions ---
+
+tx SEND_CLIENT_HELLO () effects(state)
+  guard hs_state == 0 && rec_phase == 0 && rec_hdr_state == 0
+  hs_state = 1
+
+tx RECV_HRR_AND_RETRY () effects(state)
+  guard hs_state == 1 && hrr_seen == 0 && rec_phase == 0 && rec_hdr_state == 0
+  hrr_seen = 1
+  hs_state = 2
+
+tx RECV_SERVER_HELLO () effects(state)
+  guard (hs_state == 1 || hs_state == 2) && ks_hs_done == 0 && rec_phase == 0 && rec_hdr_state == 0
+  ks_hs_done = 1
+  key_epoch = 1
+  tx_seq = 0
+  rx_seq = 0
+  hs_state = 3
+
+tx RECV_ENCRYPTED_EXTENSIONS () effects(state)
+  guard hs_state == 3 && key_epoch == 1 && rec_phase == 2 && rec_encrypted == 1
+  rec_phase = 0
+  rec_hdr_state = 0
+  rec_len = 0
+  rec_body_got = 0
+  rec_encrypted = 0
+  hs_state = 4
+
+tx RECV_CERTIFICATE () effects(state)
+  guard hs_state == 4 && key_epoch == 1 && rec_phase == 2 && rec_encrypted == 1
+  rec_phase = 0
+  rec_hdr_state = 0
+  rec_len = 0
+  rec_body_got = 0
+  rec_encrypted = 0
+  cert_ok = 1
+  hs_state = 5
+
+tx RECV_CERT_VERIFY () effects(state)
+  guard hs_state == 5 && cert_ok == 1 && key_epoch == 1 && rec_phase == 2 && rec_encrypted == 1
+  rec_phase = 0
+  rec_hdr_state = 0
+  rec_len = 0
+  rec_body_got = 0
+  rec_encrypted = 0
+  cert_sig_ok = 1
+  hs_state = 6
+
+tx RECV_SERVER_FIN_AND_SEND_CLIENT_FIN () effects(state)
+  guard hs_state == 6 && cert_sig_ok == 1 && key_epoch == 1 && ks_app_done == 0 && rec_phase == 2 && rec_encrypted == 1
+  rec_phase = 0
+  rec_hdr_state = 0
+  rec_len = 0
+  rec_body_got = 0
+  rec_encrypted = 0
+  sf_ok = 1
+  cf_sent = 1
+  ks_app_done = 1
+  key_epoch = 2
+  tx_seq = 0
+  rx_seq = 0
+  hs_state = 7
+
+// --- Application data (Traffic epoch only; monotonic sequence numbers with overflow guard) ---
+
+tx SEND_APP_DATA () effects(state)
+  guard hs_state == 7 && key_epoch == 2 && tx_seq < 2
+  tx_seq += 1
+  app_tx = 1
+
+tx RECV_APP_DATA () effects(state)
+  guard hs_state == 7 && key_epoch == 2 && rec_phase == 2 && rec_encrypted == 1
+  rec_phase = 0
+  rec_hdr_state = 0
+  rec_len = 0
+  rec_body_got = 0
+  rec_encrypted = 0
+  app_rx = 1
+
+tx CLOSE_NOTIFY () effects(state)
+  guard hs_state == 7 && rec_phase == 0 && rec_hdr_state == 0
+  hs_state = 8
+
+tx FATAL_ALERT_OR_ERROR () effects(state)
+  guard hs_state >= 1 && hs_state <= 7
+  rec_phase = 0
+  rec_hdr_state = 0
+  rec_len = 0
+  rec_body_got = 0
+  rec_encrypted = 0
+  hs_state = 9
+
+// --- Record reader / deframer transactions (partial header, bounded length, partial body, AEAD open) ---
+
+tx REC_READ_HDR_PARTIAL () effects(state)
+  guard (hs_state >= 3 && hs_state <= 7) && rec_phase == 0 && rec_hdr_state == 0
+  rec_hdr_state = 1
+
+tx REC_READ_HDR_COMPLETE (rlen:1..2) effects(state)
+  guard (hs_state >= 3 && hs_state <= 7) && rec_phase == 0 && (rec_hdr_state == 0 || rec_hdr_state == 1)
+  rec_hdr_state = 2
+  rec_len = rlen
+  rec_body_got = 0
+  rec_phase = 1
+
+tx REC_READ_BODY_CHUNK () effects(state)
+  guard rec_phase == 1 && rec_body_got < rec_len
+  rec_body_got += 1
+
+tx REC_AEAD_DECRYPT () effects(state)
+  guard rec_phase == 1 && rec_body_got == rec_len && key_epoch >= 1 && rx_seq < 2
+  rx_seq += 1
+  rec_encrypted = 1
+  rec_phase = 2

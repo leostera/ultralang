@@ -1,0 +1,102 @@
+// Formal Model Spec: Actor Mailbox + Hierarchical OTP Supervisor Tree
+// Mirrors `lib/actor/{actor,mailbox,supervise}.ultra` (fills supervision-tree
+// & bounded-mailbox coverage beyond `ActorLifecycle` in `lib/actor/actor.ultra`).
+//
+// Models:
+//   - Actor lifecycle (`actor_phase`: 0=Init, 1=Running, 2=Stopped, 3=Crashed)
+//   - Bounded mailbox (`mb_open`: 0..1, `mb_len`: 0..3 capacity bound)
+//   - Child supervisor (`sup_status`: 0=Running, 1=Escalated, 2=Stopped; `win_restarts`: 0..3)
+//   - Parent supervisor (`parent_status`: 0=Running, 1=Escalated; `parent_restarts`: 0..2)
+
+state ActorSupervisorTree
+reg actor_phase 0..3 0
+reg mb_open 0..1 0
+reg mb_len 0..3 0
+reg sup_status 0..2 0
+reg win_restarts 0..3 0
+reg parent_status 0..1 0
+reg parent_restarts 0..2 0
+reg ever_restarted 0..1 0
+
+// Safety invariants (10 total)
+inv mb_cap_bounded reg_bound mb_len <= 3
+inv win_restarts_bounded reg_bound win_restarts <= 3
+inv parent_restarts_bounded reg_bound parent_restarts <= 2
+inv mb_open_iff_actor_running expr (mb_open == 1) == (actor_phase == 1)
+inv no_msgs_when_closed expr mb_open == 1 || mb_len == 0
+inv no_running_actor_if_sup_down expr sup_status == 0 || actor_phase != 1
+inv sup_escalated_needs_budget_full expr sup_status != 1 || win_restarts == 3
+inv parent_escalated_needs_full_budget expr parent_status != 1 || (sup_status == 1 && parent_restarts == 2)
+inv no_running_sup_under_dead_parent expr parent_status == 0 || sup_status != 0
+inv sup_stopped_is_clean expr sup_status != 2 || (actor_phase == 2 && mb_open == 0 && mb_len == 0)
+
+// --- Actor + bounded mailbox transitions ---
+
+tx SPAWN_CHILD () effects(state)
+  guard sup_status == 0 && parent_status == 0 && actor_phase == 0
+  actor_phase = 1
+  mb_open = 1
+
+tx MAILBOX_SEND () effects(state)
+  guard actor_phase == 1 && mb_open == 1 && mb_len < 3
+  mb_len += 1
+
+tx MAILBOX_RECV () effects(state)
+  guard actor_phase == 1 && mb_open == 1 && mb_len > 0
+  mb_len -= 1
+
+// Normal shutdown (exit_code == 0): stops child cleanly without consuming restart budget
+tx CHILD_NORMAL_EXIT () effects(state)
+  guard sup_status == 0 && actor_phase == 1
+  actor_phase = 2
+  mb_open = 0
+  mb_len = 0
+
+// Crash (exit_code < 0): marks child crashed and closes/drains mailbox
+tx CHILD_CRASH () effects(state)
+  guard sup_status == 0 && actor_phase == 1
+  actor_phase = 3
+  mb_open = 0
+  mb_len = 0
+
+// --- Child supervisor sliding-window restart & escalation (`sup_on_child_exit`) ---
+
+tx SUP_RESTART_CHILD () effects(state)
+  guard sup_status == 0 && parent_status == 0 && actor_phase == 3 && win_restarts < 3
+  win_restarts += 1
+  ever_restarted = 1
+  actor_phase = 1
+  mb_open = 1
+
+tx SUP_WINDOW_PRUNE () effects(state)
+  guard sup_status == 0 && actor_phase == 1 && win_restarts > 0
+  win_restarts = 0
+
+tx SUP_ESCALATE_TO_PARENT () effects(state)
+  guard sup_status == 0 && actor_phase == 3 && win_restarts == 3
+  sup_status = 1
+  actor_phase = 2
+  mb_open = 0
+  mb_len = 0
+
+// --- Parent supervisor handling child supervisor escalation (`_sup_handle_child_escalation`) ---
+
+tx PARENT_ABSORB_AND_RESTART_SUBTREE () effects(state)
+  guard parent_status == 0 && sup_status == 1 && parent_restarts < 2
+  parent_restarts += 1
+  sup_status = 0
+  win_restarts = 0
+  ever_restarted = 1
+  actor_phase = 1
+  mb_open = 1
+
+tx PARENT_ESCALATE () effects(state)
+  guard parent_status == 0 && sup_status == 1 && parent_restarts == 2
+  parent_status = 1
+
+tx SUP_STOP_ALL () effects(state)
+  guard sup_status == 0 && parent_status == 0
+  sup_status = 2
+  actor_phase = 2
+  mb_open = 0
+  mb_len = 0

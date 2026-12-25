@@ -1,0 +1,84 @@
+// Formal Model Spec: Package Resolver & Content-Addressed Cache (`lib/pkg/{cache,resolve}.ultra`)
+//
+// Cache lifecycle phases (`cache_phase`):
+//   0 = Empty       (not in local cache)
+//   1 = Downloading (writing to temp staging file `tmp_exists == 1`)
+//   2 = Verified    (SHA-256 / dirhash matches lockfile pin `hash_ok == 1`)
+//   3 = Committed   (atomically renamed into immutable cache; `tmp_exists == 0`)
+//   4 = Corrupt     (hash mismatch detected; temp file purged, never committed)
+
+state PkgCacheResolve
+reg cache_phase 0..4 0
+reg prev_phase 0..4 0
+reg offline 0..1 0
+reg net_fetched 0..1 0
+reg lock_pinned 0..1 0
+reg tmp_exists 0..1 0
+reg hash_ok 0..1 0
+reg resolved_ok 0..1 0
+
+// Safety invariants (9 total)
+inv phase_valid reg_bound cache_phase <= 4
+inv offline_never_fetches expr offline == 0 || net_fetched == 0
+inv commit_requires_verified_hash expr cache_phase != 3 || (hash_ok == 1 && lock_pinned == 1)
+inv commit_cleans_tmp expr cache_phase != 3 || tmp_exists == 0
+inv corrupt_never_commits expr hash_ok == 1 || cache_phase != 3
+inv corrupt_cleans_tmp expr cache_phase != 4 || tmp_exists == 0
+inv resolved_requires_committed expr resolved_ok == 0 || (cache_phase == 3 && hash_ok == 1)
+inv committed_never_downgrades expr prev_phase != 3 || cache_phase == 3
+inv empty_is_clean expr cache_phase != 0 || (tmp_exists == 0 && hash_ok == 0 && resolved_ok == 0)
+
+tx SET_OFFLINE_MODE () effects(state)
+  guard cache_phase == 0 && net_fetched == 0 && offline == 0
+  offline = 1
+
+tx LOAD_LOCK_PIN () effects(state)
+  guard cache_phase == 0 && lock_pinned == 0
+  lock_pinned = 1
+
+// Online cache miss -> download into staging temp file
+tx FETCH_START () effects(state)
+  guard cache_phase == 0 && offline == 0 && lock_pinned == 1
+  prev_phase = 0
+  net_fetched = 1
+  tmp_exists = 1
+  cache_phase = 1
+
+// Offline cache hit (pre-populated verified cache entry)
+tx CACHE_HIT_VERIFIED () effects(state)
+  guard cache_phase == 0 && lock_pinned == 1
+  prev_phase = 0
+  hash_ok = 1
+  cache_phase = 3
+
+tx VERIFY_HASH_OK () effects(state)
+  guard cache_phase == 1 && tmp_exists == 1 && lock_pinned == 1
+  prev_phase = 1
+  hash_ok = 1
+  cache_phase = 2
+
+tx VERIFY_HASH_MISMATCH () effects(state)
+  guard cache_phase == 1 && tmp_exists == 1
+  prev_phase = 1
+  hash_ok = 0
+  tmp_exists = 0
+  cache_phase = 4
+
+tx ATOMIC_COMMIT () effects(state)
+  guard cache_phase == 2 && hash_ok == 1 && tmp_exists == 1 && lock_pinned == 1
+  prev_phase = 2
+  tmp_exists = 0
+  cache_phase = 3
+
+tx RESOLVE_COMPLETE () effects(state)
+  guard cache_phase == 3 && hash_ok == 1 && tmp_exists == 0
+  prev_phase = 3
+  resolved_ok = 1
+
+// Retry after corrupt download only when online
+tx RETRY_FROM_CORRUPT () effects(state)
+  guard cache_phase == 4 && offline == 0 && lock_pinned == 1
+  prev_phase = 4
+  net_fetched = 1
+  tmp_exists = 1
+  cache_phase = 1
