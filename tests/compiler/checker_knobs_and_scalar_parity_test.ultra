@@ -1,0 +1,210 @@
+// Regression tests for model-checker CLI knobs (`--max-states`, `--max-cap`,
+// `--max-param-domain`, `--strict-exhaustive`), `ultrac check` coverage +
+// `scalar_check` parity, and tightened `scalar_check` (subset containment,
+// `xor`, path-sensitive `sel`, and call-site argument interval checking).
+
+use ../cli_harness
+use std/checker
+use std/scalar_check
+
+fn _ck_run (uc:bytes, ld:bytes, wd:bytes, flags:bytes, src:bytes, out:bytes) -> i64 effects(read,write,alloc,io,trap)
+  sp = bytes_new 160
+  bytes_push sp (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push sp "/case.ultra"
+  _ = file_write (bytes_as_ptr sp) (bytes_len sp) (bytes_as_ptr src) (bytes_len src)
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_as_ptr uc) (bytes_len uc)
+  bytes_push cmd " check --lib-dir "
+  th_sh_quote cmd (bytes_as_ptr ld) (bytes_len ld)
+  if (bytes_len flags) > 0
+    bytes_push_u8 cmd ' '
+    bytes_push cmd (bytes_as_ptr flags) (bytes_len flags)
+  end
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_as_ptr sp) (bytes_len sp)
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
+test scalar_check_subset_containment_xor_and_call_arg_bounds
+  // 1. Subset containment catches partial overlap (previously missed by disjointness)
+  s_partial = "fn leak_hi (x: 0..10) -> 0..5 effects(pure)\n  return x\nend\n"
+  ch1:UltraChecker = checker_parse s_partial (str_len s_partial)
+  sc1:ScalarFnCheck = scalar_check ch1
+  assert_ne (bytes_len sc1.error) 0
+  assert_ne (mem_find (bytes_as_ptr sc1.error) (bytes_len sc1.error) "return interval outside declared range" 38) -1
+
+  s_lo = "fn leak_lo (x: -1..4) -> 0..4 effects(pure)\n  return x\nend\n"
+  ch2:UltraChecker = checker_parse s_lo (str_len s_lo)
+  sc2:ScalarFnCheck = scalar_check ch2
+  assert_ne (bytes_len sc2.error) 0
+
+  // Path-sensitive `if` catches real off-by-one (`x - 4` -> [0,6] vs 0..5) and proves sound branchy fn
+  s_branch_bad = "fn branch_bad (x: 0..10) -> 0..5 effects(pure)\n  return if x > 5 then x - 4 else x end\nend\n"
+  ch3:UltraChecker = checker_parse s_branch_bad (str_len s_branch_bad)
+  sc3:ScalarFnCheck = scalar_check ch3
+  assert_ne (bytes_len sc3.error) 0
+
+  s_branch_ok = "fn branch_ok (x: 0..10) -> 0..5 effects(pure)\n  return if x > 5 then x - 5 else x end\nend\n"
+  ch4:UltraChecker = checker_parse s_branch_ok (str_len s_branch_ok)
+  sc4:ScalarFnCheck = scalar_check ch4
+  assert_eq (bytes_len sc4.error) 0
+  assert_eq sc4.checked_count 1
+
+  // Truncating integer width `u8` stays valid for arbitrary i64 returns
+  s_u8 = "fn trunc_u8 (x: i64) -> u8 effects(pure)\n  return x\nend\n"
+  ch5:UltraChecker = checker_parse s_u8 (str_len s_u8)
+  sc5:ScalarFnCheck = scalar_check ch5
+  assert_eq (bytes_len sc5.error) 0
+  assert_eq sc5.checked_count 1
+
+  // 2. Bitwise XOR is now checked (not skipped) with sound bounds
+  s_xor_ok = "fn xok (a: 0..3, b: 0..3) -> 0..3 effects(pure)\n  return a ^ b\nend\nfn xconst (a: 3..3, b: 5..5) -> 6..6 effects(pure)\n  return a ^ b\nend\nfn xneg (a: -4..-1, b: -4..-1) -> 0..3 effects(pure)\n  return a ^ b\nend\n"
+  ch6:UltraChecker = checker_parse s_xor_ok (str_len s_xor_ok)
+  sc6:ScalarFnCheck = scalar_check ch6
+  assert_eq (bytes_len sc6.error) 0
+  assert_eq sc6.checked_count 3
+  assert_eq sc6.skipped_count 0
+
+  s_xor_bad = "fn xbad (a: 0..7, b: 0..7) -> 0..3 effects(pure)\n  return a ^ b\nend\n"
+  ch7:UltraChecker = checker_parse s_xor_bad (str_len s_xor_bad)
+  sc7:ScalarFnCheck = scalar_check ch7
+  assert_ne (bytes_len sc7.error) 0
+  assert_ne (mem_find (bytes_as_ptr sc7.error) (bytes_len sc7.error) "return interval outside declared range" 38) -1
+
+  // 3. Call-site argument interval containment rejects unsafe caller ranges
+  s_call_bad = "fn safe_div (x: 0..10, d: 1..5) -> 0..10 effects(trap)\n  return div x d\nend\nfn bad_caller (x: 0..10, d: 0..5) -> 0..10 effects(trap)\n  return safe_div x d\nend\n"
+  ch8:UltraChecker = checker_parse s_call_bad (str_len s_call_bad)
+  sc8:ScalarFnCheck = scalar_check ch8
+  assert_ne (bytes_len sc8.error) 0
+  assert_ne (mem_find (bytes_as_ptr sc8.error) (bytes_len sc8.error) "call argument interval outside callee parameter range" 53) -1
+
+  s_call_ok = "fn safe_div (x: 0..10, d: 1..5) -> 0..10 effects(trap)\n  return div x d\nend\nfn ok_caller (x: 0..10, d: 2..4) -> 0..10 effects(trap)\n  return safe_div x d\nend\n"
+  ch9:UltraChecker = checker_parse s_call_ok (str_len s_call_ok)
+  sc9:ScalarFnCheck = scalar_check ch9
+  assert_eq (bytes_len sc9.error) 0
+  assert_eq sc9.checked_count 2
+  assert_eq sc9.skipped_count 0
+end
+
+test ultrac_check_knobs_strict_exhaustive_and_coverage_parity
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "chk_knobs" 9 wd
+  out = bytes_new 512
+  empty = bytes_new 0
+
+  // 1. --max-states + --strict-exhaustive
+  m_cnt = bytes_new 256
+  bytes_push m_cnt "state Count\nreg n 0..25 0\ntx INC () effects(state)\n  guard n < 20\n  n += 1\nend\ninv ok reg_bound n <= 20\n"
+
+  f_ms5 = bytes_new 32; bytes_push f_ms5 "--max-states 5"
+  assert_eq (_ck_run uc ld wd f_ms5 m_cnt out) 0
+  assert_eq (th_expect_contains out "exhaustive:false" 16 "ms5_nonexh" 10) 1
+
+  f_ms5s = bytes_new 64; bytes_push f_ms5s "--max-states 5 --strict-exhaustive"
+  assert_ne (_ck_run uc ld wd f_ms5s m_cnt out) 0
+  assert_eq (th_expect_contains out "not exhaustive" 14 "ms5_strict" 10) 1
+
+  f_ms64s = bytes_new 64; bytes_push f_ms64s "--max-states=64 --strict-exhaustive"
+  assert_eq (_ck_run uc ld wd f_ms64s m_cnt out) 0
+  assert_eq (th_expect_contains out "states:21 exhaustive:true" 25 "ms64_strict" 11) 1
+
+  // 2. --max-param-domain + --strict-exhaustive
+  m_dom = bytes_new 256
+  bytes_push m_dom "state ParamAudit\nreg v 0..10 0\ntx SET (p:0..10) effects(state)\n  guard p <= 8\n  reg_set v p\nend\ninv ok reg_bound v <= 8\n"
+
+  assert_eq (_ck_run uc ld wd empty m_dom out) 0
+  assert_eq (th_expect_contains out "exhaustive:false" 16 "dom_default" 11) 1
+
+  f_strict = bytes_new 32; bytes_push f_strict "--strict-exhaustive"
+  assert_ne (_ck_run uc ld wd f_strict m_dom out) 0
+
+  f_dom12 = bytes_new 64; bytes_push f_dom12 "--max-param-domain 12 --strict-exhaustive"
+  assert_eq (_ck_run uc ld wd f_dom12 m_dom out) 0
+  assert_eq (th_expect_contains out "exhaustive:true" 15 "dom12_strict" 12) 1
+
+  // 3. --max-cap + --strict-exhaustive
+  m_cap = bytes_new 256
+  bytes_push m_cap "state CapAudit\ntbl items cap 10 cols 1\nreg cnt 0..10 0\ntx PUT (k:0..1) effects(state)\n  tbl_put items k 1\n  reg_set cnt (tbl_count items)\nend\ninv sync count_eq tbl items cnt\n"
+
+  assert_eq (_ck_run uc ld wd empty m_cap out) 0
+  assert_eq (th_expect_contains out "exhaustive:false" 16 "cap_default" 11) 1
+  assert_ne (_ck_run uc ld wd f_strict m_cap out) 0
+
+  f_cap10 = bytes_new 64; bytes_push f_cap10 "--max-cap=10 --strict-exhaustive"
+  assert_eq (_ck_run uc ld wd f_cap10 m_cap out) 0
+  assert_eq (th_expect_contains out "exhaustive:true" 15 "cap10_strict" 12) 1
+
+  // 4. Invalid knob values fail closed
+  f_bad0 = bytes_new 32; bytes_push f_bad0 "--max-states 0"
+  assert_ne (_ck_run uc ld wd f_bad0 m_cnt out) 0
+  f_badc = bytes_new 32; bytes_push f_badc "--max-cap abc"
+  assert_ne (_ck_run uc ld wd f_badc m_cnt out) 0
+  f_badd = bytes_new 32; bytes_push f_badd "--max-param-domain=-1"
+  assert_ne (_ck_run uc ld wd f_badd m_cnt out) 0
+
+  // 5. `ultrac check` enforces `scalar_check` (previously bypassed)
+  m_sc_bad = bytes_new 256
+  bytes_push m_sc_bad "fn leak (x: 0..10) -> 0..5 effects(pure)\n  return x\nend\nfn main () effects(pure)\n  return 0\nend\n"
+  assert_ne (_ck_run uc ld wd empty m_sc_bad out) 0
+  assert_eq (th_expect_contains out "type error:" 11 "ultrac_scalar_chk" 17) 1
+
+  // 6. `ultrac check` enforces `native_model_coverage` (malformed model line cannot silently pass)
+  m_cov_bad = bytes_new 256
+  bytes_push m_cov_bad "fn main () effects(pure)\n  inv x\n  return 0\nend\n"
+  assert_ne (_ck_run uc ld wd empty m_cov_bad out) 0
+  assert_eq (th_expect_contains out "coverage is unsupported" 23 "ultrac_cov_bad" 14) 1
+
+  // 7. `ultrac check` checks imported models from `use ./dep` (no silent bypass)
+  dep_p = bytes_new 160
+  bytes_push dep_p (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push dep_p "/dep_model.ultra"
+  dep_src = bytes_new 256
+  bytes_push dep_src "state Dep\nreg x 0..5 0\ntx BOOM () effects(state)\n  x = 5\nend\ninv never_five reg_bound x < 5\n"
+  _ = file_write (bytes_as_ptr dep_p) (bytes_len dep_p) (bytes_as_ptr dep_src) (bytes_len dep_src)
+
+  app_src = bytes_new 128
+  bytes_push app_src "use ./dep_model\nfn main () effects(pure)\n  return 0\nend\n"
+  assert_ne (_ck_run uc ld wd empty app_src out) 0
+  assert_eq (th_expect_contains out "FAIL invariant:never_five" 25 "ultrac_imp_model" 16) 1
+
+  // 8. Mirror parity on native `ultra check` (build `examples/ultra` once and exercise all 4 knobs)
+  ultra_bin = bytes_new 160
+  bytes_push ultra_bin (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push ultra_bin "/ultra_bin"
+  bcmd = bytes_new 512
+  th_sh_quote bcmd (bytes_as_ptr uc) (bytes_len uc)
+  bytes_push bcmd " build --native examples/ultra --lib-dir "
+  th_sh_quote bcmd (bytes_as_ptr ld) (bytes_len ld)
+  bytes_push bcmd " -o "
+  th_sh_quote bcmd (bytes_as_ptr ultra_bin) (bytes_len ultra_bin)
+  bytes_push bcmd " 2>&1"
+  assert_eq (th_run_sh bcmd out) 0
+
+  // `ultra check`: --max-states, --max-param-domain, --max-cap, --strict-exhaustive, invalid values, scalar_check
+  assert_eq (_ck_run ultra_bin ld wd f_ms5 m_cnt out) 0
+  assert_eq (th_expect_contains out "exhaustive:false" 16 "ultra_ms5" 9) 1
+  assert_ne (_ck_run ultra_bin ld wd f_ms5s m_cnt out) 0
+  assert_eq (th_expect_contains out "not exhaustive" 14 "ultra_ms5_strict" 16) 1
+  assert_eq (_ck_run ultra_bin ld wd f_ms64s m_cnt out) 0
+  assert_eq (th_expect_contains out "states:21 exhaustive:true" 25 "ultra_ms64" 10) 1
+
+  assert_eq (_ck_run ultra_bin ld wd empty m_dom out) 0
+  assert_eq (th_expect_contains out "exhaustive:false" 16 "ultra_dom_def" 13) 1
+  assert_ne (_ck_run ultra_bin ld wd f_strict m_dom out) 0
+  assert_eq (_ck_run ultra_bin ld wd f_dom12 m_dom out) 0
+  assert_eq (th_expect_contains out "exhaustive:true" 15 "ultra_dom12" 11) 1
+
+  assert_eq (_ck_run ultra_bin ld wd f_cap10 m_cnt out) 0
+  assert_eq (th_expect_contains out "states:21 exhaustive:true" 25 "ultra_cap10" 11) 1
+
+  assert_ne (_ck_run ultra_bin ld wd f_bad0 m_cnt out) 0
+  assert_ne (_ck_run ultra_bin ld wd f_badc m_cnt out) 0
+  assert_ne (_ck_run ultra_bin ld wd f_badd m_cnt out) 0
+
+  assert_ne (_ck_run ultra_bin ld wd empty m_sc_bad out) 0
+  assert_eq (th_expect_contains out "type error:" 11 "ultra_scalar_chk" 16) 1
+
+  th_rm_rf wd
+end

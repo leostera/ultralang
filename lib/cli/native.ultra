@@ -66,6 +66,10 @@ struct NativeCliCommand
   pkg_offline:i64
   pkg_frozen:i64
   pkg_vendor:i64
+  max_states:i64
+  max_cap:i64
+  max_param_domain:i64
+  strict_exhaustive:i64
 end
 
 fn native_cli_loader_error (loader:UltracLoader) effects(read,io,trap)
@@ -95,9 +99,27 @@ fn native_cli_arg_is (index, literal_p, literal_l) effects(read,io)
   return str_eq (arg_ptr index) (arg_len index) literal_p literal_l
 end
 
+fn _native_cli_parse_pos_i64 (vp:ptr u8, vl, err_p, err_l) -> i64 effects(read,io,trap)
+  if vl <= 0 || vl > 18
+    native_cli_usage_error err_p err_l
+  end
+  val = 0
+  for j in 0..vl
+    ch = vp[j]
+    if ch < '0' || ch > '9'
+      native_cli_usage_error err_p err_l
+    end
+    val = val * 10 + (ch - '0')
+  end
+  if val < 1
+    native_cli_usage_error err_p err_l
+  end
+  return val
+end
+
 fn native_cli_subcommand_help (kind) effects(read,io,trap)
   if kind == 1
-    io_write 1 "usage: ultra check <path> [--lib-dir <dir>] [--target <t|c99>] [-q|--summary] [--verify-opt] [--verify-ir] [--verify-regalloc] [--stack-budget <N>] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--deny-legacy-ptrs] [--print-layout [Struct]]\n"
+    io_write 1 "usage: ultra check <path> [--lib-dir <dir>] [--target <t|c99>] [-q|--summary] [--max-states <N>] [--max-cap <N>] [--max-param-domain <N>] [--strict-exhaustive] [--verify-opt] [--verify-ir] [--verify-regalloc] [--stack-budget <N>] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--deny-legacy-ptrs] [--print-layout [Struct]]\n"
   elif kind == 2
     io_write 1 "usage: ultra build <path> [-o <out>] [--target <t|all|metal|ptx|wgsl>] [--target-profile <prof>] [--wasm-exports <f1,f2>] [--wasm-min-pages <N>] [--wasm-max-pages <N>] [--wasm-ptr-i32] [--print-pipeline] [--print-targets] [--strip|--no-capsule] [--verify-opt] [--verify-ir] [--verify-regalloc] [--stack-budget <N>] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--deny-legacy-ptrs] [--lib-dir <dir>]\n"
   elif kind == 3
@@ -156,6 +178,50 @@ fn native_cli_parse_check () effects(read,write,alloc,io,trap)
     end
     if (native_cli_arg_is i "--deny-legacy-ptrs" 18) != 0
       cmd.deny_legacy_ptrs = 1
+      i += 1
+      continue
+    end
+    if (native_cli_arg_is i "--strict-exhaustive" 19) != 0
+      cmd.strict_exhaustive = 1
+      i += 1
+      continue
+    end
+    if (native_cli_arg_is i "--max-states" 12) != 0
+      if i + 1 >= (arg_count)
+        native_cli_usage_error "--max-states requires a positive integer" 40
+      end
+      cmd.max_states = _native_cli_parse_pos_i64 (ptr_cast(u8, arg_ptr (i + 1))) (arg_len (i + 1)) "invalid --max-states value" 26
+      i += 2
+      continue
+    end
+    if (arg_len i) >= 13 && (mem_eq (arg_ptr i) "--max-states=" 13) != 0
+      cmd.max_states = _native_cli_parse_pos_i64 (ptr_cast(u8, (arg_ptr i) + 13)) ((arg_len i) - 13) "invalid --max-states value" 26
+      i += 1
+      continue
+    end
+    if (native_cli_arg_is i "--max-cap" 9) != 0
+      if i + 1 >= (arg_count)
+        native_cli_usage_error "--max-cap requires a positive integer" 37
+      end
+      cmd.max_cap = _native_cli_parse_pos_i64 (ptr_cast(u8, arg_ptr (i + 1))) (arg_len (i + 1)) "invalid --max-cap value" 23
+      i += 2
+      continue
+    end
+    if (arg_len i) >= 10 && (mem_eq (arg_ptr i) "--max-cap=" 10) != 0
+      cmd.max_cap = _native_cli_parse_pos_i64 (ptr_cast(u8, (arg_ptr i) + 10)) ((arg_len i) - 10) "invalid --max-cap value" 23
+      i += 1
+      continue
+    end
+    if (native_cli_arg_is i "--max-param-domain" 18) != 0
+      if i + 1 >= (arg_count)
+        native_cli_usage_error "--max-param-domain requires a positive integer" 46
+      end
+      cmd.max_param_domain = _native_cli_parse_pos_i64 (ptr_cast(u8, arg_ptr (i + 1))) (arg_len (i + 1)) "invalid --max-param-domain value" 32
+      i += 2
+      continue
+    end
+    if (arg_len i) >= 19 && (mem_eq (arg_ptr i) "--max-param-domain=" 19) != 0
+      cmd.max_param_domain = _native_cli_parse_pos_i64 (ptr_cast(u8, (arg_ptr i) + 19)) ((arg_len i) - 19) "invalid --max-param-domain value" 32
       i += 1
       continue
     end
@@ -379,6 +445,10 @@ fn native_cli_command_new (kind) effects(read,write,alloc,io)
   cmd.pkg_offline = 1
   cmd.pkg_frozen = 0
   cmd.pkg_vendor = 0
+  cmd.max_states = 4096
+  cmd.max_cap = 0
+  cmd.max_param_domain = 0
+  cmd.strict_exhaustive = 0
   return cmd
 end
 
@@ -828,14 +898,18 @@ fn native_cli_require_model_coverage (loader:UltracLoader, merged:bytes, _projec
 end
 
 // Compiler and checker have distinct contracts. Never suppress either one's error.
-fn native_cli_verify (loader:UltracLoader, project:bytes, u:UltraEnv) effects(read,write,alloc,io,trap)
+fn native_cli_verify_ex (loader:UltracLoader, project:bytes, u:UltraEnv, max_states, max_cap, max_param_domain, strict_exhaustive) effects(read,write,alloc,io,trap)
   merged:bytes = loader.merged
   checker:UltraChecker = native_cli_require_model_coverage loader merged project
-  return native_cli_verify_graph loader u checker
+  return native_cli_verify_graph_ex loader u checker max_states max_cap max_param_domain strict_exhaustive
+end
+
+fn native_cli_verify (loader:UltracLoader, project:bytes, u:UltraEnv) effects(read,write,alloc,io,trap)
+  return native_cli_verify_ex loader project u 4096 0 0 0
 end
 
 // Consume the SAME covered graph; no reparse or schema/name-based bypass.
-fn native_cli_verify_graph (loader:UltracLoader, u:UltraEnv, checker:UltraChecker) effects(read,write,alloc,io,trap)
+fn native_cli_verify_graph_ex (loader:UltracLoader, u:UltraEnv, checker:UltraChecker, max_states, max_cap, max_param_domain, strict_exhaustive) effects(read,write,alloc,io,trap)
   merged:bytes = loader.merged
   if (ultra_compile u (bytes_as_ptr merged) (bytes_len merged)) != 1
     if (ultra_legacy_ptr_count u) == 0
@@ -852,7 +926,14 @@ fn native_cli_verify_graph (loader:UltracLoader, u:UltraEnv, checker:UltraChecke
     io_write 2 "\n"
     exit 1
   end
-  result = checker_run checker 4096
+  if max_cap > 0
+    checker_set_max_cap checker max_cap
+  end
+  if max_param_domain > 0
+    checker_set_param_domain checker max_param_domain
+  end
+  ms = if max_states > 0 then max_states else 4096 end
+  result = checker_run checker ms
   detail = bytes_new 256
   if result == -1
     checker_err checker detail
@@ -874,7 +955,17 @@ fn native_cli_verify_graph (loader:UltracLoader, u:UltraEnv, checker:UltraChecke
     native_model_report_sources loader checker
     exit 1
   end
+  if strict_exhaustive != 0 && (checker_exhaustive checker) == 0
+    report = bytes_new 192
+    fmt_into report "ultra-native: model check was not exhaustive (states:{} exhaustive:false; increase --max-states/--max-cap/--max-param-domain)\n" (checker_states checker)
+    io_write 2 (bytes_as_ptr report) (bytes_len report)
+    exit 1
+  end
   return checker
+end
+
+fn native_cli_verify_graph (loader:UltracLoader, u:UltraEnv, checker:UltraChecker) effects(read,write,alloc,io,trap)
+  return native_cli_verify_graph_ex loader u checker 4096 0 0 0
 end
 
 fn native_cli_report_check (u:UltraEnv, checker:UltraChecker, summary) effects(read,write,alloc,io,trap)
@@ -1399,7 +1490,7 @@ fn native_cli_main () effects(read,write,alloc,io,net,state,trap)
   if cmd.verify_regalloc != 0
     ultra_set_verify_regalloc u 1
   end
-  checker:UltraChecker = native_cli_verify loader project u
+  checker:UltraChecker = native_cli_verify_ex loader project u cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive
   if cmd.stack_report != 0 || cmd.max_stack_bytes >= 0
     if cmd.target == -2
       if (ultra_compute_frame_bytes_c99 u 0) != 0
