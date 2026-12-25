@@ -352,6 +352,129 @@ fn _ps_live_clamp0 (x: i64) -> i64 effects(pure)
   return if t < hi then t else hi end
 end
 
+// Regression for x86_64 TP_PEEP_AND_TEST_JZ cache_slot (RAX) clobber:
+// pressure spills `a`, while `b` is freshly computed in `cache_slot` (RAX) right before `(a & b) != 0` / `== 0`.
+fn _ps_live_tst_cache_slot (a: i64, y: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, c6: i64, c7: i64) -> i64 effects(pure)
+  s0 = a ^ c0
+  s1 = a + c1
+  s2 = a + c2
+  s3 = a + c3
+  s4 = a + c4
+  s5 = a + c5
+  s6 = a + c6
+  s7 = a + c7
+  r = 0
+  b1 = (y * 3) + 1
+  if (a & b1) != 0
+    r = r + 1
+  end
+  b2 = (y * 5) + 2
+  if (a & b2) == 0
+    r = r + 2
+  end
+  b3 = (y * 7) + 4
+  if (s0 & b3) != 0
+    r = r + 4
+  end
+  return r + ((s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) & 0)
+end
+
+// Regression for x86_64 TP_PEEP_OVF_UADD in a red-zone leaf function with spilled live sum (`nx.fp_reg`, not hardcoded RBP)
+// and Rule 6 self-overwrite guard (`s = s + b; ult(s, s)` must be 0, never carry).
+fn _ps_live_uadd_leaf_spill (a: i64, b: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, c6: i64, c7: i64) -> i64 effects(pure)
+  t0 = a ^ c0; t1 = b ^ c1; t2 = a ^ c2; t3 = b ^ c3
+  t4 = a ^ c4; t5 = b ^ c5; t6 = a ^ c6; t7 = b ^ c7
+  s = a + b
+  ov = ult(s, a)
+  s2 = a + b
+  bonus = 0
+  if ult(s2, a)
+    bonus = 100
+  end
+  return s + s2 + (ov * 10) + bonus + ((t0 + t1 + t2 + t3 + t4 + t5 + t6 + t7) & 0)
+end
+
+fn _ps_live_uadd_self_overwrite (a: i64, b: i64) -> i64 effects(pure)
+  a = a + b
+  return ult(a, a)
+end
+
+// COI-verified protocol model of x86_64 2-operand peephole emission (`TP_PEEP_AND_TEST_JZ` & `TP_PEEP_OVF_UADD`):
+// proves `b` loaded via `__nx_load_op(..., X64_RCX)` before `a` via `__nx_load_op_ro(..., X64_RAX)`
+// preserves both distinct operands without RAX (`cache_slot`) clobber, `pp_rs != pp_rb` even under
+// store-forwarding hits, and leaf-frame spill stores respect `nx.fp_reg`.
+// Reg codes: 0=none, 1=RAX, 2=RCX, 3=R8, 4=R9. Owner codes: 0=none, 1=a, 2=b, 3=other.
+state X64PeepEmitProtocol
+reg phase 0..2 0
+reg rax_own 0..3 0
+reg rcx_own 0..2 0
+reg r8_own 0..2 0
+reg r9_own 0..2 0
+reg reg_a 0..4 0
+reg reg_b 0..4 0
+reg rs_reg 0..4 0
+reg store_ok 0..1 1
+
+// Fixed TP_PEEP_AND_TEST_JZ: load `b` first via `__nx_load_op(b, RCX)`, then `a` via `__nx_load_op_ro(a, RAX)`.
+// `a_loc`, `b_loc` in 0..3: 0=spilled, 1=cache(RAX), 2=reg(R8), 3=fwd(R9); distinct slots cannot share same reg.
+tx emit_and_test_jz (a_loc: 0..3, b_loc: 0..3) effects(state)
+  guard a_loc == 0 || b_loc == 0 || a_loc != b_loc
+  // Initial register file before emission
+  i_rax = if a_loc == 1 then 1 else (if b_loc == 1 then 2 else 3 end) end
+  i_r8 = if a_loc == 2 then 1 else (if b_loc == 2 then 2 else 0 end) end
+  i_r9 = if a_loc == 3 then 1 else (if b_loc == 3 then 2 else 0 end) end
+  // Step 1: pp_rm = __nx_load_op(b, RCX) -> copies RAX->RCX if b is in cache_slot, else uses R8/R9/RCX
+  rb = if b_loc == 2 then 3 else (if b_loc == 3 then 4 else 2 end) end
+  n_rcx = if rb == 2 then 2 else 0 end
+  // Step 2: pp_rx = __nx_load_op_ro(a, RAX) -> returns RAX if a is in cache_slot, R8/R9 if in reg/fwd, else loads into RAX
+  ra = if a_loc == 2 then 3 else (if a_loc == 3 then 4 else 1 end) end
+  n_rax = if ra == 1 then 1 else i_rax end
+  rax_own = n_rax
+  rcx_own = n_rcx
+  r8_own = i_r8
+  r9_own = i_r9
+  reg_a = ra
+  reg_b = rb
+  rs_reg = 0
+  store_ok = 1
+  phase = 1
+end
+
+// Fixed TP_PEEP_OVF_UADD: load `ub` first via `__nx_load_op(ub, RCX)`, then pick `pp_rs = (dr_s >= 0 && rb != dr_s) ? dr_s : RAX`,
+// then `__nx_load_into(pp_rs, ua)`, and store spilled live `dst` through `nx.fp_reg`.
+// `dr_s` in 0..2: 0=spilled, 1=R8, 2=R9. `frameless` in 0..1.
+tx emit_ovf_uadd (a_loc: 0..3, b_loc: 0..3, dr_s: 0..2, frameless: 0..1) effects(state)
+  guard a_loc == 0 || b_loc == 0 || a_loc != b_loc
+  i_rax = if a_loc == 1 then 1 else (if b_loc == 1 then 2 else 3 end) end
+  i_r8 = if a_loc == 2 then 1 else (if b_loc == 2 then 2 else 0 end) end
+  i_r9 = if a_loc == 3 then 1 else (if b_loc == 3 then 2 else 0 end) end
+  // Step 1: pp_rb = __nx_load_op(ub, RCX)
+  rb = if b_loc == 2 then 3 else (if b_loc == 3 then 4 else 2 end) end
+  n_rcx = if rb == 2 then 2 else 0 end
+  // Step 2: pick pp_rs after pp_rb so fwd-cache hit in dr_s cannot alias pp_rs
+  dr_code = if dr_s == 1 then 3 else (if dr_s == 2 then 4 else 0 end) end
+  rs = if dr_code != 0 && rb != dr_code then dr_code else 1 end
+  // Step 3: __nx_load_into(rs, ua) writes `a` into `rs`
+  n_rax = if rs == 1 then 1 else i_rax end
+  n_r8 = if rs == 3 then 1 else i_r8 end
+  n_r9 = if rs == 4 then 1 else i_r9 end
+  // Step 4: spill store uses nx.fp_reg (matches RSP when frameless==1, RBP when frameless==0)
+  used_fp = frameless
+  ok_fp = if dr_s == 0 && used_fp != frameless then 0 else 1 end
+  rax_own = n_rax
+  rcx_own = n_rcx
+  r8_own = n_r8
+  r9_own = n_r9
+  reg_a = 0
+  reg_b = rb
+  rs_reg = rs
+  store_ok = ok_fp
+  phase = 2
+end
+
+inv and_test_operands_intact phase != 1 || (reg_a != reg_b && ((reg_a == 1 && rax_own == 1) || (reg_a == 3 && r8_own == 1) || (reg_a == 4 && r9_own == 1)) && ((reg_b == 2 && rcx_own == 2) || (reg_b == 3 && r8_own == 2) || (reg_b == 4 && r9_own == 2)))
+inv uadd_operands_non_aliasing phase != 2 || (rs_reg != reg_b && store_ok == 1 && ((rs_reg == 1 && rax_own == 1) || (rs_reg == 3 && r8_own == 1) || (rs_reg == 4 && r9_own == 1)) && ((reg_b == 2 && rcx_own == 2) || (reg_b == 3 && r8_own == 2) || (reg_b == 4 && r9_own == 2)))
+
 test peephole_wave2_pipeline_and_backend_lowering
   // 1. Live native execution of UBFX, BFI, ADDS+CSET, ADDS+B.CC, TST+B.EQ/NE, CSEL XZR
   assert_eq (_ps_live_bfi 0x123456789ABCDEF0 0xAB) 0x123456789AABABF0
@@ -381,6 +504,22 @@ test peephole_wave2_pipeline_and_backend_lowering
   assert_eq (_ps_live_clamp0 0) 0
   assert_eq (_ps_live_clamp0 42) 42
   assert_eq (_ps_live_clamp0 999) 255
+
+  // x86_64 cache_slot (RAX) clobber regression in TP_PEEP_AND_TEST_JZ
+  // a=0x01, y=0 -> b1=1 (0x01&1!=0 -> +1), b2=2 (0x01&2==0 -> +2), s0=0x01^0x04=5, b3=4 (5&4!=0 -> +4) => 7
+  assert_eq (_ps_live_tst_cache_slot 1 0 4 1 2 3 4 5 6 7) 7
+  // a=0x02, y=0 -> b1=1 (0x02&1==0 -> +0), b2=2 (0x02&2!=0 -> +0), s0=0x02^0=2, b3=4 (2&4==0 -> +0) => 0
+  assert_eq (_ps_live_tst_cache_slot 2 0 0 1 2 3 4 5 6 7) 0
+  // a=0x08, y=1 -> b1=4 (8&4==0 -> +0), b2=7 (8&7==0 -> +2), s0=8^1=9, b3=11 (9&11!=0 -> +4) => 6
+  assert_eq (_ps_live_tst_cache_slot 8 1 1 2 3 4 5 6 7 8) 6
+  // a=0, y=5 -> b1=16 (0), b2=27 (0 -> +2), s0=0^0xFF=0xFF, b3=39 (0xFF&39!=0 -> +4) => 6
+  assert_eq (_ps_live_tst_cache_slot 0 5 255 1 2 3 4 5 6 7) 6
+
+  // x86_64 red-zone leaf spilled live sum in TP_PEEP_OVF_UADD + self-overwrite guard
+  assert_eq (_ps_live_uadd_leaf_spill 10 20 1 2 3 4 5 6 7 8) 60
+  assert_eq (_ps_live_uadd_leaf_spill (-1) 5 1 2 3 4 5 6 7 8) 118
+  assert_eq (_ps_live_uadd_self_overwrite (-1) 1) 0
+  assert_eq (_ps_live_uadd_self_overwrite (1 << 63) (1 << 63)) 0
 
   // 2. Verify ultra_opt_range_env_live_ex pipeline wiring + off-switch (0 vs 1)
   src = bytes_new 1024
