@@ -209,8 +209,10 @@ struct UiLinuxPlatform
   wm_delete:      i64
   atom_clipboard: i64
   atom_utf8:      i64
+  atom_image_png: i64
   atom_targets:   i64
   atom_clip_prop: i64
+  atom_net_active: i64
   has_shm:        i64
   // Optional injectable mock vtable (0 = live libX11.so.6)
   mock_ops:       UiX11MockOps
@@ -254,6 +256,20 @@ struct UiLinuxPlatform
   fn_change_prop:         i64
   fn_get_text_prop:       i64
   fn_delete_prop:         i64
+  // Focus / z-order & XIM symbols (libX11.so.6)
+  fn_raise_window:        i64
+  fn_set_input_focus:     i64
+  fn_get_input_focus:     i64
+  fn_query_tree:          i64
+  fn_set_locale_mods:     i64
+  fn_open_im:             i64
+  fn_close_im:            i64
+  fn_create_ic:           i64
+  fn_destroy_ic:          i64
+  fn_set_ic_focus:        i64
+  fn_unset_ic_focus:      i64
+  fn_filter_event:        i64
+  fn_utf8_lookup_str:     i64
   // MIT-SHM symbols (libXext.so.6 + libc.so.6)
   fn_xshm_query_ext:      i64
   fn_xshm_create_image:   i64
@@ -290,11 +306,16 @@ struct UiLinuxWindow
   bgra_buf:       bytes
   ev_buf:         bytes
   proto_buf:      bytes
-  // Clipboard state (CLIPBOARD / UTF8_STRING / TARGETS)
+  // Clipboard state (CLIPBOARD / UTF8_STRING / image/png / TARGETS)
   clip_owned:     i64
   clip_buf:       bytes
+  clip_png_buf:   bytes
   clip_recv_done: i64
   clip_recv_buf:  bytes
+  // Optional XIM input context
+  xim:            i64
+  xic:            i64
+  ime_focused:    i64
   // MIT-SHM fast-path state
   shm_info:       bytes
   shm_ximg:       i64
@@ -715,6 +736,19 @@ fn ui_linux_open () -> UiLinuxPlatform effects(read,write,alloc,io)
   p.fn_change_prop       = dl_sym h "XChangeProperty"
   p.fn_get_text_prop     = dl_sym h "XGetTextProperty"
   p.fn_delete_prop       = dl_sym h "XDeleteProperty"
+  p.fn_raise_window      = dl_sym h "XRaiseWindow"
+  p.fn_set_input_focus   = dl_sym h "XSetInputFocus"
+  p.fn_get_input_focus   = dl_sym h "XGetInputFocus"
+  p.fn_query_tree        = dl_sym h "XQueryTree"
+  p.fn_set_locale_mods   = dl_sym h "XSetLocaleModifiers"
+  p.fn_open_im           = dl_sym h "XOpenIM"
+  p.fn_close_im          = dl_sym h "XCloseIM"
+  p.fn_create_ic         = dl_sym h "XCreateIC"
+  p.fn_destroy_ic        = dl_sym h "XDestroyIC"
+  p.fn_set_ic_focus      = dl_sym h "XSetICFocus"
+  p.fn_unset_ic_focus    = dl_sym h "XUnsetICFocus"
+  p.fn_filter_event      = dl_sym h "XFilterEvent"
+  p.fn_utf8_lookup_str   = dl_sym h "Xutf8LookupString"
 
   // Verify core symbols exist before opening display
   if p.fn_open_display == 0 || p.fn_close_display == 0 || p.fn_create_simple_win == 0 || p.fn_put_image == 0 || p.fn_create_image == 0 || p.fn_next_event == 0 || p.fn_pending == 0
@@ -754,12 +788,14 @@ fn ui_linux_open () -> UiLinuxPlatform effects(read,write,alloc,io)
   if p.display_h <= 0; p.display_h = 800;  end
 
   if p.fn_intern_atom != 0
-    p.wm_protocols   = ffi_call(p.fn_intern_atom, dpy, "WM_PROTOCOLS", 0)
-    p.wm_delete      = ffi_call(p.fn_intern_atom, dpy, "WM_DELETE_WINDOW", 0)
-    p.atom_clipboard = ffi_call(p.fn_intern_atom, dpy, "CLIPBOARD", 0)
-    p.atom_utf8      = ffi_call(p.fn_intern_atom, dpy, "UTF8_STRING", 0)
-    p.atom_targets   = ffi_call(p.fn_intern_atom, dpy, "TARGETS", 0)
-    p.atom_clip_prop = ffi_call(p.fn_intern_atom, dpy, "ULTRA_CLIPBOARD", 0)
+    p.wm_protocols    = ffi_call(p.fn_intern_atom, dpy, "WM_PROTOCOLS", 0)
+    p.wm_delete       = ffi_call(p.fn_intern_atom, dpy, "WM_DELETE_WINDOW", 0)
+    p.atom_clipboard  = ffi_call(p.fn_intern_atom, dpy, "CLIPBOARD", 0)
+    p.atom_utf8       = ffi_call(p.fn_intern_atom, dpy, "UTF8_STRING", 0)
+    p.atom_image_png  = ffi_call(p.fn_intern_atom, dpy, "image/png", 0)
+    p.atom_targets    = ffi_call(p.fn_intern_atom, dpy, "TARGETS", 0)
+    p.atom_clip_prop  = ffi_call(p.fn_intern_atom, dpy, "ULTRA_CLIPBOARD", 0)
+    p.atom_net_active = ffi_call(p.fn_intern_atom, dpy, "_NET_ACTIVE_WINDOW", 0)
   end
 
   // Event-driven poll/eventfd wake primitives (`libc.so.6`) + optional MIT-SHM (`libXext.so.6`)
@@ -1337,18 +1373,27 @@ fn ui_linux_handle_selection_request (win:UiLinuxWindow, ev_ptr:i64) -> i64 effe
 
   if sel == p.atom_clipboard && win.clip_owned != 0 && p.fn_change_prop != 0
     if target == p.atom_targets
-      tbuf = bytes_new 24
-      for ti in 0..24; bytes_push_u8 tbuf 0; end
+      has_png = if win.clip_png_buf != 0 && (bytes_len win.clip_png_buf) > 0 && p.atom_image_png != 0 then 1 else 0 end
+      cnt_t = if has_png != 0 then 4 else 3 end
+      tbuf = bytes_new 32
+      for ti in 0..32; bytes_push_u8 tbuf 0; end
       ptr_write_i64 (bytes_ptr tbuf) 0  p.atom_targets
       ptr_write_i64 (bytes_ptr tbuf) 8  p.atom_utf8
       ptr_write_i64 (bytes_ptr tbuf) 16 UI_X11_XA_STRING
-      ffi_call(p.fn_change_prop, p.display, req_win, prop, UI_X11_XA_ATOM, 32, UI_X11_PROP_MODE_REPLACE, (bytes_ptr tbuf), 3)
+      if has_png != 0
+        ptr_write_i64 (bytes_ptr tbuf) 24 p.atom_image_png
+      end
+      ffi_call(p.fn_change_prop, p.display, req_win, prop, UI_X11_XA_ATOM, 32, UI_X11_PROP_MODE_REPLACE, (bytes_ptr tbuf), cnt_t)
       out_prop = prop
     elif target == p.atom_utf8 || target == UI_X11_XA_STRING
       cb:bytes = win.clip_buf
       clen = if cb != 0 then (bytes_len cb) else 0 end
       cptr = if clen > 0 then (bytes_ptr cb) else "" end
       ffi_call(p.fn_change_prop, p.display, req_win, prop, target, 8, UI_X11_PROP_MODE_REPLACE, cptr, clen)
+      out_prop = prop
+    elif p.atom_image_png != 0 && target == p.atom_image_png && win.clip_png_buf != 0 && (bytes_len win.clip_png_buf) > 0
+      pb:bytes = win.clip_png_buf
+      ffi_call(p.fn_change_prop, p.display, req_win, prop, p.atom_image_png, 8, UI_X11_PROP_MODE_REPLACE, (bytes_ptr pb), (bytes_len pb))
       out_prop = prop
     end
   end
@@ -1705,8 +1750,214 @@ fn ui_linux_post_redraw (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
   return UI_LINUX_OK
 end
 
+fn ui_linux_ime_close (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if win.xic != 0 && p.fn_destroy_ic != 0
+    ffi_call(p.fn_destroy_ic, win.xic)
+    win.xic = 0
+  end
+  if win.xim != 0 && p.fn_close_im != 0
+    ffi_call(p.fn_close_im, win.xim)
+    win.xim = 0
+  end
+  win.ime_focused = 0
+  return 0
+end
+
+// Open an X11 XIM + XIC input context for `win` (`XOpenIM` + `XCreateIC`).
+// Returns 1 on success, 0 fail-closed if XIM is unavailable.
+fn ui_linux_ime_open (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p.mock_ops != 0
+    win.xim = 1
+    win.xic = 1
+    return 1
+  end
+  if p.display == 0 || p.fn_open_im == 0 || p.fn_create_ic == 0; return 0; end
+  if win.xic != 0; return 1; end
+  if p.fn_set_locale_mods != 0
+    _ = ffi_call(p.fn_set_locale_mods, "")
+  end
+  xim = ffi_call(p.fn_open_im, p.display, 0, 0, 0)
+  if xim == 0
+    if p.fn_set_locale_mods != 0
+      _ = ffi_call(p.fn_set_locale_mods, "@im=none")
+    end
+    xim = ffi_call(p.fn_open_im, p.display, 0, 0, 0)
+  end
+  if xim == 0; return 0; end
+  // XIMPreeditNothing (0x0008) | XIMStatusNothing (0x0400) = 0x0408
+  xic = ffi_call(p.fn_create_ic, xim, "inputStyle", 0x0408, "clientWindow", win.xwin, "focusWindow", win.xwin, 0)
+  if xic == 0
+    if p.fn_close_im != 0; ffi_call(p.fn_close_im, xim); end
+    return 0
+  end
+  win.xim = xim
+  win.xic = xic
+  if p.fn_set_ic_focus != 0
+    ffi_call(p.fn_set_ic_focus, xic)
+    win.ime_focused = 1
+  end
+  return 1
+end
+
+fn ui_linux_ime_focus (win:UiLinuxWindow, focused:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xic == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p.mock_ops != 0
+    win.ime_focused = if focused != 0 then 1 else 0 end
+    return 1
+  end
+  if focused != 0
+    if p.fn_set_ic_focus != 0; ffi_call(p.fn_set_ic_focus, win.xic); end
+    win.ime_focused = 1
+  else
+    if p.fn_unset_ic_focus != 0; ffi_call(p.fn_unset_ic_focus, win.xic); end
+    win.ime_focused = 0
+  end
+  return 1
+end
+
+// Publish `image/png` bytes to the X11 `CLIPBOARD` selection (advertised in `TARGETS`).
+fn ui_linux_clipboard_set_png (win:UiLinuxWindow, png_p:i64, png_len:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0 || png_p == 0 || png_len <= 0; return UI_LINUX_ERR_INVALID_ARG; end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0; return UI_LINUX_ERR_NO_DISPLAY; end
+  pb = bytes_new png_len
+  bytes_push pb png_p png_len
+  win.clip_png_buf = pb
+  win.clip_owned   = 1
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_set_sel_owner != 0; call_ind ops.fn_set_sel_owner ops.ctx p.atom_clipboard win.xwin; end
+    if ops.fn_flush != 0; call_ind ops.fn_flush ops.ctx; end
+    return UI_LINUX_OK
+  end
+  if p.fn_set_sel_owner != 0 && p.atom_clipboard != 0
+    ffi_call(p.fn_set_sel_owner, p.display, p.atom_clipboard, win.xwin, 0)
+    if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+  end
+  return UI_LINUX_OK
+end
+
+// Read `image/png` bytes from the X11 `CLIPBOARD` selection (owned cache or `XConvertSelection`).
+fn ui_linux_clipboard_get_png (win:UiLinuxWindow, q:UiEventQueue) -> bytes effects(read,write,alloc,io)
+  out = bytes_new 0
+  if win == 0 || win.plat == 0 || win.xwin == 0; return out; end
+  if win.clip_owned != 0 && win.clip_png_buf != 0 && (bytes_len win.clip_png_buf) > 0
+    bytes_push out (bytes_ptr win.clip_png_buf) (bytes_len win.clip_png_buf)
+    return out
+  end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0 || p.atom_image_png == 0; return out; end
+  win.clip_recv_done = 0
+  win.clip_recv_buf  = bytes_new 0
+  if p.mock_ops == 0 && p.fn_convert_sel != 0 && p.atom_clipboard != 0 && p.atom_clip_prop != 0
+    ffi_call(p.fn_convert_sel, p.display, p.atom_clipboard, p.atom_image_png, p.atom_clip_prop, win.xwin, 0)
+    if p.fn_sync != 0; ffi_call(p.fn_sync, p.display, 0); end
+  end
+  tmp_q = if q != 0 then q else ui_event_queue_new end
+  tries = 0
+  while tries < 32 && win.clip_recv_done == 0
+    n = ui_linux_poll_events win tmp_q
+    if n == 0 && p.mock_ops != 0; break; end
+    tries = tries + 1
+  end
+  if win.clip_recv_buf != 0 && (bytes_len win.clip_recv_buf) > 0
+    bytes_push out (bytes_ptr win.clip_recv_buf) (bytes_len win.clip_recv_buf)
+  end
+  return out
+end
+
+// Raise and focus an X11 window (`XRaiseWindow` + `_NET_ACTIVE_WINDOW` + `XSetInputFocus`).
+fn ui_linux_window_focus (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0; return UI_LINUX_ERR_INVALID_ARG; end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0; return UI_LINUX_ERR_NO_DISPLAY; end
+  if p.mock_ops != 0; return UI_LINUX_OK; end
+  if p.fn_raise_window != 0
+    ffi_call(p.fn_raise_window, p.display, win.xwin)
+  end
+  if p.fn_send_event != 0 && p.atom_net_active != 0 && p.root_win != 0
+    ev = bytes_new UI_X11_XEVENT_SIZE
+    for i in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 ev 0; end
+    ep = bytes_ptr ev
+    __ux_write_u32 ep UI_X11_OFF_TYPE UI_X11_EVT_CLIENT_MESSAGE
+    ptr_write_i64 ep UI_X11_OFF_WINDOW win.xwin
+    ptr_write_i64 ep UI_X11_OFF_CLIENT_TYPE p.atom_net_active
+    __ux_write_u32 ep UI_X11_OFF_CLIENT_FORMAT 32
+    ptr_write_i64 ep UI_X11_OFF_CLIENT_L0 1 // source indication: application
+    // SubstructureRedirectMask (0x100000) | SubstructureNotifyMask (0x80000) = 0x180000
+    ffi_call(p.fn_send_event, p.display, p.root_win, 0, 0x180000, ep)
+  end
+  if p.fn_set_input_focus != 0
+    ffi_call(p.fn_set_input_focus, p.display, win.xwin, 2, 0) // RevertToParent, CurrentTime
+  end
+  if p.fn_sync != 0; ffi_call(p.fn_sync, p.display, 0); end
+  return UI_LINUX_OK
+end
+
+// Return 1 if `win` currently holds X11 input focus (`XGetInputFocus`), 0 otherwise.
+fn ui_linux_window_is_focused (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0 || p.mock_ops != 0 || p.fn_get_input_focus == 0; return 0; end
+  foc = array i64 1
+  rev = array i64 1
+  foc[0] = 0; rev[0] = 0
+  ffi_call(p.fn_get_input_focus, p.display, foc, rev)
+  return if foc[0] == win.xwin then 1 else 0 end
+end
+
+fn __ux_top_ancestor (p:UiLinuxPlatform, xwin:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.display == 0 || xwin == 0 || p.fn_query_tree == 0; return xwin; end
+  cur = xwin
+  root_out = array i64 1
+  par_out  = array i64 1
+  ch_out   = array i64 1
+  nch_out  = array i64 1
+  for step in 0..16
+    root_out[0] = 0; par_out[0] = 0; ch_out[0] = 0; nch_out[0] = 0
+    ok = ffi_call(p.fn_query_tree, p.display, cur, root_out, par_out, ch_out, nch_out)
+    if ch_out[0] != 0 && p.fn_free != 0; ffi_call(p.fn_free, ch_out[0]); end
+    if ok == 0 || par_out[0] == 0 || par_out[0] == root_out[0]
+      return cur
+    end
+    cur = par_out[0]
+  end
+  return cur
+end
+
+// Return 1 if window `a` is stacked above window `b` in X11 root stacking order (`XQueryTree`).
+fn ui_linux_window_is_above (a:UiLinuxWindow, b:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if a == 0 || b == 0 || a.plat == 0 || a.xwin == 0 || b.xwin == 0; return 0; end
+  p:UiLinuxPlatform = a.plat
+  if p.display == 0 || p.mock_ops != 0 || p.fn_query_tree == 0 || p.root_win == 0; return 0; end
+  ta = __ux_top_ancestor p a.xwin
+  tb = __ux_top_ancestor p b.xwin
+  root_out = array i64 1
+  par_out  = array i64 1
+  ch_out   = array i64 1
+  nch_out  = array i64 1
+  root_out[0] = 0; par_out[0] = 0; ch_out[0] = 0; nch_out[0] = 0
+  ok = ffi_call(p.fn_query_tree, p.display, p.root_win, root_out, par_out, ch_out, nch_out)
+  if ok == 0 || ch_out[0] == 0; return 0; end
+  n = nch_out[0] & 0xFFFFFFFF
+  ia = -1; ib = -1
+  for i in 0..n
+    w = ptr_read_i64 ch_out[0] (i * 8)
+    if w == ta; ia = i; end
+    if w == tb; ib = i; end
+  end
+  if p.fn_free != 0; ffi_call(p.fn_free, ch_out[0]); end
+  return if ia > ib && ib >= 0 then 1 else 0 end
+end
+
 fn ui_linux_window_destroy (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
   if win == 0; return 0; end
+  ui_linux_ime_close win
   __ux_shm_detach win
   p:UiLinuxPlatform = win.plat
   if p != 0 && p.display != 0 && win.xwin != 0
