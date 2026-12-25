@@ -18,6 +18,7 @@ use ui/event
 use ui/framebuffer
 use ui/app/scene
 use ui/app/runner
+use ui/app/a11y_bridge
 use ui/platform/macos
 use ui/render/metal
 use ui/render/scene_metal
@@ -48,14 +49,17 @@ struct UiMacRunner
   dl_frames_cnt:         i64
   occluded_skips_cnt:    i64
   unocclude_resumes_cnt: i64
+  // Zero-boilerplate NSAccessibility sync (off by default -> 0 B/frame)
+  a11y_enabled:          i64
+  a11y_bridges:          vec      // parallel UiMacA11yBridge (0 if detached)
+  a11y_mock_fn:          i64
+  a11y_mock_ctx:         i64
+  a11y_syncs_cnt:        i64
+  a11y_events_cnt:       i64
+  a11y_skips_cnt:        i64
 end
 
-fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
-  p = ui_macos_open
-  if p == 0 || (ui_macos_has_window_server p) == 0
-    if p != 0; ui_macos_close p; end
-    return 0
-  end
+fn __mr_alloc_base (p: UiMacPlatform) -> UiMacRunner effects(read,write,alloc)
   mr = alloc UiMacRunner
   mr.plat                  = p
   mr.runner                = ui_runner_new 0
@@ -67,8 +71,42 @@ fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
   mr.metal_bridge          = 0
   mr.display_link          = 0
   mr.use_metal             = 0
-  mr.reduce_motion         = ui_macos_reduce_motion p
+  mr.reduce_motion         = 0
   mr.anim_requested        = 0
+  mr.sel_set_title         = 0
+  mr.last_step_ns          = 0
+  mr.poll_wins             = array UiMacWindow 16
+  mr.poll_qs               = array UiEventQueue 16
+  mr.presented_cnt         = 0
+  mr.gpu_presents_cnt      = 0
+  mr.sw_presents_cnt       = 0
+  mr.idle_blocks_cnt       = 0
+  mr.dl_frames_cnt         = 0
+  mr.occluded_skips_cnt    = 0
+  mr.unocclude_resumes_cnt = 0
+  mr.a11y_enabled          = 0
+  mr.a11y_bridges          = vec_new 8
+  mr.a11y_mock_fn          = 0
+  mr.a11y_mock_ctx         = 0
+  mr.a11y_syncs_cnt        = 0
+  mr.a11y_events_cnt       = 0
+  mr.a11y_skips_cnt        = 0
+  return mr
+end
+
+// Headless mock macOS runner for deterministic cross-platform CI & 0 B/frame a11y tests.
+fn ui_mac_runner_new_mock () -> UiMacRunner effects(read,write,alloc)
+  return __mr_alloc_base 0
+end
+
+fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
+  p = ui_macos_open
+  if p == 0 || (ui_macos_has_window_server p) == 0
+    if p != 0; ui_macos_close p; end
+    return 0
+  end
+  mr = __mr_alloc_base p
+  mr.reduce_motion = ui_macos_reduce_motion p
   if (metal_available) != 0
     mtl:UiMetalRenderer = ui_metal_render_open
     if mtl != 0
@@ -83,17 +121,8 @@ fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
       end
     end
   end
-  mr.sel_set_title         = if p.fn_reg_sel != 0 then (ffi_call(p.fn_reg_sel, "setTitle:")) else 0 end
-  mr.last_step_ns          = clock_ns
-  mr.poll_wins             = array UiMacWindow 16
-  mr.poll_qs               = array UiEventQueue 16
-  mr.presented_cnt         = 0
-  mr.gpu_presents_cnt      = 0
-  mr.sw_presents_cnt       = 0
-  mr.idle_blocks_cnt       = 0
-  mr.dl_frames_cnt         = 0
-  mr.occluded_skips_cnt    = 0
-  mr.unocclude_resumes_cnt = 0
+  mr.sel_set_title = if p.fn_reg_sel != 0 then (ffi_call(p.fn_reg_sel, "setTitle:")) else 0 end
+  mr.last_step_ns  = clock_ns
   return mr
 end
 
@@ -113,6 +142,27 @@ fn ui_mac_runner_window (mr: UiMacRunner, win_id: i64) -> UiMacWindow effects(re
   return mws[idx]
 end
 
+fn __mr_make_a11y_bridge (mr: UiMacRunner, mw: UiMacWindow) -> UiMacA11yBridge effects(read,write,alloc)
+  if mr == 0 || mr.a11y_enabled == 0; return 0; end
+  if mr.a11y_mock_fn != 0
+    return ui_mac_a11y_bridge_new_mock mr.a11y_mock_fn mr.a11y_mock_ctx
+  end
+  return ui_mac_a11y_bridge_new mw
+end
+
+// Open a headless mock window inside `ui_mac_runner_new_mock()` for cross-platform CI tests.
+fn ui_mac_runner_open_window_mock (mr: UiMacRunner, title_p: i64, title_l: i64, w: i64, h: i64) -> i64 effects(read,write,alloc)
+  if mr == 0; return 0; end
+  wid = ui_runner_open_window mr.runner title_p title_l w h
+  if wid <= 0; return 0; end
+  vec_push mr.win_ids wid
+  vec_push mr.mac_wins 0
+  vec_push mr.metal_layers 0
+  vec_push mr.win_occluded 0
+  vec_push mr.a11y_bridges (__mr_make_a11y_bridge mr 0)
+  return wid
+end
+
 // Open a real macOS NSWindow registered inside `mr.runner` (attaching a Retina `CAMetalLayer`
 // automatically when Metal is active). Returns `win_id` (>= 1) or 0 on error.
 fn ui_mac_runner_open_window (mr: UiMacRunner, title_p: i64, title_l: i64, w: i64, h: i64, resizable: i64) -> i64 effects(read,write,alloc,io)
@@ -125,7 +175,92 @@ fn ui_mac_runner_open_window (mr: UiMacRunner, title_p: i64, title_l: i64, w: i6
   vec_push mr.mac_wins mw
   vec_push mr.metal_layers ml
   vec_push mr.win_occluded 0
+  vec_push mr.a11y_bridges (__mr_make_a11y_bridge mr mw)
   return wid
+end
+
+// Attach zero-boilerplate macOS NSAccessibility sync to all current & future windows.
+fn ui_mac_runner_attach_a11y (mr: UiMacRunner) -> i64 effects(read,write,alloc)
+  if mr == 0; return 0; end
+  mr.a11y_enabled  = 1
+  mr.a11y_mock_fn  = 0
+  mr.a11y_mock_ctx = 0
+  mws:vec = mr.mac_wins
+  brs:vec = mr.a11y_bridges
+  n = vec_len mr.win_ids
+  for i in 0..n
+    if brs[i] == 0
+      brs[i] = ui_mac_a11y_bridge_new mws[i]
+    end
+  end
+  return 1
+end
+
+fn ui_mac_runner_attach_a11y_mock (mr: UiMacRunner, sink_fn: i64, sink_ctx: i64) -> i64 effects(read,write,alloc)
+  if mr == 0 || sink_fn == 0; return 0; end
+  mr.a11y_enabled  = 1
+  mr.a11y_mock_fn  = sink_fn
+  mr.a11y_mock_ctx = sink_ctx
+  brs:vec = mr.a11y_bridges
+  n = vec_len mr.win_ids
+  for i in 0..n
+    br:UiMacA11yBridge = brs[i]
+    if br != 0; ui_mac_a11y_bridge_close br; end
+    brs[i] = ui_mac_a11y_bridge_new_mock sink_fn sink_ctx
+  end
+  return 1
+end
+
+fn ui_mac_runner_detach_a11y (mr: UiMacRunner) -> i64 effects(read,write)
+  if mr == 0; return 0; end
+  brs:vec = mr.a11y_bridges
+  for i in 0..(vec_len brs)
+    br:UiMacA11yBridge = brs[i]
+    if br != 0
+      ui_mac_a11y_bridge_close br
+      brs[i] = 0
+    end
+  end
+  mr.a11y_enabled  = 0
+  mr.a11y_mock_fn  = 0
+  mr.a11y_mock_ctx = 0
+  return 1
+end
+
+fn __mr_sync_a11y_slot (mr: UiMacRunner, idx: i64, sc: UiScene) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || mr.a11y_enabled == 0 || sc == 0; return 0; end
+  brs:vec = mr.a11y_bridges
+  if idx < 0 || idx >= (vec_len brs); return 0; end
+  br:UiMacA11yBridge = brs[idx]
+  if br == 0; return 0; end
+  prev_skips = br.skip_cnt
+  prev_syncs = br.sync_cnt
+  ev = ui_mac_a11y_bridge_sync_scene br sc
+  if br.skip_cnt > prev_skips; mr.a11y_skips_cnt = mr.a11y_skips_cnt + 1; end
+  if br.sync_cnt > prev_syncs; mr.a11y_syncs_cnt = mr.a11y_syncs_cnt + 1; end
+  mr.a11y_events_cnt = mr.a11y_events_cnt + ev
+  return ev
+end
+
+fn ui_mac_runner_a11y_sync_window (mr: UiMacRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || mr.a11y_enabled == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  slot = ui_runner_find_window mr.runner win_id
+  if slot == 0 || slot.scene == 0; return 0; end
+  return __mr_sync_a11y_slot mr idx slot.scene
+end
+
+fn ui_mac_runner_a11y_announce (mr: UiMacRunner, win_id: i64, msg_p: i64, msg_l: i64, assertive: i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || mr.a11y_enabled == 0; return UI_ERR_UNSUPPORTED; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return UI_ERR_INVALID_ARG; end
+  brs:vec = mr.a11y_bridges
+  br:UiMacA11yBridge = brs[idx]
+  if br == 0; return UI_ERR_UNSUPPORTED; end
+  rc = ui_mac_a11y_bridge_announce br msg_p msg_l assertive
+  if rc == UI_OK; mr.a11y_events_cnt = mr.a11y_events_cnt + 1; end
+  return rc
 end
 
 fn ui_mac_runner_set_title (mr: UiMacRunner, win_id: i64, title_p: i64, title_l: i64) -> i64 effects(read,write,alloc,io)
@@ -148,6 +283,11 @@ fn ui_mac_runner_close_window (mr: UiMacRunner, win_id: i64) -> i64 effects(read
     mws:vec = mr.mac_wins
     mls:vec = mr.metal_layers
     mw:UiMacWindow = mws[idx]
+    brs:vec = mr.a11y_bridges
+    if idx < (vec_len brs) && brs[idx] != 0
+      ui_mac_a11y_bridge_close brs[idx]
+      brs[idx] = 0
+    end
     if mw != 0
       if mr.metal_renderer != 0 && mr.metal_renderer.metal_layer == mls[idx]
         mr.metal_renderer.metal_layer = 0
@@ -425,6 +565,9 @@ fn ui_mac_runner_present_all (mr: UiMacRunner) -> i64 effects(read,write,alloc,i
     slot.dirty = 0
     slot.frames_drawn = slot.frames_drawn + 1
     mr.presented_cnt = mr.presented_cnt + 1
+    if mr.a11y_enabled != 0 && slot.scene != 0
+      __mr_sync_a11y_slot mr i slot.scene
+    end
     presented += 1
   end
   return presented
@@ -453,6 +596,7 @@ end
 
 fn ui_mac_runner_free (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
   if mr == 0; return 0; end
+  ui_mac_runner_detach_a11y mr
   ids:vec = mr.win_ids
   mws:vec = mr.mac_wins
   for i in 0..(vec_len ids)

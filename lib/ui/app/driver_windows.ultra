@@ -9,7 +9,9 @@ use ui/event
 use ui/framebuffer
 use ui/app/scene
 use ui/app/runner
+use ui/app/a11y_bridge
 use ui/platform/windows
+use ui/platform/windows_uia
 use ui/render/vulkan
 use ui/render/scene_vulkan
 
@@ -35,6 +37,15 @@ struct UiWinRunner
   gpu_presents_cnt: i64
   sw_presents_cnt:  i64
   idle_blocks_cnt:  i64
+  // Zero-boilerplate Windows UI Automation (G10b) sync (off by default -> 0 B/frame)
+  a11y_enabled:     i64
+  uia_bridges:      vec // parallel UiWinUiaBridge (0 if detached)
+  a11y_fps:         vec // parallel i64 last semantic fingerprint
+  a11y_mock_fn:     i64
+  a11y_mock_ctx:    i64
+  a11y_syncs_cnt:   i64
+  a11y_events_cnt:  i64
+  a11y_skips_cnt:   i64
 end
 
 fn ui_win_runner_parse_renderer_flag () -> i64 effects(read,io)
@@ -72,7 +83,20 @@ fn __wr_init (p:UiWinPlatform, mode:i64) -> UiWinRunner effects(read,write,alloc
   wr.gpu_presents_cnt = 0
   wr.sw_presents_cnt  = 0
   wr.idle_blocks_cnt  = 0
+  wr.a11y_enabled     = 0
+  wr.uia_bridges      = vec_new 8
+  wr.a11y_fps         = vec_new 8
+  wr.a11y_mock_fn     = 0
+  wr.a11y_mock_ctx    = 0
+  wr.a11y_syncs_cnt   = 0
+  wr.a11y_events_cnt  = 0
+  wr.a11y_skips_cnt   = 0
   return wr
+end
+
+// Headless mock Windows runner for deterministic cross-platform CI & 0 B/frame UIA tests.
+fn ui_win_runner_new_mock () -> UiWinRunner effects(read,write,alloc)
+  return __wr_init 0 UI_WIN_RENDERER_SW
 end
 
 fn ui_win_runner_new_mode (mode:i64) -> UiWinRunner effects(read,write,alloc,io,state)
@@ -108,7 +132,43 @@ fn ui_win_runner_new_with_vk_ops (vk_ops:UiVulkanMockOps) -> UiWinRunner effects
   return wr
 end
 
-fn ui_win_runner_add_window (wr:UiWinRunner, title_p:i64, title_len:i64, w:i64, h:i64, resizable:i64) -> i64 effects(read,write,alloc,io)
+fn __wr_find_idx (wr:UiWinRunner, win_id:i64) -> i64 effects(read)
+  if wr == 0; return -1; end
+  ids:vec = wr.win_ids
+  for i in 0..(vec_len ids)
+    if ids[i] == win_id; return i; end
+  end
+  return -1
+end
+
+fn __wr_make_uia_bridge (wr:UiWinRunner, ww:UiWinWindow) -> UiWinUiaBridge effects(read,write,alloc,io,state)
+  if wr == 0 || wr.a11y_enabled == 0; return 0; end
+  hwnd = if ww != 0 then ww.hwnd else 0 end
+  if wr.a11y_mock_fn != 0
+    return ui_win_uia_open_mock hwnd wr.a11y_mock_fn wr.a11y_mock_ctx
+  end
+  br = ui_win_uia_open hwnd
+  if br != 0 && ww != 0
+    _ = ui_win_uia_attach_window br ww
+  end
+  return br
+end
+
+// Add a headless mock window inside `ui_win_runner_new_mock()` for cross-platform CI tests.
+fn ui_win_runner_add_window_mock (wr:UiWinRunner, title_p:i64, title_len:i64, w:i64, h:i64) -> i64 effects(read,write,alloc,io,state)
+  if wr == 0; return -1; end
+  wid = ui_runner_open_window wr.runner title_p title_len w h
+  if wid <= 0; return -1; end
+  vec_push wr.win_ids wid
+  vec_push wr.win_handles 0
+  vec_push wr.win_fbs 0
+  vec_push wr.vk_swps 0
+  vec_push wr.uia_bridges (__wr_make_uia_bridge wr 0)
+  vec_push wr.a11y_fps 0
+  return wid
+end
+
+fn ui_win_runner_add_window (wr:UiWinRunner, title_p:i64, title_len:i64, w:i64, h:i64, resizable:i64) -> i64 effects(read,write,alloc,io,state)
   if wr == 0 || wr.plat == 0; return -1; end
   ww = ui_win_window_create wr.plat title_p title_len w h resizable
   if ww == 0; return -1; end
@@ -130,7 +190,118 @@ fn ui_win_runner_add_window (wr:UiWinRunner, title_p:i64, title_len:i64, w:i64, 
   vec_push wr.win_handles ww
   vec_push wr.win_fbs fb
   vec_push wr.vk_swps swp
+  vec_push wr.uia_bridges (__wr_make_uia_bridge wr ww)
+  vec_push wr.a11y_fps 0
   return wid
+end
+
+// Attach zero-boilerplate Windows UI Automation (G10b) sync to all current & future windows.
+fn ui_win_runner_attach_a11y (wr:UiWinRunner) -> i64 effects(read,write,alloc,io,state)
+  if wr == 0; return 0; end
+  wr.a11y_enabled  = 1
+  wr.a11y_mock_fn  = 0
+  wr.a11y_mock_ctx = 0
+  wws:vec = wr.win_handles
+  brs:vec = wr.uia_bridges
+  fps:vec = wr.a11y_fps
+  n = vec_len wr.win_ids
+  for i in 0..n
+    if brs[i] == 0
+      ww:UiWinWindow = wws[i]
+      hwnd = if ww != 0 then ww.hwnd else 0 end
+      br = ui_win_uia_open hwnd
+      if br != 0 && ww != 0
+        _ = ui_win_uia_attach_window br ww
+      end
+      brs[i] = br
+      fps[i] = 0
+    end
+  end
+  return 1
+end
+
+fn ui_win_runner_attach_a11y_mock (wr:UiWinRunner, sink_fn:i64, sink_ctx:i64) -> i64 effects(read,write,alloc,io,state)
+  if wr == 0 || sink_fn == 0; return 0; end
+  wr.a11y_enabled  = 1
+  wr.a11y_mock_fn  = sink_fn
+  wr.a11y_mock_ctx = sink_ctx
+  wws:vec = wr.win_handles
+  brs:vec = wr.uia_bridges
+  fps:vec = wr.a11y_fps
+  n = vec_len wr.win_ids
+  for i in 0..n
+    old:UiWinUiaBridge = brs[i]
+    if old != 0; ui_win_uia_close old; end
+    ww:UiWinWindow = wws[i]
+    hwnd = if ww != 0 then ww.hwnd else 0 end
+    brs[i] = ui_win_uia_open_mock hwnd sink_fn sink_ctx
+    fps[i] = 0
+  end
+  return 1
+end
+
+fn ui_win_runner_detach_a11y (wr:UiWinRunner) -> i64 effects(read,write,alloc,io)
+  if wr == 0; return 0; end
+  wws:vec = wr.win_handles
+  brs:vec = wr.uia_bridges
+  fps:vec = wr.a11y_fps
+  for i in 0..(vec_len brs)
+    ww:UiWinWindow = wws[i]
+    if ww != 0
+      ww.uia_provider  = 0
+      ww.uia_return_fn = 0
+    end
+    br:UiWinUiaBridge = brs[i]
+    if br != 0
+      ui_win_uia_close br
+      brs[i] = 0
+    end
+    fps[i] = 0
+  end
+  wr.a11y_enabled  = 0
+  wr.a11y_mock_fn  = 0
+  wr.a11y_mock_ctx = 0
+  return 1
+end
+
+fn __wr_sync_a11y_slot (wr:UiWinRunner, idx:i64, sc:UiScene) -> i64 effects(read,write,alloc,io,state)
+  if wr == 0 || wr.a11y_enabled == 0 || sc == 0; return 0; end
+  brs:vec = wr.uia_bridges
+  fps:vec = wr.a11y_fps
+  if idx < 0 || idx >= (vec_len brs); return 0; end
+  br:UiWinUiaBridge = brs[idx]
+  if br == 0; return 0; end
+  fp = ui_sem_scene_fingerprint sc
+  if fps[idx] != 0 && fp == fps[idx]
+    wr.a11y_skips_cnt = wr.a11y_skips_cnt + 1
+    return 0
+  end
+  ev = ui_win_uia_sync_scene br sc
+  fps[idx] = fp
+  wr.a11y_syncs_cnt  = wr.a11y_syncs_cnt + 1
+  wr.a11y_events_cnt = wr.a11y_events_cnt + ev
+  return ev
+end
+
+fn ui_win_runner_a11y_sync_window (wr:UiWinRunner, win_id:i64) -> i64 effects(read,write,alloc,io,state)
+  if wr == 0 || wr.a11y_enabled == 0; return 0; end
+  idx = __wr_find_idx wr win_id
+  if idx < 0; return 0; end
+  rw:UiWindowSlot = ui_runner_find_window wr.runner win_id
+  if rw == 0 || rw.scene == 0; return 0; end
+  return __wr_sync_a11y_slot wr idx rw.scene
+end
+
+fn ui_win_runner_a11y_announce (wr:UiWinRunner, win_id:i64, msg_p:i64, msg_l:i64, assertive:i64) -> i64 effects(read,write,alloc,io,state)
+  if wr == 0 || wr.a11y_enabled == 0; return UI_UIA_ERR_UNAVAILABLE; end
+  idx = __wr_find_idx wr win_id
+  if idx < 0; return UI_UIA_ERR_INVALID_ARG; end
+  brs:vec = wr.uia_bridges
+  br:UiWinUiaBridge = brs[idx]
+  if br == 0; return UI_UIA_ERR_UNAVAILABLE; end
+  rc = ui_win_uia_announce br msg_p msg_l assertive
+  if rc == UI_UIA_OK; wr.a11y_events_cnt = wr.a11y_events_cnt + 1; end
+  return rc
 end
 
 fn ui_win_runner_window_at (wr:UiWinRunner, idx:i64) -> UiWinWindow effects(read)
@@ -146,7 +317,7 @@ end
 
 // Pump events for all managed Windows windows, feed into `UiRunner`, and present dirty frames.
 // Zero per-frame allocations on the warm path when no events are queued.
-fn ui_win_runner_step (wr:UiWinRunner, build_fn:i64, user_ctx:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,trap)
+fn ui_win_runner_step (wr:UiWinRunner, build_fn:i64, user_ctx:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state,trap)
   if wr == 0 || wr.runner == 0; return 0; end
   r:UiRunner = wr.runner
   if r.quit_requested != 0; return 0; end
@@ -219,6 +390,9 @@ fn ui_win_runner_step (wr:UiWinRunner, build_fn:i64, user_ctx:i64, timeout_ms:i6
         end
         rw.dirty = 0
         ww.dirty = 0
+        if wr.a11y_enabled != 0 && rw.scene != 0
+          __wr_sync_a11y_slot wr i rw.scene
+        end
       end
     end
   end
@@ -227,6 +401,7 @@ end
 
 fn ui_win_runner_close (wr:UiWinRunner) -> i64 effects(read,write,alloc,io)
   if wr == 0; return 0; end
+  ui_win_runner_detach_a11y wr
   nw = vec_len wr.win_handles
   for i in 0..nw
     swp:UiVulkanSwapchain = wr.vk_swps[i]

@@ -1,0 +1,351 @@
+// Compiler/UI Test: Zero-Boilerplate Screen-Reader Sync Across All 3 Desktop Drivers
+// (`driver_macos` NSAccessibility + `driver_linux` AT-SPI2 + `driver_windows` UIA)
+// Verifies:
+//   1. Off by default = zero cost & 0 B/frame warm allocations
+//   2. Attach/detach lifecycle (including auto-attach for newly opened windows)
+//   3. Automatic incremental UiSemTree diffing on semantic changes
+//   4. Zero-alloc fingerprint skip (0 B/frame even with a11y attached when semantics unchanged!)
+//   5. Live-region screen-reader announcements on all 3 desktop drivers.
+
+use ui/facade
+use ui/app/a11y_bridge
+use ui/app/driver_macos
+use ui/app/driver_linux
+use ui/app/driver_windows
+use ui/platform/linux
+use ui/platform/linux_atspi2
+use ui/platform/windows_uia
+
+// ---- Shared Mock Sinks ----
+
+struct DriverA11ySink
+  total:    i64
+  adds:     i64
+  removes:  i64
+  changes:  i64
+  focus:    i64
+  announces: i64
+  last_id:  i64
+  last_det: i64
+end
+
+fn __sink_new () -> DriverA11ySink effects(read,write,alloc)
+  s = alloc DriverA11ySink
+  s.total = 0; s.adds = 0; s.removes = 0; s.changes = 0
+  s.focus = 0; s.announces = 0; s.last_id = 0; s.last_det = 0
+  return s
+end
+
+fn __mac_a11y_sink (ctx: i64, kind: i64, nid: i64, det: i64) -> i64 effects(read,write)
+  s:DriverA11ySink = ctx
+  s.total += 1; s.last_id = nid; s.last_det = det
+  if kind == UI_MAC_A11Y_EV_ADD;      s.adds += 1; end
+  if kind == UI_MAC_A11Y_EV_REMOVE;   s.removes += 1; end
+  if kind == UI_MAC_A11Y_EV_CHANGE;   s.changes += 1; end
+  if kind == UI_MAC_A11Y_EV_FOCUS;    s.focus += 1; end
+  if kind == UI_MAC_A11Y_EV_ANNOUNCE; s.announces += 1; end
+  return 0
+end
+
+fn __win_uia_sink (ctx: i64, kind: i64, nid: i64, det: i64) -> i64 effects(read,write)
+  s:DriverA11ySink = ctx
+  s.total += 1; s.last_id = nid; s.last_det = det
+  if kind == UIA_MOCK_EV_STRUCTURE
+    if det == UIA_STRUCT_CHILD_ADDED;   s.adds += 1; end
+    if det == UIA_STRUCT_CHILD_REMOVED; s.removes += 1; end
+  elif kind == UIA_MOCK_EV_PROPERTY
+    s.changes += 1
+  elif kind == UIA_MOCK_EV_FOCUS
+    s.focus += 1
+  elif kind == UIA_MOCK_EV_LIVE
+    s.announces += 1
+  end
+  return 0
+end
+
+fn __linux_dbus_sink (ctx: i64, frame_p: i64, frame_l: i64) -> i64 effects(read,write)
+  s:DriverA11ySink = ctx
+  if frame_l < 16; return -1; end
+  if (ptr_read_u8 frame_p 0) != DBUS_ENDIAN_LITTLE; return -2; end
+  if (ptr_read_u8 frame_p 3) != DBUS_PROTO_VERSION; return -3; end
+  body_len = (ptr_read_u8 frame_p 4) | ((ptr_read_u8 frame_p 5) << 8) | ((ptr_read_u8 frame_p 6) << 16) | ((ptr_read_u8 frame_p 7) << 24)
+  hf_len   = (ptr_read_u8 frame_p 12) | ((ptr_read_u8 frame_p 13) << 8) | ((ptr_read_u8 frame_p 14) << 16) | ((ptr_read_u8 frame_p 15) << 24)
+  hdr_pad  = (16 + hf_len + 7) & (7 ^ -1)
+  if (hdr_pad + body_len) != frame_l; return -4; end
+  s.total += 1
+  s.last_det = ptr_read_u8 frame_p 1
+  return 0
+end
+
+// ---- Shared Mock X11 Ops (for headless `UiLinuxRunner` present loop) ----
+
+fn __mx_open_dpy (ctx: i64) -> i64 effects(pure); return 0x1100; end
+fn __mx_metrics (ctx: i64, out_p: i64) -> i64 effects(write)
+  ptr_write_i64 out_p 0 1920; ptr_write_i64 out_p 8 1080; ptr_write_i64 out_p 16 0; ptr_write_i64 out_p 24 0
+  return 0
+end
+fn __mx_create_win (ctx: i64, w: i64, h: i64) -> i64 effects(pure); return 0x2200; end
+fn __mx_noop2 (ctx: i64, a: i64) -> i64 effects(pure); return 0; end
+fn __mx_noop3 (ctx: i64, a: i64, b: i64) -> i64 effects(pure); return 0; end
+fn __mx_noop4 (ctx: i64, a: i64, b: i64, c: i64) -> i64 effects(pure); return 0; end
+fn __mx_noop1 (ctx: i64) -> i64 effects(pure); return 0; end
+
+fn __make_x11_ops () -> UiX11MockOps effects(read,write,alloc)
+  ops = alloc UiX11MockOps
+  ops.ctx                 = 0
+  ops.fn_open_display     = fn_ref __mx_open_dpy
+  ops.fn_display_metrics  = fn_ref __mx_metrics
+  ops.fn_create_window    = fn_ref __mx_create_win
+  ops.fn_store_name       = fn_ref __mx_noop4
+  ops.fn_map_window       = fn_ref __mx_noop2
+  ops.fn_select_input     = fn_ref __mx_noop3
+  ops.fn_intern_atom      = fn_ref __mx_noop3
+  ops.fn_set_wm_protocols = fn_ref __mx_noop3
+  ops.fn_pending          = fn_ref __mx_noop1
+  ops.fn_next_event       = fn_ref __mx_noop2
+  ops.fn_lookup_keysym    = fn_ref __mx_noop2
+  ops.fn_put_image        = fn_ref __mx_noop2
+  ops.fn_resize_window    = fn_ref __mx_noop4
+  ops.fn_flush            = fn_ref __mx_noop1
+  ops.fn_destroy_window   = fn_ref __mx_noop2
+  ops.fn_close_display    = fn_ref __mx_noop1
+  return ops
+end
+
+// Build a deterministic scene (variant 0 = initial, variant 1 = renamed button + extra heading).
+fn __build_a11y_scene (sc: UiScene, variant: i64, chk_lbl: bytes) -> i64 effects(read,write,alloc,trap)
+  ui_scene_begin_frame sc
+  sc_vbox_fill sc "root" (sc_style_pad_gap sc 10 8)
+    sc_text sc "hdr" "Inbox"
+    sc_checkbox_item sc 0 chk_lbl (if variant != 0 then 0 else 1 end) 10
+    if variant == 0
+      sc_btn_primary sc "act" "Save" 42
+    else
+      sc_btn_primary sc "act" "Saved" 42
+      sc_text sc "extra" "Updated"
+    end
+  sc_vbox_end sc
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn __bump_stride () -> i64 effects(read,write,alloc)
+  a = buf_alloc 8
+  b = buf_alloc 8
+  return b - a
+end
+
+test ui_macos_runner_zero_boilerplate_a11y_sync_announce_and_zero_alloc
+  stride = __bump_stride
+  mr = ui_mac_runner_new_mock
+  assert (mr != 0)
+  assert_eq mr.a11y_enabled 0
+
+  w1 = ui_mac_runner_open_window_mock mr "Main" 4 360 220
+  assert (w1 > 0)
+  slot = ui_runner_find_window mr.runner w1
+  assert (slot != 0)
+  chk_lbl = sc_bytes "Sync"
+  // Warm scene twice
+  __build_a11y_scene slot.scene 0 chk_lbl
+  __build_a11y_scene slot.scene 0 chk_lbl
+
+  // 1. Off by default -> 0 B/frame across 40 calls!
+  p0 = buf_alloc 8
+  for i in 0..40
+    assert_eq (ui_mac_runner_a11y_sync_window mr w1) 0
+  end
+  p1 = buf_alloc 8
+  assert_eq ((p1 - p0) - stride) 0
+  assert_eq mr.a11y_syncs_cnt 0
+  assert_eq (ui_mac_runner_a11y_announce mr w1 "No-op" 5 1) UI_ERR_UNSUPPORTED
+
+  // 2. Attach mock NSAccessibility bridge -> first sync emits ADD events
+  sink = __sink_new
+  assert_eq (ui_mac_runner_attach_a11y_mock mr (fn_ref __mac_a11y_sink) sink) 1
+  ev1 = ui_mac_runner_a11y_sync_window mr w1
+  assert (ev1 >= 3)
+  assert_eq mr.a11y_syncs_cnt 1
+  assert (sink.adds >= 3)
+
+  // 3. 40 unchanged frames with a11y ON -> 0 events, 40 skips, AND 0 B/frame!
+  p2 = buf_alloc 8
+  for i in 0..40
+    assert_eq (ui_mac_runner_a11y_sync_window mr w1) 0
+  end
+  p3 = buf_alloc 8
+  assert_eq ((p3 - p2) - stride) 0
+  assert_eq mr.a11y_skips_cnt 40
+
+  // 4. Semantic mutation -> incremental diff emits CHANGE + ADD
+  prev_tot = sink.total
+  __build_a11y_scene slot.scene 1 chk_lbl
+  ev2 = ui_mac_runner_a11y_sync_window mr w1
+  assert (ev2 >= 2)
+  assert (sink.total > prev_tot)
+  assert_eq mr.a11y_syncs_cnt 2
+
+  // 5. Live-region announcement (assertive + polite)
+  assert_eq (ui_mac_runner_a11y_announce mr w1 "Saved!" 6 1) UI_OK
+  assert_eq sink.announces 1
+  assert_eq sink.last_det 1
+
+  // 6. Auto-attach to window opened while a11y is enabled
+  w2 = ui_mac_runner_open_window_mock mr "Inspector" 9 280 180
+  assert (w2 > 0)
+  slot2 = ui_runner_find_window mr.runner w2
+  __build_a11y_scene slot2.scene 0 chk_lbl
+  assert ((ui_mac_runner_a11y_sync_window mr w2) >= 3)
+
+  // 7. Detach -> back to 0 B/frame & announce fails closed
+  assert_eq (ui_mac_runner_detach_a11y mr) 1
+  assert_eq mr.a11y_enabled 0
+  p4 = buf_alloc 8
+  for i in 0..20
+    assert_eq (ui_mac_runner_a11y_sync_window mr w1) 0
+  end
+  p5 = buf_alloc 8
+  assert_eq ((p5 - p4) - stride) 0
+  assert_eq (ui_mac_runner_a11y_announce mr w1 "After detach" 12 0) UI_ERR_UNSUPPORTED
+  ui_mac_runner_free mr
+end
+
+test ui_linux_runner_zero_boilerplate_atspi2_present_sync_and_zero_alloc
+  stride = __bump_stride
+  lr = ui_linux_runner_new_with_ops (__make_x11_ops)
+  assert (lr != 0)
+  assert_eq lr.a11y_enabled 0
+
+  w1 = ui_linux_runner_open_window lr "LinuxMain" 9 320 200 1
+  assert (w1 > 0)
+  slot = ui_runner_find_window lr.runner w1
+  assert (slot != 0)
+  chk_lbl = sc_bytes "Auto"
+  __build_a11y_scene slot.scene 0 chk_lbl
+  __build_a11y_scene slot.scene 0 chk_lbl
+  // Warm software framebuffer once
+  slot.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr) 1
+
+  // 1. Off by default -> 0 B/frame in a11y sync path across 40 frames
+  p0 = buf_alloc 8
+  for i in 0..40
+    assert_eq (ui_linux_runner_a11y_sync_window lr w1) 0
+  end
+  p1 = buf_alloc 8
+  assert_eq ((p1 - p0) - stride) 0
+  assert_eq lr.a11y_syncs_cnt 0
+
+  // 2. Attach mock AT-SPI2 D-Bus bridge -> `present_all` automatically syncs!
+  sink = __sink_new
+  assert_eq (ui_linux_runner_attach_a11y_mock lr sink (fn_ref __linux_dbus_sink)) 1
+  slot.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr) 1
+  assert_eq lr.a11y_syncs_cnt 1
+  assert (sink.total >= 3)
+
+  // 3. 40 unchanged frames with a11y ON -> 0 extra D-Bus frames, 40 skips, 0 B/frame!
+  tot_before = sink.total
+  p2 = buf_alloc 8
+  for i in 0..40
+    assert_eq (ui_linux_runner_a11y_sync_window lr w1) 0
+  end
+  p3 = buf_alloc 8
+  assert_eq ((p3 - p2) - stride) 0
+  assert_eq sink.total tot_before
+  assert_eq lr.a11y_skips_cnt 40
+
+  // 4. Semantic change -> `present_all` automatically emits incremental D-Bus signals
+  __build_a11y_scene slot.scene 1 chk_lbl
+  slot.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr) 1
+  assert_eq lr.a11y_syncs_cnt 2
+  assert (sink.total > tot_before)
+
+  // 5. Live-region announcement -> emits valid D-Bus Announcement signal
+  tot_ann = sink.total
+  assert_eq (ui_linux_runner_a11y_announce lr w1 "Build passed" 12 1) UI_ATSPI_OK
+  assert_eq sink.total (tot_ann + 1)
+  assert_eq sink.last_det DBUS_MSG_SIGNAL
+
+  // 6. Detach -> back to 0 B/frame & fail closed
+  assert_eq (ui_linux_runner_detach_a11y lr) 1
+  assert_eq lr.a11y_enabled 0
+  assert_eq (ui_linux_runner_a11y_announce lr w1 "Muted" 5 0) UI_ATSPI_ERR_UNAVAILABLE
+  ui_linux_runner_free lr
+end
+
+test ui_win_runner_zero_boilerplate_uia_sync_announce_and_zero_alloc
+  stride = __bump_stride
+  wr = ui_win_runner_new_mock
+  assert (wr != 0)
+  assert_eq wr.a11y_enabled 0
+
+  w1 = ui_win_runner_add_window_mock wr "WinMain" 7 360 220
+  assert (w1 > 0)
+  slot = ui_runner_find_window wr.runner w1
+  assert (slot != 0)
+  chk_lbl = sc_bytes "Enable"
+  __build_a11y_scene slot.scene 0 chk_lbl
+  __build_a11y_scene slot.scene 0 chk_lbl
+
+  // 1. Off by default -> 0 B/frame across 40 calls!
+  p0 = buf_alloc 8
+  for i in 0..40
+    assert_eq (ui_win_runner_a11y_sync_window wr w1) 0
+  end
+  p1 = buf_alloc 8
+  assert_eq ((p1 - p0) - stride) 0
+  assert_eq wr.a11y_syncs_cnt 0
+  assert_eq (ui_win_runner_a11y_announce wr w1 "Off" 3 1) UI_UIA_ERR_UNAVAILABLE
+
+  // 2. Attach mock UIA bridge -> first sync emits ChildAdded events
+  sink = __sink_new
+  assert_eq (ui_win_runner_attach_a11y_mock wr (fn_ref __win_uia_sink) sink) 1
+  ev1 = ui_win_runner_a11y_sync_window wr w1
+  assert (ev1 >= 3)
+  assert_eq wr.a11y_syncs_cnt 1
+  assert (sink.adds >= 3)
+
+  // 3. 40 unchanged frames with UIA ON -> 0 events, 40 skips, AND 0 B/frame!
+  tot_before = sink.total
+  p2 = buf_alloc 8
+  for i in 0..40
+    assert_eq (ui_win_runner_a11y_sync_window wr w1) 0
+  end
+  p3 = buf_alloc 8
+  assert_eq ((p3 - p2) - stride) 0
+  assert_eq sink.total tot_before
+  assert_eq wr.a11y_skips_cnt 40
+
+  // 4. Semantic mutation -> incremental UIA StructureChanged + PropertyChanged(Name)
+  __build_a11y_scene slot.scene 1 chk_lbl
+  ev2 = ui_win_runner_a11y_sync_window wr w1
+  assert (ev2 >= 2)
+  assert (sink.changes >= 1)
+  assert_eq wr.a11y_syncs_cnt 2
+
+  // 5. Live-region announcement -> UIA_EVENT_LIVE_REGION_CHANGED
+  assert_eq (ui_win_runner_a11y_announce wr w1 "Sync complete" 13 1) UI_UIA_OK
+  assert_eq sink.announces 1
+  assert_eq sink.last_det UIA_EVENT_LIVE_REGION_CHANGED
+
+  // 6. Auto-attach to window added while UIA is enabled
+  w2 = ui_win_runner_add_window_mock wr "Settings" 8 300 200
+  assert (w2 > 0)
+  slot2 = ui_runner_find_window wr.runner w2
+  __build_a11y_scene slot2.scene 0 chk_lbl
+  assert ((ui_win_runner_a11y_sync_window wr w2) >= 3)
+
+  // 7. Detach -> 0 B/frame & fail closed
+  assert_eq (ui_win_runner_detach_a11y wr) 1
+  assert_eq wr.a11y_enabled 0
+  p4 = buf_alloc 8
+  for i in 0..20
+    assert_eq (ui_win_runner_a11y_sync_window wr w1) 0
+  end
+  p5 = buf_alloc 8
+  assert_eq ((p5 - p4) - stride) 0
+  assert_eq (ui_win_runner_a11y_announce wr w1 "Detached" 8 0) UI_UIA_ERR_UNAVAILABLE
+  ui_win_runner_close wr
+end

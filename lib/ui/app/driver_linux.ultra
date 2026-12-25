@@ -17,8 +17,10 @@ use ui/event
 use ui/framebuffer
 use ui/app/scene
 use ui/app/runner
+use ui/app/a11y_bridge
 use ui/platform/linux
 use ui/platform/linux_wayland
+use ui/platform/linux_atspi2
 use ui/render/vulkan
 use ui/render/scene_vulkan
 
@@ -54,6 +56,15 @@ struct UiLinuxRunner
   frame_callbacks_cnt:   i64
   occluded_skips_cnt:    i64
   unocclude_resumes_cnt: i64
+  // Zero-boilerplate Linux AT-SPI2 D-Bus sync (off by default -> 0 B/frame)
+  a11y_enabled:          i64
+  a11y_bridges:          vec      // parallel UiLinuxAtspi2Bridge (0 if detached)
+  a11y_fps:              vec      // parallel i64 last semantic fingerprint
+  a11y_mock_ctx:         i64
+  a11y_mock_fn:          i64
+  a11y_syncs_cnt:        i64
+  a11y_events_cnt:       i64
+  a11y_skips_cnt:        i64
 end
 
 // Parse `--renderer sw|vulkan` from CLI arguments; returns `UI_LINUX_RENDERER_AUTO` if absent.
@@ -105,6 +116,14 @@ fn __lr_init_base (p:UiLinuxPlatform, wp:UiWaylandPlatform, mode:i64) -> UiLinux
   lr.frame_callbacks_cnt   = 0
   lr.occluded_skips_cnt    = 0
   lr.unocclude_resumes_cnt = 0
+  lr.a11y_enabled          = 0
+  lr.a11y_bridges          = vec_new 8
+  lr.a11y_fps              = vec_new 8
+  lr.a11y_mock_ctx         = 0
+  lr.a11y_mock_fn          = 0
+  lr.a11y_syncs_cnt        = 0
+  lr.a11y_events_cnt       = 0
+  lr.a11y_skips_cnt        = 0
   return lr
 end
 
@@ -219,6 +238,8 @@ fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: i64, title_l: i64, w
     vec_push lr.wl_wins 0
     vec_push lr.vk_swps swp
     vec_push lr.win_occluded 0
+    vec_push lr.a11y_bridges (__lr_make_a11y_bridge lr title_p title_l)
+    vec_push lr.a11y_fps 0
     return wid
   elif lr.wl_plat != 0
     ww = ui_wayland_window_create lr.wl_plat title_p title_l w h resizable
@@ -237,9 +258,119 @@ fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: i64, title_l: i64, w
     vec_push lr.wl_wins ww
     vec_push lr.vk_swps swp
     vec_push lr.win_occluded 0
+    vec_push lr.a11y_bridges (__lr_make_a11y_bridge lr title_p title_l)
+    vec_push lr.a11y_fps 0
     return wid
   end
   return 0
+end
+
+fn __lr_make_a11y_bridge (lr: UiLinuxRunner, title_p: i64, title_l: i64) -> UiLinuxAtspi2Bridge effects(read,write,alloc,io)
+  if lr == 0 || lr.a11y_enabled == 0; return 0; end
+  br = ui_atspi2_bridge_new title_p title_l
+  if lr.a11y_mock_fn != 0
+    ui_atspi2_bridge_attach_mock br lr.a11y_mock_ctx lr.a11y_mock_fn
+  else
+    _ = ui_atspi2_bridge_connect_dbus br
+  end
+  return br
+end
+
+// Attach zero-boilerplate Linux AT-SPI2 D-Bus screen-reader sync to all current & future windows.
+fn ui_linux_runner_attach_a11y (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  lr.a11y_enabled  = 1
+  lr.a11y_mock_ctx = 0
+  lr.a11y_mock_fn  = 0
+  brs:vec = lr.a11y_bridges
+  fps:vec = lr.a11y_fps
+  n = vec_len lr.win_ids
+  for i in 0..n
+    if brs[i] == 0
+      br = ui_atspi2_bridge_new "UltraApp" 8
+      _ = ui_atspi2_bridge_connect_dbus br
+      brs[i] = br
+      fps[i] = 0
+    end
+  end
+  return 1
+end
+
+fn ui_linux_runner_attach_a11y_mock (lr: UiLinuxRunner, sink_ctx: i64, sink_fn: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0 || sink_fn == 0; return 0; end
+  lr.a11y_enabled  = 1
+  lr.a11y_mock_ctx = sink_ctx
+  lr.a11y_mock_fn  = sink_fn
+  brs:vec = lr.a11y_bridges
+  fps:vec = lr.a11y_fps
+  n = vec_len lr.win_ids
+  for i in 0..n
+    old:UiLinuxAtspi2Bridge = brs[i]
+    if old != 0; ui_atspi2_bridge_close old; end
+    br = ui_atspi2_bridge_new "UltraApp" 8
+    ui_atspi2_bridge_attach_mock br sink_ctx sink_fn
+    brs[i] = br
+    fps[i] = 0
+  end
+  return 1
+end
+
+fn ui_linux_runner_detach_a11y (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  brs:vec = lr.a11y_bridges
+  fps:vec = lr.a11y_fps
+  for i in 0..(vec_len brs)
+    br:UiLinuxAtspi2Bridge = brs[i]
+    if br != 0
+      ui_atspi2_bridge_close br
+      brs[i] = 0
+    end
+    fps[i] = 0
+  end
+  lr.a11y_enabled  = 0
+  lr.a11y_mock_ctx = 0
+  lr.a11y_mock_fn  = 0
+  return 1
+end
+
+fn __lr_sync_a11y_slot (lr: UiLinuxRunner, idx: i64, sc: UiScene) -> i64 effects(read,write,alloc)
+  if lr == 0 || lr.a11y_enabled == 0 || sc == 0; return 0; end
+  brs:vec = lr.a11y_bridges
+  fps:vec = lr.a11y_fps
+  if idx < 0 || idx >= (vec_len brs); return 0; end
+  br:UiLinuxAtspi2Bridge = brs[idx]
+  if br == 0; return 0; end
+  fp = ui_sem_scene_fingerprint sc
+  if fps[idx] != 0 && fp == fps[idx]
+    lr.a11y_skips_cnt = lr.a11y_skips_cnt + 1
+    return 0
+  end
+  ev = ui_atspi2_bridge_sync_scene br sc
+  fps[idx] = fp
+  lr.a11y_syncs_cnt  = lr.a11y_syncs_cnt + 1
+  lr.a11y_events_cnt = lr.a11y_events_cnt + ev
+  return ev
+end
+
+fn ui_linux_runner_a11y_sync_window (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc)
+  if lr == 0 || lr.a11y_enabled == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  slot = ui_runner_find_window lr.runner win_id
+  if slot == 0 || slot.scene == 0; return 0; end
+  return __lr_sync_a11y_slot lr idx slot.scene
+end
+
+fn ui_linux_runner_a11y_announce (lr: UiLinuxRunner, win_id: i64, msg_p: i64, msg_l: i64, assertive: i64) -> i64 effects(read,write,alloc)
+  if lr == 0 || lr.a11y_enabled == 0; return UI_ATSPI_ERR_UNAVAILABLE; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return UI_ATSPI_ERR_INVALID_ARG; end
+  brs:vec = lr.a11y_bridges
+  br:UiLinuxAtspi2Bridge = brs[idx]
+  if br == 0; return UI_ATSPI_ERR_UNAVAILABLE; end
+  rc = ui_atspi2_bridge_announce br msg_p msg_l assertive
+  if rc == UI_ATSPI_OK; lr.a11y_events_cnt = lr.a11y_events_cnt + 1; end
+  return rc
 end
 
 fn ui_linux_runner_set_title (lr: UiLinuxRunner, win_id: i64, title_p: i64, title_l: i64) -> i64 effects(read,write,alloc)
@@ -248,6 +379,13 @@ fn ui_linux_runner_set_title (lr: UiLinuxRunner, win_id: i64, title_p: i64, titl
 end
 
 fn __lr_destroy_slot_resources (lr: UiLinuxRunner, idx: i64) -> i64 effects(read,write,alloc,io)
+  brs:vec = lr.a11y_bridges
+  fps:vec = lr.a11y_fps
+  if idx >= 0 && idx < (vec_len brs) && brs[idx] != 0
+    ui_atspi2_bridge_close brs[idx]
+    brs[idx] = 0
+    fps[idx] = 0
+  end
   swps:vec = lr.vk_swps
   swp:UiVulkanSwapchain = swps[idx]
   if swp != 0 && lr.vk_ctx != 0
@@ -625,6 +763,9 @@ fn ui_linux_runner_present_all (lr: UiLinuxRunner) -> i64 effects(read,write,all
     slot.dirty = 0
     slot.frames_drawn = slot.frames_drawn + 1
     lr.presented_cnt = lr.presented_cnt + 1
+    if lr.a11y_enabled != 0 && slot.scene != 0
+      __lr_sync_a11y_slot lr i slot.scene
+    end
     presented += 1
   end
   return presented

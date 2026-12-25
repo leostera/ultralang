@@ -10,6 +10,55 @@ use ui/a11y
 use ui/app/scene
 use ui/platform/macos
 
+// Zero-allocation 64-bit FNV-1a fingerprint of a `UiScene`'s semantic log (`UiSemLog`).
+// Used by all 3 desktop runners (`driver_macos`, `driver_linux`, `driver_windows`) to
+// skip `UiSemTree` reconstruction & diffing with 0 B/frame when semantics are unchanged.
+fn __sem_fnv_mix (h: i64, v: i64) -> i64 effects(read)
+  x = h ^ (v & 0xFF)
+  x = x * 1099511628211
+  x = x ^ ((v >> 8) & 0xFF)
+  x = x * 1099511628211
+  x = x ^ ((v >> 16) & 0xFF)
+  x = x * 1099511628211
+  x = x ^ ((v >> 24) & 0xFF)
+  x = x * 1099511628211
+  return x
+end
+
+fn ui_sem_scene_fingerprint (sc: UiScene) -> i64 effects(read)
+  if sc == 0 || sc.ui == 0; return 0; end
+  h = -3750763034362895579 // 0xCBF29CE484222325
+  h = __sem_fnv_mix h sc.width
+  h = __sem_fnv_mix h sc.height
+  s:UiSemLog = sc.ui.sem
+  if s == 0; return h; end
+  n = s.count
+  h = __sem_fnv_mix h n
+  ids:vec = s.node_id; pids:vec = s.parent_id; roles:vec = s.role; flags:vec = s.flags
+  xs:vec = s.x_fp; ys:vec = s.y_fp; ws:vec = s.w_fp; hs:vec = s.h_fp
+  lo:vec = s.lbl_off; ll:vec = s.lbl_len
+  lbp = bytes_ptr s.lbl_buf
+  for i in 0..n
+    h = __sem_fnv_mix h ids[i]
+    h = __sem_fnv_mix h pids[i]
+    h = __sem_fnv_mix h roles[i]
+    h = __sem_fnv_mix h (flags[i] & 255)
+    h = __sem_fnv_mix h xs[i]
+    h = __sem_fnv_mix h ys[i]
+    h = __sem_fnv_mix h ws[i]
+    h = __sem_fnv_mix h hs[i]
+    ln = ll[i]
+    h = __sem_fnv_mix h ln
+    if ln > 0
+      off = lo[i]
+      for j in 0..ln
+        h = (h ^ (ptr_read_u8 lbp (off + j))) * 1099511628211
+      end
+    end
+  end
+  return if h == 0 then 1 else h end
+end
+
 // Convert the scene's current `UiSemLog` (with resolved `UiShown` bounds) into a `UiSemTree`
 // suitable for `ui_sem_tree_diff`, `ui_sem_tree_pack_nodes`, and native AT bridges.
 fn ui_scene_sem_tree (sc: UiScene) -> UiSemTree effects(read,write,alloc)
@@ -76,4 +125,129 @@ fn ui_macos_sync_scene_a11y (win: UiMacWindow, sc: UiScene) -> i64 effects(read,
   bytes_push summary "]" 1
   ui_macos_a11y_sync_window win (bytes_ptr summary) (bytes_len summary)
   return t.count
+end
+
+// ---- Stateful Incremental macOS NSAccessibility Bridge (for `UiMacRunner`) ----
+
+const UI_MAC_A11Y_EV_ADD      = 1
+const UI_MAC_A11Y_EV_REMOVE   = 2
+const UI_MAC_A11Y_EV_CHANGE   = 3
+const UI_MAC_A11Y_EV_FOCUS    = 4
+const UI_MAC_A11Y_EV_ANNOUNCE = 5
+
+struct UiMacA11yBridge
+  win:            UiMacWindow
+  prev_tree:      UiSemTree
+  prev_fp:        i64
+  is_mock:        i64
+  // Mock sink: fn(ctx:i64, kind:i64, node_id:i64, detail:i64) -> i64
+  mock_sink_fn:   i64
+  mock_sink_ctx:  i64
+  // Telemetry
+  sync_cnt:       i64
+  skip_cnt:       i64
+  emitted_events: i64
+  last_added:     i64
+  last_changed:   i64
+  last_removed:   i64
+  last_focus_ev:  i64
+  announce_cnt:   i64
+end
+
+fn ui_mac_a11y_bridge_new (win: UiMacWindow) -> UiMacA11yBridge effects(read,write,alloc)
+  br = alloc UiMacA11yBridge
+  br.win            = win
+  br.prev_tree      = 0
+  br.prev_fp        = 0
+  br.is_mock        = 0
+  br.mock_sink_fn   = 0
+  br.mock_sink_ctx  = 0
+  br.sync_cnt       = 0
+  br.skip_cnt       = 0
+  br.emitted_events = 0
+  br.last_added     = 0
+  br.last_changed   = 0
+  br.last_removed   = 0
+  br.last_focus_ev  = 0
+  br.announce_cnt   = 0
+  return br
+end
+
+fn ui_mac_a11y_bridge_new_mock (sink_fn: i64, sink_ctx: i64) -> UiMacA11yBridge effects(read,write,alloc)
+  br = ui_mac_a11y_bridge_new 0
+  br.is_mock       = 1
+  br.mock_sink_fn  = sink_fn
+  br.mock_sink_ctx = sink_ctx
+  return br
+end
+
+fn __mac_a11y_emit (br: UiMacA11yBridge, kind: i64, nid: i64, detail: i64) -> i64 effects(read,write,alloc)
+  if br.is_mock != 0 && br.mock_sink_fn != 0
+    _ = call_ind br.mock_sink_fn br.mock_sink_ctx kind nid detail
+  end
+  br.emitted_events = br.emitted_events + 1
+  return 0
+end
+
+// Incremental `UiScene` -> macOS `NSAccessibility` sync.
+// Returns 0 with ZERO heap allocations when the scene's semantic fingerprint is unchanged.
+fn ui_mac_a11y_bridge_sync_scene (br: UiMacA11yBridge, sc: UiScene) -> i64 effects(read,write,alloc,io)
+  if br == 0 || sc == 0; return 0; end
+  fp = ui_sem_scene_fingerprint sc
+  if br.prev_fp != 0 && fp == br.prev_fp
+    br.skip_cnt = br.skip_cnt + 1
+    return 0
+  end
+  next = ui_scene_sem_tree sc
+  up:UiTreeUpdate = ui_sem_tree_diff br.prev_tree next
+  before_ev = br.emitted_events
+  br.last_added    = vec_len up.added_ids
+  br.last_changed  = vec_len up.changed_ids
+  br.last_removed  = vec_len up.removed_ids
+  br.last_focus_ev = 0
+
+  for i in 0..(br.last_added)
+    __mac_a11y_emit br UI_MAC_A11Y_EV_ADD up.added_ids[i] 0
+  end
+  for i in 0..(br.last_removed)
+    __mac_a11y_emit br UI_MAC_A11Y_EV_REMOVE up.removed_ids[i] 0
+  end
+  for i in 0..(br.last_changed)
+    __mac_a11y_emit br UI_MAC_A11Y_EV_CHANGE up.changed_ids[i] 0
+  end
+  if up.focus_changed != 0 && up.new_focus_id != 0
+    __mac_a11y_emit br UI_MAC_A11Y_EV_FOCUS up.new_focus_id 1
+    br.last_focus_ev = 1
+  end
+
+  if br.is_mock == 0 && br.win != 0
+    _ = ui_macos_sync_scene_a11y br.win sc
+  end
+
+  br.prev_tree = next
+  br.prev_fp   = fp
+  br.sync_cnt  = br.sync_cnt + 1
+  return br.emitted_events - before_ev
+end
+
+fn ui_mac_a11y_bridge_announce (br: UiMacA11yBridge, msg_p: i64, msg_l: i64, assertive: i64) -> i64 effects(read,write,alloc,io)
+  if br == 0 || msg_p == 0 || msg_l <= 0; return UI_ERR_INVALID_ARG; end
+  br.announce_cnt = br.announce_cnt + 1
+  if br.is_mock != 0
+    __mac_a11y_emit br UI_MAC_A11Y_EV_ANNOUNCE ui_id_root (if assertive != 0 then 1 else 0 end)
+    return UI_OK
+  end
+  br.emitted_events = br.emitted_events + 1
+  if br.win != 0
+    return ui_macos_a11y_announce br.win msg_p msg_l assertive
+  end
+  return UI_OK
+end
+
+fn ui_mac_a11y_bridge_close (br: UiMacA11yBridge) -> i64 effects(read,write)
+  if br == 0; return 0; end
+  br.win       = 0
+  br.prev_tree = 0
+  br.prev_fp   = 0
+  return 0
 end
