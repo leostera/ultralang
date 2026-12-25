@@ -1,0 +1,601 @@
+// Pure-UltraLang `ultra tidy` / `ultrac tidy` CLI frontend (`ext:0`, S0-compilable).
+// Modes:
+//   ultra tidy [paths...]            Rewrite modified `.ultra` files in place
+//   ultra tidy --check [paths...]    Exit non-zero (1) if changes needed; print diff summary
+//   ultra tidy --diff [paths...]     Print unified diffs without modifying files
+//   --only <pass[,...]>              Run only the named pass(es) or group(s)
+//   --skip <pass[,...]>              Skip the named pass(es) or group(s)
+//   --lib-dir <dir>                  Library search root for `use` resolution
+//   --s0-safe                        Skip post-S0 syntax rewrites (stack_array/mmio_ptr/volatile)
+//   --list-passes                    List all passes and pass groups
+//   -h | --help                      Show usage
+
+use cli/tidy_passes
+use cli/tidy_diff
+use compiler/loader
+
+struct TidyOptions
+  mode_check:    i64
+  mode_diff:     i64
+  pass_mask:     i64
+  has_only:      i64
+  s0_safe:       i64
+  quiet:         i64
+  show_help:     i64
+  list_passes:   i64
+  status:        i64 // 0=ok, 2=usage error
+  diagnostic:    i64 // bytes
+  lib_dir:       i64 // bytes
+  paths:         i64 // vec of bytes
+end
+
+fn tidy_pass_mask_by_name (p, len) -> i64 effects(read)
+  if len <= 0; return 0; end
+  if (str_eq p len "all" 3) != 0; return TIDY_ALL_PASSES; end
+  if (str_eq p len "dead" 4) != 0; return TIDY_GRP_DEAD; end
+  if (str_eq p len "idioms" 6) != 0; return TIDY_GRP_IDIOMS; end
+  if (str_eq p len "format" 6) != 0; return TIDY_GRP_FORMAT; end
+  if (str_eq p len "report" 6) != 0; return TIDY_GRP_REPORT; end
+  if (str_eq p len "unused-use" 10) != 0; return TIDY_P_UNUSED_USE; end
+  if (str_eq p len "dup-decl" 8) != 0; return TIDY_P_DUP_DECL; end
+  if (str_eq p len "dead-code" 9) != 0; return TIDY_P_DEAD_CODE; end
+  if (str_eq p len "unused-local" 12) != 0; return TIDY_P_UNUSED_LOCAL; end
+  if (str_eq p len "unused-param" 12) != 0; return TIDY_P_UNUSED_PARAM; end
+  if (str_eq p len "null-narrow" 11) != 0; return TIDY_P_NULL_NARROW; end
+  if (str_eq p len "stack-array" 11) != 0; return TIDY_P_STACK_ARRAY; end
+  if (str_eq p len "mmio-ptr" 8) != 0; return TIDY_P_MMIO_PTR; end
+  if (str_eq p len "volatile-layout" 15) != 0; return TIDY_P_VOLATILE_LAYOUT; end
+  if (str_eq p len "result-idiom" 12) != 0; return TIDY_P_RESULT_IDIOM; end
+  if (str_eq p len "legacy-syntax" 13) != 0; return TIDY_P_LEGACY_SYNTAX; end
+  if (str_eq p len "whitespace" 10) != 0; return TIDY_P_WHITESPACE; end
+  if (str_eq p len "trailing-comma" 14) != 0; return TIDY_P_TRAILING_COMMA; end
+  if (str_eq p len "comment-space" 13) != 0; return TIDY_P_COMMENT_SPACE; end
+  if (str_eq p len "report-deprecated" 17) != 0; return TIDY_P_REPORT_DEPRECATED; end
+  if (str_eq p len "report-targets" 14) != 0; return TIDY_P_REPORT_TARGETS; end
+  if (str_eq p len "report-unused-decls" 19) != 0; return TIDY_P_REPORT_UNUSED_DECLS; end
+  return 0
+end
+
+fn tidy_push_pass_name (out:bytes, idx) -> i64 effects(read,write,alloc)
+  match idx
+    0  => bytes_push out "unused-use" 10
+    1  => bytes_push out "dup-decl" 8
+    2  => bytes_push out "dead-code" 9
+    3  => bytes_push out "unused-local" 12
+    4  => bytes_push out "unused-param" 12
+    5  => bytes_push out "null-narrow" 11
+    6  => bytes_push out "stack-array" 11
+    7  => bytes_push out "mmio-ptr" 8
+    8  => bytes_push out "volatile-layout" 15
+    9  => bytes_push out "result-idiom" 12
+    10 => bytes_push out "legacy-syntax" 13
+    11 => bytes_push out "whitespace" 10
+    12 => bytes_push out "trailing-comma" 14
+    13 => bytes_push out "comment-space" 13
+    14 => bytes_push out "report-deprecated" 17
+    15 => bytes_push out "report-targets" 14
+    16 => bytes_push out "report-unused-decls" 19
+    _  => bytes_push out "unknown" 7
+  end
+  return 0
+end
+
+fn tidy_format_usage (out:bytes) -> i64 effects(read,write,alloc)
+  bytes_push out "usage: ultra tidy [paths...] [options]\n\n"
+  bytes_push out "modes:\n"
+  bytes_push out "  (default)             Rewrite modified .ultra files in place\n"
+  bytes_push out "  --check               Exit 1 if changes are needed; print diff summary\n"
+  bytes_push out "  --diff                Print unified diff without modifying files\n"
+  bytes_push out "\noptions:\n"
+  bytes_push out "  --only <pass[,...]>   Run only the named pass(es) or group(s)\n"
+  bytes_push out "  --skip <pass[,...]>   Skip the named pass(es) or group(s)\n"
+  bytes_push out "  --lib-dir <dir>       Library directory for `use` resolution (alias: --std-dir)\n"
+  bytes_push out "  --s0-safe             Skip post-S0 syntax rewrites (stack_array/mmio_ptr/volatile)\n"
+  bytes_push out "  --list-passes         List all passes and groups\n"
+  bytes_push out "  -q, --quiet           Suppress read-only stale-code report lines\n"
+  bytes_push out "  -h, --help            Show this help\n"
+  return 0
+end
+
+fn tidy_format_passes (out:bytes) -> i64 effects(read,write,alloc)
+  bytes_push out "ultra tidy passes (groups: all, dead, idioms, format, report):\n"
+  bytes_push out "  [dead]   unused-use          Remove provably unused `use` imports\n"
+  bytes_push out "  [dead]   dup-decl            Remove identical adjacent top-level declarations\n"
+  bytes_push out "  [dead]   dead-code           Remove unreachable statements after return/exit/break/continue\n"
+  bytes_push out "  [dead]   unused-local        Remove provably dead pure local assignments\n"
+  bytes_push out "  [dead]   unused-param        Prefix provably unused fn params with `_`\n"
+  bytes_push out "  [idioms] null-narrow         Collapse nested `if p != 0` / `if cond` into `&&` narrowing\n"
+  bytes_push out "  [idioms] stack-array         Rewrite non-escaping fixed `array`/`buf_alloc` -> `stack_array`\n"
+  bytes_push out "  [idioms] mmio-ptr            Rewrite raw hex-addr register structs -> `mmio_ptr(S, addr)`\n"
+  bytes_push out "  [idioms] volatile-layout     Add RFD0028 `volatile` hints to mmio_ptr `@ offset` fields\n"
+  bytes_push out "  [idioms] result-idiom        Rewrite legacy `std/*` imports & Result/Option unwrap_or\n"
+  bytes_push out "  [idioms] legacy-syntax       Rewrite `#` comments, `io`, `io_call`, `@effects(...)`\n"
+  bytes_push out "  [format] whitespace          Normalize line endings, trailing ws, blank lines, EOF LF\n"
+  bytes_push out "  [format] trailing-comma      Remove trailing commas before `)` / `]` / `}`\n"
+  bytes_push out "  [format] comment-space       Normalize `//text` -> `// text` (preserving ///, //---, URLs)\n"
+  bytes_push out "  [report] report-deprecated   Report deprecated/removed builtins & sentinel error structs\n"
+  bytes_push out "  [report] report-targets      Report stale/removed targets & constant-false branches\n"
+  bytes_push out "  [report] report-unused-decls Report unused `reg`, `static`, and private `_` decls\n"
+  return 0
+end
+
+// Parses comma-separated pass list `vp[0..vl]` into `out_mask[0]`. Returns 1 if valid, 0 if unknown pass.
+fn _tidy_parse_pass_list (vp, vl, out_mask:i64[], err_out:bytes) -> i64 effects(read,write,alloc)
+  if vl <= 0
+    bytes_push err_out "ultra tidy: empty pass name\n" 28
+    return 0
+  end
+  mask = 0
+  i = 0
+  while i < vl
+    s = i
+    while i < vl && (ptr_read_u8 vp i) != ','; i += 1; end
+    pl = i - s
+    m = tidy_pass_mask_by_name (vp + s) pl
+    if m == 0
+      bytes_push err_out "ultra tidy: unknown pass `" 26
+      if pl > 0; bytes_push err_out (vp + s) pl; end
+      bytes_push err_out "` (run `ultra tidy --list-passes`)\n" 35
+      return 0
+    end
+    mask = mask | m
+    if i < vl && (ptr_read_u8 vp i) == ','; i += 1; end
+  end
+  out_mask[0] = mask
+  return 1
+end
+
+fn tidy_parse_tokens (toks:vec) effects(read,write,alloc)
+  o:TidyOptions = alloc TidyOptions
+  o.mode_check = 0
+  o.mode_diff = 0
+  o.pass_mask = TIDY_ALL_PASSES
+  o.has_only = 0
+  o.s0_safe = 0
+  o.quiet = 0
+  o.show_help = 0
+  o.list_passes = 0
+  o.status = 0
+  o.diagnostic = bytes_new 128
+  o.lib_dir = bytes_new 64
+  o.paths = vec_new 16
+
+  only_mask = 0
+  skip_mask = 0
+  pm = array i64 1
+  n = vec_len toks
+  i = 0
+  while i < n
+    tb:bytes = vec_get toks i
+    ap = bytes_ptr tb
+    al = bytes_len tb
+    if (str_eq ap al "-h" 2) != 0 || (str_eq ap al "--help" 6) != 0
+      o.show_help = 1
+      return o
+    end
+    if (str_eq ap al "--list-passes" 13) != 0
+      o.list_passes = 1
+      return o
+    end
+    if (str_eq ap al "--check" 7) != 0
+      o.mode_check = 1
+      i += 1; continue
+    end
+    if (str_eq ap al "--diff" 6) != 0
+      o.mode_diff = 1
+      i += 1; continue
+    end
+    if (str_eq ap al "--s0-safe" 9) != 0
+      o.s0_safe = 1
+      i += 1; continue
+    end
+    if (str_eq ap al "-q" 2) != 0 || (str_eq ap al "--quiet" 7) != 0
+      o.quiet = 1
+      i += 1; continue
+    end
+    if (str_eq ap al "--only" 6) != 0
+      if i + 1 >= n
+        o.status = 2
+        bytes_push o.diagnostic "ultra tidy: --only requires a pass or group name\n" 49
+        return o
+      end
+      vb:bytes = vec_get toks (i + 1)
+      if (_tidy_parse_pass_list (bytes_ptr vb) (bytes_len vb) pm o.diagnostic) == 0
+        o.status = 2
+        return o
+      end
+      o.has_only = 1
+      only_mask = only_mask | pm[0]
+      i += 2; continue
+    end
+    if al > 7 && (mem_eq ap "--only=" 7) != 0
+      if (_tidy_parse_pass_list (ap + 7) (al - 7) pm o.diagnostic) == 0
+        o.status = 2
+        return o
+      end
+      o.has_only = 1
+      only_mask = only_mask | pm[0]
+      i += 1; continue
+    end
+    if (str_eq ap al "--skip" 6) != 0
+      if i + 1 >= n
+        o.status = 2
+        bytes_push o.diagnostic "ultra tidy: --skip requires a pass or group name\n" 49
+        return o
+      end
+      vb:bytes = vec_get toks (i + 1)
+      if (_tidy_parse_pass_list (bytes_ptr vb) (bytes_len vb) pm o.diagnostic) == 0
+        o.status = 2
+        return o
+      end
+      skip_mask = skip_mask | pm[0]
+      i += 2; continue
+    end
+    if al > 7 && (mem_eq ap "--skip=" 7) != 0
+      if (_tidy_parse_pass_list (ap + 7) (al - 7) pm o.diagnostic) == 0
+        o.status = 2
+        return o
+      end
+      skip_mask = skip_mask | pm[0]
+      i += 1; continue
+    end
+    if (str_eq ap al "--lib-dir" 9) != 0 || (str_eq ap al "--std-dir" 9) != 0
+      if i + 1 >= n
+        o.status = 2
+        bytes_push o.diagnostic "ultra tidy: --lib-dir requires a directory path\n" 48
+        return o
+      end
+      vb:bytes = vec_get toks (i + 1)
+      if (bytes_len vb) == 0 || (ptr_read_u8 (bytes_ptr vb) 0) == '-'
+        o.status = 2
+        bytes_push o.diagnostic "ultra tidy: --lib-dir requires a non-empty path\n" 48
+        return o
+      end
+      bytes_clear o.lib_dir
+      bytes_push o.lib_dir (bytes_ptr vb) (bytes_len vb)
+      i += 2; continue
+    end
+    if al > 10 && ((mem_eq ap "--lib-dir=" 10) != 0 || (mem_eq ap "--std-dir=" 10) != 0)
+      vp = ap + 10
+      vl = al - 10
+      if vl == 0 || (ptr_read_u8 vp 0) == '-'
+        o.status = 2
+        bytes_push o.diagnostic "ultra tidy: --lib-dir requires a non-empty path\n" 48
+        return o
+      end
+      bytes_clear o.lib_dir
+      bytes_push o.lib_dir vp vl
+      i += 1; continue
+    end
+    if al > 0 && (ptr_read_u8 ap 0) == '-'
+      o.status = 2
+      bytes_push o.diagnostic "ultra tidy: unsupported option `" 32
+      bytes_push o.diagnostic ap al
+      bytes_push o.diagnostic "`\n" 2
+      return o
+    end
+    if al == 0
+      o.status = 2
+      bytes_push o.diagnostic "ultra tidy: empty path argument\n" 32
+      return o
+    end
+    pb = bytes_new (al + 1)
+    bytes_push pb ap al
+    vec_push o.paths pb
+    i += 1
+  end
+
+  if o.has_only != 0
+    o.pass_mask = only_mask & (skip_mask ^ -1)
+  else
+    o.pass_mask = (TIDY_ALL_PASSES) & (skip_mask ^ -1)
+  end
+  if (vec_len o.paths) == 0
+    defp = bytes_new 2
+    bytes_push defp "." 1
+    vec_push o.paths defp
+  end
+  return o
+end
+
+// ---- Deterministic Directory Walker (strictly `.ultra` files, skipping ignored dirs) ----
+
+fn _tidy_is_ignored_dir_name (p, len) -> i64 effects(read)
+  if len <= 0; return 1; end
+  if (ptr_read_u8 p 0) == '.'; return 1; end
+  if (str_eq p len "node_modules" 12) != 0; return 1; end
+  if (str_eq p len "target" 6) != 0; return 1; end
+  if (str_eq p len "results" 7) != 0; return 1; end
+  if (str_eq p len "eval-runs" 9) != 0; return 1; end
+  if (str_eq p len "fixtures" 8) != 0; return 1; end
+  return 0
+end
+
+fn _tidy_sort_bytes_vec (v:vec) -> i64 effects(read,write)
+  n = vec_len v
+  if n <= 1; return 0; end
+  // Insertion sort (deterministic lexicographic order)
+  for i in 1..n
+    key:bytes = vec_get v i
+    kp = bytes_ptr key
+    kl = bytes_len key
+    j = i - 1
+    while j >= 0
+      cur:bytes = vec_get v j
+      if (mem_cmp (bytes_ptr cur) (bytes_len cur) kp kl) <= 0
+        break
+      end
+      v[j + 1] = cur
+      j -= 1
+    end
+    v[j + 1] = key
+  end
+  return 0
+end
+
+fn _tidy_walk_dir (dir_p, dir_l, out_files:vec, depth) -> i64 effects(read,write,alloc,io)
+  if depth > 32; return 0; end
+  dlist = dir_list_typed dir_p dir_l
+  if dlist == 0; return 0; end
+  dp = bytes_ptr dlist
+  dl = bytes_len dlist
+
+  sub_files = vec_new 16
+  sub_dirs = vec_new 8
+  i = 0
+  while i < dl
+    s = i
+    while i < dl && (ptr_read_u8 dp i) != '\n'; i += 1; end
+    if i - s > 2 && (ptr_read_u8 dp (s + 1)) == '\t'
+      kind = ptr_read_u8 dp s
+      np = dp + s + 2
+      nl = i - s - 2
+      if kind == 'f'
+        if (uc_ends_with_ultra np nl) != 0
+          fp = bytes_new (dir_l + nl + 2)
+          if (str_eq dir_p dir_l "." 1) == 0
+            bytes_push fp dir_p dir_l
+            if dir_l > 0 && (ptr_read_u8 dir_p (dir_l - 1)) != '/'
+              bytes_push_u8 fp '/'
+            end
+          end
+          bytes_push fp np nl
+          vec_push sub_files fp
+        end
+      elif kind == 'd'
+        if (_tidy_is_ignored_dir_name np nl) == 0
+          fp = bytes_new (dir_l + nl + 2)
+          if (str_eq dir_p dir_l "." 1) == 0
+            bytes_push fp dir_p dir_l
+            if dir_l > 0 && (ptr_read_u8 dir_p (dir_l - 1)) != '/'
+              bytes_push_u8 fp '/'
+            end
+          end
+          bytes_push fp np nl
+          vec_push sub_dirs fp
+        end
+      end
+    end
+    if i < dl; i += 1; end
+  end
+
+  _tidy_sort_bytes_vec sub_files
+  _tidy_sort_bytes_vec sub_dirs
+  for fi in 0..(vec_len sub_files)
+    vec_push out_files (vec_get sub_files fi)
+  end
+  for di in 0..(vec_len sub_dirs)
+    sd:bytes = vec_get sub_dirs di
+    _tidy_walk_dir (bytes_ptr sd) (bytes_len sd) out_files (depth + 1)
+  end
+  return 0
+end
+
+fn tidy_collect_files (paths:vec, out_files:vec, err_out:bytes) -> i64 effects(read,write,alloc,io)
+  seen = map_new
+  for i in 0..(vec_len paths)
+    pb:bytes = vec_get paths i
+    pp = bytes_ptr pb
+    pl = bytes_len pb
+    st = path_stat pp pl
+    if st == -1
+      bytes_push err_out "ultra tidy: path not found `" 28
+      bytes_push err_out pp pl
+      bytes_push err_out "`\n" 2
+      return 0
+    end
+    if st == -2
+      tmp = vec_new 32
+      _tidy_walk_dir pp pl tmp 0
+      for k in 0..(vec_len tmp)
+        fb:bytes = vec_get tmp k
+        if (map_has seen (bytes_ptr fb) (bytes_len fb)) == 0
+          map_set_i64 seen (bytes_ptr fb) (bytes_len fb) 1
+          vec_push out_files fb
+        end
+      end
+    else
+      // Explicit file path: only process `.ultra` files (fail closed on non-.ultra!)
+      if (uc_ends_with_ultra pp pl) != 0
+        if (map_has seen pp pl) == 0
+          map_set_i64 seen pp pl 1
+          vec_push out_files pb
+        end
+      end
+    end
+  end
+  return 1
+end
+
+// Executes `ultra tidy` with parsed options. Writes stdout to `out_buf` and stderr to `err_buf`.
+// Returns exit code: 0=clean/rewritten, 1=changes needed under --check (or I/O error), 2=usage error.
+fn tidy_run_options (o:TidyOptions, out_buf:bytes, err_buf:bytes) -> i64 effects(read,write,alloc,io,trap)
+  if o.show_help != 0
+    tidy_format_usage out_buf
+    return 0
+  end
+  if o.list_passes != 0
+    tidy_format_passes out_buf
+    return 0
+  end
+  if o.status != 0
+    bytes_push err_buf (bytes_ptr o.diagnostic) (bytes_len o.diagnostic)
+    return o.status
+  end
+
+  files = vec_new 64
+  if (tidy_collect_files o.paths files err_buf) == 0
+    return 1
+  end
+
+  totals = vec_new 17
+  for ti in 0..17; vec_push totals 0; end
+  n_files = vec_len files
+  n_changed = 0
+  n_skipped = 0
+  n_reports = 0
+  lib_b:bytes = o.lib_dir
+  lib_p = bytes_ptr lib_b
+  lib_l = bytes_len lib_b
+  diff_tmp = bytes_new 2048
+  all_reports = bytes_new 1024
+
+  for i in 0..n_files
+    fb:bytes = vec_get files i
+    fp = bytes_ptr fb
+    fl = bytes_len fb
+    raw = file_read fp fl
+    if raw == 0
+      bytes_push err_buf "ultra tidy: cannot read `" 25
+      bytes_push err_buf fp fl
+      bytes_push err_buf "`\n" 2
+      return 1
+    end
+
+    r:TidyResult = tidy_source fp fl lib_p lib_l raw o.pass_mask o.s0_safe o.has_only
+    if r.skipped != 0
+      n_skipped += 1
+      continue
+    end
+
+    pc:vec = r.pass_counts
+    for pi in 0..17
+      totals[pi] = totals[pi] + pc[pi]
+    end
+    n_reports += r.report_count
+    if r.report_count > 0 && o.quiet == 0
+      bytes_push all_reports (bytes_ptr r.report) (bytes_len r.report)
+    end
+
+    if r.changed != 0
+      n_changed += 1
+      if o.mode_diff != 0
+        bytes_clear diff_tmp
+        if (tidy_unified_diff fp fl raw r.out_src diff_tmp) != 0
+          bytes_push out_buf (bytes_ptr diff_tmp) (bytes_len diff_tmp)
+        end
+      elif o.mode_check != 0
+        bytes_push out_buf "would tidy " 11
+        bytes_push out_buf fp fl
+        bytes_push out_buf " (" 2
+        first_p = 1
+        for pi in 0..14
+          if pc[pi] > 0
+            if first_p == 0; bytes_push out_buf ", " 2; end
+            tidy_push_pass_name out_buf pi
+            bytes_push_u8 out_buf '='
+            bytes_push_i64 out_buf pc[pi]
+            first_p = 0
+          end
+        end
+        bytes_push out_buf ")\n" 2
+      else
+        // Rewrite in place
+        if (file_write fp fl (bytes_ptr r.out_src) (bytes_len r.out_src)) < 0
+          bytes_push err_buf "ultra tidy: cannot write `" 26
+          bytes_push err_buf fp fl
+          bytes_push err_buf "`\n" 2
+          return 1
+        end
+        bytes_push out_buf "tidied " 7
+        bytes_push out_buf fp fl
+        bytes_push out_buf " (" 2
+        first_p = 1
+        for pi in 0..14
+          if pc[pi] > 0
+            if first_p == 0; bytes_push out_buf ", " 2; end
+            tidy_push_pass_name out_buf pi
+            bytes_push_u8 out_buf '='
+            bytes_push_i64 out_buf pc[pi]
+            first_p = 0
+          end
+        end
+        bytes_push out_buf ")\n" 2
+      end
+    end
+  end
+
+  if (bytes_len all_reports) > 0 && o.quiet == 0
+    bytes_push out_buf (bytes_ptr all_reports) (bytes_len all_reports)
+  end
+
+  // Emit compact summary line (skip summary on stdout when --diff only so patch output stays clean; send to stderr)
+  sum = if o.mode_diff != 0 then err_buf else out_buf end
+  bytes_push sum "tidy: " 6
+  bytes_push_i64 sum n_files
+  bytes_push sum " files scanned, " 16
+  bytes_push_i64 sum n_changed
+  if o.mode_check != 0 || o.mode_diff != 0
+    bytes_push sum " need changes" 13
+  else
+    bytes_push sum " modified" 9
+  end
+  if n_skipped > 0
+    bytes_push sum ", " 2
+    bytes_push_i64 sum n_skipped
+    bytes_push sum " skipped" 8
+  end
+  if n_reports > 0
+    bytes_push sum ", " 2
+    bytes_push_i64 sum n_reports
+    bytes_push sum " findings" 9
+  end
+  // Per-pass non-zero counts
+  any_p = 0
+  for pi in 0..17
+    if totals[pi] > 0
+      if any_p == 0; bytes_push sum " [" 2; else; bytes_push sum ", " 2; end
+      tidy_push_pass_name sum pi
+      bytes_push_u8 sum ':'
+      bytes_push_i64 sum totals[pi]
+      any_p = 1
+    end
+  end
+  if any_p != 0; bytes_push_u8 sum ']'; end
+  bytes_push_u8 sum '\n'
+
+  if o.mode_check != 0 && n_changed > 0
+    return 1
+  end
+  return 0
+end
+
+// Live CLI entrypoint shared by `ultra tidy` and `ultrac tidy`.
+fn native_cli_tidy () -> i64 effects(read,write,alloc,io,trap)
+  toks = vec_new 16
+  argc = arg_count
+  for i in 1..argc
+    ap = arg_ptr i
+    al = arg_len i
+    b = bytes_new (al + 1)
+    if al > 0; bytes_push b ap al; end
+    vec_push toks b
+  end
+  o:TidyOptions = tidy_parse_tokens toks
+  out_buf = bytes_new 4096
+  err_buf = bytes_new 512
+  rc = tidy_run_options o out_buf err_buf
+  if (bytes_len out_buf) > 0; io_write 1 (bytes_ptr out_buf) (bytes_len out_buf); end
+  if (bytes_len err_buf) > 0; io_write 2 (bytes_ptr err_buf) (bytes_len err_buf); end
+  return rc
+end

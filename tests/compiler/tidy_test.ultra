@@ -1,0 +1,350 @@
+// Comprehensive test suite for `ultra tidy` / `ultrac tidy` (`lib/cli/tidy*.ultra`).
+// Verifies CLI arg parsing, all 4 pass groups (17 passes), fail-closed safety guards,
+// strict idempotence (running twice is a 0-change no-op), unified diff output,
+// and end-to-end `--check` / `--diff` / in-place modes.
+
+use cli/tidy
+use cli/tidy_passes
+use cli/tidy_diff
+
+fn _tt_b (p, n) -> bytes effects(read,write,alloc)
+  b = bytes_new (n + 1)
+  if n > 0; bytes_push b p n; end
+  return b
+end
+
+fn _tt_eq (b:bytes, exp_p, exp_l) -> i64 effects(read)
+  return str_eq (bytes_ptr b) (bytes_len b) exp_p exp_l
+end
+
+fn _tt_has (b:bytes, needle_p, needle_l) -> i64 effects(read)
+  return (mem_find (bytes_ptr b) (bytes_len b) needle_p needle_l) >= 0
+end
+
+fn _tt_lib_dir () -> bytes effects(read,write,alloc,io)
+  e = env_get "ULTRA_LIB_PATH"
+  if e != 0 && (bytes_len e) > 0
+    return e
+  end
+  return _tt_b "lib" 3
+end
+
+fn _tt_assert_idempotent (path_p, path_l, src:bytes, mask, s0_safe, explicit_only) -> TidyResult effects(read,write,alloc,io,trap)
+  ld:bytes = _tt_lib_dir
+  r1:TidyResult = tidy_source path_p path_l (bytes_ptr ld) (bytes_len ld) src mask s0_safe explicit_only
+  r2:TidyResult = tidy_source path_p path_l (bytes_ptr ld) (bytes_len ld) r1.out_src mask s0_safe explicit_only
+  assert_eq r2.changed 0
+  assert_eq (bytes_len r1.out_src) (bytes_len r2.out_src)
+  if (bytes_len r1.out_src) > 0
+    assert_eq (mem_eq (bytes_ptr r1.out_src) (bytes_ptr r2.out_src) (bytes_len r1.out_src)) 1
+  end
+  return r1
+end
+
+test tidy_cli_option_parsing_and_validation
+  toks = vec_new 16
+  vec_push toks (_tt_b "--check" 7)
+  vec_push toks (_tt_b "--diff" 6)
+  vec_push toks (_tt_b "--only" 6)
+  vec_push toks (_tt_b "dead,whitespace" 15)
+  vec_push toks (_tt_b "--skip=unused-param" 19)
+  vec_push toks (_tt_b "--lib-dir" 9)
+  vec_push toks (_tt_b "lib" 3)
+  vec_push toks (_tt_b "--s0-safe" 9)
+  vec_push toks (_tt_b "examples/ultrawc" 16)
+
+  o:TidyOptions = tidy_parse_tokens toks
+  assert_eq o.status 0
+  assert_eq o.mode_check 1
+  assert_eq o.mode_diff 1
+  assert_eq o.has_only 1
+  assert_eq o.s0_safe 1
+  expected_mask = ((TIDY_GRP_DEAD) | (TIDY_P_WHITESPACE)) & ((TIDY_P_UNUSED_PARAM) ^ -1)
+  assert_eq o.pass_mask expected_mask
+  assert_eq (_tt_eq o.lib_dir "lib" 3) 1
+  ps:vec = o.paths
+  assert_eq (vec_len ps) 1
+  assert_eq (_tt_eq (vec_get ps 0) "examples/ultrawc" 16) 1
+
+  // Reject unknown pass name fail-closed (exit 2)
+  bad1 = vec_new 4
+  vec_push bad1 (_tt_b "--only" 6)
+  vec_push bad1 (_tt_b "nonexistent-pass" 16)
+  o_bad1:TidyOptions = tidy_parse_tokens bad1
+  assert_eq o_bad1.status 2
+  assert_eq (_tt_has o_bad1.diagnostic "unknown pass" 12) 1
+
+  // Reject unknown option fail-closed (exit 2)
+  bad2 = vec_new 4
+  vec_push bad2 (_tt_b "--bogus-flag" 12)
+  o_bad2:TidyOptions = tidy_parse_tokens bad2
+  assert_eq o_bad2.status 2
+  assert_eq (_tt_has o_bad2.diagnostic "unsupported option" 18) 1
+end
+
+test tidy_group1_dead_code_dup_decl_unused_local_param_and_fail_closed
+  src = bytes_new 1024
+  bytes_push src "use std/math\n"
+  bytes_push src "use std/math\n"
+  bytes_push src "use std/sort as unused_alias\n"
+  bytes_push src "use std/fmt as used_alias\n"
+  bytes_push src "const K = 10\n"
+  bytes_push src "const K = 10\n"
+  bytes_push src "state S\n"
+  bytes_push src "reg counter 0..100 0\n"
+  bytes_push src "fn helper (a: i64, dead_p: i64, keep_p: i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  dead_x = a + 1\n"
+  bytes_push src "  keep_fmt = a + 2\n"
+  bytes_push src "  keep_rng = a + 3\n"
+  bytes_push src "  keep_call = side_effect_fn a\n"
+  bytes_push src "  keep_div = a / keep_p\n"
+  bytes_push src "  counter = 5\n"
+  bytes_push src "  s = fmt \"v={keep_fmt}\"\n"
+  bytes_push src "  for i in 0..keep_rng\n"
+  bytes_push src "    _ = used_alias.hex_u64 i\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return (min_i64 a keep_p) + (bytes_len s)\n"
+  bytes_push src "  unreachable_stmt = 99\n"
+  bytes_push src "end\n"
+
+  r:TidyResult = _tt_assert_idempotent "sample.ultra" 12 src ((TIDY_GRP_DEAD) | (TIDY_P_WHITESPACE)) 0 1
+  assert_eq r.changed 1
+  pc:vec = r.pass_counts
+  assert (pc[(TIDY_IDX_DUP_DECL)] >= 2)
+  assert (pc[(TIDY_IDX_DEAD_CODE)] >= 1)
+  assert (pc[(TIDY_IDX_UNUSED_LOCAL)] >= 1)
+  assert (pc[(TIDY_IDX_UNUSED_PARAM)] >= 1)
+  assert (pc[(TIDY_IDX_UNUSED_USE)] >= 1)
+
+  // Removed items
+  assert_eq (_tt_has r.out_src "unused_alias" 12) 0
+  assert_eq (_tt_has r.out_src "dead_x = a + 1" 14) 0
+  assert_eq (_tt_has r.out_src "unreachable_stmt" 16) 0
+  assert_eq (_tt_has r.out_src "_dead_p: i64" 12) 1
+
+  // Preserved fail-closed items
+  assert_eq (_tt_has r.out_src "use std/math" 12) 1
+  assert_eq (_tt_has r.out_src "used_alias" 10) 1
+  assert_eq (_tt_has r.out_src "keep_fmt = a + 2" 16) 1
+  assert_eq (_tt_has r.out_src "keep_rng = a + 3" 16) 1
+  assert_eq (_tt_has r.out_src "keep_call = side_effect_fn a" 28) 1
+  assert_eq (_tt_has r.out_src "keep_div = a / keep_p" 21) 1
+  assert_eq (_tt_has r.out_src "counter = 5" 11) 1
+end
+
+test tidy_group2_null_narrow_stack_array_mmio_volatile_result_legacy
+  src = bytes_new 2048
+  bytes_push src "# legacy hash comment\n"
+  bytes_push src "use std/html\n"
+  bytes_push src "struct UartRegs\n"
+  bytes_push src "  thr: u8 @ 0\n"
+  bytes_push src "  lsr: u32 @ 4\n"
+  bytes_push src "end\n"
+  bytes_push src "// @effects(read,write,alloc)\n"
+  bytes_push src "io demo (p: i64, q: i64, r: Result<i64, i64>) -> i64\n"
+  bytes_push src "  if p != 0\n"
+  bytes_push src "    if q == 1 || q == 2\n"
+  bytes_push src "      u: UartRegs = 0x40004000\n"
+  bytes_push src "      u.thr = 65\n"
+  bytes_push src "    end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  buf = array u8 32\n"
+  bytes_push src "  buf[0] = 7\n"
+  bytes_push src "  esc = array u8 16\n"
+  bytes_push src "  _ = pass_out esc\n"
+  bytes_push src "  for i in 0..4\n"
+  bytes_push src "    in_loop = array u8 8\n"
+  bytes_push src "    in_loop[0] = i\n"
+  bytes_push src "  end\n"
+  bytes_push src "  _ = io_call html_escape esc\n"
+  bytes_push src "  match r\n"
+  bytes_push src "    Ok(v) => return v\n"
+  bytes_push src "    Err(_) => return -1\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  r:TidyResult = _tt_assert_idempotent "app.ultra" 9 src ((TIDY_GRP_IDIOMS) | (TIDY_GRP_FORMAT)) 0 1
+  assert_eq r.changed 1
+  assert_eq (_tt_has r.out_src "// legacy hash comment" 22) 1
+  assert_eq (_tt_has r.out_src "use web/html" 12) 1
+  assert_eq (_tt_has r.out_src "fn demo (p: i64, q: i64, r: Result<i64, i64>) -> i64 effects(read,write,alloc)" 78) 1
+  assert_eq (_tt_has r.out_src "if p != 0 && (q == 1 || q == 2)" 31) 1
+  assert_eq (_tt_has r.out_src "u = mmio_ptr(UartRegs, 0x40004000)" 34) 1
+  assert_eq (_tt_has r.out_src "thr: u8 volatile @ 0" 20) 1
+  assert_eq (_tt_has r.out_src "lsr: u32 volatile @ 4" 21) 1
+  assert_eq (_tt_has r.out_src "buf = stack_array u8 32" 23) 1
+  assert_eq (_tt_has r.out_src "call html_escape esc" 20) 1
+  assert_eq (_tt_has r.out_src "return r.unwrap_or(-1)" 22) 1
+  // Fail-closed: escaping `esc` and loop-local `in_loop` stay `array u8`
+  assert_eq (_tt_has r.out_src "esc = array u8 16" 17) 1
+  assert_eq (_tt_has r.out_src "in_loop = array u8 8" 20) 1
+
+  // Under --s0-safe, post-S0 rewrites (`stack_array`, `mmio_ptr`, `volatile`) MUST NOT apply
+  r_s0:TidyResult = _tt_assert_idempotent "app.ultra" 9 src (TIDY_GRP_IDIOMS) 1 1
+  assert_eq (_tt_has r_s0.out_src "stack_array" 11) 0
+  assert_eq (_tt_has r_s0.out_src "mmio_ptr" 8) 0
+  assert_eq (_tt_has r_s0.out_src "volatile" 8) 0
+end
+
+test tidy_group2_fail_closed_custom_enum_and_else_branch
+  src = bytes_new 512
+  bytes_push src "enum OptionI64\n"
+  bytes_push src "  None\n"
+  bytes_push src "  Some(val: i64)\n"
+  bytes_push src "end\n"
+  bytes_push src "fn unwrap_custom (o: OptionI64, p: i64) -> i64 effects(read)\n"
+  bytes_push src "  if p != 0\n"
+  bytes_push src "    if p > 1\n"
+  bytes_push src "      return 1\n"
+  bytes_push src "    else\n"
+  bytes_push src "      return 2\n"
+  bytes_push src "    end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  match o\n"
+  bytes_push src "    Some(v) => return v\n"
+  bytes_push src "    None => return 0\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  r:TidyResult = _tt_assert_idempotent "custom.ultra" 12 src (TIDY_GRP_IDIOMS) 0 1
+  assert_eq r.changed 0
+end
+
+test tidy_group3_format_and_preserve_strings_urls_doc_banners
+  src = bytes_new 512
+  bytes_push src "\n\n//tight comment   \r\n"
+  bytes_push src "///doc triple slash\r\n"
+  bytes_push src "//---- banner ----\r\n"
+  bytes_push src "fn f (a: i64, b: i64,) -> i64 effects(pure)\r\n"
+  bytes_push src "  //https://example.com/a,)\r\n"
+  bytes_push src "  s = \"https://ultra.dev//keep,)\"\r\n"
+  bytes_push src "\r\n\r\n\r\n"
+  bytes_push src "  return a + b   \r\n"
+  bytes_push src "end\r\n\r\n\r\n"
+
+  r:TidyResult = _tt_assert_idempotent "fmt.ultra" 9 src (TIDY_GRP_FORMAT) 0 1
+  assert_eq r.changed 1
+  assert_eq (_tt_has r.out_src "// tight comment\n" 17) 1
+  assert_eq (_tt_has r.out_src "///doc triple slash\n" 20) 1
+  assert_eq (_tt_has r.out_src "//---- banner ----\n" 19) 1
+  assert_eq (_tt_has r.out_src "fn f (a: i64, b: i64) -> i64 effects(pure)\n" 43) 1
+  assert_eq (_tt_has r.out_src "s = \"https://ultra.dev//keep,)\"\n" 32) 1
+  assert_eq (_tt_has r.out_src "\r" 1) 0
+  assert_eq (_tt_has r.out_src "\n\n\n" 3) 0
+end
+
+test tidy_group4_stale_code_report_is_readonly
+  src = bytes_new 512
+  bytes_push src "state M\n"
+  bytes_push src "reg never_read 0..10 0\n"
+  bytes_push src "struct LegacyRes\n"
+  bytes_push src "  ok: i64\n"
+  bytes_push src "  err: i64\n"
+  bytes_push src "end\n"
+  bytes_push src "fn _dead_priv () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0\n"
+  bytes_push src "    t = \"llvm\"\n"
+  bytes_push src "    return bytes_get t 0\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  ld:bytes = _tt_lib_dir
+  r:TidyResult = tidy_source "rep.ultra" 9 (bytes_ptr ld) (bytes_len ld) src (TIDY_GRP_REPORT) 0 1
+  // Group 4 NEVER mutates source
+  assert_eq r.changed 0
+  assert_eq (_tt_eq r.out_src (bytes_ptr src) (bytes_len src)) 1
+  assert (r.report_count >= 5)
+  assert_eq (_tt_has r.report "[deprecated]" 12) 1
+  assert_eq (_tt_has r.report "[idiom-hint]" 12) 1
+  assert_eq (_tt_has r.report "[unreachable]" 13) 1
+  assert_eq (_tt_has r.report "[stale-target]" 14) 1
+  assert_eq (_tt_has r.report "[unused-decl]" 13) 1
+  assert_eq (_tt_has r.report "never_read" 10) 1
+  assert_eq (_tt_has r.report "_dead_priv" 10) 1
+end
+
+test tidy_unified_diff_and_e2e_modes_and_ignore_directive
+  dir = bytes_new 128
+  bytes_push dir "/tmp/ultra_tidy_e2e_"
+  bytes_push_i64 dir (clock_ns)
+  _ = dir_create (bytes_ptr dir) (bytes_len dir)
+
+  fp = bytes_new 160
+  bytes_push fp (bytes_ptr dir) (bytes_len dir)
+  bytes_push fp "/sample.ultra" 13
+  dirty = bytes_new 256
+  bytes_push dirty "# old comment\nfn main () -> i64 effects(pure)\n  x = 1 + 2\n  return 0\n  dead = 3\nend\n\n\n"
+  assert (file_write (bytes_ptr fp) (bytes_len fp) (bytes_ptr dirty) (bytes_len dirty) >= 0)
+
+  // File with `// ultra-tidy: ignore` must be untouched
+  igp = bytes_new 160
+  bytes_push igp (bytes_ptr dir) (bytes_len dir)
+  bytes_push igp "/ignored.ultra" 14
+  ig_src = _tt_b "// ultra-tidy: ignore\n# keep hash\n\n\n" 36
+  assert (file_write (bytes_ptr igp) (bytes_len igp) (bytes_ptr ig_src) (bytes_len ig_src) >= 0)
+
+  // Non-.ultra markdown file must never be touched
+  mdp = bytes_new 160
+  bytes_push mdp (bytes_ptr dir) (bytes_len dir)
+  bytes_push mdp "/README.md" 10
+  md_src = _tt_b "# Keep Markdown\n\n\n" 18
+  assert (file_write (bytes_ptr mdp) (bytes_len mdp) (bytes_ptr md_src) (bytes_len md_src) >= 0)
+
+  // 1. --check exits 1 when changes needed
+  t1 = vec_new 4
+  vec_push t1 (_tt_b "--check" 7)
+  vec_push t1 dir
+  o1:TidyOptions = tidy_parse_tokens t1
+  out1 = bytes_new 1024; err1 = bytes_new 256
+  assert_eq (tidy_run_options o1 out1 err1) 1
+  assert_eq (_tt_has out1 "would tidy" 10) 1
+  assert_eq (_tt_has out1 "1 skipped" 9) 1
+
+  // 2. --diff emits standard unified diff without modifying files
+  t2 = vec_new 4
+  vec_push t2 (_tt_b "--diff" 6)
+  vec_push t2 dir
+  o2:TidyOptions = tidy_parse_tokens t2
+  out2 = bytes_new 1024; err2 = bytes_new 256
+  assert_eq (tidy_run_options o2 out2 err2) 0
+  assert_eq (_tt_has out2 "--- a/" 6) 1
+  assert_eq (_tt_has out2 "+++ b/" 6) 1
+  assert_eq (_tt_has out2 "@@ -" 4) 1
+  assert_eq (_tt_has out2 "-# old comment" 14) 1
+  assert_eq (_tt_has out2 "+// old comment" 15) 1
+
+  // 3. In-place rewrite exits 0 and cleans the file
+  t3 = vec_new 4
+  vec_push t3 dir
+  o3:TidyOptions = tidy_parse_tokens t3
+  out3 = bytes_new 1024; err3 = bytes_new 256
+  assert_eq (tidy_run_options o3 out3 err3) 0
+  assert_eq (_tt_has out3 "tidied " 7) 1
+
+  // 4. Second --check exits 0 (end-to-end idempotence!)
+  out4 = bytes_new 1024; err4 = bytes_new 256
+  assert_eq (tidy_run_options o1 out4 err4) 0
+  assert_eq (_tt_has out4 "0 need changes" 14) 1
+
+  // Verify ignored.ultra and README.md are byte-identical to originals
+  ig_after = file_read (bytes_ptr igp) (bytes_len igp)
+  assert_eq (_tt_eq ig_after (bytes_ptr ig_src) (bytes_len ig_src)) 1
+  md_after = file_read (bytes_ptr mdp) (bytes_len mdp)
+  assert_eq (_tt_eq md_after (bytes_ptr md_src) (bytes_len md_src)) 1
+
+  // Direct unit test of tidy_unified_diff: identical returns 0, changed returns 1 with hunks
+  d_same = bytes_new 64
+  assert_eq (tidy_unified_diff "a.ultra" 7 dirty dirty d_same) 0
+  assert_eq (bytes_len d_same) 0
+  d_diff = bytes_new 256
+  clean_s = _tt_b "// old comment\nfn main () -> i64 effects(pure)\n  return 0\nend\n" 62
+  assert_eq (tidy_unified_diff "a.ultra" 7 dirty clean_s d_diff) 1
+  assert_eq (_tt_has d_diff "--- a/a.ultra\n+++ b/a.ultra\n" 28) 1
+
+  // Cleanup temp dir
+  _ = path_remove (bytes_ptr fp) (bytes_len fp)
+  _ = path_remove (bytes_ptr igp) (bytes_len igp)
+  _ = path_remove (bytes_ptr mdp) (bytes_len mdp)
+  _ = path_remove (bytes_ptr dir) (bytes_len dir)
+end

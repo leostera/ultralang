@@ -1,0 +1,285 @@
+// Pure-UltraLang unified diff emitter for `ultra tidy --diff` (`ext:0`, S0-compilable).
+// Produces standard `--- a/<path>` / `+++ b/<path>` / `@@ -l,c +l,c @@` hunks
+// with 3 lines of context, using exact LCS for small/medium changed windows and
+// bounded lookahead sync for huge changed windows.
+
+fn _tdiff_split_lines (buf:bytes, out_s:vec, out_l:vec, out_h:vec) -> i64 effects(read,write,alloc)
+  n = bytes_len buf
+  if n == 0; return 0; end
+  p = bytes_ptr buf
+  i = 0
+  while i < n
+    s = i
+    while i < n && (ptr_read_u8 p i) != '\n'
+      i += 1
+    end
+    len = i - s
+    vec_push out_s s
+    vec_push out_l len
+    vec_push out_h (if len == 0 then 0 else (mem_hash (p + s) len) end)
+    if i < n && (ptr_read_u8 p i) == '\n'
+      i += 1
+    end
+  end
+  return vec_len out_s
+end
+
+fn _tdiff_line_eq (op, os:vec, ol:vec, oh:vec, oi, np, ns:vec, nl:vec, nh:vec, ni) -> i64 effects(read)
+  if (vec_get oh oi) != (vec_get nh ni); return 0; end
+  l1 = vec_get ol oi
+  l2 = vec_get nl ni
+  if l1 != l2; return 0; end
+  if l1 == 0; return 1; end
+  return mem_eq (op + (vec_get os oi)) (np + (vec_get ns ni)) l1
+end
+
+fn _tdiff_emit_range (ops_k:vec, ops_o:vec, ops_n:vec, op, os:vec, ol:vec, oh:vec, o0, o1, np, ns:vec, nl:vec, nh:vec, n0, n1) -> i64 effects(read,write,alloc,trap)
+  mo = o1 - o0
+  mn = n1 - n0
+  if mo <= 0 && mn <= 0; return 0; end
+  if mo <= 0
+    for j in n0..n1
+      vec_push ops_k 2; vec_push ops_o -1; vec_push ops_n j
+    end
+    return 0
+  end
+  if mn <= 0
+    for i in o0..o1
+      vec_push ops_k 1; vec_push ops_o i; vec_push ops_n -1
+    end
+    return 0
+  end
+
+  // Exact LCS DP when window fits within 65536 cells
+  if mo * mn <= 65536
+    cols = mn + 1
+    dp = array i64 ((mo + 1) * cols)
+    i = mo - 1
+    while i >= 0
+      j = mn - 1
+      while j >= 0
+        idx = i * cols + j
+        if (_tdiff_line_eq op os ol oh (o0 + i) np ns nl nh (n0 + j)) != 0
+          dp[idx] = 1 + dp[(i + 1) * cols + (j + 1)]
+        else
+          a = dp[(i + 1) * cols + j]
+          b = dp[i * cols + (j + 1)]
+          dp[idx] = if a >= b then a else b end
+        end
+        j -= 1
+      end
+      i -= 1
+    end
+    ii = 0
+    jj = 0
+    while ii < mo && jj < mn
+      if (_tdiff_line_eq op os ol oh (o0 + ii) np ns nl nh (n0 + jj)) != 0
+        vec_push ops_k 0; vec_push ops_o (o0 + ii); vec_push ops_n (n0 + jj)
+        ii += 1; jj += 1
+      elif dp[(ii + 1) * cols + jj] >= dp[ii * cols + (jj + 1)]
+        vec_push ops_k 1; vec_push ops_o (o0 + ii); vec_push ops_n -1
+        ii += 1
+      else
+        vec_push ops_k 2; vec_push ops_o -1; vec_push ops_n (n0 + jj)
+        jj += 1
+      end
+    end
+    while ii < mo
+      vec_push ops_k 1; vec_push ops_o (o0 + ii); vec_push ops_n -1
+      ii += 1
+    end
+    while jj < mn
+      vec_push ops_k 2; vec_push ops_o -1; vec_push ops_n (n0 + jj)
+      jj += 1
+    end
+    return 0
+  end
+
+  // Large changed region: bounded greedy lookahead sync
+  ii = o0
+  jj = n0
+  while ii < o1 && jj < n1
+    if (_tdiff_line_eq op os ol oh ii np ns nl nh jj) != 0
+      vec_push ops_k 0; vec_push ops_o ii; vec_push ops_n jj
+      ii += 1; jj += 1
+      continue
+    end
+    // Search small Manhattan distance d = 1..96 for earliest resync
+    found = 0
+    best_di = 0
+    best_dj = 0
+    d = 1
+    while d <= 96 && found == 0
+      di = 0
+      while di <= d && found == 0
+        dj = d - di
+        if ii + di < o1 && jj + dj < n1
+          if (_tdiff_line_eq op os ol oh (ii + di) np ns nl nh (jj + dj)) != 0
+            found = 1
+            best_di = di
+            best_dj = dj
+          end
+        end
+        di += 1
+      end
+      d += 1
+    end
+    if found != 0
+      for k in 0..best_di
+        vec_push ops_k 1; vec_push ops_o (ii + k); vec_push ops_n -1
+      end
+      for k in 0..best_dj
+        vec_push ops_k 2; vec_push ops_o -1; vec_push ops_n (jj + k)
+      end
+      ii += best_di
+      jj += best_dj
+    else
+      vec_push ops_k 1; vec_push ops_o ii; vec_push ops_n -1
+      vec_push ops_k 2; vec_push ops_o -1; vec_push ops_n jj
+      ii += 1; jj += 1
+    end
+  end
+  while ii < o1
+    vec_push ops_k 1; vec_push ops_o ii; vec_push ops_n -1
+    ii += 1
+  end
+  while jj < n1
+    vec_push ops_k 2; vec_push ops_o -1; vec_push ops_n jj
+    jj += 1
+  end
+  return 0
+end
+
+// Appends unified diff for `old_b` -> `new_b` into `out`.
+// Returns 1 if differences were emitted, 0 if buffers are byte-identical.
+fn tidy_unified_diff (path_p, path_l, old_b:bytes, new_b:bytes, out:bytes) -> i64 effects(read,write,alloc,trap)
+  olen = bytes_len old_b
+  nlen = bytes_len new_b
+  if olen == nlen
+    if olen == 0; return 0; end
+    if (mem_eq (bytes_ptr old_b) (bytes_ptr new_b) olen) != 0; return 0; end
+  end
+
+  os = vec_new 128; ol = vec_new 128; oh = vec_new 128
+  ns = vec_new 128; nl = vec_new 128; nh = vec_new 128
+  no = _tdiff_split_lines old_b os ol oh
+  nn = _tdiff_split_lines new_b ns nl nh
+  op = bytes_ptr old_b
+  np = bytes_ptr new_b
+
+  bytes_push out "--- a/" 6
+  bytes_push out path_p path_l
+  bytes_push_u8 out '\n'
+  bytes_push out "+++ b/" 6
+  bytes_push out path_p path_l
+  bytes_push_u8 out '\n'
+
+  pref = 0
+  while pref < no && pref < nn && (_tdiff_line_eq op os ol oh pref np ns nl nh pref) != 0
+    pref += 1
+  end
+  suff = 0
+  while suff < (no - pref) && suff < (nn - pref) && (_tdiff_line_eq op os ol oh (no - 1 - suff) np ns nl nh (nn - 1 - suff)) != 0
+    suff += 1
+  end
+
+  ops_k = vec_new (no + nn + 16)
+  ops_o = vec_new (no + nn + 16)
+  ops_n = vec_new (no + nn + 16)
+  for i in 0..pref
+    vec_push ops_k 0; vec_push ops_o i; vec_push ops_n i
+  end
+  _tdiff_emit_range ops_k ops_o ops_n op os ol oh pref (no - suff) np ns nl nh pref (nn - suff)
+  for i in 0..suff
+    vec_push ops_k 0; vec_push ops_o (no - suff + i); vec_push ops_n (nn - suff + i)
+  end
+
+  nops = vec_len ops_k
+  ctx = 3
+  idx = 0
+  while idx < nops
+    // Skip leading KEEP ops until next change
+    while idx < nops && (vec_get ops_k idx) == 0
+      idx += 1
+    end
+    if idx >= nops; break; end
+    hs = if idx > ctx then (idx - ctx) else 0 end
+    // Advance he through changes and merging gaps <= 2*ctx
+    he = idx
+    while he < nops
+      if (vec_get ops_k he) != 0
+        he += 1
+        continue
+      end
+      // Count run of consecutive KEEP ops
+      run = 0
+      while he + run < nops && (vec_get ops_k (he + run)) == 0
+        run += 1
+      end
+      if he + run >= nops
+        // Trailing context only
+        take = if run < ctx then run else ctx end
+        he += take
+        break
+      end
+      if run <= ctx * 2
+        he += run
+      else
+        he += ctx
+        break
+      end
+    end
+
+    // Compute old/new start lines (1-based) and counts
+    ocnt = 0
+    ncnt = 0
+    ostart = -1
+    nstart = -1
+    for k in hs..he
+      kk = vec_get ops_k k
+      if kk == 0 || kk == 1
+        if ostart < 0; ostart = (vec_get ops_o k) + 1; end
+        ocnt += 1
+      end
+      if kk == 0 || kk == 2
+        if nstart < 0; nstart = (vec_get ops_n k) + 1; end
+        ncnt += 1
+      end
+    end
+    if ostart < 0; ostart = 0; end
+    if nstart < 0; nstart = 0; end
+
+    bytes_push out "@@ -" 4
+    bytes_push_i64 out ostart
+    bytes_push_u8 out ','
+    bytes_push_i64 out ocnt
+    bytes_push out " +" 2
+    bytes_push_i64 out nstart
+    bytes_push_u8 out ','
+    bytes_push_i64 out ncnt
+    bytes_push out " @@\n" 4
+
+    for k in hs..he
+      kk = vec_get ops_k k
+      if kk == 0
+        oi = vec_get ops_o k
+        bytes_push_u8 out ' '
+        if (vec_get ol oi) > 0; bytes_push out (op + (vec_get os oi)) (vec_get ol oi); end
+        bytes_push_u8 out '\n'
+      elif kk == 1
+        oi = vec_get ops_o k
+        bytes_push_u8 out '-'
+        if (vec_get ol oi) > 0; bytes_push out (op + (vec_get os oi)) (vec_get ol oi); end
+        bytes_push_u8 out '\n'
+      else
+        ni = vec_get ops_n k
+        bytes_push_u8 out '+'
+        if (vec_get nl ni) > 0; bytes_push out (np + (vec_get ns ni)) (vec_get nl ni); end
+        bytes_push_u8 out '\n'
+      end
+    end
+
+    idx = he
+  end
+  return 1
+end
