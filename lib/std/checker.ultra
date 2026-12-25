@@ -235,6 +235,21 @@ struct ChkState
   q_data:i64
 end
 
+struct ChkSlicePack
+  n_regs:i64
+  reg_idx:i64
+  reg_lo:i64
+  reg_bits:i64
+  reg_word:i64
+  reg_shift:i64
+  reg_mask:i64
+  n_words:i64
+  reg_bytes:i64
+  active_tbls:i64
+  active_rels:i64
+  active_qs:i64
+end
+
 // ---- Internal constructor & error helpers ----
 
 fn __chk_new () effects(write,alloc)
@@ -3116,6 +3131,7 @@ fn __chk_parse_tx_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
     ch.tok_end = then_idx
     ch.tok_pos = st + 1
     cs = __chk_parse_expr ch 1
+    ch.tok_end = en
     if ch.status == -1
       ch.tok_end = saved_end
       return -1
@@ -4203,6 +4219,302 @@ fn __chk_state_pack_key (ch:UltraChecker, st:ChkState, key_buf:bytes) effects(re
     end
   end
   return need
+
+// ---- Bit-packed COI-sliced state keys & serialization ----
+
+fn __chk_slice_pack_build (ch:UltraChecker, slice) effects(read,write,alloc)
+  pk = alloc ChkSlicePack
+  rc = ch.reg_count
+  tc = ch.tbl_count
+  relc = ch.rel_count
+  qc = ch.q_count
+  pk.reg_idx = vec_new (rc + 1)
+  pk.reg_lo = vec_new (rc + 1)
+  pk.reg_bits = vec_new (rc + 1)
+  pk.reg_word = vec_new (rc + 1)
+  pk.reg_shift = vec_new (rc + 1)
+  pk.reg_mask = vec_new (rc + 1)
+  pk.active_tbls = vec_new (tc + 1)
+  pk.active_rels = vec_new (relc + 1)
+  pk.active_qs = vec_new (qc + 1)
+
+  i64_max = 9223372036854775807
+  cur_word = 0
+  cur_bit = 0
+  n_regs = 0
+  for r in 0..rc
+    if (vec_get slice r) == 0; continue; end
+    lo = vec_get ch.reg_lo r
+    hi = vec_get ch.reg_hi r
+    if lo == hi; continue; end
+    bits = 64
+    if !(lo < 0 && hi > 0 && hi > i64_max + lo)
+      diff = hi - lo
+      bits = 0
+      v = diff
+      while v > 0
+        bits += 1
+        v = v >> 1
+      end
+      if bits < 1; bits = 1; end
+    end
+    if cur_bit + bits > 64
+      cur_word += 1
+      cur_bit = 0
+    end
+    mask = -1
+    if bits == 63
+      mask = i64_max
+    elif bits < 63
+      mask = (1 << bits) - 1
+    end
+    vec_push pk.reg_idx r
+    vec_push pk.reg_lo lo
+    vec_push pk.reg_bits bits
+    vec_push pk.reg_word cur_word
+    vec_push pk.reg_shift cur_bit
+    vec_push pk.reg_mask mask
+    cur_bit += bits
+    n_regs += 1
+  end
+  pk.n_regs = n_regs
+  if n_regs == 0
+    pk.n_words = 0
+    pk.reg_bytes = 0
+  else
+    pk.n_words = cur_word + 1
+    pk.reg_bytes = cur_word * 8 + ((cur_bit + 7) >> 3)
+  end
+
+  off_t = rc
+  off_r = rc + tc + ch.total_tcols
+  off_q = off_r + relc
+  for t in 0..tc
+    if (vec_get slice (off_t + t)) != 0; vec_push pk.active_tbls t; end
+  end
+  for r in 0..relc
+    if (vec_get slice (off_r + r)) != 0; vec_push pk.active_rels r; end
+  end
+  for q in 0..qc
+    if (vec_get slice (off_q + q)) != 0; vec_push pk.active_qs q; end
+  end
+  return pk
+
+fn __chk_state_serialize_sliced (ch:UltraChecker, st:ChkState, pk:ChkSlicePack, out_vec) effects(read,write,alloc)
+  nw = pk.n_words
+  base = vec_len out_vec
+  for _w in 0..nw
+    vec_push out_vec 0
+  end
+  regs = st.regs
+  nr = pk.n_regs
+  ridx = pk.reg_idx
+  rlo = pk.reg_lo
+  rbits = pk.reg_bits
+  rword = pk.reg_word
+  rshift = pk.reg_shift
+  rmask = pk.reg_mask
+  for i in 0..nr
+    v = vec_get regs (vec_get ridx i)
+    bits = vec_get rbits i
+    enc = if bits == 64 then v else ((v - (vec_get rlo i)) & (vec_get rmask i)) end
+    wi = base + (vec_get rword i)
+    vec_set out_vec wi ((vec_get out_vec wi) | (enc << (vec_get rshift i)))
+  end
+  at = pk.active_tbls
+  nt = vec_len at
+  for ti in 0..nt
+    t = vec_get at ti
+    n = vec_get st.tbl_len t
+    vec_push out_vec n
+    if n > 0
+      tot = n * (1 + (vec_get ch.tbl_ncols t))
+      td = vec_get st.tbl_data t
+      for k in 0..tot; vec_push out_vec (vec_get td k); end
+    end
+  end
+  ar = pk.active_rels
+  nrel = vec_len ar
+  for ri in 0..nrel
+    r = vec_get ar ri
+    n = vec_get st.rel_len r
+    vec_push out_vec n
+    if n > 0
+      tot = n * (vec_get ch.rel_arity r)
+      rd = vec_get st.rel_data r
+      for k in 0..tot; vec_push out_vec (vec_get rd k); end
+    end
+  end
+  aq = pk.active_qs
+  nq = vec_len aq
+  for qi in 0..nq
+    q = vec_get aq qi
+    n = vec_get st.q_len q
+    vec_push out_vec n
+    if n > 0
+      qd = vec_get st.q_data q
+      for k in 0..n; vec_push out_vec (vec_get qd k); end
+    end
+  end
+  return 0
+
+fn __chk_state_deserialize_sliced (ch:UltraChecker, pool, off, st:ChkState, pk:ChkSlicePack) effects(read,write,alloc)
+  regs = st.regs
+  nr = pk.n_regs
+  ridx = pk.reg_idx
+  rlo = pk.reg_lo
+  rbits = pk.reg_bits
+  rword = pk.reg_word
+  rshift = pk.reg_shift
+  rmask = pk.reg_mask
+  for i in 0..nr
+    word = vec_get pool (off + (vec_get rword i))
+    bits = vec_get rbits i
+    val = if bits == 64 then word else (((ushr word (vec_get rshift i)) & (vec_get rmask i)) + (vec_get rlo i)) end
+    vec_set regs (vec_get ridx i) val
+  end
+  p = off + pk.n_words
+  at = pk.active_tbls
+  nt = vec_len at
+  for ti in 0..nt
+    t = vec_get at ti
+    n = vec_get pool p
+    p += 1
+    vec_set st.tbl_len t n
+    if n > 0
+      tot = n * (1 + (vec_get ch.tbl_ncols t))
+      td = vec_get st.tbl_data t
+      while (vec_len td) < tot; vec_push td 0; end
+      for k in 0..tot; vec_set td k (vec_get pool p); p += 1; end
+    end
+  end
+  ar = pk.active_rels
+  nrel = vec_len ar
+  for ri in 0..nrel
+    r = vec_get ar ri
+    n = vec_get pool p
+    p += 1
+    vec_set st.rel_len r n
+    if n > 0
+      tot = n * (vec_get ch.rel_arity r)
+      rd = vec_get st.rel_data r
+      while (vec_len rd) < tot; vec_push rd 0; end
+      for k in 0..tot; vec_set rd k (vec_get pool p); p += 1; end
+    end
+  end
+  aq = pk.active_qs
+  nq = vec_len aq
+  for qi in 0..nq
+    q = vec_get aq qi
+    n = vec_get pool p
+    p += 1
+    vec_set st.q_len q n
+    if n > 0
+      qd = vec_get st.q_data q
+      while (vec_len qd) < n; vec_push qd 0; end
+      for k in 0..n; vec_set qd k (vec_get pool p); p += 1; end
+    end
+  end
+  return 0
+
+fn __chk_state_pack_key_sliced (ch:UltraChecker, st:ChkState, pk:ChkSlicePack, key_buf:bytes) effects(read,write,alloc)
+  nw = pk.n_words
+  at = pk.active_tbls
+  ar = pk.active_rels
+  aq = pk.active_qs
+  nt = vec_len at
+  nrel = vec_len ar
+  nq = vec_len aq
+  extra_words = 0
+  for ti in 0..nt
+    t = vec_get at ti
+    tn = vec_get st.tbl_len t
+    extra_words += 1 + tn * (1 + (vec_get ch.tbl_ncols t))
+  end
+  for ri in 0..nrel
+    r = vec_get ar ri
+    rn = vec_get st.rel_len r
+    extra_words += 1 + rn * (vec_get ch.rel_arity r)
+  end
+  for qi in 0..nq
+    q = vec_get aq qi
+    extra_words += 1 + (vec_get st.q_len q)
+  end
+  tot_words = nw + extra_words
+  need_alloc = tot_words * 8
+  if need_alloc == 0; need_alloc = 1; end
+  while (bytes_len key_buf) < need_alloc
+    bytes_push_u8 key_buf 0
+  end
+  kp = bytes_as_ptr key_buf
+  if tot_words == 0
+    kp[0] = 0
+    return 1
+  end
+  for w in 0..nw
+    ptr_cast(i64, kp + (w * 8))[0] = 0
+  end
+  regs = st.regs
+  nr = pk.n_regs
+  ridx = pk.reg_idx
+  rlo = pk.reg_lo
+  rbits = pk.reg_bits
+  rword = pk.reg_word
+  rshift = pk.reg_shift
+  rmask = pk.reg_mask
+  for i in 0..nr
+    v = vec_get regs (vec_get ridx i)
+    bits = vec_get rbits i
+    enc = if bits == 64 then v else ((v - (vec_get rlo i)) & (vec_get rmask i)) end
+    woff = (vec_get rword i) * 8
+    ptr_cast(i64, kp + woff)[0] = (ptr_cast(i64, kp + woff)[0]) | (enc << (vec_get rshift i))
+  end
+  if extra_words == 0
+    return if pk.reg_bytes > 0 then pk.reg_bytes else 1 end
+  end
+  off = nw * 8
+  for ti in 0..nt
+    t = vec_get at ti
+    tn = vec_get st.tbl_len t
+    ptr_cast(i64, kp + off)[0] = tn
+    off += 8
+    if tn > 0
+      tot = tn * (1 + (vec_get ch.tbl_ncols t))
+      td = vec_get st.tbl_data t
+      for k in 0..tot
+        ptr_cast(i64, kp + off)[0] = (vec_get td k)
+        off += 8
+      end
+    end
+  end
+  for ri in 0..nrel
+    r = vec_get ar ri
+    rn = vec_get st.rel_len r
+    ptr_cast(i64, kp + off)[0] = rn
+    off += 8
+    if rn > 0
+      tot = rn * (vec_get ch.rel_arity r)
+      rd = vec_get st.rel_data r
+      for k in 0..tot
+        ptr_cast(i64, kp + off)[0] = (vec_get rd k)
+        off += 8
+      end
+    end
+  end
+  for qi in 0..nq
+    q = vec_get aq qi
+    qn = vec_get st.q_len q
+    ptr_cast(i64, kp + off)[0] = qn
+    off += 8
+    if qn > 0
+      qd = vec_get st.q_data q
+      for k in 0..qn
+        ptr_cast(i64, kp + off)[0] = (vec_get qd k)
+        off += 8
+      end
+    end
+  end
+  return off
 
 // Table operations
 fn __chk_tbl_has (ch:UltraChecker, st:ChkState, tid, key) effects(read)
@@ -7103,13 +7415,16 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     vec_clear bfs_tx
     vec_clear bfs_args
 
-    // Push projected initial state
+    // Build bit-packed COI slice layout for compact state keys & state_pool
+    pk:ChkSlicePack = __chk_slice_pack_build ch tmp_slice
+
+    // Push projected initial state (initializes inactive regs/containers of `cur_st` once for this group)
     __chk_state_copy ch cur_st init_st
     __chk_state_project ch cur_st init_regs tmp_slice
-    klen = __chk_state_pack_key ch cur_st key_buf
+    klen = __chk_state_pack_key_sliced ch cur_st pk key_buf
     map_set_i64 visited (bytes_as_ptr key_buf) klen 1
     vec_push state_off (vec_len state_pool)
-    __chk_state_serialize ch cur_st state_pool
+    __chk_state_serialize_sliced ch cur_st pk state_pool
     vec_push bfs_parent -1
     vec_push bfs_tx 0
     vec_push bfs_args 0
@@ -7119,7 +7434,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     bfs_complete = 1
 
     while q_head < (vec_len bfs_parent) && bfs_complete != 0
-      __chk_state_deserialize ch state_pool (vec_get state_off q_head) cur_st
+      __chk_state_deserialize_sliced ch state_pool (vec_get state_off q_head) cur_st pk
       enabled_edges = 0
 
       for ti_i in 0..nt
@@ -7255,7 +7570,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             end
           end
 
-          klen = __chk_state_pack_key ch nxt_st key_buf
+          klen = __chk_state_pack_key_sliced ch nxt_st pk key_buf
           if (map_has visited (bytes_as_ptr key_buf) klen) == 0
             map_set_i64 visited (bytes_as_ptr key_buf) klen 1
             vis_cnt += 1
@@ -7264,7 +7579,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
               break
             end
             vec_push state_off (vec_len state_pool)
-            __chk_state_serialize ch nxt_st state_pool
+            __chk_state_serialize_sliced ch nxt_st pk state_pool
             vec_push bfs_parent q_head
             vec_push bfs_tx tx_idx
             vec_push bfs_args ai
@@ -7405,16 +7720,17 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     map_clear visited
     vec_clear state_pool
     vec_clear state_off
+    pk_p:ChkSlicePack = __chk_slice_pack_build ch tmp_slice
     __chk_state_copy ch cur_st init_st
     __chk_state_project ch cur_st init_regs tmp_slice
-    klen = __chk_state_pack_key ch cur_st key_buf
+    klen = __chk_state_pack_key_sliced ch cur_st pk_p key_buf
     map_set_i64 visited (bytes_as_ptr key_buf) klen 1
     vec_push state_off (vec_len state_pool)
-    __chk_state_serialize ch cur_st state_pool
+    __chk_state_serialize_sliced ch cur_st pk_p state_pool
     p_vis = 1
     p_head = 0
     while p_head < (vec_len state_off) && fired_u == 0
-      __chk_state_deserialize ch state_pool (vec_get state_off p_head) cur_st
+      __chk_state_deserialize_sliced ch state_pool (vec_get state_off p_head) cur_st pk_p
       if p_head > 0
         for ai in 0..t_ccnt
           __chk_state_copy ch nxt_st cur_st
@@ -7438,13 +7754,13 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
           res = __chk_exec_tx ch pt arg_pool (pcb + ai * ppc) nxt_st slots tmp_tup
           if res != 1; continue; end
           __chk_state_project ch nxt_st init_regs tmp_slice
-          klen = __chk_state_pack_key ch nxt_st key_buf
+          klen = __chk_state_pack_key_sliced ch nxt_st pk_p key_buf
           if (map_has visited (bytes_as_ptr key_buf) klen) == 0
             map_set_i64 visited (bytes_as_ptr key_buf) klen 1
             p_vis += 1
             if p_vis >= max_states; break; end
             vec_push state_off (vec_len state_pool)
-            __chk_state_serialize ch nxt_st state_pool
+            __chk_state_serialize_sliced ch nxt_st pk_p state_pool
           end
         end
       end
@@ -8261,4 +8577,38 @@ test checker_step_inv_terminal_and_goal
   assert_eq (checker_run c6 4096) 0
   checker_violated_inv c6 vb
   assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "Unreachable:impossible")
+end
+
+test checker_bitpacked_state_keys_roundtrip_and_edges
+  // 1. Negative ranges + multi-bit regs + constant reg + full-width i64 reg (multi-word packing)
+  s1 = bytes_new 512
+  bytes_push s1 "state PackEdge\n"
+  bytes_push s1 "reg neg -3..2 0\n"
+  bytes_push s1 "reg cst 5..5 5\n"
+  bytes_push s1 "reg b0 0..1 0\n"
+  bytes_push s1 "reg b1 0..1 0\n"
+  bytes_push s1 "reg wide i64 0\n"
+  bytes_push s1 "inv ok expr neg >= -3 && neg <= 2 && cst == 5 && (b0 + b1 <= 2) && (wide == 0 || wide == -1000000000000 || wide == 1000000000000)\n"
+  bytes_push s1 "tx INC_NEG ()\n  guard neg < 2\n  neg += 1\n"
+  bytes_push s1 "tx DEC_NEG ()\n  guard neg > -3\n  neg -= 1\n"
+  bytes_push s1 "tx FLIP ()\n  b0 = 1 - b0\n  b1 = 1 - b1\n"
+  bytes_push s1 "tx WIDE_SET (m:0..2)\n  if m == 0 then wide = 0 else if m == 1 then wide = -1000000000000 else wide = 1000000000000\n"
+  c1 = checker_parse (bytes_as_ptr s1) (bytes_len s1)
+  // Expect 6 (neg) * 2 (b0==b1) * 3 (wide) = 36 exact states!
+  assert_eq (checker_run c1 4096) 1
+  assert_eq (checker_states c1) 36
+  assert_eq (checker_exhaustive c1) 1
+
+  // 2. Verify pack key shrinks 8 booleans from 64B -> 1B
+  s2 = bytes_new 512
+  bytes_push s2 "state Byte8\nreg r0 0..1 0\nreg r1 0..1 0\nreg r2 0..1 0\nreg r3 0..1 0\nreg r4 0..1 0\nreg r5 0..1 0\nreg r6 0..1 0\nreg r7 0..1 0\ninv ok expr r0+r1+r2+r3+r4+r5+r6+r7 <= 8\ntx F0 ()\n  r0 = 1 - r0\ntx F1 ()\n  r1 = 1 - r1\ntx F2 ()\n  r2 = 1 - r2\ntx F3 ()\n  r3 = 1 - r3\ntx F4 ()\n  r4 = 1 - r4\ntx F5 ()\n  r5 = 1 - r5\ntx F6 ()\n  r6 = 1 - r6\ntx F7 ()\n  r7 = 1 - r7\n"
+  c2 = checker_parse (bytes_as_ptr s2) (bytes_len s2)
+  assert_eq (checker_run c2 4096) 1
+  assert_eq (checker_states c2) 256
+  assert_eq (checker_exhaustive c2) 1
+  sl = vec_new 16
+  for _i in 0..8; vec_push sl 1; end
+  pk2:ChkSlicePack = __chk_slice_pack_build c2 sl
+  assert_eq pk2.n_words 1
+  assert_eq pk2.reg_bytes 1
 end
