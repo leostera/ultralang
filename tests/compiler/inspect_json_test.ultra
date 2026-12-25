@@ -1,0 +1,336 @@
+// Tests for structured JSON compiler introspection (`ultra inspect --json`)
+// Covers signature/types, effects, range.ultra facts (lo/hi/zmask/omask/sym/verified),
+// reclaim_heap verdicts + exact disqualifying op witnesses, stack frame bytes (arm64 & x86_64),
+// --fn filtering, and optional --ir / --asm dumps.
+
+use compiler/ir
+use compiler/target_desc
+use cli/inspect
+use std/json
+
+fn _ij_str_eq (doc:JsonDoc, node, expected: ptr u8, exp_l) -> i64 effects(read,write,alloc)
+  if node < 0; return 0; end
+  if (json_kind doc node) != (JSON_STR); return 0; end
+  tmp = bytes_new 64
+  if (json_as_str doc node tmp) == 0; return 0; end
+  return str_eq (bytes_as_ptr tmp) (bytes_len tmp) expected exp_l
+end
+
+fn _ij_str_len (doc:JsonDoc, node) -> i64 effects(read,write,alloc)
+  if node < 0; return -1; end
+  if (json_kind doc node) != (JSON_STR); return -1; end
+  tmp = bytes_new 64
+  if (json_as_str doc node tmp) == 0; return -1; end
+  return bytes_len tmp
+end
+
+fn _ij_find_fn (doc:JsonDoc, fns_arr, name: ptr u8, name_l) -> i64 effects(read,write,alloc)
+  n = json_len doc fns_arr
+  for i in 0..n
+    fn_obj = json_at doc fns_arr i
+    nm = json_get doc fn_obj "name" 4
+    if (_ij_str_eq doc nm name name_l) != 0
+      return fn_obj
+    end
+  end
+  return -1
+end
+
+test inspect_json_signatures_ranges_reclaim_stack_and_ir_asm
+  src = bytes_new 4096
+  bytes_push src "fn pure_mask (x: u8, y: ptr u8) -> i64 effects(read)\n"
+  bytes_push src "  z = (x & 15) + 1\n"
+  bytes_push src "  return z + y[0]\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn reclaim_ok (n: i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  b = bytes_new 32\n"
+  bytes_push src "  bytes_push_u8 b (n & 255)\n"
+  bytes_push src "  return bytes_len b\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn disq_builtin (n: i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  m = map_new\n"
+  bytes_push src "  b = bytes_new 16\n"
+  bytes_push src "  return (map_len m) + (bytes_len b) + n\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn disq_return_alloc (n: i64) -> bytes effects(read,write,alloc)\n"
+  bytes_push src "  b = bytes_new 16\n"
+  bytes_push src "  bytes_push_u8 b (n & 255)\n"
+  bytes_push src "  return b\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn disq_callee (n: i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  return disq_builtin n\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn stack_heavy (k: i64) -> i64 effects(read,write)\n"
+  bytes_push src "  buf = stack_array u8 256\n"
+  bytes_push src "  buf[0] = k & 255\n"
+  bytes_push src "  return buf[0]\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  return (reclaim_ok 7) + (stack_heavy 3)\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  out = bytes_new 4096
+  assert_eq (ultra_inspect_emit_json u (ptr_cast(u8, "sample.ultra")) 12 (ptr_cast(u8, "")) 0 (TD_ARCH_ARM64) 0 0 0 out) 1
+  assert_eq (json_is_valid (bytes_as_ptr out) (bytes_len out)) 1
+
+  doc:JsonDoc = json_parse (bytes_as_ptr out) (bytes_len out)
+  assert_eq (json_ok doc) 1
+  root = json_root doc
+  assert_eq (json_as_i64 doc (json_get doc root "schema_version" 14) 0) 1
+  assert_eq (_ij_str_eq doc (json_get doc root "arch" 4) (ptr_cast(u8, "arm64")) 5) 1
+  assert_eq (json_as_i64 doc (json_get doc root "function_count" 14) 0) 7
+  assert_eq (json_as_bool doc (json_get doc root "stack_has_cycle" 15)) 0
+  assert ((json_as_i64 doc (json_get doc root "max_stack_bytes" 15) 0) >= 256)
+
+  fns = json_get doc root "functions" 9
+  assert_eq (json_len doc fns) 7
+
+  // 1. pure_mask: typed params, effects, range facts, non-allocating reclaim verdict, no ir/asm when disabled
+  f_pm = _ij_find_fn doc fns (ptr_cast(u8, "pure_mask")) 9
+  assert (f_pm >= 0)
+  assert_eq (json_as_i64 doc (json_get doc f_pm "arity" 5) (-1)) 2
+  pm_params = json_get doc f_pm "params" 6
+  assert_eq (json_len doc pm_params) 2
+  assert_eq (_ij_str_eq doc (json_at doc pm_params 0) (ptr_cast(u8, "u8")) 2) 1
+  assert_eq (_ij_str_eq doc (json_at doc pm_params 1) (ptr_cast(u8, "ptr u8")) 6) 1
+  assert_eq (_ij_str_eq doc (json_get doc f_pm "return_type" 11) (ptr_cast(u8, "i64")) 3) 1
+  pm_eff = json_get doc f_pm "effects" 7
+  assert_eq (json_len doc pm_eff) 1
+  assert_eq (_ij_str_eq doc (json_at doc pm_eff 0) (ptr_cast(u8, "read")) 4) 1
+  pm_rng = json_get doc f_pm "range" 5
+  assert_eq (json_as_bool doc (json_get doc pm_rng "valid" 5)) 1
+  assert_eq (json_as_bool doc (json_get doc pm_rng "verified" 8)) 1
+  pm_rec = json_get doc f_pm "reclaim_heap" 12
+  assert_eq (json_as_bool doc (json_get doc pm_rec "reclaimable" 11)) 0
+  assert_eq (json_as_bool doc (json_get doc pm_rec "has_alloc" 9)) 0
+  pm_disq = json_get doc pm_rec "disqualifying_op" 16
+  assert_eq (_ij_str_eq doc (json_get doc pm_disq "reason" 6) (ptr_cast(u8, "no_heap_alloc")) 13) 1
+  assert_eq (json_get doc f_pm "ir" 2) (-1)
+  assert_eq (json_get doc f_pm "asm" 3) (-1)
+
+  // 2. reclaim_ok: reclaimable == true, disqualifying_op == null
+  f_ok = _ij_find_fn doc fns (ptr_cast(u8, "reclaim_ok")) 10
+  assert (f_ok >= 0)
+  ok_rec = json_get doc f_ok "reclaim_heap" 12
+  assert_eq (json_as_bool doc (json_get doc ok_rec "reclaimable" 11)) 1
+  assert_eq (json_as_bool doc (json_get doc ok_rec "has_alloc" 9)) 1
+  assert_eq (_ij_str_eq doc (json_get doc ok_rec "category" 8) (ptr_cast(u8, "reclaim_scalar")) 14) 1
+  assert_eq (json_kind doc (json_get doc ok_rec "disqualifying_op" 16)) (JSON_NULL)
+
+  // 3. disq_builtin: exact map_new builtin witness
+  f_db = _ij_find_fn doc fns (ptr_cast(u8, "disq_builtin")) 12
+  assert (f_db >= 0)
+  db_rec = json_get doc f_db "reclaim_heap" 12
+  assert_eq (json_as_bool doc (json_get doc db_rec "reclaimable" 11)) 0
+  db_disq = json_get doc db_rec "disqualifying_op" 16
+  assert_eq (_ij_str_eq doc (json_get doc db_disq "reason" 6) (ptr_cast(u8, "disallowed_builtin")) 18) 1
+  assert_eq (json_as_i64 doc (json_get doc db_disq "builtin_id" 10) (-1)) 20
+  assert_eq (_ij_str_eq doc (json_get doc db_disq "builtin_name" 12) (ptr_cast(u8, "map_new")) 7) 1
+
+  // 4. disq_return_alloc: returns fresh local alloc (Category 3)
+  f_ra = _ij_find_fn doc fns (ptr_cast(u8, "disq_return_alloc")) 17
+  assert (f_ra >= 0)
+  ra_rec = json_get doc f_ra "reclaim_heap" 12
+  assert_eq (json_as_bool doc (json_get doc ra_rec "reclaimable" 11)) 0
+  assert_eq (_ij_str_eq doc (json_get doc ra_rec "category" 8) (ptr_cast(u8, "fresh_builder")) 13) 1
+  ra_disq = json_get doc ra_rec "disqualifying_op" 16
+  assert_eq (_ij_str_eq doc (json_get doc ra_disq "reason" 6) (ptr_cast(u8, "returns_local_alloc")) 19) 1
+  assert_eq (_ij_str_eq doc (json_get doc ra_disq "op_name" 7) (ptr_cast(u8, "RET")) 3) 1
+
+  // 5. disq_callee: exact CALL callee witness
+  f_dc = _ij_find_fn doc fns (ptr_cast(u8, "disq_callee")) 11
+  assert (f_dc >= 0)
+  dc_rec = json_get doc f_dc "reclaim_heap" 12
+  assert_eq (json_as_bool doc (json_get doc dc_rec "reclaimable" 11)) 0
+  dc_disq = json_get doc dc_rec "disqualifying_op" 16
+  assert_eq (_ij_str_eq doc (json_get doc dc_disq "reason" 6) (ptr_cast(u8, "callee_disqualified")) 19) 1
+  assert_eq (_ij_str_eq doc (json_get doc dc_disq "op_name" 7) (ptr_cast(u8, "CALL")) 4) 1
+  assert_eq (_ij_str_eq doc (json_get doc dc_disq "callee" 6) (ptr_cast(u8, "disq_builtin")) 12) 1
+
+  // 6. stack_heavy: exact ARM64 stack_frame_bytes >= 256
+  f_sh = _ij_find_fn doc fns (ptr_cast(u8, "stack_heavy")) 11
+  assert (f_sh >= 0)
+  sh_fb = json_as_i64 doc (json_get doc f_sh "stack_frame_bytes" 17) (-1)
+  assert (sh_fb >= 256)
+  assert_eq (sh_fb & 15) 0
+
+  // 7. --fn filter + --ir + --asm on ARM64
+  out2 = bytes_new 4096
+  assert_eq (ultra_inspect_emit_json u (ptr_cast(u8, "sample.ultra")) 12 (ptr_cast(u8, "reclaim_ok")) 10 (TD_ARCH_ARM64) 1 1 0 out2) 1
+  assert_eq (json_is_valid (bytes_as_ptr out2) (bytes_len out2)) 1
+  doc2:JsonDoc = json_parse (bytes_as_ptr out2) (bytes_len out2)
+  assert_eq (json_ok doc2) 1
+  r2 = json_root doc2
+  assert_eq (json_as_i64 doc2 (json_get doc2 r2 "function_count" 14) 0) 1
+  f2 = json_at doc2 (json_get doc2 r2 "functions" 9) 0
+  ir2 = json_get doc2 f2 "ir" 2
+  assert ((json_len doc2 ir2) > 0)
+  asm2 = json_get doc2 f2 "asm" 3
+  assert_eq (_ij_str_eq doc2 (json_get doc2 asm2 "arch" 4) (ptr_cast(u8, "arm64")) 5) 1
+  assert_eq (json_as_bool doc2 (json_get doc2 asm2 "ok" 2)) 1
+  ab2 = json_as_i64 doc2 (json_get doc2 asm2 "bytes" 5) 0
+  assert (ab2 > 0)
+  assert_eq (ab2 & 3) 0
+  hex2 = json_get doc2 asm2 "hex" 3
+  assert_eq (_ij_str_len doc2 hex2) (ab2 * 2)
+
+  // 8. Fail-closed on unknown --fn
+  out_err = bytes_new 128
+  assert_eq (ultra_inspect_emit_json u (ptr_cast(u8, "sample.ultra")) 12 (ptr_cast(u8, "no_such_fn")) 10 (TD_ARCH_ARM64) 0 0 0 out_err) 0
+end
+
+test inspect_json_x86_64_and_range_facts_detail
+  src = bytes_new 2048
+  bytes_push src "fn loop_sum (n: i64) -> i64 effects(pure)\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  i = 0\n"
+  bytes_push src "  while i < 16\n"
+  bytes_push src "    acc += i\n"
+  bytes_push src "    i += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc + (n & 7)\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  out = bytes_new 4096
+  assert_eq (ultra_inspect_emit_json u (ptr_cast(u8, "loop.ultra")) 10 (ptr_cast(u8, "loop_sum")) 8 (TD_ARCH_X86_64) 1 1 0 out) 1
+  assert_eq (json_is_valid (bytes_as_ptr out) (bytes_len out)) 1
+
+  doc:JsonDoc = json_parse (bytes_as_ptr out) (bytes_len out)
+  assert_eq (json_ok doc) 1
+  root = json_root doc
+  assert_eq (_ij_str_eq doc (json_get doc root "arch" 4) (ptr_cast(u8, "x86_64")) 6) 1
+  f0 = json_at doc (json_get doc root "functions" 9) 0
+  assert ((json_as_i64 doc (json_get doc f0 "stack_frame_bytes" 17) (-1)) >= 0)
+
+  rng = json_get doc f0 "range" 5
+  assert_eq (json_as_bool doc (json_get doc rng "valid" 5)) 1
+  assert_eq (json_as_bool doc (json_get doc rng "verified" 8)) 1
+  facts = json_get doc rng "facts" 5
+  assert ((json_len doc facts) >= 2)
+
+  // At least one block must contain a proven nonneg slot with zmask & omask hex strings.
+  found_fact = 0
+  nf_b = json_len doc facts
+  for bi in 0..nf_b
+    blk = json_at doc facts bi
+    slots = json_get doc blk "slots" 5
+    ns = json_len doc slots
+    for si in 0..ns
+      sl = json_at doc slots si
+      zm = json_get doc sl "zmask" 5
+      om = json_get doc sl "omask" 5
+      assert_eq (_ij_str_len doc zm) 18
+      assert_eq (_ij_str_len doc om) 18
+      if (json_as_bool doc (json_get doc sl "nonneg" 6)) != 0
+        found_fact = 1
+      end
+    end
+  end
+  assert_eq found_fact 1
+
+  asm = json_get doc f0 "asm" 3
+  assert_eq (_ij_str_eq doc (json_get doc asm "arch" 4) (ptr_cast(u8, "x86_64")) 6) 1
+  assert_eq (json_as_bool doc (json_get doc asm "ok" 2)) 1
+  ab = json_as_i64 doc (json_get doc asm "bytes" 5) 0
+  assert (ab > 0)
+  assert_eq (_ij_str_len doc (json_get doc asm "hex" 3)) (ab * 2)
+end
+
+test inspect_json_recursion_nullable_ptr_sym_and_mutator_disq
+  src = bytes_new 4096
+  bytes_push src "fn rec_fib (n: i64) -> i64 effects(pure)\n"
+  bytes_push src "  if n <= 1; return n; end\n"
+  bytes_push src "  return (rec_fib (n - 1)) + (rec_fib (n - 2))\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn nullable_sig (p: ptr? i64, x: f64, y: f32) -> i64 effects(read)\n"
+  bytes_push src "  if p == 0; return 0; end\n"
+  bytes_push src "  return p[0] + (if x > 0.0 then 1 else 0 end) + (if y > 0.0f32 then 1 else 0 end)\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn scan_bytes (b: bytes) -> i64 effects(read)\n"
+  bytes_push src "  n = bytes_len b\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  i = 0\n"
+  bytes_push src "  while i < n\n"
+  bytes_push src "    acc += b[i]\n"
+  bytes_push src "    i += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn mutates_p0 (b: bytes, v: i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  tmp = bytes_new 8\n"
+  bytes_push src "  bytes_push_u8 b (v & 255)\n"
+  bytes_push src "  return (bytes_len b) + (bytes_len tmp)\n"
+  bytes_push src "end\n\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  b = bytes_new 8\n"
+  bytes_push src "  return (rec_fib 4) + (mutates_p0 b 1) + (scan_bytes b)\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  out = bytes_new 4096
+  assert_eq (ultra_inspect_emit_json u (ptr_cast(u8, "rec.ultra")) 9 (ptr_cast(u8, "")) 0 (TD_ARCH_ARM64) 0 0 0 out) 1
+  assert_eq (json_is_valid (bytes_as_ptr out) (bytes_len out)) 1
+
+  doc:JsonDoc = json_parse (bytes_as_ptr out) (bytes_len out)
+  assert_eq (json_ok doc) 1
+  root = json_root doc
+  assert_eq (json_as_bool doc (json_get doc root "stack_has_cycle" 15)) 1
+
+  fns = json_get doc root "functions" 9
+
+  // Recursion disqualifier
+  f_rec = _ij_find_fn doc fns (ptr_cast(u8, "rec_fib")) 7
+  assert (f_rec >= 0)
+  rec_r = json_get doc f_rec "reclaim_heap" 12
+  assert_eq (json_as_bool doc (json_get doc rec_r "reclaimable" 11)) 0
+  rec_d = json_get doc rec_r "disqualifying_op" 16
+  assert_eq (_ij_str_eq doc (json_get doc rec_d "reason" 6) (ptr_cast(u8, "recursive_or_high_arity_call")) 28) 1
+
+  // Nullable pointer + float signatures
+  f_ns = _ij_find_fn doc fns (ptr_cast(u8, "nullable_sig")) 12
+  assert (f_ns >= 0)
+  ns_p = json_get doc f_ns "params" 6
+  assert_eq (_ij_str_eq doc (json_at doc ns_p 0) (ptr_cast(u8, "ptr? i64")) 8) 1
+  assert_eq (_ij_str_eq doc (json_at doc ns_p 1) (ptr_cast(u8, "f64")) 3) 1
+  assert_eq (_ij_str_eq doc (json_at doc ns_p 2) (ptr_cast(u8, "f32")) 3) 1
+
+  // Symbolic bytes_len bound in scan_bytes
+  f_sb = _ij_find_fn doc fns (ptr_cast(u8, "scan_bytes")) 10
+  assert (f_sb >= 0)
+  sb_rng = json_get doc f_sb "range" 5
+  assert_eq (json_as_bool doc (json_get doc sb_rng "verified" 8)) 1
+  sb_facts = json_get doc sb_rng "facts" 5
+  found_sym = 0
+  nb = json_len doc sb_facts
+  for bi in 0..nb
+    blk = json_at doc sb_facts bi
+    slots = json_get doc blk "slots" 5
+    ns = json_len doc slots
+    for si in 0..ns
+      sl = json_at doc slots si
+      sym = json_get doc sl "sym" 3
+      if sym >= 0
+        if (_ij_str_eq doc (json_get doc sym "kind" 4) (ptr_cast(u8, "bytes_len")) 9) != 0
+          found_sym = 1
+        end
+      end
+    end
+  end
+  assert_eq found_sym 1
+
+  // Mutates param 0 disqualifier
+  f_mp = _ij_find_fn doc fns (ptr_cast(u8, "mutates_p0")) 10
+  assert (f_mp >= 0)
+  mp_r = json_get doc f_mp "reclaim_heap" 12
+  assert_eq (json_as_bool doc (json_get doc mp_r "reclaimable" 11)) 0
+  mp_d = json_get doc mp_r "disqualifying_op" 16
+  assert_eq (_ij_str_eq doc (json_get doc mp_d "reason" 6) (ptr_cast(u8, "mutates_param_or_external")) 25) 1
+end

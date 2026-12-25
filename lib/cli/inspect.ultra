@@ -1,0 +1,1425 @@
+// Native CLI subcommand: `ultra inspect --json [--fn <name>] [--ir] [--asm] [--target <t>] [--lib-dir <d>] <file.ultra | dir>`
+// Structured JSON compiler introspection query for debugging perf/RSS regressions.
+// Reuses `std/json`, `compiler/ir`, `compiler/range`, `compiler/lifetime`, `compiler/verify`,
+// `compiler/arm64`, and `compiler/x86_64`. Flags only — zero env vars.
+
+use compiler/ir
+use compiler/loader
+use compiler/range
+use compiler/lifetime
+use compiler/verify
+use compiler/arm64
+use compiler/x86_64
+use compiler/target_desc
+use cli/host
+use std/json
+
+struct InspectOptions
+  want_json: i64
+  want_ir: i64
+  want_asm: i64
+  include_tests: i64
+  deny_legacy_ptrs: i64
+  verify_opt: i64
+  target_arch: i64
+  source_path: i64
+  lib_dir: i64
+  fn_filter: i64
+end
+
+struct _InsReclaimDiag
+  reclaimable: i64
+  has_alloc: i64
+  category: i64
+  has_disq: i64
+  disq_pc: i64
+  disq_op: i64
+  disq_bid: i64
+  disq_callee: i64
+  disq_reason: i64
+end
+
+fn _ins_usage () effects(read,io)
+  io_write 1 "usage: ultra inspect --json [--fn <name>] [--ir] [--asm] [--target <arch|target>] [--lib-dir <dir>] [--include-tests] [--verify-opt] [--deny-legacy-ptrs] <file.ultra | dir>\n"
+  return 0
+end
+
+fn _ins_usage_err (msg: ptr u8, msg_l) effects(read,io)
+  io_write 2 "ultra inspect: "
+  io_write 2 msg msg_l
+  io_write 2 "\n"
+  return 2
+end
+
+fn _ins_push_hex_u64 (out:bytes, val) effects(read,write,alloc)
+  hex: ptr u8 = "0123456789abcdef"
+  bytes_push out "0x"
+  i = 60
+  while i >= 0
+    nib = (ushr val i) & 15
+    bytes_push_u8 out hex[nib]
+    i -= 4
+  end
+  return 0
+end
+
+fn _ins_push_hex_bytes (out:bytes, data: ptr u8, n) effects(read,write,alloc)
+  hex: ptr u8 = "0123456789abcdef"
+  for i in 0..n
+    b = data[i]
+    bytes_push_u8 out hex[(b >> 4) & 15]
+    bytes_push_u8 out hex[b & 15]
+  end
+  return 0
+end
+
+fn _ins_push_fn_name (u:UltraEnv, fid, out:bytes) effects(read,write,alloc)
+  if fid >= 0 && fid < u.fn_count
+    fnb:bytes = u.fn_names
+    fno:vec = u.fn_name_off
+    fnl:vec = u.fn_name_len
+    fl = fnl[fid]
+    if fl > 0
+      bytes_push out ((bytes_as_ptr fnb) + fno[fid]) fl
+      return 0
+    end
+  end
+  bytes_push out "fn#"
+  bytes_push_i64 out fid
+  return 0
+end
+
+fn _ins_is_test_fn (u:UltraEnv, fid) effects(read)
+  if fid < 0 || fid >= u.fn_count; return 0; end
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  fl = fnl[fid]
+  if fl >= 8
+    fp = (bytes_as_ptr fnb) + fno[fid]
+    if (mem_eq fp "__test__" 8) != 0; return 1; end
+  end
+  return 0
+end
+
+fn _ins_push_ptr_elem_name (out:bytes, ek) effects(read,write,alloc)
+  match ek
+    4 => bytes_push out "i64"
+    5 => bytes_push out "u8"
+    6 => bytes_push out "i32"
+    7 => bytes_push out "i8"
+    8 => bytes_push out "u16"
+    9 => bytes_push out "i16"
+    16 => bytes_push out "u32"
+    18 => bytes_push out "f64"
+    22 => bytes_push out "f32"
+    _ => _ins_push_kind_name out ek
+  end
+  return 0
+end
+
+fn _ins_push_kind_name (out:bytes, k) effects(read,write,alloc)
+  if k >= 7100000 && k < 7200000
+    bytes_push out "ptr? "
+    _ins_push_ptr_elem_name out (k - 7100000)
+    return 0
+  end
+  if k >= 7000000 && k < 7100000
+    bytes_push out "ptr "
+    _ins_push_ptr_elem_name out (k - 7000000)
+    return 0
+  end
+  if k >= 6000000; bytes_push out "Option"; return 0; end
+  if k >= 5000000; bytes_push out "Result"; return 0; end
+  if k >= 4000000; bytes_push out "array"; return 0; end
+  if k >= 3000000; bytes_push out "map"; return 0; end
+  if k >= 2000000; bytes_push out "vec"; return 0; end
+  if k >= 1000000; bytes_push out "ActorRef"; return 0; end
+  if k >= 1000; bytes_push out "struct"; return 0; end
+  if k <= -1000; bytes_push out "enum"; return 0; end
+  match k
+    1 => bytes_push out "bytes"
+    2 => bytes_push out "vec"
+    3 => bytes_push out "map"
+    4 => bytes_push out "i64[]"
+    5 => bytes_push out "u8[]"
+    6 => bytes_push out "i32[]"
+    7 => bytes_push out "i8[]"
+    8 => bytes_push out "u16[]"
+    9 => bytes_push out "i16[]"
+    10 => bytes_push out "u8"
+    11 => bytes_push out "i8"
+    12 => bytes_push out "u16"
+    13 => bytes_push out "i16"
+    14 => bytes_push out "u32"
+    15 => bytes_push out "i32"
+    16 => bytes_push out "u32[]"
+    17 => bytes_push out "f64"
+    18 => bytes_push out "f64[]"
+    19 => bytes_push out "str"
+    20 => bytes_push out "slice"
+    21 => bytes_push out "f32"
+    22 => bytes_push out "f32[]"
+    _ => bytes_push out "i64"
+  end
+  return 0
+end
+
+fn _ins_push_op_name (out:bytes, op) effects(read,write,alloc)
+  match op
+    0 => bytes_push out "NOP"
+    1 => bytes_push out "CONST"
+    2 => bytes_push out "MOV"
+    3 => bytes_push out "ADD"
+    4 => bytes_push out "SUB"
+    5 => bytes_push out "MUL"
+    6 => bytes_push out "DIV"
+    7 => bytes_push out "MOD"
+    8 => bytes_push out "EQ"
+    9 => bytes_push out "NE"
+    10 => bytes_push out "LT"
+    11 => bytes_push out "LE"
+    12 => bytes_push out "GT"
+    13 => bytes_push out "GE"
+    14 => bytes_push out "AND"
+    15 => bytes_push out "OR"
+    16 => bytes_push out "XOR"
+    17 => bytes_push out "SHL"
+    18 => bytes_push out "SHR"
+    19 => bytes_push out "LAND"
+    20 => bytes_push out "LOR"
+    21 => bytes_push out "MIN"
+    22 => bytes_push out "MAX"
+    23 => bytes_push out "NEG"
+    24 => bytes_push out "NOT"
+    25 => bytes_push out "ABS"
+    26 => bytes_push out "JMP"
+    27 => bytes_push out "JZ"
+    28 => bytes_push out "ARG"
+    29 => bytes_push out "CALL"
+    30 => bytes_push out "RET"
+    31 => bytes_push out "REG_GET"
+    32 => bytes_push out "REG_SET"
+    33 => bytes_push out "PRINT"
+    34 => bytes_push out "STR_ADDR"
+    35 => bytes_push out "CONST_GET"
+    36 => bytes_push out "CONST_LEN"
+    37 => bytes_push out "ARR_GET_I64"
+    38 => bytes_push out "ARR_SET_I64"
+    39 => bytes_push out "ARR_GET_U8"
+    40 => bytes_push out "ARR_SET_U8"
+    41 => bytes_push out "ARR_GET_I32"
+    42 => bytes_push out "ARR_SET_I32"
+    43 => bytes_push out "FIELD_GET"
+    44 => bytes_push out "FIELD_SET"
+    45 => bytes_push out "BUILTIN"
+    46 => bytes_push out "STR_LEN_LIT"
+    47 => bytes_push out "PROBE"
+    48 => bytes_push out "USHR"
+    49 => bytes_push out "ULT"
+    50 => bytes_push out "ULE"
+    51 => bytes_push out "UGT"
+    52 => bytes_push out "UGE"
+    53 => bytes_push out "ATOMIC_LOAD_I64"
+    54 => bytes_push out "ATOMIC_STORE_I64"
+    55 => bytes_push out "ATOMIC_CAS_I64"
+    56 => bytes_push out "ATOMIC_FETCH_ADD_I64"
+    57 => bytes_push out "ATOMIC_LOAD_U32"
+    58 => bytes_push out "ATOMIC_STORE_U32"
+    59 => bytes_push out "ATOMIC_FENCE"
+    60 => bytes_push out "FN_ADDR"
+    61 => bytes_push out "UNREACHABLE"
+    62 => bytes_push out "ROTR"
+    63 => bytes_push out "BSWAP"
+    64 => bytes_push out "CALL_INDIRECT"
+    65 => bytes_push out "F64_ADD"
+    66 => bytes_push out "F64_SUB"
+    67 => bytes_push out "F64_MUL"
+    68 => bytes_push out "F64_DIV"
+    69 => bytes_push out "F64_EQ"
+    70 => bytes_push out "F64_NE"
+    71 => bytes_push out "F64_LT"
+    72 => bytes_push out "F64_LE"
+    73 => bytes_push out "F64_GT"
+    74 => bytes_push out "F64_GE"
+    75 => bytes_push out "F64_NEG"
+    76 => bytes_push out "F64_FROM_I64"
+    77 => bytes_push out "I64_FROM_F64"
+    78 => bytes_push out "F64_SQRT"
+    79 => bytes_push out "F32_ADD"
+    80 => bytes_push out "F32_SUB"
+    81 => bytes_push out "F32_MUL"
+    82 => bytes_push out "F32_DIV"
+    83 => bytes_push out "F32_EQ"
+    84 => bytes_push out "F32_NE"
+    85 => bytes_push out "F32_LT"
+    86 => bytes_push out "F32_LE"
+    87 => bytes_push out "F32_GT"
+    88 => bytes_push out "F32_GE"
+    89 => bytes_push out "F32_NEG"
+    90 => bytes_push out "F32_FROM_I64"
+    91 => bytes_push out "I64_FROM_F32"
+    92 => bytes_push out "F32_SQRT"
+    93 => bytes_push out "F32_FROM_F64"
+    94 => bytes_push out "F64_FROM_F32"
+    _ =>
+      bytes_push out "OP_"
+      bytes_push_i64 out op
+  end
+  return 0
+end
+
+fn _ins_push_builtin_name (out:bytes, bid) effects(read,write,alloc)
+  t: ptr u8 = "|1:bytes_new|2:bytes_len|3:bytes_as_ptr|4:bytes_get|5:bytes_set|6:bytes_push|7:bytes_push_u8|8:bytes_push_i64|9:bytes_clear|10:vec_new|11:vec_len|12:vec_as_ptr|13:vec_get|14:vec_set|15:vec_push|16:vec_pop|17:vec_clear|18:vec_trunc|19:vec_sort|20:map_new|21:map_set|22:map_set_i64|23:map_get_ptr|24:map_get_len|25:map_get_i64|26:map_add_i64|27:map_has|28:map_del|29:map_clear|30:map_len|31:ptr_read_u8|32:ptr_read_i32|33:ptr_read_i64|34:ptr_write_u8|35:ptr_write_i32|36:ptr_write_i64|37:buf_alloc|38:buf_get_u8|39:buf_get_u32|40:buf_get_i64|41:buf_set_u8|42:buf_set_i32|43:buf_set_i64|44:arr_alloc|45:io_write|46:io_read|47:io_read_all|48:file_read|49:file_write|50:path_remove|51:arg_count|52:arg_ptr|53:arg_len|54:proc_exec|55:mem_eq|56:mem_cmp|57:mem_find_u8|58:mem_copy|59:mem_set|60:parse_i64|61:str_eq|62:exit|63:assert_fail|64:path_stat|65:file_size|66:dir_list|67:env_get|68:io_write_err|69:mem_cmp_ci|70:bytes_append|71:str_len|72:clock_ns|73:fmt_i64|74:mem_count_u8|75:mem_count_runs|76:mem_find_class|77:mem_count_class|78:dir_list_typed|79:map_sort|80:map_key_ptr|81:map_key_len|82:map_val_i64|83:mem_hash|84:mem_crc32|85:mem_sha256|86:mem_find|87:map_val_ptr|88:map_val_len|89:file_append|90:dir_create|91:path_rename|92:re_compile|93:re_find|94:re_match|95:mem_compress|96:mem_decompress|97:tcp_listen|98:tcp_accept|99:tcp_connect|100:tcp_read|101:tcp_write|102:tcp_close|103:net_set_nonblock|104:net_poll_new|105:net_poll_add|106:net_poll_wait|107:net_poll_close|108:mem_sha256_blocks|109:fd_open|117:thread_spawn|118:thread_join|119:cpu_count|200:ptr_read_u16|201:ptr_read_u32|202:ptr_write_u16|203:ptr_write_u32|204:bytes_get_unchecked|205:vec_get_unchecked|206:bytes_set_unchecked|207:vec_set_unchecked|208:ptr_read_u8_idx|209:ptr_read_i64_idx|210:ptr_write_u8_idx|211:ptr_write_i64_idx|212:alloc_get|213:alloc_set|214:bytes_free|215:vec_free|216:map_free|220:vread_u8|221:vread_u16|222:vread_u32|223:vread_i64|224:vwrite_u8|225:vwrite_u16|226:vwrite_u32|227:vwrite_i64|230:vec_new_s|231:vec_push_s|232:vec_pop_s|233:vec_sort_s|234:vec_get_u16|235:vec_set_u16|236:vec_get_u32|237:vec_set_u32|238:vec_get_u16_unchecked|239:vec_set_u16_unchecked|240:vec_get_u32_unchecked|241:vec_set_u32_unchecked|242:ptr_read_u16_idx|243:ptr_write_u16_idx|244:ptr_read_u32_idx|245:ptr_write_u32_idx|246:vec_free_s|247:stack_array|250:dl_open|251:dl_sym|252:dl_close|254:ffi_call_fp|255:ffi_callback_ref|265:gpu_embed_ptr|"
+  tl = str_len t
+  i = 0
+  while i < tl
+    if t[i] == 124
+      i += 1
+      num = 0
+      while i < tl && t[i] != 58
+        num = num * 10 + (t[i] - 48)
+        i += 1
+      end
+      i += 1
+      ns = i
+      while i < tl && t[i] != 124; i += 1; end
+      if num == bid
+        bytes_push out (t + ns) (i - ns)
+        return 0
+      end
+    else
+      i += 1
+    end
+  end
+  bytes_push out "builtin#"
+  bytes_push_i64 out bid
+  return 0
+end
+
+fn _ins_reclaim_reason_name (out:bytes, code) effects(read,write,alloc)
+  match code
+    1 => bytes_push out "no_heap_alloc"
+    2 => bytes_push out "disallowed_op"
+    3 => bytes_push out "disallowed_builtin"
+    4 => bytes_push out "recursive_or_high_arity_call"
+    5 => bytes_push out "callee_disqualified"
+    6 => bytes_push out "callee_cycle"
+    7 => bytes_push out "local_alloc_escapes_branch"
+    8 => bytes_push out "local_alloc_escapes_op"
+    9 => bytes_push out "local_alloc_escapes_load"
+    10 => bytes_push out "local_alloc_escapes_store"
+    11 => bytes_push out "local_alloc_escapes_call_arg"
+    12 => bytes_push out "mutates_param_or_external"
+    13 => bytes_push out "local_alloc_escapes_builtin"
+    14 => bytes_push out "returns_local_alloc"
+    15 => bytes_push out "invalid_slot_or_arity"
+    _ => bytes_push out "disqualified"
+  end
+  return 0
+end
+
+fn _ins_reclaim_cat_name (out:bytes, cat) effects(read,write,alloc)
+  match cat
+    1 => bytes_push out "ro_scalar"
+    2 => bytes_push out "reclaim_scalar"
+    3 => bytes_push out "fresh_builder"
+    4 => bytes_push out "p0_mutator"
+    _ => bytes_push out "disqualified"
+  end
+  return 0
+end
+
+fn _ins_set_disq (d:_InsReclaimDiag, pc, op, bid, callee, reason) effects(read,write)
+  if d.has_disq == 0
+    d.has_disq = 1
+    d.disq_pc = pc
+    d.disq_op = op
+    d.disq_bid = bid
+    d.disq_callee = callee
+    d.disq_reason = reason
+  end
+  return 0
+end
+
+// Mirrors `lib/compiler/lifetime.ultra` summary propagation and records the exact first
+// disqualifying op witness for `fid`. Always cross-checked against `ultra_fn_reclaims_heap`.
+fn _ins_diagnose_reclaim_heap (u:UltraEnv, fid, s_kind:i64[], s_ret_orig:i64[], s_bad_pmask:i64[], s_dead:i64[]) -> _InsReclaimDiag effects(read,write,alloc)
+  d = alloc _InsReclaimDiag
+  d.reclaimable = ultra_fn_reclaims_heap u fid
+  d.has_alloc = 0
+  d.category = if fid >= 0 && fid < u.fn_count then s_kind[fid] else 0 end
+  d.has_disq = 0
+  d.disq_pc = -1
+  d.disq_op = -1
+  d.disq_bid = -1
+  d.disq_callee = -1
+  d.disq_reason = 0
+
+  if fid < 0 || fid >= u.fn_count; return d; end
+  cv:vec = u.code
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fl:vec = u.fn_locals
+  fa:vec = u.fn_arity
+  lo = fp[fid]
+  hi = fe[fid]
+  nl = fl[fid]
+  ar = fa[fid]
+  nf = u.fn_count
+
+  // Quick scan for has_alloc + pre-filter disallowed ops/builtins/calls.
+  pc = lo
+  while pc < hi
+    op = cv[pc]
+    if op == 45
+      bid = cv[pc + 2]
+      if bid == 1 || bid == 10 || bid == 44 || bid == 230 || bid == 247
+        d.has_alloc = 1
+      end
+      if !(bid == 1 || (bid >= 2 && bid <= 19) || (bid >= 31 && bid <= 36) || bid == 44 || bid == 70 || (bid >= 200 && bid <= 211) || (bid >= 230 && bid <= 241) || bid == 247)
+        _ins_set_disq d pc op bid (-1) 3
+      end
+    elif op == 29
+      cal = cv[pc + 2]
+      if cal >= 0 && cal < nf && s_kind[cal] == 3
+        d.has_alloc = 1
+      end
+      if cal < 0 || cal >= nf || cal == fid || fa[cal] > 8
+        _ins_set_disq d pc op (-1) cal 4
+      elif s_dead[cal] != 0
+        _ins_set_disq d pc op (-1) cal 5
+      elif s_kind[cal] == 0
+        _ins_set_disq d pc op (-1) cal 6
+      end
+    elif !((op >= 1 && op <= 28) || op == 30 || (op >= 34 && op <= 42) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 94))
+      _ins_set_disq d pc op (-1) (-1) 2
+    end
+    pc += 4
+  end
+
+  if d.reclaimable != 0
+    d.has_disq = 0
+    return d
+  end
+  if d.has_disq != 0
+    return d
+  end
+
+  if nl < 0 || ar < 0
+    _ins_set_disq d lo (-1) (-1) (-1) 15
+    return d
+  end
+
+  // Run origin + ptaint dataflow matching lifetime.ultra:__ul_analyze_fn_summary to find the exact escape/mutation op.
+  origin = array i64 (nl + 1)
+  ptaint = array i64 (nl + 1)
+  p0_exact = array i64 (nl + 1)
+  for ai in 0..ar
+    origin[ai] = 2
+    if ai < 8; ptaint[ai] = 1 << ai; end
+  end
+  if ar >= 1; p0_exact[0] = 1; end
+  args = array i64 8
+  for ai in 0..8; args[ai] = -1; end
+
+  for pass in 0..(nl + 1)
+    changed = 0
+    pc = lo
+    while pc < hi
+      op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+      bits = 2; pt = 0; p0e = 2; defines = 1
+      if op == 28
+        if dst < 0 || dst >= 8 || a < 0 || a >= nl
+          _ins_set_disq d pc op (-1) (-1) 15
+          return d
+        end
+        args[dst] = a; defines = 0
+      elif op == 26 || op == 27 || op == 30 || op == 38 || op == 40 || op == 42
+        defines = 0
+      elif op == 2 || (op >= 23 && op <= 25) || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
+        bits = origin[a]; pt = ptaint[a]
+        if op == 2; p0e = p0_exact[a]; end
+      elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
+        bits = origin[a] | origin[b]; pt = ptaint[a] | ptaint[b]
+      elif op == 37 || op == 39 || op == 41
+        bits = 2
+        if op == 37; pt = ptaint[a]; end
+      elif op == 29
+        ck = s_kind[a]
+        if ck == 3; bits = s_ret_orig[a]; d.has_alloc = 1; else; bits = 2; end
+        for ai in 0..8; args[ai] = -1; end
+      elif op == 45
+        if a == 1 || a == 10 || a == 230
+          bits = 1; d.has_alloc = 1
+        elif a == 44 || a == 247
+          bits = 4; d.has_alloc = 1
+        elif a == 3 || a == 12
+          if args[0] >= 0
+            bits = if (origin[args[0]] & 5) != 0 then 4 else 2 end
+            pt = ptaint[args[0]]
+          else
+            bits = 4
+          end
+        elif a == 13 || a == 16 || a == 205 || a == 209 || a == 232 || a == 234 || a == 236 || a == 238 || a == 240
+          if args[0] >= 0 && origin[args[0]] == 2
+            bits = 2; pt = ptaint[args[0]]
+          else
+            bits = 7
+          end
+        elif a == 4 || a == 204 || a == 208
+          bits = 2
+        elif a == 33
+          bits = 2
+          if args[0] >= 0; pt = ptaint[args[0]]; end
+        end
+        for ai in 0..8; args[ai] = -1; end
+      end
+      if defines != 0
+        if dst < 0 || dst >= nl
+          _ins_set_disq d pc op (-1) (-1) 15
+          return d
+        end
+        jo = origin[dst] | bits
+        jp = ptaint[dst] | pt
+        j0 = p0_exact[dst] | p0e
+        if jo != origin[dst] || jp != ptaint[dst] || j0 != p0_exact[dst]
+          origin[dst] = jo; ptaint[dst] = jp; p0_exact[dst] = j0
+          changed = 1
+        end
+      end
+      pc += 4
+    end
+    if changed == 0; break; end
+  end
+
+  bad_pm = 0
+  ret_orig = 0
+  first_ret_pc = -1
+  for ai in 0..8; args[ai] = -1; end
+  pc = lo
+  while pc < hi
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    if op == 28
+      args[dst] = a
+    elif op == 27
+      if (origin[dst] & 5) != 0
+        _ins_set_disq d pc op (-1) (-1) 7
+        return d
+      end
+      bad_pm = bad_pm | ptaint[dst]
+    elif (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 94)
+      if op != 2
+        if (origin[a] & 5) != 0
+          _ins_set_disq d pc op (-1) (-1) 8
+          return d
+        end
+        bad_pm = bad_pm | ptaint[a]
+        if (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
+          if (origin[b] & 5) != 0
+            _ins_set_disq d pc op (-1) (-1) 8
+            return d
+          end
+          bad_pm = bad_pm | ptaint[b]
+        end
+      end
+    elif op == 30
+      if dst >= 0 && dst < nl
+        if (origin[dst] & 5) != 0 && first_ret_pc < 0
+          first_ret_pc = pc
+        end
+        ret_orig = ret_orig | origin[dst]
+        bad_pm = bad_pm | ptaint[dst]
+      end
+    elif op == 37 || op == 39 || op == 41
+      if a < 0 || a >= nl || (origin[a] & 1) != 0 || b < 0 || b >= nl || (origin[b] & 5) != 0
+        _ins_set_disq d pc op (-1) (-1) 9
+        return d
+      end
+      bad_pm = bad_pm | ptaint[b]
+    elif op == 38 || op == 40 || op == 42
+      if dst < 0 || dst >= nl || (origin[dst] & 1) != 0 || a < 0 || a >= nl || (origin[a] & 5) != 0 || b < 0 || b >= nl || (origin[b] & 5) != 0
+        _ins_set_disq d pc op (-1) (-1) 10
+        return d
+      end
+      bad_pm = bad_pm | ptaint[a] | ptaint[b]
+    elif op == 29
+      ck = s_kind[a]
+      bpm = s_bad_pmask[a]
+      if b != fa[a] || b > 8
+        _ins_set_disq d pc op (-1) a 4
+        return d
+      end
+      for ai in 0..b
+        as_i = args[ai]
+        if as_i < 0 || as_i >= nl
+          _ins_set_disq d pc op (-1) a 15
+          return d
+        end
+        if ck == 4 && ai == 0
+          if origin[as_i] == 1
+            // Local container passed to p0-mutator: allowed
+          elif origin[as_i] == 2 && p0_exact[as_i] == 1 && (bad_pm & 1) == 0 && ar >= 1
+            _ins_set_disq d pc op (-1) a 12
+          else
+            _ins_set_disq d pc op (-1) a 11
+            return d
+          end
+        else
+          if (bpm & (1 << ai)) != 0
+            if (origin[as_i] & 5) != 0
+              _ins_set_disq d pc op (-1) a 11
+              return d
+            end
+            bad_pm = bad_pm | ptaint[as_i]
+          end
+        end
+      end
+      for ai in 0..8; args[ai] = -1; end
+    elif op == 45
+      if a == 1 || a == 10 || a == 230
+        if b >= 1
+          if args[0] < 0 || (origin[args[0]] & 5) != 0
+            _ins_set_disq d pc op a (-1) 13
+            return d
+          end
+          bad_pm = bad_pm | ptaint[args[0]]
+        end
+      elif a == 44 || a == 247
+        if args[0] < 0 || args[1] < 0 || (origin[args[0]] & 5) != 0 || (origin[args[1]] & 5) != 0
+          _ins_set_disq d pc op a (-1) 13
+          return d
+        end
+        bad_pm = bad_pm | ptaint[args[0]] | ptaint[args[1]]
+      elif a == 31 || a == 32 || a == 33 || a == 200 || a == 201 || a == 208 || a == 209
+        if args[0] < 0 || args[1] < 0 || (origin[args[0]] & 1) != 0 || (origin[args[1]] & 5) != 0
+          _ins_set_disq d pc op a (-1) 9
+          return d
+        end
+        bad_pm = bad_pm | ptaint[args[1]]
+      elif a == 34 || a == 35 || a == 36 || a == 202 || a == 203 || a == 210 || a == 211
+        if args[0] < 0 || args[1] < 0 || args[2] < 0 || (origin[args[0]] & 1) != 0 || (origin[args[1]] & 5) != 0 || (origin[args[2]] & 5) != 0
+          _ins_set_disq d pc op a (-1) 10
+          return d
+        end
+        bad_pm = bad_pm | ptaint[args[1]] | ptaint[args[2]]
+      else
+        receiver = args[0]
+        if receiver < 0
+          _ins_set_disq d pc op a (-1) 13
+          return d
+        end
+        is_ro_b = if a == 2 || a == 3 || a == 4 || a == 11 || a == 12 || a == 13 || a == 204 || a == 205 || a == 234 || a == 236 || a == 238 || a == 240 then 1 else 0 end
+        if origin[receiver] == 1
+          // Local container: allowed
+        elif is_ro_b != 0 && origin[receiver] == 2
+          if b >= 2 && args[1] >= 0
+            if (origin[args[1]] & 5) != 0
+              _ins_set_disq d pc op a (-1) 13
+              return d
+            end
+            bad_pm = bad_pm | ptaint[args[1]]
+          end
+        elif is_ro_b == 0 && origin[receiver] == 2 && p0_exact[receiver] == 1 && ar >= 1
+          _ins_set_disq d pc op a (-1) 12
+          if b >= 2 && args[1] >= 0
+            if (origin[args[1]] & 5) != 0
+              _ins_set_disq d pc op a (-1) 13
+              return d
+            end
+            bad_pm = bad_pm | ptaint[args[1]]
+          end
+          if b >= 3 && args[2] >= 0
+            if (origin[args[2]] & 5) != 0
+              _ins_set_disq d pc op a (-1) 13
+              return d
+            end
+            bad_pm = bad_pm | ptaint[args[2]]
+          end
+        else
+          _ins_set_disq d pc op a (-1) 13
+          return d
+        end
+        metadata_arg = -1
+        if a == 6; metadata_arg = 2
+        elif a == 8 || a == 18; metadata_arg = 1
+        end
+        if metadata_arg >= 0
+          ms = args[metadata_arg]
+          if ms < 0 || (origin[ms] & 5) != 0
+            _ins_set_disq d pc op a (-1) 13
+            return d
+          end
+          bad_pm = bad_pm | ptaint[ms]
+        end
+      end
+      for ai in 0..8; args[ai] = -1; end
+    end
+    pc += 4
+  end
+
+  if (ret_orig & 5) != 0 && first_ret_pc >= 0
+    _ins_set_disq d first_ret_pc 30 (-1) (-1) 14
+    return d
+  end
+  if d.has_alloc == 0 && d.has_disq == 0
+    _ins_set_disq d (-1) (-1) (-1) (-1) 1
+  end
+  return d
+end
+
+// Computes per-function bottom-up lifetime summary tables matching `lifetime.ultra`.
+fn _ins_build_reclaim_tables (u:UltraEnv, s_kind:i64[], s_ret_orig:i64[], s_bad_pmask:i64[], s_dead:i64[]) effects(read,write,alloc)
+  nf = u.fn_count
+  if nf <= 0; return 0; end
+  cv:vec = u.code
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fa:vec = u.fn_arity
+  out_r = array i64 8
+
+  for f in 0..nf
+    lo = fp[f]; hi = fe[f]
+    ok = 1
+    pc = lo
+    while pc < hi
+      op = cv[pc]
+      if op == 45
+        bid = cv[pc + 2]
+        if !(bid == 1 || (bid >= 2 && bid <= 19) || (bid >= 31 && bid <= 36) || bid == 44 || bid == 70 || (bid >= 200 && bid <= 211) || (bid >= 230 && bid <= 241) || bid == 247)
+          ok = 0; break
+        end
+      elif op == 29
+        cal = cv[pc + 2]
+        if cal < 0 || cal >= nf || cal == f || fa[cal] > 8
+          ok = 0; break
+        end
+      elif !((op >= 1 && op <= 28) || op == 30 || (op >= 34 && op <= 42) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 94))
+        ok = 0; break
+      end
+      pc += 4
+    end
+    if ok == 0; s_dead[f] = 1; end
+  end
+
+  for iter in 0..8
+    changed = 0
+    for f in 0..nf
+      if s_kind[f] != 0 || s_dead[f] != 0; continue; end
+      lo = fp[f]; hi = fe[f]
+      ready = 1
+      pc = lo
+      while pc < hi
+        if cv[pc] == 29
+          cal = cv[pc + 2]
+          if s_dead[cal] != 0
+            s_dead[f] = 1; ready = 0; break
+          elif s_kind[cal] == 0
+            ready = 0; break
+          end
+        end
+        pc += 4
+      end
+      if ready == 0; continue; end
+      __ul_analyze_fn_summary u f s_kind s_ret_orig s_bad_pmask out_r
+      if out_r[0] != 0
+        s_kind[f] = out_r[0]
+        s_ret_orig[f] = out_r[1]
+        s_bad_pmask[f] = out_r[2]
+        changed = 1
+      else
+        s_dead[f] = 1
+      end
+    end
+    if changed == 0; break; end
+  end
+  return 0
+end
+
+fn _ins_emit_asm_bytes (u:UltraEnv, fid, arch, code_out:bytes) effects(read,write,alloc,trap)
+  bytes_clear code_out
+  nf = u.fn_count
+  if fid < 0 || fid >= nf; return -1; end
+  if arch == (TD_ARCH_X86_64)
+    nx = alloc __UX64
+    nx.code = code_out
+    nx.data = bytes_new 64
+    nx.const_doff = vec_new (u.const_count + 1)
+    nx.str_doff = vec_new (u.str_count + 1)
+    nx.fn_offs = vec_new (nf + 1)
+    nx.call_disp = vec_new 16
+    nx.call_fid = vec_new 16
+    nx.data_disp = vec_new 16
+    nx.data_doff = vec_new 16
+    nx.rt_offs = vec_new 113
+    __nx_apply_target_desc nx (target_desc_default 4)
+    nx.iat_disp = vec_new 4
+    nx.iat_slot = vec_new 4
+    nx.probe_sids = vec_new 4
+    nx.probe_offs = vec_new 4
+    nx.probe_argcs = vec_new 4
+    nx.fn_addr_disp = vec_new 4
+    nx.fn_addr_fid = vec_new 4
+    nx.verify_opt = u.verify_opt
+    for i in 0..(u.const_count + 1); vec_push nx.const_doff 0; end
+    for i in 0..(u.str_count + 1); vec_push nx.str_doff 0; end
+    for i in 0..(nf + 1); vec_push nx.fn_offs 0; end
+    for i in 0..113; vec_push nx.rt_offs 0; end
+    return __nx_emit_fn u nx fid
+  end
+  na = alloc __UNative
+  na.code = code_out
+  na.data = bytes_new 64
+  na.const_doff = vec_new (u.const_count + 1)
+  na.str_doff = vec_new (u.str_count + 1)
+  na.fn_offs = vec_new (nf + 1)
+  na.bl_off = vec_new 16
+  na.bl_fid = vec_new 16
+  na.data_fix_off = vec_new 16
+  na.data_fix_rd = vec_new 16
+  na.data_fix_doff = vec_new 16
+  na.rt_offs = vec_new 113
+  __na_apply_target_desc na (target_desc_default 0)
+  na.probe_sids = vec_new 4
+  na.probe_offs = vec_new 4
+  na.probe_argcs = vec_new 4
+  na.trace_mode = 0
+  na.trace_fn_sym = 0
+  na.fn_addr_fix_off = vec_new 4
+  na.fn_addr_fix_rd = vec_new 4
+  na.fn_addr_fix_fid = vec_new 4
+  na.got_fix_off = vec_new 4
+  na.got_fix_rd = vec_new 4
+  na.got_fix_slot = vec_new 4
+  na.verify_opt = u.verify_opt
+  for i in 0..(u.const_count + 1); vec_push na.const_doff 0; end
+  for i in 0..(u.str_count + 1); vec_push na.str_doff 0; end
+  for i in 0..(nf + 1); vec_push na.fn_offs 0; end
+  for i in 0..113; vec_push na.rt_offs 0; end
+  return __na_emit_fn u na fid
+end
+
+fn _ins_write_effects_arr (out:bytes, eff_mask) effects(read,write,alloc)
+  bytes_push_u8 out '['
+  if eff_mask <= 0
+    json_write_str out "pure" 4
+    bytes_push_u8 out ']'
+    return 0
+  end
+  wrote = 0
+  for bi in 0..6
+    bit = 1 << bi
+    if (eff_mask & bit) == 0; continue; end
+    if wrote != 0; bytes_push_u8 out ','; end
+    wrote = 1
+    if bit == 1; json_write_str out "read" 4
+    elif bit == 2; json_write_str out "write" 5
+    elif bit == 4; json_write_str out "alloc" 5
+    elif bit == 8; json_write_str out "io" 2
+    elif bit == 16; json_write_str out "state" 5
+    else; json_write_str out "trap" 4
+    end
+  end
+  if (eff_mask >> 6) != 0
+    if wrote != 0; bytes_push_u8 out ','; end
+    json_write_str out "custom" 6
+  end
+  bytes_push_u8 out ']'
+  return 0
+end
+
+fn _ins_write_signature (u:UltraEnv, fid, eff_mask, out:bytes) effects(read,write,alloc)
+  fa:vec = u.fn_arity
+  ar = fa[fid]
+  fpo:vec = u.fn_param_off
+  fpk:vec = u.fn_param_kind
+  frk:vec = u.fn_ret_kind
+  poff = if fpo != 0 && fid < (vec_len fpo) then fpo[fid] else -1 end
+  rk = if frk != 0 && fid < (vec_len frk) then frk[fid] else 0 end
+
+  bytes_push out "fn "
+  _ins_push_fn_name u fid out
+  bytes_push out " ("
+  for pi in 0..ar
+    if pi > 0; bytes_push out ", "; end
+    bytes_push_u8 out 'p'
+    bytes_push_i64 out pi
+    bytes_push out ": "
+    pk = if poff >= 0 && fpk != 0 && (poff + pi) < (vec_len fpk) then fpk[poff + pi] else 0 end
+    _ins_push_kind_name out pk
+  end
+  bytes_push out ") -> "
+  _ins_push_kind_name out rk
+  bytes_push out " effects("
+  if eff_mask <= 0
+    bytes_push out "pure"
+  else
+    wrote = 0
+    for bi in 0..6
+      bit = 1 << bi
+      if (eff_mask & bit) == 0; continue; end
+      if wrote != 0; bytes_push_u8 out ','; end
+      wrote = 1
+      if bit == 1; bytes_push out "read"
+      elif bit == 2; bytes_push out "write"
+      elif bit == 4; bytes_push out "alloc"
+      elif bit == 8; bytes_push out "io"
+      elif bit == 16; bytes_push out "state"
+      else; bytes_push out "trap"
+      end
+    end
+    if (eff_mask >> 6) != 0
+      if wrote != 0; bytes_push_u8 out ','; end
+      bytes_push out "custom"
+    end
+  end
+  bytes_push_u8 out ')'
+  return 0
+end
+
+fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_ret_orig:i64[], s_bad_pmask:i64[], s_dead:i64[], r_elig:i64[], r_codes:i64[], r_d1:i64[], r_d2:i64[], out:bytes) effects(read,write,alloc,trap)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  fa:vec = u.fn_arity
+  fl:vec = u.fn_locals
+  fpo:vec = u.fn_param_off
+  fpk:vec = u.fn_param_kind
+  frk:vec = u.fn_ret_kind
+  feff:vec = u.fn_effects
+
+  lo = fpc[fid]
+  hi = fepc[fid]
+  n_insns = (hi - lo) >> 2
+  ar = fa[fid]
+  nl = fl[fid]
+  poff = if fpo != 0 && fid < (vec_len fpo) then fpo[fid] else -1 end
+  rk = if frk != 0 && fid < (vec_len frk) then frk[fid] else 0 end
+  eff_raw = if feff != 0 && fid < (vec_len feff) then feff[fid] else 0 end
+  eff_mask = if eff_raw > 0 then (eff_raw - 1) else 0 end
+
+  tmp = bytes_new 128
+  bytes_push_u8 out '{'
+  json_write_kv_i64 out "id" 2 fid 0
+
+  bytes_clear tmp
+  _ins_push_fn_name u fid tmp
+  json_write_kv_str out "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 1
+
+  json_write_kv_i64 out "arity" 5 ar 1
+  json_write_kv_i64 out "locals" 6 nl 1
+  json_write_kv_i64 out "insns" 5 n_insns 1
+
+  bytes_clear tmp
+  _ins_write_signature u fid eff_mask tmp
+  json_write_kv_str out "signature" 9 (bytes_as_ptr tmp) (bytes_len tmp) 1
+
+  bytes_push out ",\"params\":["
+  for pi in 0..ar
+    if pi > 0; bytes_push_u8 out ','; end
+    pk = if poff >= 0 && fpk != 0 && (poff + pi) < (vec_len fpk) then fpk[poff + pi] else 0 end
+    bytes_clear tmp
+    _ins_push_kind_name tmp pk
+    json_write_str out (bytes_as_ptr tmp) (bytes_len tmp)
+  end
+  bytes_push_u8 out ']'
+
+  bytes_clear tmp
+  _ins_push_kind_name tmp rk
+  json_write_kv_str out "return_type" 11 (bytes_as_ptr tmp) (bytes_len tmp) 1
+
+  bytes_push out ",\"effects\":"
+  _ins_write_effects_arr out eff_mask
+
+  fb = ultra_fn_frame_bytes u fid
+  json_write_kv_i64 out "stack_frame_bytes" 17 fb 1
+
+  // Reclaim heap verdict + exact disqualifying op witness + authoritative lifetime.ultra explain
+  diag:_InsReclaimDiag = _ins_diagnose_reclaim_heap u fid s_kind s_ret_orig s_bad_pmask s_dead
+  bytes_push out ",\"reclaim_heap\":{"
+  json_write_kv_bool out "reclaimable" 11 diag.reclaimable 0
+  json_write_kv_bool out "has_alloc" 9 diag.has_alloc 1
+  bytes_clear tmp
+  _ins_reclaim_cat_name tmp diag.category
+  json_write_kv_str out "category" 8 (bytes_as_ptr tmp) (bytes_len tmp) 1
+  bytes_clear tmp
+  if diag.reclaimable == 0 && r_elig[fid] == 0
+    __ul_format_reclaim_reason u fid r_codes r_d1 r_d2 tmp 0
+  end
+  if (bytes_len tmp) > 0
+    json_write_kv_str out "explain" 7 (bytes_as_ptr tmp) (bytes_len tmp) 1
+  else
+    bytes_push out ",\"explain\":null"
+  end
+  bytes_push out ",\"disqualifying_op\":"
+  if diag.has_disq == 0
+    json_write_null out
+  else
+    bytes_push_u8 out '{'
+    bytes_clear tmp
+    _ins_reclaim_reason_name tmp diag.disq_reason
+    json_write_kv_str out "reason" 6 (bytes_as_ptr tmp) (bytes_len tmp) 0
+    if diag.disq_pc >= 0
+      json_write_kv_i64 out "pc" 2 diag.disq_pc 1
+      json_write_kv_i64 out "insn_index" 10 ((diag.disq_pc - lo) >> 2) 1
+    end
+    if diag.disq_op >= 0
+      json_write_kv_i64 out "op" 2 diag.disq_op 1
+      bytes_clear tmp
+      _ins_push_op_name tmp diag.disq_op
+      json_write_kv_str out "op_name" 7 (bytes_as_ptr tmp) (bytes_len tmp) 1
+    end
+    if diag.disq_bid >= 0
+      json_write_kv_i64 out "builtin_id" 10 diag.disq_bid 1
+      bytes_clear tmp
+      _ins_push_builtin_name tmp diag.disq_bid
+      json_write_kv_str out "builtin_name" 12 (bytes_as_ptr tmp) (bytes_len tmp) 1
+    end
+    if diag.disq_callee >= 0
+      json_write_kv_i64 out "callee_id" 9 diag.disq_callee 1
+      bytes_clear tmp
+      _ins_push_fn_name u diag.disq_callee tmp
+      json_write_kv_str out "callee" 6 (bytes_as_ptr tmp) (bytes_len tmp) 1
+    end
+    bytes_push_u8 out '}'
+  end
+  bytes_push_u8 out '}'
+
+  // range.ultra facts: intervals [lo, hi], zmask, sound constant omask, symbolic bounds
+  rr:UltraRangeResult = ultra_range_analyze_fn u fid u.fn_effects
+  bytes_push out ",\"range\":{"
+  if rr == 0 || rr.valid == 0
+    json_write_kv_bool out "valid" 5 0 0
+    json_write_kv_bool out "verified" 8 0 1
+    json_write_kv_i64 out "blocks" 6 0 1
+    json_write_kv_i64 out "live_slots" 10 0 1
+    bytes_push out ",\"facts\":[]"
+  else
+    rv = ultra_range_verify_fn u fid u.fn_effects rr
+    json_write_kv_bool out "valid" 5 1 0
+    json_write_kv_bool out "verified" 8 rv 1
+    json_write_kv_i64 out "blocks" 6 rr.n_bb 1
+    json_write_kv_i64 out "live_slots" 10 rr.n_live 1
+    bytes_push out ",\"facts\":["
+    n_bb = rr.n_bb
+    n_live = rr.n_live
+    bb_start:i64[] = rr.bb_start
+    bb_end:i64[] = rr.bb_end
+    in_reach:i64[] = rr.in_reach
+    in_lo:i64[] = rr.in_lo
+    in_hi:i64[] = rr.in_hi
+    in_zmask:i64[] = rr.in_zmask
+    in_sym_h:i64[] = rr.in_sym_h
+    in_sym_k:i64[] = rr.in_sym_k
+    in_sym_off:i64[] = rr.in_sym_off
+    in_has_sym:i64[] = rr.in_has_sym
+    live_slots:i64[] = rr.live_slots
+    min_i64 = (-9223372036854775807) - 1
+    max_i64 = 9223372036854775807
+    for bb in 0..n_bb
+      if bb > 0; bytes_push_u8 out ','; end
+      bytes_push_u8 out '{'
+      json_write_kv_i64 out "bb" 2 bb 0
+      json_write_kv_i64 out "start_insn" 10 bb_start[bb] 1
+      json_write_kv_i64 out "end_insn" 8 bb_end[bb] 1
+      reach = in_reach[bb]
+      json_write_kv_bool out "reachable" 9 reach 1
+      bytes_push out ",\"slots\":["
+      if reach != 0
+        base = bb * n_live
+        hm = in_has_sym[bb]
+        wrote_slot = 0
+        for li in 0..n_live
+          idx = base + li
+          sv_lo = in_lo[idx]
+          sv_hi = in_hi[idx]
+          sv_zm = in_zmask[idx]
+          sv_sh = if (hm & 1) != 0 then in_sym_h[idx] else -1 end
+          sv_sk = if (hm & 1) != 0 then in_sym_k[idx] else 0 end
+          sv_so = if (hm & 1) != 0 then in_sym_off[idx] else 0 end
+          // Emit every live slot that carries a non-top fact (interval, zmask, or symbolic bound).
+          if sv_lo == min_i64 && sv_hi == max_i64 && sv_zm == 0 && sv_sh < 0
+            continue
+          end
+          if wrote_slot != 0; bytes_push_u8 out ','; end
+          wrote_slot = 1
+          bytes_push_u8 out '{'
+          json_write_kv_i64 out "slot" 4 live_slots[li] 0
+          json_write_kv_i64 out "lo" 2 sv_lo 1
+          json_write_kv_i64 out "hi" 2 sv_hi 1
+          bytes_clear tmp
+          _ins_push_hex_u64 tmp sv_zm
+          json_write_kv_str out "zmask" 5 (bytes_as_ptr tmp) (bytes_len tmp) 1
+          // Sound known-one bitmask: exact for constants (lo == hi), conservative 0 otherwise.
+          sv_om = if sv_lo == sv_hi then sv_lo else 0 end
+          bytes_clear tmp
+          _ins_push_hex_u64 tmp sv_om
+          json_write_kv_str out "omask" 5 (bytes_as_ptr tmp) (bytes_len tmp) 1
+          json_write_kv_bool out "nonneg" 6 (if sv_lo >= 0 || (sv_zm & min_i64) != 0 then 1 else 0 end) 1
+          if sv_sh >= 0 && sv_sk != 0
+            bytes_push out ",\"sym\":{"
+            json_write_kv_i64 out "handle_slot" 11 sv_sh 0
+            if sv_sk == 1
+              json_write_kv_str out "kind" 4 "bytes_len" 9 1
+            else
+              json_write_kv_str out "kind" 4 "vec_len" 7 1
+            end
+            json_write_kv_i64 out "offset" 6 sv_so 1
+            bytes_push_u8 out '}'
+          end
+          bytes_push_u8 out '}'
+        end
+      end
+      bytes_push out "]}"
+    end
+    bytes_push_u8 out ']'
+  end
+  bytes_push_u8 out '}'
+
+  // Optional --ir dump
+  if want_ir != 0
+    bytes_push out ",\"ir\":["
+    pc = lo
+    ii = 0
+    while pc < hi
+      if ii > 0; bytes_push_u8 out ','; end
+      op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+      bytes_push_u8 out '{'
+      json_write_kv_i64 out "index" 5 ii 0
+      json_write_kv_i64 out "pc" 2 pc 1
+      json_write_kv_i64 out "op" 2 op 1
+      bytes_clear tmp
+      _ins_push_op_name tmp op
+      json_write_kv_str out "op_name" 7 (bytes_as_ptr tmp) (bytes_len tmp) 1
+      json_write_kv_i64 out "dst" 3 dst 1
+      json_write_kv_i64 out "a" 1 a 1
+      json_write_kv_i64 out "b" 1 b 1
+      if op == 45
+        bytes_clear tmp
+        _ins_push_builtin_name tmp a
+        json_write_kv_str out "builtin" 7 (bytes_as_ptr tmp) (bytes_len tmp) 1
+      elif op == 29 && a >= 0 && a < u.fn_count
+        bytes_clear tmp
+        _ins_push_fn_name u a tmp
+        json_write_kv_str out "callee" 6 (bytes_as_ptr tmp) (bytes_len tmp) 1
+      end
+      bytes_push_u8 out '}'
+      pc += 4
+      ii += 1
+    end
+    bytes_push_u8 out ']'
+  end
+
+  // Optional --asm dump (exact compiled machine code bytes for selected target arch)
+  if want_asm != 0
+    asm_code = bytes_new 256
+    rc_asm = _ins_emit_asm_bytes u fid arch asm_code
+    bytes_push out ",\"asm\":{"
+    if arch == (TD_ARCH_X86_64)
+      json_write_kv_str out "arch" 4 "x86_64" 6 0
+    else
+      json_write_kv_str out "arch" 4 "arm64" 5 0
+    end
+    if rc_asm != 0
+      json_write_kv_bool out "ok" 2 0 1
+      json_write_kv_i64 out "bytes" 5 0 1
+    else
+      clen = bytes_len asm_code
+      json_write_kv_bool out "ok" 2 1 1
+      json_write_kv_i64 out "bytes" 5 clen 1
+      if arch != (TD_ARCH_X86_64)
+        json_write_kv_i64 out "insns" 5 (clen >> 2) 1
+      end
+      hex_buf = bytes_new (clen * 2 + 4)
+      _ins_push_hex_bytes hex_buf (bytes_as_ptr asm_code) clen
+      json_write_kv_str out "hex" 3 (bytes_as_ptr hex_buf) (bytes_len hex_buf) 1
+    end
+    bytes_push_u8 out '}'
+  end
+
+  bytes_push_u8 out '}'
+  return 0
+end
+
+// Public reusable emitter for tests and CLI.
+// Returns 1 on success, 0 on error (writes diagnostic to `out`).
+fn ultra_inspect_emit_json (u:UltraEnv, src_p: ptr u8, src_l, fn_p: ptr u8, fn_l, arch, want_ir, want_asm, include_tests, out:bytes) -> i64 effects(read,write,alloc,trap)
+  bytes_clear out
+  if arch != (TD_ARCH_ARM64) && arch != (TD_ARCH_X86_64)
+    bytes_push out "unsupported inspect arch (expected arm64 or x86_64)"
+    return 0
+  end
+
+  // Compute exact native stack frame bytes + call-graph summary via verify.ultra.
+  srep:UltraStackReport = ultra_stack_verify u (-1) arch
+  if srep.ok == 0
+    ssum:bytes = srep.summary
+    bytes_push out (bytes_as_ptr ssum) (bytes_len ssum)
+    return 0
+  end
+
+  // Build reclaim summary tables once for all functions.
+  nf = u.fn_count
+  tn = if nf > 0 then nf else 1 end
+  s_kind = array i64 tn
+  s_ret_orig = array i64 tn
+  s_bad_pmask = array i64 tn
+  s_dead = array i64 tn
+  _ins_build_reclaim_tables u s_kind s_ret_orig s_bad_pmask s_dead
+  r_elig = array i64 tn
+  r_codes = array i64 tn
+  r_d1 = array i64 tn
+  r_d2 = array i64 tn
+  r_rc = __ul_compute_reclaim_summaries_ex u r_elig r_codes r_d1 r_d2
+  u.reclaim_cache = r_rc
+
+  // Filter function list.
+  fids = vec_new (if fn_l > 0 then 1 else tn end)
+  if fn_l > 0
+    fid = map_get_i64 u.fn_map fn_p fn_l (-1)
+    if fid < 0 || fid >= nf
+      bytes_push out "unknown function `"
+      bytes_push out fn_p fn_l
+      bytes_push out "`"
+      return 0
+    end
+    vec_push fids fid
+  else
+    for f in 0..nf
+      if include_tests == 0 && (_ins_is_test_fn u f) != 0
+        continue
+      end
+      vec_push fids f
+    end
+  end
+
+  bytes_push_u8 out '{'
+  json_write_kv_i64 out "schema_version" 14 1 0
+  json_write_kv_str out "source" 6 src_p src_l 1
+  if arch == (TD_ARCH_X86_64)
+    json_write_kv_str out "arch" 4 "x86_64" 6 1
+  else
+    json_write_kv_str out "arch" 4 "arm64" 5 1
+  end
+  json_write_kv_i64 out "function_count" 14 (vec_len fids) 1
+  json_write_kv_i64 out "max_stack_bytes" 15 srep.max_stack_bytes 1
+  json_write_kv_bool out "stack_has_cycle" 15 srep.has_cycle 1
+  bytes_push out ",\"functions\":["
+  n_emit = vec_len fids
+  for fi in 0..n_emit
+    if fi > 0; bytes_push_u8 out ','; end
+    _ins_emit_fn_json u fids[fi] arch want_ir want_asm s_kind s_ret_orig s_bad_pmask s_dead r_elig r_codes r_d1 r_d2 out
+  end
+  bytes_push out "]}\n"
+  return 1
+end
+
+fn _ins_parse_arch (vp: ptr u8, vl) -> i64 effects(read)
+  if (str_eq vp vl "arm64") != 0 || (str_eq vp vl "macos-arm64") != 0 || (str_eq vp vl "linux-arm64") != 0 || (str_eq vp vl "windows-arm64") != 0
+    return TD_ARCH_ARM64
+  end
+  if (str_eq vp vl "x86_64") != 0 || (str_eq vp vl "x64") != 0 || (str_eq vp vl "macos-x86_64") != 0 || (str_eq vp vl "linux-x86_64") != 0 || (str_eq vp vl "windows-x86_64") != 0
+    return TD_ARCH_X86_64
+  end
+  return -1
+end
+
+fn native_cli_inspect () effects(read,write,alloc,io,trap)
+  opts = alloc InspectOptions
+  opts.want_json = 0
+  opts.want_ir = 0
+  opts.want_asm = 0
+  opts.include_tests = 0
+  opts.deny_legacy_ptrs = 0
+  opts.verify_opt = 0
+  opts.target_arch = -1
+  opts.source_path = bytes_new 64
+  opts.lib_dir = bytes_new 64
+  opts.fn_filter = bytes_new 64
+
+  source:bytes = opts.source_path
+  libraries:bytes = opts.lib_dir
+  fn_flt:bytes = opts.fn_filter
+
+  i = (uc_cli_arg_base) + 1
+  while i < (arg_count)
+    ap = ptr_cast(u8, arg_ptr i)
+    al = arg_len i
+    if (str_eq ap al "--help") != 0 || (str_eq ap al "-h") != 0
+      return _ins_usage
+    end
+    if (str_eq ap al "--json") != 0
+      opts.want_json = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--ir") != 0
+      opts.want_ir = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--asm") != 0
+      opts.want_asm = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--include-tests") != 0
+      opts.include_tests = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--verify-opt") != 0
+      opts.verify_opt = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--deny-legacy-ptrs") != 0
+      opts.deny_legacy_ptrs = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--fn") != 0
+      if i + 1 >= (arg_count)
+        return _ins_usage_err "--fn requires a function name" 29
+      end
+      vp = ptr_cast(u8, arg_ptr (i + 1))
+      vl = arg_len (i + 1)
+      if vl == 0 || vp[0] == '-'
+        return _ins_usage_err "--fn requires a nonempty function name" 38
+      end
+      bytes_clear fn_flt
+      bytes_push fn_flt vp vl
+      i += 2
+      continue
+    end
+    if al > 5 && (mem_eq ap "--fn=" 5) != 0
+      vp = ap + 5
+      vl = al - 5
+      if vl == 0
+        return _ins_usage_err "--fn= requires a nonempty function name" 39
+      end
+      bytes_clear fn_flt
+      bytes_push fn_flt vp vl
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--target") != 0
+      if i + 1 >= (arg_count)
+        return _ins_usage_err "--target requires an architecture or target name" 48
+      end
+      vp = ptr_cast(u8, arg_ptr (i + 1))
+      vl = arg_len (i + 1)
+      pa = _ins_parse_arch vp vl
+      if pa < 0
+        return _ins_usage_err "unsupported --target (expected arm64 or x86_64)" 47
+      end
+      opts.target_arch = pa
+      i += 2
+      continue
+    end
+    if al > 9 && (mem_eq ap "--target=" 9) != 0
+      vp = ap + 9
+      vl = al - 9
+      pa = _ins_parse_arch vp vl
+      if pa < 0
+        return _ins_usage_err "unsupported --target (expected arm64 or x86_64)" 47
+      end
+      opts.target_arch = pa
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--lib-dir") != 0 || (str_eq ap al "--std-dir") != 0
+      if i + 1 >= (arg_count)
+        return _ins_usage_err "--lib-dir requires a directory path" 35
+      end
+      vp = ptr_cast(u8, arg_ptr (i + 1))
+      vl = arg_len (i + 1)
+      if vl == 0 || vp[0] == '-'
+        return _ins_usage_err "--lib-dir requires a nonempty path" 34
+      end
+      if (bytes_len libraries) != 0
+        return _ins_usage_err "duplicate --lib-dir option" 26
+      end
+      bytes_push libraries vp vl
+      i += 2
+      continue
+    end
+    if al > 10 && ((mem_eq ap "--lib-dir=" 10) != 0 || (mem_eq ap "--std-dir=" 10) != 0)
+      vp = ap + 10
+      vl = al - 10
+      if vl == 0 || vp[0] == '-'
+        return _ins_usage_err "--lib-dir requires a nonempty path" 34
+      end
+      if (bytes_len libraries) != 0
+        return _ins_usage_err "duplicate --lib-dir option" 26
+      end
+      bytes_push libraries vp vl
+      i += 1
+      continue
+    end
+    if al == 0
+      return _ins_usage_err "empty source path" 17
+    end
+    if ap[0] == '-'
+      io_write 2 "ultra inspect: unknown option `"
+      io_write 2 ap al
+      io_write 2 "`\n"
+      return 2
+    end
+    if (bytes_len source) != 0
+      return _ins_usage_err "unexpected positional argument" 30
+    end
+    bytes_push source ap al
+    i += 1
+  end
+
+  if (bytes_len source) == 0
+    return _ins_usage_err "missing <file.ultra | dir> argument" 35
+  end
+
+  // Default to host arch when --target is omitted.
+  arch = opts.target_arch
+  if arch < 0
+    htid = native_host_target
+    if htid < 0; htid = 0; end
+    htd:TargetDesc = target_desc_default htid
+    arch = if htd != 0 then htd.arch else (TD_ARCH_ARM64) end
+    if arch != (TD_ARCH_ARM64) && arch != (TD_ARCH_X86_64)
+      arch = TD_ARCH_ARM64
+    end
+  end
+
+  loader:UltracLoader = uc_loader_new (bytes_as_ptr libraries) (bytes_len libraries)
+  project = bytes_new 4096
+  if (uc_load_target loader (bytes_as_ptr source) (bytes_len source) project) == 0
+    err:bytes = loader.err_buf
+    io_write 2 "ultra inspect: "
+    io_write 2 (bytes_as_ptr err) (bytes_len err)
+    io_write 2 "\n"
+    return 1
+  end
+
+  u:UltraEnv = ultra_new
+  if opts.deny_legacy_ptrs != 0
+    ultra_set_deny_legacy_ptrs u 1
+  end
+  ultra_set_verify_opt u opts.verify_opt
+  msrc:bytes = loader.merged
+  if (ultra_compile u (bytes_as_ptr msrc) (bytes_len msrc)) == 0
+    io_write 2 "ultra inspect: compile error: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    return 1
+  end
+
+  out = bytes_new 4096
+  if (ultra_inspect_emit_json u (bytes_as_ptr source) (bytes_len source) (bytes_as_ptr fn_flt) (bytes_len fn_flt) arch opts.want_ir opts.want_asm opts.include_tests out) == 0
+    io_write 2 "ultra inspect: "
+    io_write 2 (bytes_as_ptr out) (bytes_len out)
+    io_write 2 "\n"
+    return 1
+  end
+
+  io_write 1 (bytes_as_ptr out) (bytes_len out)
+  return 0
+end
