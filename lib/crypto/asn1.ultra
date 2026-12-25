@@ -1,0 +1,497 @@
+// Pure-UltraLang Strict ASN.1 DER Reader (`lib/crypto/asn1.ultra`, RFD0039 Track T2)
+//
+// Zero-allocation DER cursor over caller-owned buffers (`ext:0`, native + Wasm/WASI).
+// Enforces X.690 / RFC 5280 strict DER rules (fail closed):
+//   - Rejects indefinite lengths (`0x80`), non-minimal long-form lengths, and length > 4 octets
+//   - Rejects out-of-bounds / integer-overflowing lengths and trailing garbage
+//   - Rejects non-minimal INTEGER sign octets and non-zero BIT STRING unused trailing bits
+//   - Validates OID base-128 VLQ minimalism and UTCTime / GeneralizedTime calendar ranges
+
+// Universal ASN.1 DER tag constants
+const ASN1_TAG_BOOLEAN          = 0x01
+const ASN1_TAG_INTEGER          = 0x02
+const ASN1_TAG_BIT_STRING       = 0x03
+const ASN1_TAG_OCTET_STRING     = 0x04
+const ASN1_TAG_NULL             = 0x05
+const ASN1_TAG_OID              = 0x06
+const ASN1_TAG_UTF8_STRING      = 0x0C
+const ASN1_TAG_PRINTABLE_STRING = 0x13
+const ASN1_TAG_IA5_STRING       = 0x16
+const ASN1_TAG_UTC_TIME         = 0x17
+const ASN1_TAG_GENERALIZED_TIME = 0x18
+const ASN1_TAG_SEQUENCE         = 0x30
+const ASN1_TAG_SET              = 0x31
+
+// Context-specific tag helpers (constructed [0..3] and primitive [0..8])
+const ASN1_TAG_CTX0_C = 0xA0
+const ASN1_TAG_CTX1_C = 0xA1
+const ASN1_TAG_CTX2_C = 0xA2
+const ASN1_TAG_CTX3_C = 0xA3
+const ASN1_TAG_CTX0_P = 0x80
+const ASN1_TAG_CTX2_P = 0x82
+const ASN1_TAG_CTX7_P = 0x87
+
+const ASN1_OK               = 0
+const ASN1_ERR_TRUNCATED    = -1
+const ASN1_ERR_INDEFINITE   = -2
+const ASN1_ERR_NON_MINIMAL  = -3
+const ASN1_ERR_TAG_MISMATCH = -4
+const ASN1_ERR_INVALID_VAL  = -5
+const ASN1_ERR_TRAILING     = -6
+
+// Caller-owned cursor over a DER byte slice `[start, end)` inside `data`.
+struct Asn1Cursor
+  data: ptr? u8
+  pos:  i64
+  lim:  i64
+end
+
+// Caller-owned parsed TLV element descriptor (offsets are relative to `data`).
+struct Asn1Elem
+  tag:         i64
+  cls:         i64
+  constructed: i64
+  hdr_off:     i64
+  val_off:     i64
+  val_len:     i64
+  total_len:   i64
+end
+
+fn asn1_cursor_init (c: Asn1Cursor, data: ptr? u8, off: i64, len: i64) -> i64 effects(write)
+  if c == 0; return ASN1_ERR_INVALID_VAL; end
+  if data == 0 || off < 0 || len < 0
+    c.data = 0; c.pos = 0; c.lim = 0
+    return ASN1_ERR_TRUNCATED
+  end
+  c.data = data
+  c.pos  = off
+  c.lim  = off + len
+  return ASN1_OK
+end
+
+fn asn1_cursor_rem (c: Asn1Cursor) -> i64 effects(read)
+  if c == 0 || c.pos > c.lim; return 0; end
+  return c.lim - c.pos
+end
+
+fn asn1_cursor_at_end (c: Asn1Cursor) -> i64 effects(read)
+  if c == 0; return 1; end
+  return if c.pos >= c.lim then 1 else 0 end
+end
+
+fn asn1_cursor_peek_tag (c: Asn1Cursor) -> i64 effects(read)
+  if c == 0 || c.data == 0 || c.pos >= c.lim; return -1; end
+  p:ptr u8 = c.data
+  return p[c.pos]
+end
+
+// Read one strict DER TLV element from `c` into `out` and advance `c.pos`.
+// Fails closed on indefinite length, non-minimal long-form length, length > 4 bytes,
+// high-tag-number form (unused in X.509), or out-of-bounds value span.
+fn asn1_read_elem (c: Asn1Cursor, out: Asn1Elem) -> i64 effects(read,write)
+  if c == 0 || out == 0 || c.data == 0; return ASN1_ERR_TRUNCATED; end
+  if c.pos < 0 || c.pos + 2 > c.lim; return ASN1_ERR_TRUNCATED; end
+  p:ptr u8 = c.data
+  hdr = c.pos
+  t = p[hdr]
+  // Reject high-tag-number form (low 5 bits == 31) in strict X.509 DER
+  if (t & 0x1F) == 0x1F; return ASN1_ERR_NON_MINIMAL; end
+  lb = p[hdr + 1]
+  voff = hdr + 2
+  vlen = 0
+  if lb < 0x80
+    vlen = lb
+  elif lb == 0x80
+    return ASN1_ERR_INDEFINITE
+  else
+    nlen = lb & 0x7F
+    if nlen == 0 || nlen > 4; return ASN1_ERR_NON_MINIMAL; end
+    if voff + nlen > c.lim; return ASN1_ERR_TRUNCATED; end
+    // Reject leading zero byte in long-form length (non-minimal DER)
+    if p[voff] == 0; return ASN1_ERR_NON_MINIMAL; end
+    for i in 0..nlen
+      vlen = (vlen << 8) | p[voff + i]
+    end
+    // Reject long-form encoding for lengths < 128
+    if vlen < 128; return ASN1_ERR_NON_MINIMAL; end
+    voff = voff + nlen
+  end
+  if vlen < 0 || vlen > c.lim - voff; return ASN1_ERR_TRUNCATED; end
+  out.tag         = t
+  out.cls         = (t >> 6) & 3
+  out.constructed = (t >> 5) & 1
+  out.hdr_off     = hdr
+  out.val_off     = voff
+  out.val_len     = vlen
+  out.total_len   = (voff + vlen) - hdr
+  c.pos           = voff + vlen
+  return ASN1_OK
+end
+
+// Read one DER element requiring exact tag `expected_tag`.
+fn asn1_read_tag (c: Asn1Cursor, expected_tag: i64, out: Asn1Elem) -> i64 effects(read,write)
+  saved = if c != 0 then c.pos else 0 end
+  rc = asn1_read_elem c out
+  if rc != ASN1_OK; return rc; end
+  if out.tag != expected_tag
+    c.pos = saved
+    return ASN1_ERR_TAG_MISMATCH
+  end
+  return ASN1_OK
+end
+
+// Initialize child cursor `child` over the value span of element `elem`.
+fn asn1_enter (parent: Asn1Cursor, elem: Asn1Elem, child: Asn1Cursor) -> i64 effects(read,write)
+  if parent == 0 || elem == 0 || child == 0; return ASN1_ERR_INVALID_VAL; end
+  return asn1_cursor_init child parent.data elem.val_off elem.val_len
+end
+
+// Read a SEQUENCE (0x30) and initialize `child` over its body.
+fn asn1_read_seq (c: Asn1Cursor, elem: Asn1Elem, child: Asn1Cursor) -> i64 effects(read,write)
+  rc = asn1_read_tag c ASN1_TAG_SEQUENCE elem
+  if rc != ASN1_OK; return rc; end
+  return asn1_enter c elem child
+end
+
+// Read a SET (0x31) and initialize `child` over its body.
+fn asn1_read_set (c: Asn1Cursor, elem: Asn1Elem, child: Asn1Cursor) -> i64 effects(read,write)
+  rc = asn1_read_tag c ASN1_TAG_SET elem
+  if rc != ASN1_OK; return rc; end
+  return asn1_enter c elem child
+end
+
+// Read an explicit context-specific tag `[ctx_num]` (0xA0 | ctx_num) if present.
+// Returns 1 if present (and populates `child`), 0 if absent, or negative error code.
+fn asn1_read_opt_ctx_c (c: Asn1Cursor, ctx_num: i64, elem: Asn1Elem, child: Asn1Cursor) -> i64 effects(read,write)
+  if c == 0 || ctx_num < 0 || ctx_num > 30; return ASN1_ERR_INVALID_VAL; end
+  want = 0xA0 | ctx_num
+  if (asn1_cursor_peek_tag c) != want; return 0; end
+  rc = asn1_read_tag c want elem
+  if rc != ASN1_OK; return rc; end
+  rc2 = asn1_enter c elem child
+  if rc2 != ASN1_OK; return rc2; end
+  return 1
+end
+
+// Read strict DER BOOLEAN (val_len == 1, value 0x00 or 0xFF). Writes 0/1 to `out_val[0]`.
+fn asn1_read_bool (c: Asn1Cursor, elem: Asn1Elem, out_val: i64[]) -> i64 effects(read,write)
+  rc = asn1_read_tag c ASN1_TAG_BOOLEAN elem
+  if rc != ASN1_OK; return rc; end
+  if elem.val_len != 1 || c.data == 0; return ASN1_ERR_INVALID_VAL; end
+  p:ptr u8 = c.data
+  b = p[elem.val_off]
+  if b != 0x00 && b != 0xFF; return ASN1_ERR_NON_MINIMAL; end
+  if out_val != 0; out_val[0] = if b == 0xFF then 1 else 0 end; end
+  return ASN1_OK
+end
+
+// Read strict DER NULL (val_len == 0).
+fn asn1_read_null (c: Asn1Cursor, elem: Asn1Elem) -> i64 effects(read,write)
+  rc = asn1_read_tag c ASN1_TAG_NULL elem
+  if rc != ASN1_OK; return rc; end
+  if elem.val_len != 0; return ASN1_ERR_INVALID_VAL; end
+  return ASN1_OK
+end
+
+// Validate strict DER INTEGER encoding in `elem`:
+//   - val_len >= 1
+//   - If val_len > 1: first byte 0x00 requires second byte >= 0x80;
+//                     first byte 0xFF requires second byte < 0x80.
+fn asn1_read_int (c: Asn1Cursor, elem: Asn1Elem) -> i64 effects(read,write)
+  rc = asn1_read_tag c ASN1_TAG_INTEGER elem
+  if rc != ASN1_OK; return rc; end
+  if elem.val_len <= 0 || c.data == 0; return ASN1_ERR_INVALID_VAL; end
+  p:ptr u8 = c.data
+  b0 = p[elem.val_off]
+  if elem.val_len > 1
+    b1 = p[elem.val_off + 1]
+    if b0 == 0x00 && (b1 & 0x80) == 0; return ASN1_ERR_NON_MINIMAL; end
+    if b0 == 0xFF && (b1 & 0x80) != 0; return ASN1_ERR_NON_MINIMAL; end
+  end
+  return ASN1_OK
+end
+
+// Decode a non-negative DER INTEGER element that fits in signed 63-bit i64 (<= 8 bytes).
+// Writes value to `out_val[0]`, returns ASN1_OK or negative error.
+fn asn1_int_to_i64 (data: ptr? u8, elem: Asn1Elem, out_val: i64[]) -> i64 effects(read,write)
+  if data == 0 || elem == 0 || elem.val_len <= 0; return ASN1_ERR_INVALID_VAL; end
+  p:ptr u8 = data
+  off = elem.val_off
+  n = elem.val_len
+  // Reject negative integers
+  if (p[off] & 0x80) != 0; return ASN1_ERR_INVALID_VAL; end
+  if n > 1 && p[off] == 0
+    off = off + 1
+    n = n - 1
+  end
+  if n > 8; return ASN1_ERR_INVALID_VAL; end
+  if n == 8 && (p[off] & 0x80) != 0; return ASN1_ERR_INVALID_VAL; end
+  v = 0
+  for i in 0..n
+    v = (v << 8) | p[off + i]
+  end
+  if out_val != 0; out_val[0] = v; end
+  return ASN1_OK
+end
+
+// Strip optional leading 0x00 sign byte from a non-negative DER INTEGER.
+// Writes `(offset, length)` to `out_off_len[0..1]`. Rejects negative integers.
+fn asn1_int_unsigned_span (data: ptr? u8, elem: Asn1Elem, out_off_len: i64[]) -> i64 effects(read,write)
+  if data == 0 || elem == 0 || elem.val_len <= 0 || out_off_len == 0; return ASN1_ERR_INVALID_VAL; end
+  p:ptr u8 = data
+  off = elem.val_off
+  n = elem.val_len
+  if (p[off] & 0x80) != 0; return ASN1_ERR_INVALID_VAL; end
+  if n > 1 && p[off] == 0
+    off = off + 1
+    n = n - 1
+  end
+  out_off_len[0] = off
+  out_off_len[1] = n
+  return ASN1_OK
+end
+
+// Read strict DER BIT STRING.
+// Validates `val_len >= 1`, `unused <= 7`, and zero unused trailing bits in last octet.
+// Sets `elem.val_off` to point to the payload (past the unused-bits octet) and `elem.val_len`
+// to payload byte length; writes unused bit count (0..7) to `out_unused[0]` if non-null.
+fn asn1_read_bit_string (c: Asn1Cursor, elem: Asn1Elem, out_unused: i64[]) -> i64 effects(read,write)
+  rc = asn1_read_tag c ASN1_TAG_BIT_STRING elem
+  if rc != ASN1_OK; return rc; end
+  if elem.val_len < 1 || c.data == 0; return ASN1_ERR_INVALID_VAL; end
+  p:ptr u8 = c.data
+  unused = p[elem.val_off]
+  if unused > 7; return ASN1_ERR_INVALID_VAL; end
+  plen = elem.val_len - 1
+  if plen == 0 && unused != 0; return ASN1_ERR_INVALID_VAL; end
+  if plen > 0 && unused > 0
+    last = p[elem.val_off + elem.val_len - 1]
+    mask = (1 << unused) - 1
+    if (last & mask) != 0; return ASN1_ERR_NON_MINIMAL; end
+  end
+  elem.val_off = elem.val_off + 1
+  elem.val_len = plen
+  if out_unused != 0; out_unused[0] = unused; end
+  return ASN1_OK
+end
+
+// Read strict DER OCTET STRING.
+fn asn1_read_octet_string (c: Asn1Cursor, elem: Asn1Elem) -> i64 effects(read,write)
+  return asn1_read_tag c ASN1_TAG_OCTET_STRING elem
+end
+
+// Read and validate strict DER OID (minimal base-128 VLQ arcs, no truncated arc).
+fn asn1_read_oid (c: Asn1Cursor, elem: Asn1Elem) -> i64 effects(read,write)
+  rc = asn1_read_tag c ASN1_TAG_OID elem
+  if rc != ASN1_OK; return rc; end
+  if elem.val_len < 1 || c.data == 0; return ASN1_ERR_INVALID_VAL; end
+  p:ptr u8 = c.data
+  i = 1
+  while i < elem.val_len
+    b = p[elem.val_off + i]
+    // Leading 0x80 in base-128 arc is non-minimal DER
+    if b == 0x80; return ASN1_ERR_NON_MINIMAL; end
+    arc_bytes = 1
+    while (b & 0x80) != 0
+      i = i + 1
+      if i >= elem.val_len; return ASN1_ERR_TRUNCATED; end
+      b = p[elem.val_off + i]
+      arc_bytes = arc_bytes + 1
+      if arc_bytes > 8; return ASN1_ERR_INVALID_VAL; end
+    end
+    i = i + 1
+  end
+  return ASN1_OK
+end
+
+// Exact byte-slice comparison of an OID element's value bytes against `oid_bytes[0..oid_len]`.
+fn asn1_oid_eq (data: ptr? u8, elem: Asn1Elem, oid_bytes: ptr? u8, oid_len: i64) -> i64 effects(read)
+  if data == 0 || elem == 0 || oid_bytes == 0 || elem.val_len != oid_len; return 0; end
+  p:ptr u8 = data
+  q:ptr u8 = oid_bytes
+  for i in 0..oid_len
+    if p[elem.val_off + i] != q[i]; return 0; end
+  end
+  return 1
+end
+
+// ---- Calendar / Time Parsing (UTCTime 0x17 & GeneralizedTime 0x18 -> Unix epoch secs) ----
+
+fn _asn1_parse_2d (p: ptr u8, off: i64) -> i64 effects(read)
+  d0 = p[off] - 48
+  d1 = p[off + 1] - 48
+  if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9; return -1; end
+  return (d0 * 10) + d1
+end
+
+fn _asn1_is_leap (y: i64) -> i64 effects(pure)
+  if (y % 400) == 0; return 1; end
+  if (y % 100) == 0; return 0; end
+  if (y % 4) == 0; return 1; end
+  return 0
+end
+
+fn _asn1_days_in_month (y: i64, m: i64) -> i64 effects(pure)
+  if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12; return 31; end
+  if m == 4 || m == 6 || m == 9 || m == 11; return 30; end
+  if m == 2; return if (_asn1_is_leap y) != 0 then 29 else 28 end; end
+  return 0
+end
+
+// Howard Hinnant civil-from-days formula: exact days since 1970-01-01 (valid for all Gregorian years).
+fn asn1_ymdhms_to_epoch (y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 effects(pure)
+  yr = if mo <= 2 then (y - 1) else y end
+  era = if yr >= 0 then (yr / 400) else ((yr - 399) / 400) end
+  yoe = yr - (era * 400)
+  mp = mo + (if mo > 2 then -3 else 9 end)
+  doy = ((153 * mp + 2) / 5) + d - 1
+  doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy
+  days = (era * 146097) + doe - 719468
+  return (days * 86400) + (h * 3600) + (mi * 60) + s
+end
+
+// Read strict DER UTCTime (YYMMDDHHMMSSZ) or GeneralizedTime (YYYYMMDDHHMMSSZ).
+// Writes Unix epoch seconds to `out_epoch[0]`, returns ASN1_OK or negative error.
+fn asn1_read_time (c: Asn1Cursor, elem: Asn1Elem, out_epoch: i64[]) -> i64 effects(read,write)
+  rc = asn1_read_elem c elem
+  if rc != ASN1_OK; return rc; end
+  if c.data == 0; return ASN1_ERR_INVALID_VAL; end
+  p:ptr u8 = c.data
+  off = elem.val_off
+  y = 0
+  mo = 0
+  d = 0
+  h = 0
+  mi = 0
+  s = 0
+  if elem.tag == ASN1_TAG_UTC_TIME
+    if elem.val_len != 13 || p[off + 12] != 90; return ASN1_ERR_INVALID_VAL; end
+    yy = _asn1_parse_2d p off
+    if yy < 0; return ASN1_ERR_INVALID_VAL; end
+    // RFC 5280 §4.1.2.5.1: 50..99 -> 1950..1999, 00..49 -> 2000..2049
+    y  = if yy >= 50 then (1900 + yy) else (2000 + yy) end
+    mo = _asn1_parse_2d p (off + 2)
+    d  = _asn1_parse_2d p (off + 4)
+    h  = _asn1_parse_2d p (off + 6)
+    mi = _asn1_parse_2d p (off + 8)
+    s  = _asn1_parse_2d p (off + 10)
+  elif elem.tag == ASN1_TAG_GENERALIZED_TIME
+    if elem.val_len != 15 || p[off + 14] != 90; return ASN1_ERR_INVALID_VAL; end
+    y0 = _asn1_parse_2d p off
+    y1 = _asn1_parse_2d p (off + 2)
+    if y0 < 0 || y1 < 0; return ASN1_ERR_INVALID_VAL; end
+    y  = (y0 * 100) + y1
+    mo = _asn1_parse_2d p (off + 4)
+    d  = _asn1_parse_2d p (off + 6)
+    h  = _asn1_parse_2d p (off + 8)
+    mi = _asn1_parse_2d p (off + 10)
+    s  = _asn1_parse_2d p (off + 12)
+  else
+    return ASN1_ERR_TAG_MISMATCH
+  end
+  if mo < 1 || mo > 12; return ASN1_ERR_INVALID_VAL; end
+  dim = _asn1_days_in_month y mo
+  if d < 1 || d > dim; return ASN1_ERR_INVALID_VAL; end
+  if h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59; return ASN1_ERR_INVALID_VAL; end
+  if out_epoch != 0; out_epoch[0] = asn1_ymdhms_to_epoch y mo d h mi s; end
+  return ASN1_OK
+end
+
+// ---- Inline Unit Tests ----
+
+test asn1_strict_der_primitives_and_rejects
+  // Valid SEQUENCE { INTEGER 42, BOOLEAN true, NULL, BIT STRING 0 unused, OID 1.2.840.10045.2.1 }
+  buf = bytes_new 64
+  // 30 16
+  bytes_push_u8 buf 0x30; bytes_push_u8 buf 0x16
+  // 02 01 2A (INTEGER 42)
+  bytes_push_u8 buf 0x02; bytes_push_u8 buf 0x01; bytes_push_u8 buf 0x2A
+  // 01 01 FF (BOOLEAN true)
+  bytes_push_u8 buf 0x01; bytes_push_u8 buf 0x01; bytes_push_u8 buf 0xFF
+  // 05 00 (NULL)
+  bytes_push_u8 buf 0x05; bytes_push_u8 buf 0x00
+  // 03 03 00 AA BB (BIT STRING, 0 unused)
+  bytes_push_u8 buf 0x03; bytes_push_u8 buf 0x03; bytes_push_u8 buf 0x00; bytes_push_u8 buf 0xAA; bytes_push_u8 buf 0xBB
+  // 06 07 2A 86 48 CE 3D 02 01 (ecPublicKey OID)
+  bytes_push_u8 buf 0x06; bytes_push_u8 buf 0x07
+  bytes_push_u8 buf 0x2A; bytes_push_u8 buf 0x86; bytes_push_u8 buf 0x48
+  bytes_push_u8 buf 0xCE; bytes_push_u8 buf 0x3D; bytes_push_u8 buf 0x02; bytes_push_u8 buf 0x01
+
+  c = alloc Asn1Cursor
+  sub = alloc Asn1Cursor
+  e = alloc Asn1Elem
+  out = array i64 2
+  assert_eq (asn1_cursor_init c (bytes_as_ptr buf) 0 (bytes_len buf)) ASN1_OK
+  assert_eq (asn1_read_seq c e sub) ASN1_OK
+  assert_eq (asn1_cursor_at_end c) 1
+
+  assert_eq (asn1_read_int sub e) ASN1_OK
+  assert_eq (asn1_int_to_i64 sub.data e out) ASN1_OK
+  assert_eq out[0] 42
+
+  assert_eq (asn1_read_bool sub e out) ASN1_OK
+  assert_eq out[0] 1
+
+  assert_eq (asn1_read_null sub e) ASN1_OK
+
+  assert_eq (asn1_read_bit_string sub e out) ASN1_OK
+  assert_eq out[0] 0
+  assert_eq e.val_len 2
+
+  assert_eq (asn1_read_oid sub e) ASN1_OK
+  oid_ec = bytes_new 8
+  bytes_push_u8 oid_ec 0x2A; bytes_push_u8 oid_ec 0x86; bytes_push_u8 oid_ec 0x48
+  bytes_push_u8 oid_ec 0xCE; bytes_push_u8 oid_ec 0x3D; bytes_push_u8 oid_ec 0x02; bytes_push_u8 oid_ec 0x01
+  assert_eq (asn1_oid_eq sub.data e (bytes_as_ptr oid_ec) 7) 1
+  assert_eq (asn1_cursor_at_end sub) 1
+
+  // Reject indefinite length (0x30 0x80 0x00 0x00)
+  bad1 = bytes_new 4
+  bytes_push_u8 bad1 0x30; bytes_push_u8 bad1 0x80; bytes_push_u8 bad1 0x00; bytes_push_u8 bad1 0x00
+  _ = asn1_cursor_init c (bytes_as_ptr bad1) 0 4
+  assert_eq (asn1_read_elem c e) ASN1_ERR_INDEFINITE
+
+  // Reject non-minimal long length (0x04 0x81 0x02 0xAA 0xBB)
+  bad2 = bytes_new 5
+  bytes_push_u8 bad2 0x04; bytes_push_u8 bad2 0x81; bytes_push_u8 bad2 0x02; bytes_push_u8 bad2 0xAA; bytes_push_u8 bad2 0xBB
+  _ = asn1_cursor_init c (bytes_as_ptr bad2) 0 5
+  assert_eq (asn1_read_elem c e) ASN1_ERR_NON_MINIMAL
+
+  // Reject non-minimal INTEGER (0x02 0x02 0x00 0x01)
+  bad3 = bytes_new 4
+  bytes_push_u8 bad3 0x02; bytes_push_u8 bad3 0x02; bytes_push_u8 bad3 0x00; bytes_push_u8 bad3 0x01
+  _ = asn1_cursor_init c (bytes_as_ptr bad3) 0 4
+  assert_eq (asn1_read_int c e) ASN1_ERR_NON_MINIMAL
+
+  // Reject BIT STRING with non-zero unused trailing bit (0x03 0x02 0x01 0x01)
+  bad4 = bytes_new 4
+  bytes_push_u8 bad4 0x03; bytes_push_u8 bad4 0x02; bytes_push_u8 bad4 0x01; bytes_push_u8 bad4 0x01
+  _ = asn1_cursor_init c (bytes_as_ptr bad4) 0 4
+  assert_eq (asn1_read_bit_string c e out) ASN1_ERR_NON_MINIMAL
+end
+
+test asn1_utctime_and_generalized_time
+  // UTCTime: 260101000000Z -> 2026-01-01T00:00:00Z = 1767225600
+  t1 = bytes_new 20
+  bytes_push_u8 t1 0x17; bytes_push_u8 t1 13
+  bytes_push t1 "260101000000Z" 13
+  c = alloc Asn1Cursor; e = alloc Asn1Elem; ep = array i64 1
+  _ = asn1_cursor_init c (bytes_as_ptr t1) 0 (bytes_len t1)
+  assert_eq (asn1_read_time c e ep) ASN1_OK
+  assert_eq ep[0] 1767225600
+
+  // GeneralizedTime: 20500101000000Z -> 2524608000
+  t2 = bytes_new 20
+  bytes_push_u8 t2 0x18; bytes_push_u8 t2 15
+  bytes_push t2 "20500101000000Z" 15
+  _ = asn1_cursor_init c (bytes_as_ptr t2) 0 (bytes_len t2)
+  assert_eq (asn1_read_time c e ep) ASN1_OK
+  assert_eq ep[0] 2524608000
+
+  // Invalid date: 2025-02-29 (not a leap year)
+  t3 = bytes_new 20
+  bytes_push_u8 t3 0x18; bytes_push_u8 t3 15
+  bytes_push t3 "20250229000000Z" 15
+  _ = asn1_cursor_init c (bytes_as_ptr t3) 0 (bytes_len t3)
+  assert_eq (asn1_read_time c e ep) ASN1_ERR_INVALID_VAL
+end

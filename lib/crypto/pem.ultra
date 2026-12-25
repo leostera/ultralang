@@ -1,0 +1,258 @@
+// Pure-UltraLang Base64 & PEM Codec (`lib/crypto/pem.ultra`, RFD0039 Track T2)
+//
+// Strict RFC 4648 Base64 encode/decode + RFC 7468 PEM block extraction
+// (`-----BEGIN CERTIFICATE-----` ... `-----END CERTIFICATE-----`).
+// Zero external dependencies (`ext:0`), works identically on native + Wasm/WASI.
+
+const PEM_OK            = 0
+const PEM_ERR_NOT_FOUND = -1
+const PEM_ERR_MALFORMED = -2
+const PEM_ERR_BASE64    = -3
+
+fn _pem_b64_enc_char (v: i64) -> i64 effects(pure)
+  if v < 26; return 65 + v; end
+  if v < 52; return 97 + (v - 26); end
+  if v < 62; return 48 + (v - 52); end
+  if v == 62; return 43; end // '+'
+  return 47                  // '/'
+end
+
+fn _pem_b64_dec_val (c: i64) -> i64 effects(pure)
+  if c >= 65 && c <= 90; return c - 65; end
+  if c >= 97 && c <= 122; return 26 + (c - 97); end
+  if c >= 48 && c <= 57; return 52 + (c - 48); end
+  if c == 43; return 62; end
+  if c == 47; return 63; end
+  return -1
+end
+
+fn _pem_is_ws (c: i64) -> i64 effects(pure)
+  return if c == 32 || c == 9 || c == 10 || c == 13 then 1 else 0 end
+end
+
+// Standard RFC 4648 Base64 encode (with '=' padding, optional 64-char line wrapping when `wrap64 != 0`).
+// Appends encoded ASCII to `out` (clears `out` first) and returns encoded byte count.
+fn pem_b64_encode (src: ptr? u8, src_len: i64, wrap64: i64, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0; return -1; end
+  bytes_clear out
+  if src == 0 || src_len <= 0; return 0; end
+  p:ptr u8 = src
+  col = 0
+  i = 0
+  while i < src_len
+    b0 = p[i]
+    rem = src_len - i
+    b1 = if rem > 1 then p[i + 1] else 0 end
+    b2 = if rem > 2 then p[i + 2] else 0 end
+    c0 = _pem_b64_enc_char (b0 >> 2)
+    c1 = _pem_b64_enc_char (((b0 & 3) << 4) | (b1 >> 4))
+    c2 = if rem > 1 then (_pem_b64_enc_char (((b1 & 15) << 2) | (b2 >> 6))) else 61 end
+    c3 = if rem > 2 then (_pem_b64_enc_char (b2 & 63)) else 61 end
+    bytes_push_u8 out c0
+    bytes_push_u8 out c1
+    bytes_push_u8 out c2
+    bytes_push_u8 out c3
+    col = col + 4
+    i = i + 3
+    if wrap64 != 0 && col >= 64 && i < src_len
+      bytes_push_u8 out 10
+      col = 0
+    end
+  end
+  return bytes_len out
+end
+
+// Strict RFC 4648 Base64 decode ignoring ASCII whitespace (`\r`, `\n`, ` `, `\t`).
+// Rejects non-alphabet bytes, invalid padding, non-zero trailing pad bits, or dangling 1-char quanta.
+// Clears `out` and writes decoded bytes; returns decoded length >= 0, or `PEM_ERR_BASE64`.
+fn pem_b64_decode (src: ptr? u8, src_len: i64, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0; return PEM_ERR_BASE64; end
+  bytes_clear out
+  if src == 0 || src_len <= 0; return 0; end
+  p:ptr u8 = src
+  q0 = 0; q1 = 0; q2 = 0; q3 = 0
+  qn = 0
+  pad = 0
+  done = 0
+  for i in 0..src_len
+    c = p[i]
+    if (_pem_is_ws c) != 0; continue; end
+    if done != 0; return PEM_ERR_BASE64; end
+    if c == 61 // '='
+      if qn < 2; return PEM_ERR_BASE64; end
+      pad = pad + 1
+      qn = qn + 1
+      if qn == 4
+        if pad == 2
+          if (q1 & 15) != 0; return PEM_ERR_BASE64; end
+          bytes_push_u8 out ((q0 << 2) | (q1 >> 4))
+        elif pad == 1
+          if (q2 & 3) != 0; return PEM_ERR_BASE64; end
+          bytes_push_u8 out ((q0 << 2) | (q1 >> 4))
+          bytes_push_u8 out (((q1 & 15) << 4) | (q2 >> 2))
+        else
+          return PEM_ERR_BASE64
+        end
+        qn = 0
+        done = 1
+      end
+    else
+      if pad > 0; return PEM_ERR_BASE64; end
+      v = _pem_b64_dec_val c
+      if v < 0; return PEM_ERR_BASE64; end
+      if qn == 0; q0 = v
+      elif qn == 1; q1 = v
+      elif qn == 2; q2 = v
+      else; q3 = v
+      end
+      qn = qn + 1
+      if qn == 4
+        bytes_push_u8 out ((q0 << 2) | (q1 >> 4))
+        bytes_push_u8 out (((q1 & 15) << 4) | (q2 >> 2))
+        bytes_push_u8 out (((q2 & 3) << 6) | q3)
+        qn = 0
+      end
+    end
+  end
+  if qn != 0; return PEM_ERR_BASE64; end
+  return bytes_len out
+end
+
+fn _pem_match_at (p: ptr u8, len: i64, pos: i64, pat: ptr u8, pat_len: i64) -> i64 effects(read)
+  if pos < 0 || pat_len <= 0 || pos + pat_len > len; return 0; end
+  for i in 0..pat_len
+    if p[pos + i] != pat[i]; return 0; end
+  end
+  return 1
+end
+
+fn _pem_find_from (p: ptr u8, len: i64, start: i64, pat: ptr u8, pat_len: i64) -> i64 effects(read)
+  if start < 0 || pat_len <= 0 || start + pat_len > len; return -1; end
+  lim = len - pat_len + 1
+  for i in start..lim
+    if (_pem_match_at p len i pat pat_len) != 0; return i; end
+  end
+  return -1
+end
+
+// Extract and Base64-decode the next PEM block matching `label` (e.g. "CERTIFICATE")
+// starting at `start_off` inside `src[0..src_len]`.
+// Writes decoded DER into `out_der` and updates `out_next_off[0]` to the offset past the END line.
+// Returns decoded byte length >= 0 on success, `PEM_ERR_NOT_FOUND` if no more blocks, or negative error.
+fn pem_decode_block (src: ptr? u8, src_len: i64, label: ptr? u8, label_len: i64, start_off: i64, out_der: bytes, out_next_off: i64[]) -> i64 effects(read,write,alloc)
+  if src == 0 || src_len <= 0 || label == 0 || label_len <= 0 || out_der == 0; return PEM_ERR_MALFORMED; end
+  if start_off < 0 || start_off >= src_len; return PEM_ERR_NOT_FOUND; end
+  p:ptr u8 = src
+
+  // Build "-----BEGIN <LABEL>-----" and "-----END <LABEL>-----"
+  b_hdr = bytes_new (label_len + 20)
+  bytes_push b_hdr "-----BEGIN " 11
+  bytes_push b_hdr label label_len
+  bytes_push b_hdr "-----" 5
+
+  e_hdr = bytes_new (label_len + 18)
+  bytes_push e_hdr "-----END " 9
+  bytes_push e_hdr label label_len
+  bytes_push e_hdr "-----" 5
+
+  bpos = _pem_find_from p src_len start_off (bytes_as_ptr b_hdr) (bytes_len b_hdr)
+  if bpos < 0; return PEM_ERR_NOT_FOUND; end
+  // Advance past BEGIN line
+  body_start = bpos + (bytes_len b_hdr)
+  while body_start < src_len && p[body_start] != 10
+    c = p[body_start]
+    if c != 13 && c != 32 && c != 9; return PEM_ERR_MALFORMED; end
+    body_start = body_start + 1
+  end
+  if body_start < src_len && p[body_start] == 10; body_start = body_start + 1; end
+
+  epos = _pem_find_from p src_len body_start (bytes_as_ptr e_hdr) (bytes_len e_hdr)
+  if epos < 0; return PEM_ERR_MALFORMED; end
+  next_pos = epos + (bytes_len e_hdr)
+  while next_pos < src_len && (p[next_pos] == 13 || p[next_pos] == 10)
+    next_pos = next_pos + 1
+  end
+  if out_next_off != 0; out_next_off[0] = next_pos; end
+
+  rc = pem_b64_decode (ptr_add p body_start) (epos - body_start) out_der
+  if rc < 0; return rc; end
+  return rc
+end
+
+// Extract all `-----BEGIN CERTIFICATE-----` blocks from a PEM bundle into `out_ders` (vec of `bytes`).
+// Returns number of certificates extracted (>= 0), or negative error on malformed PEM/Base64.
+fn pem_extract_certs (src: ptr? u8, src_len: i64, out_ders: vec) -> i64 effects(read,write,alloc)
+  if src == 0 || src_len <= 0 || out_ders == 0; return 0; end
+  off = 0
+  cnt = 0
+  nxt = array i64 1
+  while off < src_len
+    der = bytes_new 1024
+    rc = pem_decode_block src src_len "CERTIFICATE" 11 off der nxt
+    if rc == PEM_ERR_NOT_FOUND
+      break
+    end
+    if rc < 0; return rc; end
+    vec_push out_ders der
+    cnt = cnt + 1
+    off = nxt[0]
+  end
+  return cnt
+end
+
+// Encode DER bytes as a `-----BEGIN <LABEL>-----` PEM block into `out_pem`.
+fn pem_encode_block (der: ptr? u8, der_len: i64, label: ptr? u8, label_len: i64, out_pem: bytes) -> i64 effects(read,write,alloc)
+  if out_pem == 0 || label == 0 || label_len <= 0; return PEM_ERR_MALFORMED; end
+  bytes_clear out_pem
+  bytes_push out_pem "-----BEGIN " 11
+  bytes_push out_pem label label_len
+  bytes_push out_pem "-----\n" 6
+  b64 = bytes_new (((der_len + 2) / 3) * 4 + 64)
+  _ = pem_b64_encode der der_len 1 b64
+  if (bytes_len b64) > 0
+    bytes_push out_pem (bytes_as_ptr b64) (bytes_len b64)
+    bytes_push_u8 out_pem 10
+  end
+  bytes_push out_pem "-----END " 9
+  bytes_push out_pem label label_len
+  bytes_push out_pem "-----\n" 6
+  return bytes_len out_pem
+end
+
+// ---- Inline Unit Tests ----
+
+test pem_base64_and_cert_block_roundtrip
+  raw = bytes_new 32
+  bytes_push raw "Hello, UltraLang X.509!" 23
+  b64 = bytes_new 64
+  n = pem_b64_encode (bytes_as_ptr raw) (bytes_len raw) 0 b64
+  assert_eq n 32
+  dec = bytes_new 64
+  dn = pem_b64_decode (bytes_as_ptr b64) (bytes_len b64) dec
+  assert_eq dn 23
+  assert_ne (mem_eq (bytes_as_ptr dec) (bytes_as_ptr raw) 23) 0
+
+  // PEM bundle with 2 CERTIFICATE blocks
+  pem1 = bytes_new 128
+  pem2 = bytes_new 128
+  _ = pem_encode_block (bytes_as_ptr raw) 23 "CERTIFICATE" 11 pem1
+  _ = pem_encode_block "DER2" 4 "CERTIFICATE" 11 pem2
+  bundle = bytes_new 300
+  bytes_push bundle "# comment\n" 10
+  bytes_push bundle (bytes_as_ptr pem1) (bytes_len pem1)
+  bytes_push bundle "\n" 1
+  bytes_push bundle (bytes_as_ptr pem2) (bytes_len pem2)
+
+  certs = vec_new 4
+  cnt = pem_extract_certs (bytes_as_ptr bundle) (bytes_len bundle) certs
+  assert_eq cnt 2
+  c0:bytes = certs[0]
+  c1:bytes = certs[1]
+  assert_eq (bytes_len c0) 23
+  assert_eq (bytes_len c1) 4
+  assert_ne (mem_eq (bytes_as_ptr c1) "DER2" 4) 0
+
+  // Reject invalid Base64 characters
+  bad = bytes_new 16
+  assert_eq (pem_b64_decode "AAAA!!!=" 8 bad) PEM_ERR_BASE64
+end

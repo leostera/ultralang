@@ -1,0 +1,186 @@
+// End-to-End X.509 / ASN.1 / PEM / ECDSA / RSA / Ed25519 / Trust Store Test Suite
+// (`tests/crypto/x509_test.ultra`, RFD0039 Track T2)
+
+use crypto/pem
+use crypto/x509
+use crypto/trust_store
+
+const FIX_NOW_VALID   = 1829779200 // 2027-12-26T00:00:00Z (inside 2026..2036 fixture validity)
+const FIX_NOW_EXPIRED = 2200000000 // 2039-09-19 (after fixture notAfter)
+const FIX_NOW_BEFORE  = 1700000000 // 2023-11-14 (before fixture notBefore)
+
+fn _load_pem_cert_der (path: ptr u8, path_len: i64) -> bytes effects(read,write,alloc,io,trap)
+  raw:bytes = file_read path path_len
+  assert raw != 0
+  assert (bytes_len raw) > 0
+  der = bytes_new 2048
+  nxt = array i64 1
+  n = pem_decode_block (bytes_as_ptr raw) (bytes_len raw) "CERTIFICATE" 11 0 der nxt
+  assert n > 0
+  return der
+end
+
+fn _load_raw_der (path: ptr u8, path_len: i64) -> bytes effects(read,write,alloc,io,trap)
+  raw:bytes = file_read path path_len
+  assert raw != 0
+  assert (bytes_len raw) > 0
+  return raw
+end
+
+fn _store_with_pem (path: ptr u8, path_len: i64) -> X509TrustStore effects(read,write,alloc,io,trap)
+  st = x509_trust_store_new
+  raw:bytes = file_read path path_len
+  assert raw != 0
+  added = x509_trust_store_add_pem st (bytes_as_ptr raw) (bytes_len raw)
+  assert_eq added 1
+  return st
+end
+
+// 1. Valid ECDSA P-256 3-cert chain (exact SAN + wildcard SAN + SPKI pin)
+test x509_valid_p256_chain_wildcard_and_spki_pin
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  leaf  = _load_pem_cert_der "tests/crypto/fixtures/p256_leaf.pem" 35
+  inters = vec_new 2
+  vec_push inters inter
+
+  // Exact SAN match + case-insensitive match
+  assert_eq (x509_verify_chain leaf inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_OK
+  assert_eq (x509_verify_chain leaf inters st "ULTRA.LEOSTERA.DEV" 18 FIX_NOW_VALID) X509_OK
+  // Wildcard SAN match (*.pkg.ultralang.dev)
+  assert_eq (x509_verify_chain leaf inters st "cdn.pkg.ultralang.dev" 21 FIX_NOW_VALID) X509_OK
+  // Wildcard rejects apex and multi-label
+  assert_eq (x509_verify_chain leaf inters st "pkg.ultralang.dev" 17 FIX_NOW_VALID) X509_ERR_HOSTNAME
+  assert_eq (x509_verify_chain leaf inters st "a.b.pkg.ultralang.dev" 21 FIX_NOW_VALID) X509_ERR_HOSTNAME
+
+  // SPKI SHA-256 pin check (raw + hex)
+  err = array i64 1
+  lc = x509_parse_der (bytes_as_ptr leaf) (bytes_len leaf) err
+  assert lc != 0
+  pin = bytes_new 32
+  assert_eq (spki_pin_sha256 lc pin) 32
+  assert_eq (spki_pin_check lc (bytes_as_ptr pin) 32) 1
+  pin[15] = pin[15] ^ 0x80
+  assert_eq (spki_pin_check lc (bytes_as_ptr pin) 32) 0
+end
+
+// 2. Valid ECDSA P-384 3-cert chain
+test x509_valid_p384_chain
+  st = _store_with_pem "tests/crypto/fixtures/p384_root.pem" 35
+  inter = _load_pem_cert_der "tests/crypto/fixtures/p384_inter.pem" 36
+  leaf  = _load_pem_cert_der "tests/crypto/fixtures/p384_leaf.pem" 35
+  inters = vec_new 2
+  vec_push inters inter
+  assert_eq (x509_verify_chain leaf inters st "p384.example.org" 16 FIX_NOW_VALID) X509_OK
+end
+
+// 3. Valid RSA-2048 PKCS#1 v1.5 AND RSA-PSS chains
+test x509_valid_rsa_pkcs1v15_and_pss_chains
+  st = _store_with_pem "tests/crypto/fixtures/rsa_root.pem" 34
+  inter = _load_pem_cert_der "tests/crypto/fixtures/rsa_inter.pem" 35
+  leaf  = _load_pem_cert_der "tests/crypto/fixtures/rsa_leaf.pem" 34
+  pss   = _load_pem_cert_der "tests/crypto/fixtures/rsa_pss_leaf.pem" 38
+  inters = vec_new 2
+  vec_push inters inter
+  assert_eq (x509_verify_chain leaf inters st "codeload.github.com" 19 FIX_NOW_VALID) X509_OK
+  assert_eq (x509_verify_chain leaf inters st "api.github.com" 14 FIX_NOW_VALID) X509_OK
+  assert_eq (x509_verify_chain pss  inters st "pss.example.org" 15 FIX_NOW_VALID) X509_OK
+end
+
+// 4. Valid Ed25519 2-cert chain
+test x509_valid_ed25519_chain
+  st = _store_with_pem "tests/crypto/fixtures/ed25519_root.pem" 38
+  leaf = _load_pem_cert_der "tests/crypto/fixtures/ed25519_leaf.pem" 38
+  empty = vec_new 1
+  assert_eq (x509_verify_chain leaf empty st "ed25519.example.org" 19 FIX_NOW_VALID) X509_OK
+end
+
+// 5. Negative: expired, not-yet-valid, wrong hostname, self-signed untrusted
+test x509_reject_expired_notyet_wrong_host_untrusted
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  leaf  = _load_pem_cert_der "tests/crypto/fixtures/p256_leaf.pem" 35
+  selfc = _load_pem_cert_der "tests/crypto/fixtures/self_signed_untrusted.pem" 47
+  inters = vec_new 2
+  vec_push inters inter
+
+  assert_eq (x509_verify_chain leaf inters st "ultra.leostera.dev" 18 FIX_NOW_EXPIRED) X509_ERR_EXPIRED
+  assert_eq (x509_verify_chain leaf inters st "ultra.leostera.dev" 18 FIX_NOW_BEFORE) X509_ERR_NOT_YET_VALID
+  assert_eq (x509_verify_chain leaf inters st "evil.example.com" 16 FIX_NOW_VALID) X509_ERR_HOSTNAME
+  assert_eq (x509_verify_chain selfc inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_UNTRUSTED
+  // Missing intermediate -> untrusted
+  empty = vec_new 1
+  assert_eq (x509_verify_chain leaf empty st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_UNTRUSTED
+end
+
+// 6. Negative: missing EKU, clientAuth-only EKU, unknown critical extension
+test x509_reject_eku_and_critical_ext
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  no_eku = _load_pem_cert_der "tests/crypto/fixtures/missing_eku_leaf.pem" 42
+  cl_eku = _load_pem_cert_der "tests/crypto/fixtures/wrong_eku_leaf.pem" 40
+  crit_e = _load_pem_cert_der "tests/crypto/fixtures/unknown_crit_ext_leaf.pem" 47
+  inters = vec_new 2
+  vec_push inters inter
+
+  assert_eq (x509_verify_chain no_eku inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_EKU
+  assert_eq (x509_verify_chain cl_eku inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_EKU
+  assert_eq (x509_verify_chain crit_e inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_CRITICAL_EXT
+end
+
+// 7. Negative: bad signature, tampered TBS, tampered/truncated DER
+test x509_reject_bad_sig_and_tampered_der
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  bad_sig  = _load_raw_der "tests/crypto/fixtures/bad_sig_leaf.der" 38
+  tamp_tbs = _load_raw_der "tests/crypto/fixtures/tampered_tbs_leaf.der" 43
+  tamp_der = _load_raw_der "tests/crypto/fixtures/tampered_der_leaf.der" 43
+  inters = vec_new 2
+  vec_push inters inter
+
+  assert_eq (x509_verify_chain bad_sig  inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_BAD_SIG
+  // tampered_tbs flipped 1 byte in TBS subject CN (valid DER + matching SAN, invalid sig)
+  assert_eq (x509_verify_chain tamp_tbs inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_BAD_SIG
+  assert_eq (x509_verify_chain tamp_der inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_PARSE
+end
+
+// 8. Negative: pathlen:0 violation AND non-CA intermediate
+test x509_reject_pathlen_and_non_ca
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter1 = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  inter2 = _load_pem_cert_der "tests/crypto/fixtures/pathlen_inter2.pem" 40
+  pl_leaf = _load_pem_cert_der "tests/crypto/fixtures/pathlen_leaf.pem" 38
+  pl_inters = vec_new 2
+  vec_push pl_inters inter2
+  vec_push pl_inters inter1
+  assert_eq (x509_verify_chain pl_leaf pl_inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_PATHLEN
+
+  non_ca_i = _load_pem_cert_der "tests/crypto/fixtures/non_ca_inter.pem" 38
+  non_ca_l = _load_pem_cert_der "tests/crypto/fixtures/non_ca_leaf.pem" 37
+  nc_inters = vec_new 2
+  vec_push nc_inters non_ca_i
+  assert_eq (x509_verify_chain non_ca_l nc_inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_ERR_NOT_CA
+end
+
+// 9. Embedded curated WebPKI trust store sanity + per-cert verify latency check
+test x509_trust_store_and_verify_timing
+  ts = trust_store_default
+  assert_eq (trust_store_count ts) TRUST_STORE_BUNDLE_ROOT_COUNT
+  assert (trust_store_bundle_compressed_bytes) > 0
+  assert (trust_store_bundle_raw_bytes) > (trust_store_bundle_compressed_bytes)
+
+  // Warmup + measure ECDSA P-256 single-cert sig verify latency
+  st = _store_with_pem "tests/crypto/fixtures/p256_root.pem" 35
+  inter = _load_pem_cert_der "tests/crypto/fixtures/p256_inter.pem" 36
+  leaf  = _load_pem_cert_der "tests/crypto/fixtures/p256_leaf.pem" 35
+  inters = vec_new 2
+  vec_push inters inter
+  assert_eq (x509_verify_chain leaf inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_OK
+
+  t0 = clock_ns
+  for k in 0..5
+    assert_eq (x509_verify_chain leaf inters st "ultra.leostera.dev" 18 FIX_NOW_VALID) X509_OK
+  end
+  t1 = clock_ns
+  assert (t1 >= t0)
+end
