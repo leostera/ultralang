@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# UltraLang Non-S0 Legacy Pointer Guard (zero-dependency, fail-closed)
+# UltraLang Non-S0 Pointer Guard (zero-dependency, fail-closed)
 #
-# Keeps all migrated non-S0 trees permanently at 0 legacy pointer calls:
+# Keeps all migrated non-S0 trees permanently at 0 legacy pointer calls AND
+# 0 actionable `report-ptr-sig` candidates:
 #   1. Runs `ultra tidy --check --only report-legacy-ptrs` across the repo and
 #      FAILS on any `[legacy-ptr]` finding outside the explicit S0 allowlist
 #      (owned by agent 554ad981 until the S0 closure finishes migrating).
-#   2. FAILS if any `sites/**/*.html` page contains legacy pointer code snippets.
-#   3. FAILS if any `sites/**/*.js` file references `bytes_ptr` outside the
+#   2. Runs `ultra tidy --check --only report-ptr-sig` across the repo and
+#      FAILS on any `[ptr-sig]` finding outside the explicit S0 allowlist
+#      (plus the single documented `lib/ui/facade.ultra:__sc_p` shim and the
+#      vendored S0 copy `sites/ultra.leostera.dev/examples/ultraray/zlib.ultra`).
+#   3. FAILS if any `sites/**/*.html` page contains legacy pointer code snippets.
+#   4. FAILS if any `sites/**/*.js` file references `bytes_ptr` outside the
 #      single Wave-4 runtime-compat fallback in `sites/ultra.leostera.dev/assets/wasm.js`.
-#   4. With `--strict-zero`, also fails on any remaining S0 allowlist finding
+#   5. With `--strict-zero`, also fails on any remaining S0 allowlist finding
 #      (ready to flip on once 554ad981 finishes the S0 closure).
 #
 # TODO(554ad981 / Wave 4):
@@ -112,8 +117,10 @@ run_check() {
 
   local tmp_out
   tmp_out="$(mktemp)"
+  local tmp_sig_out
+  tmp_sig_out="$(mktemp)"
 
-  # Run `ultra tidy --check --only report-legacy-ptrs` from $root so paths are repo-relative.
+  # 1. Run `ultra tidy --check --only report-legacy-ptrs` from $root so paths are repo-relative.
   local tidy_rc=0
   (
     cd "$root"
@@ -122,17 +129,35 @@ run_check() {
 
   # Confirm tidy actually ran and produced its summary line (fail-closed on crash/error).
   if ! grep -q '^tidy: [0-9]* files scanned' "$tmp_out"; then
-    echo "legacy-ptrs-guard FAIL: ultra tidy did not complete (rc=$tidy_rc):" >&2
+    echo "legacy-ptrs-guard FAIL: ultra tidy (report-legacy-ptrs) did not complete (rc=$tidy_rc):" >&2
     cat "$tmp_out" >&2
-    rm -f "$tmp_out"
+    rm -f "$tmp_out" "$tmp_sig_out"
+    return 1
+  fi
+
+  # 2. Run `ultra tidy --check --only report-ptr-sig` from $root (fail-closed on crash/error).
+  local sig_rc=0
+  (
+    cd "$root"
+    "$ULTRA_BIN" tidy --check --only report-ptr-sig "${scan_dirs[@]}"
+  ) >"$tmp_sig_out" 2>&1 || sig_rc=$?
+
+  if ! grep -q '^tidy: [0-9]* files scanned' "$tmp_sig_out"; then
+    echo "legacy-ptrs-guard FAIL: ultra tidy (report-ptr-sig) did not complete (rc=$sig_rc):" >&2
+    cat "$tmp_sig_out" >&2
+    rm -f "$tmp_out" "$tmp_sig_out"
     return 1
   fi
 
   local s0_count=0
   local non_s0_count=0
+  local s0_sig_count=0
+  local shim_sig_count=0
+  local non_s0_sig_count=0
   local html_count=0
   local js_count=0
   local offenders_ultra=""
+  local offenders_sig=""
   local offenders_html=""
   local offenders_js=""
 
@@ -151,7 +176,25 @@ run_check() {
     fi
   done <"$tmp_out"
 
-  # 2. Check sites/**/*.html for legacy pointer snippets
+  while IFS= read -r line; do
+    if [[ "$line" == *": [ptr-sig] "* ]]; then
+      local rel="${line%%:*}"
+      rel="${rel#./}"
+      if [[ "$strict" -eq 0 ]] && { is_s0_allowlisted "$rel" || [[ "$rel" == "sites/ultra.leostera.dev/examples/ultraray/zlib.ultra" ]]; }; then
+        s0_sig_count=$((s0_sig_count + 1))
+      elif [[ "$rel" == "lib/ui/facade.ultra" ]] && [[ "$line" == *'param `s` only used via `ptr_cast` -> consider `ptr u8` (1 cast)'* ]] && [[ "$shim_sig_count" -eq 0 ]]; then
+        # Single intentional `i64 -> ptr? u8` shim `__sc_p (s: i64)` in lib/ui/facade.ultra
+        shim_sig_count=$((shim_sig_count + 1))
+      else
+        non_s0_sig_count=$((non_s0_sig_count + 1))
+        if [[ "$non_s0_sig_count" -le 40 ]]; then
+          offenders_sig="${offenders_sig}${line}"$'\n'
+        fi
+      fi
+    fi
+  done <"$tmp_sig_out"
+
+  # 3. Check sites/**/*.html for legacy pointer snippets
   if [[ -d "$root/sites" ]]; then
     local html_hits=""
     html_hits="$(cd "$root" && grep -rnE "$LEGACY_HTML_RE" sites --include='*.html' 2>/dev/null || true)"
@@ -160,7 +203,7 @@ run_check() {
       offenders_html="$(printf '%s\n' "$html_hits" | head -n 20)"
     fi
 
-    # 3. Check sites/**/*.js for bytes_ptr outside the single Wave-4 compat fallback
+    # 4. Check sites/**/*.js for bytes_ptr outside the single Wave-4 compat fallback
     local js_hits=""
     js_hits="$(cd "$root" && grep -rn '\bbytes_ptr\b' sites --include='*.js' 2>/dev/null || true)"
     if [[ -n "$js_hits" ]]; then
@@ -177,19 +220,20 @@ run_check() {
 
   local scanned_line
   scanned_line="$(grep '^tidy: [0-9]* files scanned' "$tmp_out" | tail -n 1)"
-  rm -f "$tmp_out"
+  rm -f "$tmp_out" "$tmp_sig_out"
 
-  local total_offenders=$((non_s0_count + html_count + js_count))
+  local total_offenders=$((non_s0_count + non_s0_sig_count + html_count + js_count))
 
   if [[ -n "$summary_file" ]]; then
     {
-      echo "### Non-S0 Legacy Pointer Guard"
+      echo "### Non-S0 Pointer Guard (\`report-legacy-ptrs\` + \`report-ptr-sig\`)"
       echo ""
       echo "- Status: **$( [[ "$total_offenders" -eq 0 ]] && echo PASS || echo FAIL )**"
-      echo "- Non-S0 \`.ultra\` findings: **${non_s0_count}** (must be 0)"
+      echo "- Non-S0 \`.ultra\` \`report-legacy-ptrs\` findings: **${non_s0_count}** (must be 0)"
+      echo "- Non-S0 \`.ultra\` \`report-ptr-sig\` findings: **${non_s0_sig_count}** (must be 0; documented \`__sc_p\` shim: ${shim_sig_count})"
       echo "- \`sites/**/*.html\` legacy snippets: **${html_count}** (must be 0)"
       echo "- Unexpected \`sites/**/*.js\` \`bytes_ptr\` refs: **${js_count}** (must be 0)"
-      echo "- S0 allowlist remaining (554ad981 lane): **${s0_count}**"
+      echo "- S0 allowlist remaining (554ad981 lane): legacy-ptr=**${s0_count}**, ptr-sig=**${s0_sig_count}**"
       echo "- Wave 4 TODO (554ad981): switch \`lib/compiler/wasm.ultra\` export \`\"bytes_ptr\"\` -> \`\"bytes_as_ptr\"\`, drop \`assets/wasm.js\` fallback, flip \`--strict-zero\`."
       echo ""
     } >>"$summary_file"
@@ -197,10 +241,14 @@ run_check() {
 
   if [[ "$total_offenders" -gt 0 ]]; then
     if [[ "$quiet" -eq 0 ]]; then
-      echo "legacy-ptrs-guard FAIL: non_s0_ultra=${non_s0_count} sites_html=${html_count} sites_js=${js_count} (s0_allowlisted=${s0_count})" >&2
+      echo "legacy-ptrs-guard FAIL: non_s0_ultra=${non_s0_count} non_s0_ptr_sig=${non_s0_sig_count} sites_html=${html_count} sites_js=${js_count} (s0_allowlisted=${s0_count}, s0_ptr_sig=${s0_sig_count})" >&2
       if [[ -n "$offenders_ultra" ]]; then
-        echo "--- Non-S0 .ultra offenders (first 40) ---" >&2
+        echo "--- Non-S0 .ultra [legacy-ptr] offenders (first 40) ---" >&2
         printf '%s' "$offenders_ultra" >&2
+      fi
+      if [[ -n "$offenders_sig" ]]; then
+        echo "--- Non-S0 .ultra [ptr-sig] offenders (first 40) ---" >&2
+        printf '%s' "$offenders_sig" >&2
       fi
       if [[ -n "$offenders_html" ]]; then
         echo "--- sites/**/*.html legacy snippet offenders ---" >&2
@@ -215,7 +263,7 @@ run_check() {
   fi
 
   if [[ "$quiet" -eq 0 ]]; then
-    echo "legacy-ptrs-guard PASS: non_s0_ultra=0 sites_html=0 sites_js=0 (s0_allowlisted=${s0_count}; ${scanned_line})"
+    echo "legacy-ptrs-guard PASS: non_s0_ultra=0 non_s0_ptr_sig=0 sites_html=0 sites_js=0 (s0_legacy=${s0_count} s0_ptr_sig=${s0_sig_count} shim_ptr_sig=${shim_sig_count}; ${scanned_line})"
   fi
   return 0
 }
@@ -287,8 +335,46 @@ EOF
     echo "legacy-ptrs-guard self-test FAIL: sites JS bytes_ptr regression was not rejected" >&2
     return 1
   fi
+  rm -f "$tmp/sites/ultra.leostera.dev/assets/runner.js"
 
-  echo "legacy-ptrs-guard self-test PASS (5/5 cases verified)"
+  # Case 6: Non-S0 .ultra report-ptr-sig regression -> MUST FAIL
+  cat >"$tmp/examples/demo/main.ultra" <<'EOF'
+fn bad_sig (p) -> i64 effects(read)
+  return ptr_cast(u8, p)[0]
+end
+EOF
+  if run_check "$tmp" 0 "" 1; then
+    echo "legacy-ptrs-guard self-test FAIL: non-S0 .ultra ptr-sig regression was not rejected" >&2
+    return 1
+  fi
+  cat >"$tmp/examples/demo/main.ultra" <<'EOF'
+fn main () -> i64 effects(pure)
+  return 0
+end
+EOF
+
+  # Case 7: Single documented lib/ui/facade.ultra:__sc_p shim passes, extra ptr-sig in facade.ultra MUST FAIL
+  mkdir -p "$tmp/lib/ui"
+  cat >"$tmp/lib/ui/facade.ultra" <<'EOF'
+fn __sc_p (s: i64) -> ptr? u8 effects(pure)
+  return ptr_cast(u8, s)
+end
+EOF
+  if ! run_check "$tmp" 0 "" 1; then
+    echo "legacy-ptrs-guard self-test FAIL: documented lib/ui/facade.ultra:__sc_p shim failed" >&2
+    return 1
+  fi
+  cat >>"$tmp/lib/ui/facade.ultra" <<'EOF'
+fn extra_bad (p) -> i64 effects(read)
+  return ptr_cast(u8, p)[0]
+end
+EOF
+  if run_check "$tmp" 0 "" 1; then
+    echo "legacy-ptrs-guard self-test FAIL: extra ptr-sig regression in lib/ui/facade.ultra was not rejected" >&2
+    return 1
+  fi
+
+  echo "legacy-ptrs-guard self-test PASS (7/7 cases verified)"
   return 0
 }
 

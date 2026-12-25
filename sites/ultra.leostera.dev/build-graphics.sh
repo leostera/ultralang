@@ -59,13 +59,13 @@ fn web_start () effects(read,write,alloc,state,trap)
   $init
   art_init
   return buf_alloc 1280
-fn web_frame (ren, raw, animated) effects(read,write,alloc,state,trap)
-  keys = ptr_cast(u8, raw + 512)
+fn web_frame (ren:ptr u32, raw:ptr u8, animated) effects(read,write,alloc,state,trap)
+  keys = raw + 512
   mem_copy keys raw 288
   web_filter keys
   $input
   reg_set web_frames ((reg_get web_frames) + 1)
-  rect = keys + 256
+  rect = ptr_cast(i32, keys + 256)
   mxy = keys + 272
   $run
   art_step
@@ -73,9 +73,9 @@ fn web_frame (ren, raw, animated) effects(read,write,alloc,state,trap)
   $after
   web_after_frame animated
   return samples
-fn web_present (src, dst, reduced) effects(read,write,alloc,state,trap)
+fn web_present (src:ptr u32, dst:ptr u32, reduced) effects(read,write,alloc,state,trap)
   reg_set fx_reduced reduced
-  art_draw (ptr_cast(u32, src)) (ptr_cast(u32, dst))
+  art_draw src dst
   return dst
 EOF
   } | sed 's/[[:blank:]]*$//' > "$work/$slug.ultra"
@@ -92,4 +92,4 @@ build_example asteroids 640 480 init_asteroids 'frame ren keys rect' schema phys
 build_example galaga 640 480 '' 'frame ren keys rect' schema gameplay render audio main
 build_example life_studio 640 528 init_life 'frame ren keys rect mxy' schema sim ui main
 build_example synth_seq 720 420 init_synth 'frame ren keys rect mxy' schema dsp ui main
-build_example doomlike 640 360 '' 'update keys (keys+300)' schema world game ray render
+build_example doomlike 640 360 '' 'update keys (ptr_cast(i32, keys+300))' schema world game ray render
