@@ -1,0 +1,716 @@
+// UltraLang Pure Standard Library: crypto/aes_gcm
+// Constant-time 4-block 64-bit bitsliced FIPS 197 AES-128 / AES-256 (Boyar-Peralta
+// straight-line S-box, zero lookup tables) + branchless constant-time NIST SP 800-38D
+// GHASH & AES-128-GCM / AES-256-GCM (`ext:0`, zero OS deps, zero heap allocs).
+
+use ./hkdf
+
+// ---- Constant-time Boyar-Peralta (2012) AES S-box on 64-bit bitplanes ----
+// Input bitplanes `q[0..7]` where `q[0]` is LSB (bit 0) and `q[7]` is MSB (bit 7).
+// Transforms all 64 bytes in parallel with zero branches and zero memory lookups.
+fn _aes_sbox_bs (q: ptr i64) -> i64 effects(read,write)
+  // Map LSB-first q[0..7] to Boyar-Peralta MSB-first x0..x7
+  x0 = q[7]; x1 = q[6]; x2 = q[5]; x3 = q[4]
+  x4 = q[3]; x5 = q[2]; x6 = q[1]; x7 = q[0]
+
+  // Top linear transformation (23 XORs)
+  y14 = x3 ^ x5
+  y13 = x0 ^ x6
+  y9  = x0 ^ x3
+  y8  = x0 ^ x5
+  t0  = x1 ^ x2
+  y1  = t0 ^ x7
+  y4  = y1 ^ x3
+  y12 = y13 ^ y14
+  y2  = y1 ^ x0
+  y5  = y1 ^ x6
+  y3  = y5 ^ y8
+  t1  = x4 ^ y12
+  y15 = t1 ^ x5
+  y20 = t1 ^ x1
+  y6  = y15 ^ x7
+  y10 = y15 ^ t0
+  y11 = y20 ^ y9
+  y7  = x7 ^ y11
+  y17 = y10 ^ y11
+  y19 = y10 ^ y8
+  y16 = t0 ^ y11
+  y21 = y13 ^ y16
+  y18 = x0 ^ y16
+
+  // Middle non-linear GF(2^8) inversion (32 ANDs, 30 XORs)
+  t2  = y12 & y15
+  t3  = y3 & y6
+  t4  = t3 ^ t2
+  t5  = y4 & x7
+  t6  = t5 ^ t2
+  t7  = y13 & y16
+  t8  = y5 & y1
+  t9  = t8 ^ t7
+  t10 = y2 & y7
+  t11 = t10 ^ t7
+  t12 = y9 & y11
+  t13 = y14 & y17
+  t14 = t13 ^ t12
+  t15 = y8 & y10
+  t16 = t15 ^ t12
+  t17 = t4 ^ t14
+  t18 = t6 ^ t16
+  t19 = t9 ^ t14
+  t20 = t11 ^ t16
+  t21 = t17 ^ y20
+  t22 = t18 ^ y19
+  t23 = t19 ^ y21
+  t24 = t20 ^ y18
+  t25 = t21 ^ t22
+  t26 = t21 & t23
+  t27 = t24 ^ t26
+  t28 = t25 & t27
+  t29 = t28 ^ t22
+  t30 = t23 ^ t24
+  t31 = t22 ^ t26
+  t32 = t31 & t30
+  t33 = t32 ^ t24
+  t34 = t23 ^ t33
+  t35 = t27 ^ t33
+  t36 = t24 & t35
+  t37 = t36 ^ t34
+  t38 = t27 ^ t36
+  t39 = t29 & t38
+  t40 = t25 ^ t39
+  t41 = t40 ^ t37
+  t42 = t29 ^ t33
+  t43 = t29 ^ t40
+  t44 = t33 ^ t37
+  t45 = t42 ^ t41
+  z0  = t44 & y15
+  z1  = t37 & y6
+  z2  = t33 & x7
+  z3  = t43 & y16
+  z4  = t40 & y1
+  z5  = t29 & y7
+  z6  = t42 & y11
+  z7  = t45 & y17
+  z8  = t41 & y10
+  z9  = t44 & y12
+  z10 = t37 & y3
+  z11 = t33 & y4
+  z12 = t43 & y13
+  z13 = t40 & y5
+  z14 = t29 & y2
+  z15 = t42 & y9
+  z16 = t45 & y14
+  z17 = t41 & y8
+
+  // Bottom linear + affine transformation (official Boyar-Peralta 2012, verified 256/256)
+  t46 = z15 ^ z16
+  t47 = z10 ^ z11
+  t48 = z5 ^ z13
+  t49 = z9 ^ z10
+  t50 = z2 ^ z12
+  t51 = z2 ^ z5
+  t52 = z7 ^ z8
+  t53 = z0 ^ z3
+  t54 = z6 ^ z7
+  t55 = z16 ^ z17
+  t56 = z12 ^ t48
+  t57 = t50 ^ t53
+  t58 = z4 ^ t46
+  t59 = z3 ^ t54
+  t60 = t46 ^ t57
+  t61 = z14 ^ t57
+  t62 = t52 ^ t58
+  t63 = t49 ^ t58
+  t64 = z4 ^ t59
+  t65 = t61 ^ t62
+  t66 = z1 ^ t63
+  s0  = t59 ^ t63
+  s6  = (t56 ^ t62) ^ -1
+  s7  = (t48 ^ t60) ^ -1
+  t67 = t64 ^ t65
+  s3  = t53 ^ t66
+  s4  = t51 ^ t66
+  s5  = t47 ^ t65
+  s1  = (t64 ^ s3) ^ -1
+  s2  = (t55 ^ t67) ^ -1
+
+  // Map MSB-first s0..s7 back to LSB-first q[0..7]
+  q[7] = s0; q[6] = s1; q[5] = s2; q[4] = s3
+  q[3] = s4; q[2] = s5; q[1] = s6; q[0] = s7
+  return 0
+end
+
+// Constant-time 4-byte SubWord via bitsliced circuit (4 bytes packed into bits 0..3).
+fn _aes_subword_be32 (w: i64) -> i64 effects(read,write)
+  b0 = (w >> 24) & 255
+  b1 = (w >> 16) & 255
+  b2 = (w >> 8) & 255
+  b3 = w & 255
+  q = stack_array i64 8
+  for bit in 0..8
+    q[bit] = ((b0 >> bit) & 1) | (((b1 >> bit) & 1) << 1) | (((b2 >> bit) & 1) << 2) | (((b3 >> bit) & 1) << 3)
+  end
+  _ = _aes_sbox_bs q
+  o0 = 0; o1 = 0; o2 = 0; o3 = 0
+  for bit in 0..8
+    v = q[bit]
+    o0 = o0 | ((v & 1) << bit)
+    o1 = o1 | (((v >> 1) & 1) << bit)
+    o2 = o2 | (((v >> 2) & 1) << bit)
+    o3 = o3 | (((v >> 3) & 1) << bit)
+  end
+  return (o0 << 24) | (o1 << 16) | (o2 << 8) | o3
+end
+
+fn _aes_load_be32 (p: ptr u8, off: i64) -> i64 effects(read)
+  return ((p[off] & 255) << 24) | ((p[off + 1] & 255) << 16) | ((p[off + 2] & 255) << 8) | (p[off + 3] & 255)
+end
+
+fn _aes_load_be64 (p: ptr u8, off: i64) -> i64 effects(read)
+  hi = _aes_load_be32 p off
+  lo = _aes_load_be32 p (off + 4)
+  return (hi << 32) | (lo & 0xFFFFFFFF)
+end
+
+fn _aes_store_be64 (p: ptr u8, off: i64, v: i64) -> i64 effects(write)
+  p[off]     = (ushr v 56) & 255
+  p[off + 1] = (ushr v 48) & 255
+  p[off + 2] = (ushr v 40) & 255
+  p[off + 3] = (ushr v 32) & 255
+  p[off + 4] = (ushr v 24) & 255
+  p[off + 5] = (ushr v 16) & 255
+  p[off + 6] = (ushr v 8) & 255
+  p[off + 7] = v & 255
+  return 0
+end
+
+// Pack a 16-byte round key into 8 bitplanes replicated across all 4 16-bit lanes.
+fn _aes_pack_rk_bs (rk_bs: ptr i64, rk_off: i64, w0: i64, w1: i64, w2: i64, w3: i64) -> i64 effects(write)
+  // Byte order: col c (0..3), row r (0..3) at bit (c*4 + r)
+  for bit in 0..8
+    lane = 0
+    // col 0 = w0 (bytes MSB..LSB = rows 0..3)
+    lane = lane | (((w0 >> (24 + bit)) & 1) << 0)
+    lane = lane | (((w0 >> (16 + bit)) & 1) << 1)
+    lane = lane | (((w0 >> (8 + bit)) & 1) << 2)
+    lane = lane | (((w0 >> bit) & 1) << 3)
+    // col 1 = w1
+    lane = lane | (((w1 >> (24 + bit)) & 1) << 4)
+    lane = lane | (((w1 >> (16 + bit)) & 1) << 5)
+    lane = lane | (((w1 >> (8 + bit)) & 1) << 6)
+    lane = lane | (((w1 >> bit) & 1) << 7)
+    // col 2 = w2
+    lane = lane | (((w2 >> (24 + bit)) & 1) << 8)
+    lane = lane | (((w2 >> (16 + bit)) & 1) << 9)
+    lane = lane | (((w2 >> (8 + bit)) & 1) << 10)
+    lane = lane | (((w2 >> bit) & 1) << 11)
+    // col 3 = w3
+    lane = lane | (((w3 >> (24 + bit)) & 1) << 12)
+    lane = lane | (((w3 >> (16 + bit)) & 1) << 13)
+    lane = lane | (((w3 >> (8 + bit)) & 1) << 14)
+    lane = lane | (((w3 >> bit) & 1) << 15)
+    rk_bs[rk_off + bit] = lane | (lane << 16) | (lane << 32) | (lane << 48)
+  end
+  return 0
+end
+
+// Expand AES-128 (nk=4, nr=10 -> 11 round keys = 88 i64s) or AES-256 (nk=8, nr=14 -> 15 round keys = 120 i64s)
+// into pre-bitsliced 4-lane round keys `rk_bs`.
+fn _aes_expand_key_bs (rk_bs: ptr i64, key: ptr u8, nk: i64) -> i64 effects(read,write)
+  nr = nk + 6
+  nw = (nr + 1) * 4
+  w = stack_array i64 60
+  for i in 0..nk
+    w[i] = _aes_load_be32 key (i << 2)
+  end
+  rcon = 1
+  mask_nk = nk - 1
+  for i in nk..nw
+    temp = w[i - 1]
+    if (i & mask_nk) == 0
+      rot = ((temp << 8) | (ushr temp 24)) & 0xFFFFFFFF
+      temp = (_aes_subword_be32 rot) ^ (rcon << 24)
+      rcon = (rcon << 1) ^ (if (rcon & 0x80) != 0 then 0x11B else 0 end)
+    elif nk == 8 && (i & 7) == 4
+      temp = _aes_subword_be32 temp
+    end
+    w[i] = (w[i - nk] ^ temp) & 0xFFFFFFFF
+  end
+  for r in 0..(nr + 1)
+    ri = r << 2
+    _ = _aes_pack_rk_bs rk_bs (r << 3) w[ri] w[ri + 1] w[ri + 2] w[ri + 3]
+  end
+  for i in 0..60; w[i] = 0; end
+  return nr
+end
+
+// Bitslice 4 16-byte blocks (`in64[0..63]`) into 8 64-bit bitplanes `q[0..7]`.
+// Block `blk` (0..3), byte `j` (0..15) maps to bit `(blk << 4) | j`.
+fn _aes_pack_4blocks (q: ptr i64, in64: ptr u8) -> i64 effects(read,write)
+  for b in 0..8; q[b] = 0; end
+  for blk in 0..4
+    base = blk << 4
+    sh_blk = blk << 4
+    for j in 0..16
+      v = in64[base + j] & 255
+      sh = sh_blk + j
+      q[0] = q[0] | ((v & 1) << sh)
+      q[1] = q[1] | (((v >> 1) & 1) << sh)
+      q[2] = q[2] | (((v >> 2) & 1) << sh)
+      q[3] = q[3] | (((v >> 3) & 1) << sh)
+      q[4] = q[4] | (((v >> 4) & 1) << sh)
+      q[5] = q[5] | (((v >> 5) & 1) << sh)
+      q[6] = q[6] | (((v >> 6) & 1) << sh)
+      q[7] = q[7] | (((v >> 7) & 1) << sh)
+    end
+  end
+  return 0
+end
+
+fn _aes_unpack_4blocks (out64: ptr u8, q: ptr i64, nblocks: i64) -> i64 effects(read,write)
+  q0 = q[0]; q1 = q[1]; q2 = q[2]; q3 = q[3]
+  q4 = q[4]; q5 = q[5]; q6 = q[6]; q7 = q[7]
+  for blk in 0..nblocks
+    base = blk << 4
+    sh_blk = blk << 4
+    for j in 0..16
+      sh = sh_blk + j
+      v = ((ushr q0 sh) & 1)
+      v = v | (((ushr q1 sh) & 1) << 1)
+      v = v | (((ushr q2 sh) & 1) << 2)
+      v = v | (((ushr q3 sh) & 1) << 3)
+      v = v | (((ushr q4 sh) & 1) << 4)
+      v = v | (((ushr q5 sh) & 1) << 5)
+      v = v | (((ushr q6 sh) & 1) << 6)
+      v = v | (((ushr q7 sh) & 1) << 7)
+      out64[base + j] = v
+    end
+  end
+  return 0
+end
+
+// ShiftRows across all 4 16-bit lanes in parallel.
+fn _aes_shift_rows_bs (q: ptr i64) -> i64 effects(read,write)
+  m_r0  = 0x1111111111111111
+  m_r1a = 0x2220222022202220
+  m_r1b = 0x0002000200020002
+  m_r2a = 0x4400440044004400
+  m_r2b = 0x0044004400440044
+  m_r3a = (0x8000 << 48) | (0x8000 << 32) | (0x8000 << 16) | 0x8000
+  m_r3b = 0x0888088808880888
+  for b in 0..8
+    x = q[b]
+    r0 = x & m_r0
+    r1 = (ushr (x & m_r1a) 4) | ((x & m_r1b) << 12)
+    r2 = (ushr (x & m_r2a) 8) | ((x & m_r2b) << 8)
+    r3 = (ushr (x & m_r3a) 12) | ((x & m_r3b) << 4)
+    q[b] = r0 | r1 | r2 | r3
+  end
+  return 0
+end
+
+// MixColumns across all 4 16-bit lanes in parallel.
+fn _aes_mix_columns_bs (q: ptr i64) -> i64 effects(read,write)
+  m_e = (0xEEEE << 48) | (0xEEEE << 32) | (0xEEEE << 16) | 0xEEEE
+  m_1 = 0x1111111111111111
+  m_c = (0xCCCC << 48) | (0xCCCC << 32) | (0xCCCC << 16) | 0xCCCC
+  m_3 = 0x3333333333333333
+  m_8 = (0x8888 << 48) | (0x8888 << 32) | (0x8888 << 16) | 0x8888
+  m_7 = 0x7777777777777777
+
+  q0 = q[0]; q1 = q[1]; q2 = q[2]; q3 = q[3]
+  q4 = q[4]; q5 = q[5]; q6 = q[6]; q7 = q[7]
+
+  r1_0 = (ushr (q0 & m_e) 1) | ((q0 & m_1) << 3)
+  r1_1 = (ushr (q1 & m_e) 1) | ((q1 & m_1) << 3)
+  r1_2 = (ushr (q2 & m_e) 1) | ((q2 & m_1) << 3)
+  r1_3 = (ushr (q3 & m_e) 1) | ((q3 & m_1) << 3)
+  r1_4 = (ushr (q4 & m_e) 1) | ((q4 & m_1) << 3)
+  r1_5 = (ushr (q5 & m_e) 1) | ((q5 & m_1) << 3)
+  r1_6 = (ushr (q6 & m_e) 1) | ((q6 & m_1) << 3)
+  r1_7 = (ushr (q7 & m_e) 1) | ((q7 & m_1) << 3)
+
+  r2_0 = (ushr (q0 & m_c) 2) | ((q0 & m_3) << 2)
+  r2_1 = (ushr (q1 & m_c) 2) | ((q1 & m_3) << 2)
+  r2_2 = (ushr (q2 & m_c) 2) | ((q2 & m_3) << 2)
+  r2_3 = (ushr (q3 & m_c) 2) | ((q3 & m_3) << 2)
+  r2_4 = (ushr (q4 & m_c) 2) | ((q4 & m_3) << 2)
+  r2_5 = (ushr (q5 & m_c) 2) | ((q5 & m_3) << 2)
+  r2_6 = (ushr (q6 & m_c) 2) | ((q6 & m_3) << 2)
+  r2_7 = (ushr (q7 & m_c) 2) | ((q7 & m_3) << 2)
+
+  r3_0 = (ushr (q0 & m_8) 3) | ((q0 & m_7) << 1)
+  r3_1 = (ushr (q1 & m_8) 3) | ((q1 & m_7) << 1)
+  r3_2 = (ushr (q2 & m_8) 3) | ((q2 & m_7) << 1)
+  r3_3 = (ushr (q3 & m_8) 3) | ((q3 & m_7) << 1)
+  r3_4 = (ushr (q4 & m_8) 3) | ((q4 & m_7) << 1)
+  r3_5 = (ushr (q5 & m_8) 3) | ((q5 & m_7) << 1)
+  r3_6 = (ushr (q6 & m_8) 3) | ((q6 & m_7) << 1)
+  r3_7 = (ushr (q7 & m_8) 3) | ((q7 & m_7) << 1)
+
+  t0 = q0 ^ r1_0; t1 = q1 ^ r1_1; t2 = q2 ^ r1_2; t3 = q3 ^ r1_3
+  t4 = q4 ^ r1_4; t5 = q5 ^ r1_5; t6 = q6 ^ r1_6; t7 = q7 ^ r1_7
+
+  // out[b] = xtime(t)[b] ^ r1[b] ^ r2[b] ^ r3[b]
+  q[0] = t7 ^ r1_0 ^ r2_0 ^ r3_0
+  q[1] = t0 ^ t7 ^ r1_1 ^ r2_1 ^ r3_1
+  q[2] = t1 ^ r1_2 ^ r2_2 ^ r3_2
+  q[3] = t2 ^ t7 ^ r1_3 ^ r2_3 ^ r3_3
+  q[4] = t3 ^ t7 ^ r1_4 ^ r2_4 ^ r3_4
+  q[5] = t4 ^ r1_5 ^ r2_5 ^ r3_5
+  q[6] = t5 ^ r1_6 ^ r2_6 ^ r3_6
+  q[7] = t6 ^ r1_7 ^ r2_7 ^ r3_7
+  return 0
+end
+
+// Encrypt up to 4 16-byte blocks in parallel using pre-expanded bitsliced round keys.
+fn _aes_encrypt_4blocks_bs (out64: ptr u8, in64: ptr u8, nblocks: i64, rk_bs: ptr i64, nr: i64) -> i64 effects(read,write)
+  q = stack_array i64 8
+  _ = _aes_pack_4blocks q in64
+  for b in 0..8
+    q[b] = q[b] ^ rk_bs[b]
+  end
+  for r in 1..nr
+    _ = _aes_sbox_bs q
+    _ = _aes_shift_rows_bs q
+    _ = _aes_mix_columns_bs q
+    ro = r << 3
+    for b in 0..8
+      q[b] = q[b] ^ rk_bs[ro + b]
+    end
+  end
+  _ = _aes_sbox_bs q
+  _ = _aes_shift_rows_bs q
+  lo = nr << 3
+  for b in 0..8
+    q[b] = q[b] ^ rk_bs[lo + b]
+  end
+  _ = _aes_unpack_4blocks out64 q nblocks
+  return 0
+end
+
+// Encrypt a single 16-byte block with AES-128 (FIPS 197).
+fn aes128_encrypt_block (out16: ptr u8, in16: ptr u8, key16: ptr u8) -> i64 effects(read,write)
+  rk_bs = stack_array i64 88
+  _ = _aes_expand_key_bs rk_bs key16 4
+  buf_in = stack_array u8 64
+  buf_out = stack_array u8 64
+  mem_copy buf_in in16 16
+  for i in 16..64; buf_in[i] = 0; end
+  _ = _aes_encrypt_4blocks_bs buf_out buf_in 1 rk_bs 10
+  mem_copy out16 buf_out 16
+  for i in 0..88; rk_bs[i] = 0; end
+  return 16
+end
+
+// Encrypt a single 16-byte block with AES-256 (FIPS 197).
+fn aes256_encrypt_block (out16: ptr u8, in16: ptr u8, key32: ptr u8) -> i64 effects(read,write)
+  rk_bs = stack_array i64 120
+  _ = _aes_expand_key_bs rk_bs key32 8
+  buf_in = stack_array u8 64
+  buf_out = stack_array u8 64
+  mem_copy buf_in in16 16
+  for i in 16..64; buf_in[i] = 0; end
+  _ = _aes_encrypt_4blocks_bs buf_out buf_in 1 rk_bs 14
+  mem_copy out16 buf_out 16
+  for i in 0..120; rk_bs[i] = 0; end
+  return 16
+end
+
+// ---- Constant-time branchless GHASH over GF(2^128) (NIST SP 800-38D) ----
+// Uses BearSSL-style 4-bit-spaced 32x32->64 carryless multiply + Karatsuba
+// (zero lookup tables, zero branches, zero loops per GF(2^128) multiply).
+
+fn _clmul32 (x: i64, y: i64) -> i64 effects(pure)
+  x0 = x & 0x11111111; x1 = x & 0x22222222; x2 = x & 0x44444444; x3 = x & 0x88888888
+  y0 = y & 0x11111111; y1 = y & 0x22222222; y2 = y & 0x44444444; y3 = y & 0x88888888
+  m0 = 0x1111111111111111
+  m1 = 0x2222222222222222
+  m2 = 0x4444444444444444
+  m3 = (0x8888 << 48) | (0x8888 << 32) | (0x8888 << 16) | 0x8888
+  z0 = ((x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)) & m0
+  z1 = ((x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)) & m1
+  z2 = ((x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)) & m2
+  z3 = ((x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)) & m3
+  return z0 | z1 | z2 | z3
+end
+
+fn _bitrev64 (x: i64) -> i64 effects(pure)
+  m55 = 0x5555555555555555
+  m33 = 0x3333333333333333
+  m0f = 0x0F0F0F0F0F0F0F0F
+  m00 = 0x00FF00FF00FF00FF
+  mff = 0x0000FFFF0000FFFF
+  v = ((x & m55) << 1) | ((ushr x 1) & m55)
+  v = ((v & m33) << 2) | ((ushr v 2) & m33)
+  v = ((v & m0f) << 4) | ((ushr v 4) & m0f)
+  v = ((v & m00) << 8) | ((ushr v 8) & m00)
+  v = ((v & mff) << 16) | ((ushr v 16) & mff)
+  return (v << 32) | (ushr v 32)
+end
+
+// Multiply two GF(2^128) elements in bit-reversed polynomial form (bit 0 = x^0 .. bit 127 = x^127)
+// modulo x^128 + x^7 + x^2 + x + 1, storing (hi, lo) in z[0..1].
+fn _gf128_mul_rev (z: ptr i64, a_hi: i64, a_lo: i64, b_hi: i64, b_lo: i64) -> i64 effects(write)
+  // Karatsuba 64x64: lo = a_lo * b_lo
+  al0 = a_lo & 0xFFFFFFFF; al1 = ushr a_lo 32
+  bl0 = b_lo & 0xFFFFFFFF; bl1 = ushr b_lo 32
+  p0 = _clmul32 al0 bl0
+  p1 = _clmul32 al1 bl1
+  pm = (_clmul32 (al0 ^ al1) (bl0 ^ bl1)) ^ p0 ^ p1
+  z0 = p0 ^ (pm << 32)
+  z1a = p1 ^ (ushr pm 32)
+
+  // Karatsuba 64x64: hi = a_hi * b_hi
+  ah0 = a_hi & 0xFFFFFFFF; ah1 = ushr a_hi 32
+  bh0 = b_hi & 0xFFFFFFFF; bh1 = ushr b_hi 32
+  q0 = _clmul32 ah0 bh0
+  q1 = _clmul32 ah1 bh1
+  qm = (_clmul32 (ah0 ^ ah1) (bh0 ^ bh1)) ^ q0 ^ q1
+  z2a = q0 ^ (qm << 32)
+  z3 = q1 ^ (ushr qm 32)
+
+  // Karatsuba 64x64: mid = (a_lo ^ a_hi) * (b_lo ^ b_hi)
+  am0 = al0 ^ ah0; am1 = al1 ^ ah1
+  bm0 = bl0 ^ bh0; bm1 = bl1 ^ bh1
+  r0 = _clmul32 am0 bm0
+  r1 = _clmul32 am1 bm1
+  rm = (_clmul32 (am0 ^ am1) (bm0 ^ bm1)) ^ r0 ^ r1
+  mlo = (r0 ^ (rm << 32)) ^ z0 ^ z2a
+  mhi = (r1 ^ (ushr rm 32)) ^ z1a ^ z3
+
+  z1 = z1a ^ mlo
+  z2 = z2a ^ mhi
+
+  // Reduce 256-bit (z3, z2, z1, z0) mod x^128 + x^7 + x^2 + x + 1
+  z1 = z1 ^ (z3 << 7) ^ (z3 << 2) ^ (z3 << 1) ^ z3
+  z2 = z2 ^ (ushr z3 57) ^ (ushr z3 62) ^ (ushr z3 63)
+  z0 = z0 ^ (z2 << 7) ^ (z2 << 2) ^ (z2 << 1) ^ z2
+  z1 = z1 ^ (ushr z2 57) ^ (ushr z2 62) ^ (ushr z2 63)
+
+  z[0] = z1
+  z[1] = z0
+  return 0
+end
+
+fn _ghash_update_blocks (y: ptr i64, hr_hi: i64, hr_lo: i64, data: ptr? u8, len: i64) -> i64 effects(read,write)
+  if data == 0; return 0; end
+  if len <= 0; return 0; end
+  pos = 0
+  while pos + 16 <= len
+    b_hi = _aes_load_be64 data pos
+    b_lo = _aes_load_be64 data (pos + 8)
+    _ = _gf128_mul_rev y (y[0] ^ (_bitrev64 b_lo)) (y[1] ^ (_bitrev64 b_hi)) hr_hi hr_lo
+    pos += 16
+  end
+  rem = len - pos
+  if rem > 0
+    blk = stack_array u8 16
+    mem_copy blk (ptr_add data pos) rem
+    for i in rem..16; blk[i] = 0; end
+    b_hi = _aes_load_be64 blk 0
+    b_lo = _aes_load_be64 blk 8
+    _ = _gf128_mul_rev y (y[0] ^ (_bitrev64 b_lo)) (y[1] ^ (_bitrev64 b_hi)) hr_hi hr_lo
+  end
+  return 0
+end
+
+// Increment the low 32-bit big-endian counter of a 16-byte GCM counter block (inc_32).
+fn _gcm_inc32 (ctr16: ptr u8) -> i64 effects(read,write)
+  c = (_aes_load_be32 ctr16 12) + 1
+  ctr16[12] = (c >> 24) & 255
+  ctr16[13] = (c >> 16) & 255
+  ctr16[14] = (c >> 8) & 255
+  ctr16[15] = c & 255
+  return 0
+end
+
+// 4-block parallel GCTR encryption/decryption (supports in-place `out == input`).
+fn _gcm_gctr (out: ptr? u8, input: ptr? u8, len: i64, icb16: ptr u8, rk_bs: ptr i64, nr: i64) -> i64 effects(read,write)
+  if len <= 0; return 0; end
+  if out == 0; return -1; end
+  if input == 0; return -1; end
+
+  ctr = stack_array u8 16
+  mem_copy ctr icb16 16
+  in4 = stack_array u8 64
+  ks4 = stack_array u8 64
+  ks64: ptr i64 = ptr_cast(i64, ks4)
+
+  pos = 0
+  while pos < len
+    rem = len - pos
+    nb = if rem >= 64 then 4 else ((rem + 15) >> 4) end
+    for b in 0..nb
+      boff = b << 4
+      for j in 0..16
+        in4[boff + j] = ctr[j]
+      end
+      _ = _gcm_inc32 ctr
+    end
+    for i in (nb << 4)..64; in4[i] = 0; end
+    _ = _aes_encrypt_4blocks_bs ks4 in4 nb rk_bs nr
+    if rem >= 64
+      po64: ptr i64 = ptr_cast(i64, ptr_add out pos)
+      pi64: ptr i64 = ptr_cast(i64, ptr_add input pos)
+      for w in 0..8
+        po64[w] = pi64[w] ^ ks64[w]
+      end
+      pos += 64
+    else
+      for j in 0..rem
+        out[pos + j] = input[pos + j] ^ ks4[j]
+      end
+      pos += rem
+    end
+  end
+  _ = ct_zero_ptr ks4 64
+  return len
+end
+
+// Compute J0 per NIST SP 800-38D §7.1 (96-bit fast path + arbitrary IV GHASH).
+fn _gcm_derive_j0 (j0: ptr u8, iv: ptr u8, iv_len: i64, hr_hi: i64, hr_lo: i64) -> i64 effects(read,write)
+  if iv_len == 12
+    mem_copy j0 iv 12
+    j0[12] = 0; j0[13] = 0; j0[14] = 0; j0[15] = 1
+    return 0
+  end
+  y = stack_array i64 2
+  y[0] = 0; y[1] = 0
+  _ = _ghash_update_blocks y hr_hi hr_lo iv iv_len
+  _ = _gf128_mul_rev y (y[0] ^ (_bitrev64 (iv_len << 3))) y[1] hr_hi hr_lo
+  _ = _aes_store_be64 j0 0 (_bitrev64 y[1])
+  _ = _aes_store_be64 j0 8 (_bitrev64 y[0])
+  return 0
+end
+
+fn _aes_gcm_seal_core (ct: ptr? u8, tag16: ptr u8, key: ptr u8, nk: i64, iv: ptr u8, iv_len: i64, aad: ptr? u8, aad_len: i64, pt: ptr? u8, pt_len: i64) -> i64 effects(read,write)
+  if iv_len <= 0 || aad_len < 0 || pt_len < 0; return 0; end
+  if aad_len > 0 && aad == 0; return 0; end
+  if pt_len > 0 && (pt == 0 || ct == 0); return 0; end
+
+  rk_bs = stack_array i64 120
+  nr = _aes_expand_key_bs rk_bs key nk
+
+  // Compute H = AES_K(0^128) in bit-reversed GF(2^128) polynomial order
+  z64 = stack_array u8 64
+  h64 = stack_array u8 64
+  for i in 0..64; z64[i] = 0; end
+  _ = _aes_encrypt_4blocks_bs h64 z64 1 rk_bs nr
+  hr_hi = _bitrev64 (_aes_load_be64 h64 8)
+  hr_lo = _bitrev64 (_aes_load_be64 h64 0)
+
+  j0 = stack_array u8 16
+  _ = _gcm_derive_j0 j0 iv iv_len hr_hi hr_lo
+
+  // Encrypt plaintext starting at inc_32(J0)
+  if pt_len > 0
+    icb = stack_array u8 16
+    mem_copy icb j0 16
+    _ = _gcm_inc32 icb
+    _ = _gcm_gctr ct pt pt_len icb rk_bs nr
+  end
+
+  // Compute S = GHASH_H(AAD || pad || CT || pad || [len(AAD)]_64 || [len(CT)]_64)
+  y = stack_array i64 2
+  y[0] = 0; y[1] = 0
+  if aad_len > 0
+    _ = _ghash_update_blocks y hr_hi hr_lo aad aad_len
+  end
+  if pt_len > 0
+    _ = _ghash_update_blocks y hr_hi hr_lo ct pt_len
+  end
+  _ = _gf128_mul_rev y (y[0] ^ (_bitrev64 (pt_len << 3))) (y[1] ^ (_bitrev64 (aad_len << 3))) hr_hi hr_lo
+  s_hi = _bitrev64 y[1]
+  s_lo = _bitrev64 y[0]
+
+  // Tag = E_K(J0) ^ S
+  mem_copy z64 j0 16
+  for i in 16..64; z64[i] = 0; end
+  _ = _aes_encrypt_4blocks_bs h64 z64 1 rk_bs nr
+  ej_hi = _aes_load_be64 h64 0
+  ej_lo = _aes_load_be64 h64 8
+  _ = _aes_store_be64 tag16 0 (ej_hi ^ s_hi)
+  _ = _aes_store_be64 tag16 8 (ej_lo ^ s_lo)
+
+  for i in 0..120; rk_bs[i] = 0; end
+  _ = ct_zero_ptr h64 64
+  return 1
+end
+
+fn _aes_gcm_open_core (pt: ptr? u8, key: ptr u8, nk: i64, iv: ptr u8, iv_len: i64, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64, tag16: ptr u8) -> i64 effects(read,write)
+  if iv_len <= 0 || aad_len < 0 || ct_len < 0; return 0; end
+  if aad_len > 0 && aad == 0; return 0; end
+  if ct_len > 0 && (ct == 0 || pt == 0); return 0; end
+
+  rk_bs = stack_array i64 120
+  nr = _aes_expand_key_bs rk_bs key nk
+
+  z64 = stack_array u8 64
+  h64 = stack_array u8 64
+  for i in 0..64; z64[i] = 0; end
+  _ = _aes_encrypt_4blocks_bs h64 z64 1 rk_bs nr
+  hr_hi = _bitrev64 (_aes_load_be64 h64 8)
+  hr_lo = _bitrev64 (_aes_load_be64 h64 0)
+
+  j0 = stack_array u8 16
+  _ = _gcm_derive_j0 j0 iv iv_len hr_hi hr_lo
+
+  // Verify GHASH tag BEFORE decrypting (zero unauthenticated plaintext exposure)
+  y = stack_array i64 2
+  y[0] = 0; y[1] = 0
+  if aad_len > 0
+    _ = _ghash_update_blocks y hr_hi hr_lo aad aad_len
+  end
+  if ct_len > 0
+    _ = _ghash_update_blocks y hr_hi hr_lo ct ct_len
+  end
+  _ = _gf128_mul_rev y (y[0] ^ (_bitrev64 (ct_len << 3))) (y[1] ^ (_bitrev64 (aad_len << 3))) hr_hi hr_lo
+  s_hi = _bitrev64 y[1]
+  s_lo = _bitrev64 y[0]
+
+  mem_copy z64 j0 16
+  for i in 16..64; z64[i] = 0; end
+  _ = _aes_encrypt_4blocks_bs h64 z64 1 rk_bs nr
+  ej_hi = _aes_load_be64 h64 0
+  ej_lo = _aes_load_be64 h64 8
+
+  expected = stack_array u8 16
+  _ = _aes_store_be64 expected 0 (ej_hi ^ s_hi)
+  _ = _aes_store_be64 expected 8 (ej_lo ^ s_lo)
+  ok = ct_eq_ptr expected tag16 16
+  _ = ct_zero_ptr expected 16
+
+  if ok != 0 && ct_len > 0
+    icb = stack_array u8 16
+    mem_copy icb j0 16
+    _ = _gcm_inc32 icb
+    _ = _gcm_gctr pt ct ct_len icb rk_bs nr
+  end
+
+  for i in 0..120; rk_bs[i] = 0; end
+  _ = ct_zero_ptr h64 64
+  return ok
+end
+
+// AES-128-GCM authenticated encryption (NIST SP 800-38D). Returns 1 on success, 0 on error.
+fn aes128_gcm_seal (ct: ptr? u8, tag16: ptr u8, key16: ptr u8, iv: ptr u8, iv_len: i64, aad: ptr? u8, aad_len: i64, pt: ptr? u8, pt_len: i64) -> i64 effects(read,write)
+  return _aes_gcm_seal_core ct tag16 key16 4 iv iv_len aad aad_len pt pt_len
+end
+
+// AES-128-GCM authenticated decryption (verifies tag in constant time before decrypting).
+// Returns 1 if authentic, 0 if tag mismatch or invalid arguments.
+fn aes128_gcm_open (pt: ptr? u8, key16: ptr u8, iv: ptr u8, iv_len: i64, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64, tag16: ptr u8) -> i64 effects(read,write)
+  return _aes_gcm_open_core pt key16 4 iv iv_len aad aad_len ct ct_len tag16
+end
+
+// AES-256-GCM authenticated encryption (NIST SP 800-38D). Returns 1 on success, 0 on error.
+fn aes256_gcm_seal (ct: ptr? u8, tag16: ptr u8, key32: ptr u8, iv: ptr u8, iv_len: i64, aad: ptr? u8, aad_len: i64, pt: ptr? u8, pt_len: i64) -> i64 effects(read,write)
+  return _aes_gcm_seal_core ct tag16 key32 8 iv iv_len aad aad_len pt pt_len
+end
+
+// AES-256-GCM authenticated decryption (verifies tag in constant time before decrypting).
+// Returns 1 if authentic, 0 if tag mismatch or invalid arguments.
+fn aes256_gcm_open (pt: ptr? u8, key32: ptr u8, iv: ptr u8, iv_len: i64, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64, tag16: ptr u8) -> i64 effects(read,write)
+  return _aes_gcm_open_core pt key32 8 iv iv_len aad aad_len ct ct_len tag16
+end

@@ -710,6 +710,128 @@ fn crypto_sha256_hex (data_p, data_len) effects(read,write,alloc)
 fn crypto_sha256_bytes_hex (b:bytes) effects(read,write,alloc)
   crypto_sha256_hex (bytes_as_ptr b) (bytes_len b)
 
+// ---- Zero-allocation ptr u8 + streaming SHA-256 API (RFD0039 / TLS 1.3) ----
+// Caller provides `st = stack_array i64 SHA256_STREAM_WORDS` (18 x i64 = 144 bytes):
+//   st[0..7]  = H0..H7 (32-bit state words in low 32 bits)
+//   st[8..15] = 64-byte pending block buffer
+//   st[16]    = pending byte count (0..63)
+//   st[17]    = total bytes processed
+const SHA256_STREAM_WORDS = 18
+
+fn _sha256_store_be32 (out: ptr u8, off: i64, v: i64) -> i64 effects(write)
+  out[off]     = (v >> 24) & 255
+  out[off + 1] = (v >> 16) & 255
+  out[off + 2] = (v >> 8) & 255
+  out[off + 3] = v & 255
+  return 0
+end
+
+fn sha256_init_state (st: ptr i64) -> i64 effects(write)
+  st[0] = 1779033703
+  st[1] = 3144134277
+  st[2] = 1013904242
+  st[3] = 2773480762
+  st[4] = 1359893119
+  st[5] = 2600822924
+  st[6] = 528734635
+  st[7] = 1541459225
+  return 0
+end
+
+fn sha256_compress_blocks (st: ptr i64, data_p: ptr u8, num_blocks: i64) -> i64 effects(read,write)
+  if num_blocks <= 0; return 0; end
+  _sha256_compress_blocks st data_p num_blocks
+  return 0
+end
+
+fn sha256_stream_init (st: ptr i64) -> i64 effects(write)
+  _ = sha256_init_state st
+  st[16] = 0
+  st[17] = 0
+  return 0
+end
+
+fn sha256_stream_update (st: ptr i64, data_p: ptr? u8, data_len: i64) -> i64 effects(read,write)
+  if data_p == 0; return 0; end
+  if data_len <= 0; return 0; end
+  buf: ptr u8 = ptr_cast(u8, ptr_add st 8)
+  blen = st[16]
+  st[17] = st[17] + data_len
+  pos = 0
+  if blen > 0
+    need = 64 - blen
+    if data_len < need
+      mem_copy (ptr_add buf blen) data_p data_len
+      st[16] = blen + data_len
+      return 0
+    end
+    mem_copy (ptr_add buf blen) data_p need
+    _sha256_compress_blocks st buf 1
+    pos = need
+    st[16] = 0
+  end
+  rem = data_len - pos
+  nblk = rem >> 6
+  if nblk > 0
+    _sha256_compress_blocks st (ptr_add data_p pos) nblk
+    pos = pos + (nblk << 6)
+    rem = data_len - pos
+  end
+  if rem > 0
+    mem_copy buf (ptr_add data_p pos) rem
+    st[16] = rem
+  end
+  return 0
+end
+
+fn sha256_stream_final (st: ptr i64, out32: ptr u8) -> i64 effects(read,write)
+  buf: ptr u8 = ptr_cast(u8, ptr_add st 8)
+  blen = st[16]
+  bit_len = st[17] << 3
+  pad = stack_array u8 128
+  if blen > 0; mem_copy pad buf blen; end
+  pad[blen] = 0x80
+  total_pad = if blen < 56 then 64 else 128 end
+  for i in (blen + 1)..(total_pad - 8)
+    pad[i] = 0
+  end
+  lo_off = total_pad - 8
+  pad[lo_off]     = (bit_len >> 56) & 255
+  pad[lo_off + 1] = (bit_len >> 48) & 255
+  pad[lo_off + 2] = (bit_len >> 40) & 255
+  pad[lo_off + 3] = (bit_len >> 32) & 255
+  pad[lo_off + 4] = (bit_len >> 24) & 255
+  pad[lo_off + 5] = (bit_len >> 16) & 255
+  pad[lo_off + 6] = (bit_len >> 8) & 255
+  pad[lo_off + 7] = bit_len & 255
+  _sha256_compress_blocks st pad (total_pad >> 6)
+  for i in 0..8
+    _ = _sha256_store_be32 out32 (i << 2) st[i]
+  end
+  return 32
+end
+
+// Non-destructive transcript snapshot (copies stream state on stack and finalizes).
+fn sha256_stream_snapshot (st: ptr i64, out32: ptr u8) -> i64 effects(read,write)
+  tmp = stack_array i64 18
+  for i in 0..18
+    tmp[i] = st[i]
+  end
+  return sha256_stream_final tmp out32
+end
+
+// Zero-allocation one-shot SHA-256 digest into caller-provided 32-byte buffer.
+// Returns 32 on success, 0 on negative length or null data with positive length.
+fn sha256_digest (out32: ptr u8, data_p: ptr? u8, data_len: i64) -> i64 effects(read,write)
+  if data_len < 0 || (data_len > 0 && data_p == 0); return 0; end
+  st = stack_array i64 18
+  _ = sha256_stream_init st
+  if data_len > 0
+    _ = sha256_stream_update st data_p data_len
+  end
+  return sha256_stream_final st out32
+end
+
 test sha224_nist_vectors
   h0 = sha224_hex "" 0
   assert (str_eq (bytes_as_ptr h0) (bytes_len h0) "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f")
