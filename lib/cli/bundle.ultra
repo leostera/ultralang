@@ -1,18 +1,20 @@
-// UltraLang CLI: `ultrac bundle` — Native OS Installer Packager
-// Supports: deb | rpm | appimage | dmg | pkg | msi | msix | zip
+// UltraLang CLI: `ultra bundle` / `ultrac bundle` — Native OS & Cloudflare Worker Packager
+// Supports: deb | rpm | appimage | dmg | pkg | msi | msix | zip | cf-worker
 
 use binfmt/pkg
+use cf/bundle
 use compiler
 use compiler/loader
+use compiler/target_desc
 use compiler/targets
 
 fn _cb_usage () -> i64 effects(read,io)
-  io_write 1 "Usage: ultrac bundle --format <deb|rpm|appimage|dmg|pkg|msi|msix|zip> [options] -o <out>\n"
+  io_write 1 "Usage: ultra bundle --format <deb|rpm|appimage|dmg|pkg|msi|msix|zip|cf-worker> [options] -o <out>\n"
   io_write 1 "  --binary <path>       Compiled native executable (required for deb/rpm/appimage/msi/msix/zip unless --prefix)\n"
   io_write 1 "  --prefix <dir>        Staged toolchain prefix (bin/ + share/) for full-toolchain installers\n"
   io_write 1 "  --app <Foo.app>       Built macOS .app bundle directory (required for dmg/pkg)\n"
   io_write 1 "  --id <bundle.id>      Application ID (default: dev.ultralang.App)\n"
-  io_write 1 "  --name <Display>      Display name (default: UltraLang App)\n"
+  io_write 1 "  --name <Display>      Display name (or Worker name for cf-worker)\n"
   io_write 1 "  --exec <name>         Executable filename (default: ultraapp)\n"
   io_write 1 "  --pkg-name <name>     Optional lowercase package name override (defaults to --exec)\n"
   io_write 1 "  --version <M.m>       Two-part version string (default: 0.89)\n"
@@ -20,7 +22,9 @@ fn _cb_usage () -> i64 effects(read,io)
   io_write 1 "  --icon <icon.png>     Optional PNG icon path (falls back to built-in emblem)\n"
   io_write 1 "  --maintainer <text>   Maintainer string\n"
   io_write 1 "  --description <text>  One-line description\n"
-  io_write 1 "  -o <out>              Output installer path\n"
+  io_write 1 "  cf-worker options: <entry.ultra> --account <id> --route <pattern> --zone <zone>\n"
+  io_write 1 "                     [--do-class <Class> --do-binding <NAME>] [--compat-date <YYYY-MM-DD>] [--lib-dir <dir>] [--verify-opt]\n"
+  io_write 1 "  -o <out>              Output installer path (or Build Output root dir for cf-worker)\n"
   return 0
 end
 
@@ -162,6 +166,96 @@ fn _cb_compile_appimage_runtime (is_arm64:i64) -> bytes effects(read,write,alloc
   return native_target_emit_profile_ex u tid 0 1
 end
 
+fn _cb_cstr (b:bytes) -> ptr u8 effects(read,write,alloc,trap)
+  n = bytes_len b
+  c = bytes_new (n + 1)
+  if n > 0
+    bytes_push c (bytes_as_ptr b) n
+  end
+  bytes_push_u8 c 0
+  return ptr_cast(u8, bytes_as_ptr c)
+end
+
+fn _cb_build_cf_worker (entry_b:bytes, lib_b:bytes, acc_b:bytes, route_b:bytes, zone_b:bytes, wname_b:bytes, cdate_b:bytes, docls_b:bytes, dobind_b:bytes, out_b:bytes, verify_opt:i64) -> i64 effects(read,write,alloc,io,trap)
+  if (bytes_len entry_b) == 0 || (bytes_len acc_b) == 0 || (bytes_len route_b) == 0 || (bytes_len zone_b) == 0
+    io_write 2 "ultra bundle (cf-worker): requires <entry.ultra>, --account <id>, --route <pattern>, --zone <zone>, and -o <dir>\n"
+    return 1
+  end
+  if (bytes_len lib_b) == 0
+    uc_cli_default_lib_dir lib_b
+  end
+
+  loader:UltracLoader = uc_loader_new (bytes_as_ptr lib_b) (bytes_len lib_b)
+  project = bytes_new 4096
+  if (uc_load_target loader (bytes_as_ptr entry_b) (bytes_len entry_b) project) == 0
+    io_write 2 "ultra bundle (cf-worker): load failed: "
+    io_write 2 loader.err_buf
+    io_write 2 "\n"
+    return 1
+  end
+
+  u:UltraEnv = ultra_new
+  ultra_set_verify_opt u verify_opt
+  msrc:bytes = loader.merged
+  if (ultra_compile u (bytes_as_ptr msrc) (bytes_len msrc)) != 1
+    io_write 2 "ultra bundle (cf-worker): compile failed: "
+    io_write 2 u.err_buf
+    io_write 2 "\n"
+    return 1
+  end
+
+  // Target 8 = bare WebAssembly 1.0 (zero WASI), strip_capsule = 1 (--strip),
+  // export-rooted DCE + Workers-tuned memory bounds (2..2048 pages = 128 KiB..128 MiB).
+  exps_b = bytes_new 128
+  bytes_push exps_b "cf_req_buf,cf_resp_buf,cf_resp_len,cf_resp_status,cf_resp_ct,worker_fetch"
+  if (bytes_len docls_b) > 0
+    bytes_push exps_b ",do_handle"
+  end
+  wopts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  wopts.exports_p = bytes_as_ptr exps_b
+  wopts.exports_l = bytes_len exps_b
+  wopts.min_pages = 2
+  wopts.max_pages = 2048
+  wasm_b:bytes = native_target_emit_wasm_ex u 8 (TD_PROF_DEFAULT) 1 wopts
+  wn = bytes_len wasm_b
+  if wn <= 0
+    io_write 2 "ultra bundle (cf-worker): failed to emit bare wasm module\n"
+    return 1
+  end
+
+  wname_use = bytes_new 64
+  if (bytes_len wname_b) > 0
+    bytes_push wname_use (bytes_as_ptr wname_b) (bytes_len wname_b)
+  else
+    bytes_push wname_use "ultra-worker"
+  end
+
+  spec:CfBundleSpec = cf_bundle_spec_new (_cb_cstr acc_b) (_cb_cstr wname_use) (_cb_cstr cdate_b) (_cb_cstr route_b) (_cb_cstr zone_b) (_cb_cstr docls_b) (_cb_cstr dobind_b) "worker.wasm" (_cb_cstr out_b)
+  rc = cf_bundle_emit spec
+  if rc != 0
+    io_write 2 "ultra bundle (cf-worker): cf_bundle_emit failed\n"
+    return 1
+  end
+
+  wpath = bytes_new 256
+  bytes_push wpath (bytes_as_ptr out_b) (bytes_len out_b)
+  bytes_push wpath "/v1/workers/default/bundle/worker.wasm"
+  wrc = file_write (bytes_as_ptr wpath) (bytes_len wpath) (bytes_as_ptr wasm_b) wn
+  if wrc < 0
+    io_write 2 "ultra bundle (cf-worker): failed to write worker.wasm\n"
+    return 1
+  end
+
+  msg = bytes_new 192
+  bytes_push msg "bundled cf-worker -> "
+  bytes_push msg (bytes_as_ptr out_b) (bytes_len out_b)
+  bytes_push msg "/v1 (worker.wasm: "
+  bytes_push_i64 msg wn
+  bytes_push msg " B)\n"
+  io_write 1 msg
+  return 0
+end
+
 fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
   base = uc_cli_arg_base
   argc = arg_count
@@ -170,20 +264,30 @@ fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
     return 1
   end
 
-  fmt_b  = bytes_new 16
-  bin_b  = bytes_new 128
-  pfx_b  = bytes_new 128
-  app_b  = bytes_new 128
-  out_b  = bytes_new 128
-  id_b   = bytes_new 64; bytes_push id_b "dev.ultralang.App"
-  name_b = bytes_new 64; bytes_push name_b "UltraLang App"
-  exec_b = bytes_new 64; bytes_push exec_b "ultraapp"
-  pnm_b  = bytes_new 64
-  ver_b  = bytes_new 32; bytes_push ver_b "0.89"
-  arch_b = bytes_new 16; bytes_push arch_b "x86_64"
-  ico_b  = bytes_new 128
-  mnt_b  = bytes_new 64; bytes_push mnt_b "UltraLang <dev@ultralang.dev>"
-  dsc_b  = bytes_new 128; bytes_push dsc_b "Built with UltraLang"
+  fmt_b    = bytes_new 16
+  bin_b    = bytes_new 128
+  pfx_b    = bytes_new 128
+  app_b    = bytes_new 128
+  out_b    = bytes_new 128
+  id_b     = bytes_new 64; bytes_push id_b "dev.ultralang.App"
+  name_b   = bytes_new 64; bytes_push name_b "UltraLang App"
+  name_set = 0
+  exec_b   = bytes_new 64; bytes_push exec_b "ultraapp"
+  pnm_b    = bytes_new 64
+  ver_b    = bytes_new 32; bytes_push ver_b "0.89"
+  arch_b   = bytes_new 16; bytes_push arch_b "x86_64"
+  ico_b    = bytes_new 128
+  mnt_b    = bytes_new 64; bytes_push mnt_b "UltraLang <dev@ultralang.dev>"
+  dsc_b    = bytes_new 128; bytes_push dsc_b "Built with UltraLang"
+  entry_b  = bytes_new 128
+  acc_b    = bytes_new 64
+  route_b  = bytes_new 128
+  zone_b   = bytes_new 64
+  cdate_b  = bytes_new 32; bytes_push cdate_b "2026-04-01"
+  docls_b  = bytes_new 64
+  dobind_b = bytes_new 64
+  lib_b    = bytes_new 128
+  vopt     = 0
 
   i = base + 1
   while i < argc
@@ -203,7 +307,7 @@ fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
     elif (str_eq ap al "--id") != 0 && i + 1 < argc
       bytes_clear id_b; bytes_push id_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
     elif (str_eq ap al "--name") != 0 && i + 1 < argc
-      bytes_clear name_b; bytes_push name_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear name_b; bytes_push name_b (arg_ptr (i + 1)) (arg_len (i + 1)); name_set = 1; i += 2
     elif (str_eq ap al "--exec") != 0 && i + 1 < argc
       bytes_clear exec_b; bytes_push exec_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
     elif (str_eq ap al "--pkg-name") != 0 && i + 1 < argc
@@ -218,8 +322,28 @@ fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
       bytes_clear mnt_b; bytes_push mnt_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
     elif (str_eq ap al "--description") != 0 && i + 1 < argc
       bytes_clear dsc_b; bytes_push dsc_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--entry") != 0 && i + 1 < argc
+      bytes_clear entry_b; bytes_push entry_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--account") != 0 && i + 1 < argc
+      bytes_clear acc_b; bytes_push acc_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--route") != 0 && i + 1 < argc
+      bytes_clear route_b; bytes_push route_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--zone") != 0 && i + 1 < argc
+      bytes_clear zone_b; bytes_push zone_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--compat-date") != 0 && i + 1 < argc
+      bytes_clear cdate_b; bytes_push cdate_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--do-class") != 0 && i + 1 < argc
+      bytes_clear docls_b; bytes_push docls_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--do-binding") != 0 && i + 1 < argc
+      bytes_clear dobind_b; bytes_push dobind_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif ((str_eq ap al "--lib-dir") != 0 || (str_eq ap al "--std-dir") != 0) && i + 1 < argc
+      bytes_clear lib_b; bytes_push lib_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--verify-opt") != 0
+      vopt = 1; i += 1
     elif ((str_eq ap al "-o") != 0 || (str_eq ap al "--output") != 0) && i + 1 < argc
       bytes_clear out_b; bytes_push out_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif al > 0 && ((ptr_cast(u8, ap)[0]) & 255) != 45 && (bytes_len entry_b) == 0
+      bytes_push entry_b ap al; i += 1
     else
       io_write 2 "ultrac bundle: unknown option '"
       io_write 2 ap al
@@ -229,8 +353,13 @@ fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
   end
 
   if (bytes_len fmt_b) == 0 || (bytes_len out_b) == 0
-    io_write 2 "ultrac bundle: requires --format <deb|rpm|appimage|dmg|pkg|msi|msix|zip> and -o <out>\n"
+    io_write 2 "ultrac bundle: requires --format <deb|rpm|appimage|dmg|pkg|msi|msix|zip|cf-worker> and -o <out>\n"
     return 1
+  end
+
+  if (str_eq (bytes_as_ptr fmt_b) (bytes_len fmt_b) "cf-worker") != 0
+    wname_arg = if name_set != 0 then name_b else bytes_new 0 end
+    return _cb_build_cf_worker entry_b lib_b acc_b route_b zone_b wname_arg cdate_b docls_b dobind_b out_b vopt
   end
 
   arp = bytes_as_ptr arch_b; arl = bytes_len arch_b
