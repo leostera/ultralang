@@ -313,7 +313,7 @@ BASE_ENV="$(ULTRA_VERSION=v0.89 sh "${TMP_WORK}/install_probe.sh")"
   exit 1
 }
 # Verify install.ps1 exposes PowerShell parameter flags with CmdletBinding fail-closed parsing
-PS1_INSTALLER="${ROOT}/sites/ultra.leostera.dev/install.ps1"
+PS1_INSTALLER="$(dirname "$INSTALLER")/install.ps1"
 for tok in '[CmdletBinding()]' '[string]$Version' '[string]$Prefix' '[string]$InstallDir' '[string]$ShareDir' '[string]$LibDir' '[string]$Repo' '[string]$Archive' '[switch]$NoModifyPath'; do
   grep -F -- "$tok" "$PS1_INSTALLER" >/dev/null || {
     printf 'error: install.ps1 missing required parameter token: %s\n' "$tok" >&2

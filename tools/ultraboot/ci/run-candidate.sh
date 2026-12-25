@@ -157,6 +157,10 @@ case "$HOST" in
       printf '(deny process-exec (regex #"(^|/)(%s)(-[0-9.]+)?$"))\n(deny file-read* (regex #"(^|/)(%s)(-[0-9.]+)?$"))\n' \
         "$denied" "$denied" >> "$profile"
     done
+    # Test scratch dirs may hold content-addressed subdirs (e.g. .ultragit/objects/cc);
+    # allow reading test-created data there while keeping process-exec denied globally.
+    printf '(allow file-read* (subpath "%s/native-cli/subjects") (regex #"^(/private)?/tmp/ultra_pt_"))\n' \
+      "$SUPPLEMENT" >> "$OUT/tests.sb"
     confined() { /usr/bin/env -i PATH='' /usr/bin/sandbox-exec -f "$OUT/supplemental.sb" "$@"; }
     test_confined() { /usr/bin/env -i PATH='' /usr/bin/sandbox-exec -f "$OUT/tests.sb" "$@"; }
     ;;
