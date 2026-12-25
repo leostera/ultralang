@@ -72,6 +72,32 @@ Option (c) captured several raw throughput wins on `bytes`/`vec`/`T[]`, but raw 
 
 ## 4. Phased Implementation & Verification Log
 
-- **Phase 1:** First-class `ptr T` / `ptr? T` / `ptr void` / `ptr? void` / `ptr Struct` type system, flow-sensitive null narrowing, typed `p[i]` & `p.field`, native `mem_*`/`io_write`/`ffi_call`/`struct C` interop, explicit `ptr_cast`, and backend non-null/TBAA/SIMD integration *(in progress)*.
-- **Phase 2:** Migrate `examples/life_studio/sim.ultra`, `examples/ultrafind/glob.ultra`, `examples/ultragzip/rfc1952.ultra`, verify bit-exact outputs and measure token/perf deltas *(next)*.
-- **Phase 3:** Default-for-new-code decision with measured Phase 1+2 data *(pending Phase 2)*.
+### Phase 1 — Type System, Safety Checks & Codegen (Landed: `e532fda`)
+- First-class `ptr T` / `ptr? T` / `ptr void` / `ptr? void` / `ptr Struct` / `ptr? Struct` across params, locals, returns, `struct` / `struct C` fields, and `ffi_call`.
+- Flow-sensitive non-null narrowing (`if p != 0`, `if p == 0` early-exit/else, compound `A && p != 0`, `while p != 0`, `assert p != 0`) with revocation on reassignment; disjunction `||` and compound `A && p == 0` soundly rejected.
+- Compile-time safety rejections verified by 12 negative cases + 26/26 tests in `tests/compiler/typed_pointers_test.ultra`.
+- Compile speed & peak RSS (`examples/ultrac/main.ultra`, 3-run median): `macos-arm64` `391.2→391.9 ms (+0.2%, +0.0 MB)`, `linux-x86_64` `399.2→401.9 ms (+0.7%, +0.1 MB)`, `wasm-simd128` `408.8→411.2 ms (+0.6%, −0.0 MB)`, `wasm-mvp` `408.3→406.7 ms (−0.4%, −0.0 MB)`.
+- Verified: macOS & Linux `S2 == S3`, bidirectional cross-host bit-identity, `--target all --verify-opt`, `WebAssembly.validate`, `tests/compiler` 749/749, `tests/lang` 50/50, `ultra test lib` 411/411 (macOS + Linux), `ui_bench --check`, `bench/index --check` 96/96, CI/Evals/Benchmark 3/3 green.
+
+### Phase 2 — Real Example Migrations & Measured Perf (Landed)
+- **Migrated program-facing files (`o200k_base` token deltas):**
+  - `examples/life_studio/sim.ultra`: `3,471 → 3,302` (**−169 tok, −4.87%**)
+  - `examples/ultrafind/glob.ultra`: `1,062 → 1,022` (**−40 tok, −3.77%**; full `examples/ultrafind/tests/suite.ultra` 10/10 pass)
+  - `examples/ultragzip/rfc1952.ultra`: `13,710 → 13,555` (**−155 tok, −1.13%**; full `examples/ultragzip/tests/suite.ultra` 9/9 pass; 16 MiB `.gz` SHA `b73868664daeeb60` & roundtrip `bf87412ff5a28d18` bit-identical; 16 MiB inflate 11-run interleaved median `20.37 → 20.02 ms`, **−1.72%**)
+  - Combined 3 primary files: `18,243 → 17,879` (**−364 tok, −2.00%**); all 7 touched files including `ultrafind` caller boundaries: `46,700 → 46,441` (**−259 tok, −0.55%**).
+- **Measured `ptr T` vs `bytes`/`vec`/raw kernels (1M elems × 64 iters, `--verify-opt`):**
+
+| Kernel | macOS ARM64 | Linux x86-64 Docker | Wasm SIMD128 | Wasm MVP |
+|---|---:|---:|---:|---:|
+| **H1c (`xor2`: `bytes` vs `ptr u8`)** | 17 vs 29 ms | 17 vs 29 ms | **54 → 23 ms (2.35×)** | **53 → 20 ms (2.65×)** |
+| **H2 (`sum_i64`: `vec` vs `ptr i64`)** | **19 → 9 ms (2.11×)** | **18 → 8 ms (2.25×)** | **36 → 18 ms (2.00×)** | **42 → 19 ms (2.21×)** |
+| **H5 (`copy_u8`: `bytes` vs `ptr u8`)** | 17 → 17 ms (1.00×) | 17 vs 23 ms | **54 → 18 ms (3.00×)** | **52 → 20 ms (2.60×)** |
+| **H6 (`tbaa_mix`: raw vs `ptr u8`+`ptr i64`)** | **38 → 19 ms (2.00×)** | **38 → 35 ms (1.09×)** | 27 → 26 ms (1.04×) | 25 vs 30 ms |
+
+### Phase 3 — Default-for-New-Code Decision (**Accepted**)
+- **Decision:** **`ptr T` / `ptr? T` is the default for new low-level pointer, FFI, `struct C`, and borrowed-buffer code in UltraLang.**
+- **Guidance for new code:**
+  1. Use `bytes`, `vec`, and `T[]` for owned growable or fixed-size collections.
+  2. Use `ptr T` (non-null) and `ptr? T` (nullable) for borrowed element views, FFI/OS pointers (`ptr void` / `ptr? void`), `struct C` linked structures, and typed buffer kernels — replacing manual `ptr_read/write_*` + stride shifts (`<< 2` / `<< 3`).
+  3. Restrict `ptr_cast(T, expr)` to untyped allocator/wire boundaries (`buf_alloc`, legacy `i64` handles); `ptr_cast` soundly taints TBAA-lite LICM (`fn_tbaa_unsafe = 1`).
+  4. Retain `ptr_read/write_*` for explicitly unaligned/type-punned wire reads (e.g., libdeflate's 64-bit bit-buffer refill on `ptr u8`) and all existing legacy/FFI code with zero forced migration.
