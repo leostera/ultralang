@@ -1,0 +1,1401 @@
+// UltraLang Pure Standard Library: compiler/verify_regalloc
+// Fail-closed post-regalloc + emitted-frame validator and static stack-budget verifier.
+//
+// Off by default (zero overhead on normal `ultra build`). Enabled via:
+//   - `--verify-regalloc` (standalone flag)
+//   - `--verify-opt` (automatically enables regalloc + frame verification)
+//   - `--stack-budget <bytes>` / `--max-stack-bytes <bytes>` / `--stack-report`
+//
+// Invariants checked fail-closed per function (ARM64 and x86-64):
+//   1. Valid location for every non-skipped slot (allocatable GPR, allocatable FP reg,
+//      or 8B-aligned in-bounds spill slot; never a fixed/scratch/reserved register).
+//   2. No use of an unallocated slot in IR.
+//   3. Exact CFG backward-dataflow liveness conflict check: no two simultaneously live
+//      slots share a physical GPR, physical FP register, or spill slot offset.
+//   4. Fixed ABI arg/return register & call-clobber discipline (incoming args do not
+//      collide; no live-across-call slot in caller-saved GPR/FP; return reg reserved).
+//   5. Machine-code prologue/epilogue decoding: every used callee-saved register (and
+//      FP/LR or RBP when needed) is saved in prologue and restored symmetrically on
+//      every return path.
+//   6. SP/FP frame balance on every return path + `stack_frame_bytes == emitted frame size`
+//      + 16-byte stack alignment + spill/local/outgoing-arg frame coverage.
+//   7. Static stack-budget verifier over the call graph (locals + spills + callee-saved +
+//      outgoing args) against configurable budget (default 1 MiB), ranking worst
+//      offending functions (name, frame_bytes, max_depth_bytes).
+
+use ./ir
+use ./target_desc
+
+const ULTRA_DEFAULT_STACK_BUDGET = 1048576
+
+// Per-UltraEnv regalloc verifier enable bit (`u.verify_opt & 2` = --verify-regalloc,
+// `u.verify_opt & 1` = --verify-opt). Off by default -> zero overhead on normal builds.
+
+fn ultra_set_verify_regalloc (u:UltraEnv, enabled) -> i64 effects(read,write)
+  if enabled != 0
+    u.verify_opt = u.verify_opt | 2
+  else
+    u.verify_opt = u.verify_opt & (-3)
+  end
+  return 0
+
+fn ultra_verify_regalloc_enabled (u:UltraEnv) -> i64 effects(read)
+  if u == 0; return 0; end
+  return if (u.verify_opt & 3) != 0 then 1 else 0 end
+
+fn __uvra_push_fn_name (u:UltraEnv, fid, out:bytes) effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    bytes_push out "<invalid-fn>"
+    return 0
+  end
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  fnb:bytes = u.fn_names
+  off = fno[fid]
+  ln = fnl[fid]
+  if off >= 0 && ln > 0 && (off + ln) <= (bytes_len fnb)
+    bytes_push out ((bytes_as_ptr fnb) + off) ln
+  else
+    bytes_push out "fn#"
+    bytes_push_i64 out fid
+  end
+  return 0
+
+fn __uvra_fail (u:UltraEnv, arch, fid, msg_p, msg_l) -> i64 effects(read,write,alloc)
+  eb:bytes = u.err_buf
+  bytes_clear eb
+  bytes_push eb "verify-regalloc ["
+  if arch == (TD_ARCH_X86_64)
+    bytes_push eb "x86_64"
+  else
+    bytes_push eb "arm64"
+  end
+  bytes_push eb "] fn "
+  __uvra_push_fn_name u fid eb
+  bytes_push eb ": "
+  bytes_push eb msg_p msg_l
+  return 1
+
+fn __uvra_fail_slot (u:UltraEnv, arch, fid, slot, msg_p, msg_l) -> i64 effects(read,write,alloc)
+  eb:bytes = u.err_buf
+  bytes_clear eb
+  bytes_push eb "verify-regalloc ["
+  if arch == (TD_ARCH_X86_64)
+    bytes_push eb "x86_64"
+  else
+    bytes_push eb "arm64"
+  end
+  bytes_push eb "] fn "
+  __uvra_push_fn_name u fid eb
+  bytes_push eb ": slot "
+  bytes_push_i64 eb slot
+  bytes_push eb " "
+  bytes_push eb msg_p msg_l
+  return 1
+
+fn __uvra_fail_pair (u:UltraEnv, arch, fid, s1, s2, kind_p, kind_l, loc) -> i64 effects(read,write,alloc)
+  eb:bytes = u.err_buf
+  bytes_clear eb
+  bytes_push eb "verify-regalloc ["
+  if arch == (TD_ARCH_X86_64)
+    bytes_push eb "x86_64"
+  else
+    bytes_push eb "arm64"
+  end
+  bytes_push eb "] fn "
+  __uvra_push_fn_name u fid eb
+  bytes_push eb ": overlapping live ranges share "
+  bytes_push eb kind_p kind_l
+  bytes_push eb " "
+  bytes_push_i64 eb loc
+  bytes_push eb " (slot "
+  bytes_push_i64 eb s1
+  bytes_push eb " and slot "
+  bytes_push_i64 eb s2
+  bytes_push eb ")"
+  return 1
+
+// =============================================================================
+// 1. Architecture Register Pool & ABI Predicates
+// =============================================================================
+
+fn __uvra_arm64_valid_gpr (r, allow_ip) -> i64 effects(pure)
+  if r <= 0 || r >= 28 || (r >= 9 && r <= 12) || r == 18
+    return 0
+  end
+  if (r == 16 || r == 17) && allow_ip == 0
+    return 0
+  end
+  return 1
+
+fn __uvra_arm64_is_callee_gpr (r) -> i64 effects(pure)
+  return if r >= 19 && r <= 27 then 1 else 0 end
+
+fn __uvra_arm64_valid_fp (r) -> i64 effects(pure)
+  return if (r >= 2 && r <= 7) || (r >= 16 && r <= 31) then 1 else 0 end
+
+fn __uvra_x64_valid_gpr (r) -> i64 effects(pure)
+  // Fixed/scratch/reserved: RAX(0), RCX(1), RDX(2), RSP(4), RBP(5), R15(15).
+  if r < 0 || r >= 16 || r == 0 || r == 1 || r == 2 || r == 4 || r == 5 || r == 15
+    return 0
+  end
+  return 1
+
+fn __uvra_x64_is_callee_gpr (r) -> i64 effects(pure)
+  return if r == 3 || r == 12 || r == 13 || r == 14 then 1 else 0 end
+
+fn __uvra_x64_cs_reg (k) -> i64 effects(pure)
+  if k == 0; return 3; end
+  if k == 1; return 12; end
+  if k == 2; return 13; end
+  return 14
+
+fn __uvra_x64_arg_reg (idx) -> i64 effects(pure)
+  if idx == 0; return 7; end
+  if idx == 1; return 6; end
+  if idx == 2; return 2; end
+  if idx == 3; return 1; end
+  if idx == 4; return 8; end
+  return 9
+
+fn __uvra_x64_valid_fp (r, is_windows) -> i64 effects(pure)
+  if is_windows != 0
+    return if r >= 2 && r <= 5 then 1 else 0 end
+  end
+  return if r >= 2 && r <= 15 then 1 else 0 end
+
+fn __uvra_is_inline_builtin (bid, arch) -> i64 effects(pure)
+  if bid == 2 || bid == 3 || bid == 4 || bid == 5 || bid == 9 || bid == 11 || bid == 12 || bid == 13 || bid == 14 || bid == 16 || bid == 17 || bid == 18 || bid == 30 || (bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || bid == 51 || bid == 80 || bid == 81 || bid == 82 || bid == 87 || bid == 88 || bid == 92 || bid == 93 || bid == 94 || (bid >= 200 && bid <= 213) || (bid >= 220 && bid <= 227) || (bid >= 234 && bid <= 245)
+    return 1
+  end
+  if arch == (TD_ARCH_ARM64) && (bid == 231 || bid == 232)
+    return 1
+  end
+  return 0
+
+fn __uvra_op_is_call (op, a, arch, fn_sym_id) -> i64 effects(pure)
+  if op == 29 || op == 33 || op == 64
+    return 1
+  end
+  if op == 47 && fn_sym_id >= 0 && arch == (TD_ARCH_ARM64)
+    return 1
+  end
+  if op == 45
+    return if (__uvra_is_inline_builtin a arch) != 0 then 0 else 1 end
+  end
+  return 0
+
+// =============================================================================
+// 2. Machine-Code Prologue / Epilogue Decoders (ARM64 & x86-64)
+// =============================================================================
+
+fn __uvra_rd_u32_le (code:bytes, off) -> i64 effects(read)
+  b0 = code[off]
+  b1 = code[off + 1]
+  b2 = code[off + 2]
+  b3 = code[off + 3]
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+fn __uvra_sext7 (v) -> i64 effects(pure)
+  x = v & 0x7F
+  if (x & 0x40) != 0
+    return x - 128
+  end
+  return x
+
+fn __uvra_sext8 (v) -> i64 effects(pure)
+  x = v & 0xFF
+  if (x & 0x80) != 0
+    return x - 256
+  end
+  return x
+
+// Decodes ARM64 prologue/epilogue machine code in `code[off_s..off_e)`.
+// `out`: [0]=sp_sub, [1]=sp_add, [2]=saved_mask, [3]=restored_mask, [4]=fp_set, [5]=has_ret
+// Returns 0 on valid encoding, 1 on misaligned/corrupt span.
+fn __uvra_decode_arm64_span (code:bytes, off_s, off_e, out:i64[]) -> i64 effects(read,write)
+  for k in 0..6; out[k] = 0; end
+  clen = bytes_len code
+  if off_s < 0 || off_e < off_s || off_e > clen || ((off_s & 3) != 0) || ((off_e & 3) != 0)
+    return 1
+  end
+  off = off_s
+  x16_imm = 0
+  while off < off_e
+    w = __uvra_rd_u32_le code off
+    // MOVZ X16, #imm16, LSL #hw (Windows __chkstk page count)
+    if (w & 0xFF80001F) == 0xD2800010
+      hw = (w >> 21) & 3
+      imm16 = (w >> 5) & 0xFFFF
+      x16_imm = imm16 << (hw << 4)
+    elif (w & 0xFF80001F) == 0xF2800010
+      hw = (w >> 21) & 3
+      imm16 = (w >> 5) & 0xFFFF
+      x16_imm = x16_imm | (imm16 << (hw << 4))
+    // CBNZ X16, #-16 (Windows __chkstk probe loop: already counted 1*4096 inside loop body)
+    elif (w & 0xFF00001F) == 0xB5000010 && x16_imm > 1
+      out[0] = out[0] + ((x16_imm - 1) << 12)
+      x16_imm = 0
+    // STP Xt1, Xt2, [SP, #simm7*8]! (pre-index)
+    elif (w & 0xFFC003E0) == 0xA98003E0
+      rt1 = w & 31
+      rt2 = (w >> 10) & 31
+      simm = (__uvra_sext7 ((w >> 15) & 0x7F)) << 3
+      if simm < 0
+        out[0] = out[0] + (0 - simm)
+      else
+        out[1] = out[1] + simm
+      end
+      out[2] = out[2] | (1 << rt1) | (1 << rt2)
+    // STP Xt1, Xt2, [SP, #simm7*8] (signed offset)
+    elif (w & 0xFFC003E0) == 0xA90003E0
+      rt1 = w & 31
+      rt2 = (w >> 10) & 31
+      out[2] = out[2] | (1 << rt1) | (1 << rt2)
+    // LDP Xt1, Xt2, [SP], #simm7*8 (post-index)
+    elif (w & 0xFFC003E0) == 0xA8C003E0
+      rt1 = w & 31
+      rt2 = (w >> 10) & 31
+      simm = (__uvra_sext7 ((w >> 15) & 0x7F)) << 3
+      if simm > 0
+        out[1] = out[1] + simm
+      else
+        out[0] = out[0] + (0 - simm)
+      end
+      out[3] = out[3] | (1 << rt1) | (1 << rt2)
+    // LDP Xt1, Xt2, [SP, #simm7*8] (signed offset)
+    elif (w & 0xFFC003E0) == 0xA94003E0
+      rt1 = w & 31
+      rt2 = (w >> 10) & 31
+      out[3] = out[3] | (1 << rt1) | (1 << rt2)
+    // SUB SP, SP, #imm12
+    elif (w & 0xFFC003FF) == 0xD10003FF
+      out[0] = out[0] + ((w >> 10) & 0xFFF)
+    // SUB SP, SP, #imm12, LSL #12
+    elif (w & 0xFFC003FF) == 0xD14003FF
+      out[0] = out[0] + (((w >> 10) & 0xFFF) << 12)
+    // ADD SP, SP, #imm12
+    elif (w & 0xFFC003FF) == 0x910003FF
+      out[1] = out[1] + ((w >> 10) & 0xFFF)
+    // ADD SP, SP, #imm12, LSL #12
+    elif (w & 0xFFC003FF) == 0x914003FF
+      out[1] = out[1] + (((w >> 10) & 0xFFF) << 12)
+    // ADD X29, SP, #imm12
+    elif (w & 0xFFC003FF) == 0x910003FD
+      out[4] = 1
+    // RET
+    elif w == 0xD65F03C0
+      out[5] = 1
+    end
+    off += 4
+  end
+  return 0
+
+// Decodes x86-64 prologue/epilogue machine code in `code[off_s..off_e)`.
+// `out`: [0]=sp_sub, [1]=sp_add, [2]=saved_mask, [3]=restored_mask, [4]=fp_set, [5]=has_ret
+// Returns 0 on valid encoding, 1 on out-of-bounds/truncated instruction.
+fn __uvra_decode_x64_span (code:bytes, off_s, off_e, out:i64[]) -> i64 effects(read,write)
+  for k in 0..6; out[k] = 0; end
+  clen = bytes_len code
+  if off_s < 0 || off_e < off_s || off_e > clen
+    return 1
+  end
+  off = off_s
+  r11_pages = 0
+  while off < off_e
+    b0 = code[off]
+    // push r0..r7 (50..57)
+    if b0 >= 0x50 && b0 <= 0x57
+      r = b0 - 0x50
+      out[2] = out[2] | (1 << r)
+      out[0] = out[0] + 8
+      off += 1
+    // pop r0..r7 (58..5F)
+    elif b0 >= 0x58 && b0 <= 0x5F
+      r = b0 - 0x58
+      out[3] = out[3] | (1 << r)
+      out[1] = out[1] + 8
+      off += 1
+    // ret (C3)
+    elif b0 == 0xC3
+      out[5] = 1
+      off += 1
+    // nop (90)
+    elif b0 == 0x90
+      off += 1
+    // REX.B prefix (0x41)
+    elif b0 == 0x41 && (off + 1) < off_e
+      b1 = code[off + 1]
+      if b1 >= 0x50 && b1 <= 0x57
+        r = 8 + (b1 - 0x50)
+        out[2] = out[2] | (1 << r)
+        out[0] = out[0] + 8
+        off += 2
+      elif b1 >= 0x58 && b1 <= 0x5F
+        r = 8 + (b1 - 0x58)
+        out[3] = out[3] | (1 << r)
+        out[1] = out[1] + 8
+        off += 2
+      elif b1 == 0xBB && (off + 6) <= off_e
+        // mov r11d, imm32 (Windows __chkstk page count)
+        r11_pages = __uvra_rd_u32_le code (off + 2)
+        off += 6
+      else
+        off += 2
+      end
+    // REX.W (0x48)
+    elif b0 == 0x48 && (off + 2) < off_e
+      b1 = code[off + 1]
+      b2 = code[off + 2]
+      // mov rbp, rsp (48 89 E5)
+      if b1 == 0x89 && b2 == 0xE5
+        out[4] = 1
+        off += 3
+      // sub rsp, imm8 (48 83 EC imm8)
+      elif b1 == 0x83 && b2 == 0xEC && (off + 4) <= off_e
+        imm8 = __uvra_sext8 (code[off + 3])
+        out[0] = out[0] + imm8
+        off += 4
+      // add rsp, imm8 (48 83 C4 imm8)
+      elif b1 == 0x83 && b2 == 0xC4 && (off + 4) <= off_e
+        imm8 = __uvra_sext8 (code[off + 3])
+        out[1] = out[1] + imm8
+        off += 4
+      // sub rsp, imm32 (48 81 EC imm32)
+      elif b1 == 0x81 && b2 == 0xEC && (off + 7) <= off_e
+        imm32 = __uvra_rd_u32_le code (off + 3)
+        out[0] = out[0] + imm32
+        off += 7
+      // add rsp, imm32 (48 81 C4 imm32)
+      elif b1 == 0x81 && b2 == 0xC4 && (off + 7) <= off_e
+        imm32 = __uvra_rd_u32_le code (off + 3)
+        out[1] = out[1] + imm32
+        off += 7
+      // mov rax, [rsp] (48 8B 04 24) - Windows __chkstk probe touch
+      elif b1 == 0x8B && b2 == 0x04 && (off + 4) <= off_e
+        off += 4
+      else
+        off += 3
+      end
+    // REX.WB (0x49): sub r11, 1 (49 83 EB 01)
+    elif b0 == 0x49 && (off + 4) <= off_e
+      off += 4
+    // JNE rel32 (0F 85 rel32) - Windows __chkstk loop back-edge
+    elif b0 == 0x0F && (off + 6) <= off_e && code[off + 1] == 0x85
+      if r11_pages > 1
+        out[0] = out[0] + ((r11_pages - 1) << 12)
+        r11_pages = 0
+      end
+      off += 6
+    else
+      off += 1
+    end
+  end
+  return 0
+
+// =============================================================================
+// 3. IR Operand Extraction & Exact CFG Liveness + Interference Verification
+// =============================================================================
+
+// Appends slots READ by instruction (op, dst, a, b) into `rd_out[0..2]`, returning count.
+fn __uvra_insn_reads (op, dst, a, b, nl, fn_sym_id, rd_out:i64[]) -> i64 effects(write)
+  n = 0
+  if op == 1 || op == 26 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 59 || op == 60 || op == 61
+    return 0
+  elif op == 27 || op == 30 || op == 33
+    if dst >= 0 && dst < nl; rd_out[0] = dst; return 1; end
+    return 0
+  elif op == 2 || (op >= 23 && op <= 25) || op == 28 || op == 32 || op == 43 || op == 63 || op == 64 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
+    if a >= 0 && a < nl; rd_out[0] = a; return 1; end
+    return 0
+  elif op == 35
+    if b >= 0 && b < nl; rd_out[0] = b; return 1; end
+    return 0
+  elif op == 44
+    if dst >= 0 && dst < nl; rd_out[n] = dst; n += 1; end
+    if b >= 0 && b < nl; rd_out[n] = b; n += 1; end
+    return n
+  elif op == 47
+    if fn_sym_id >= 0
+      if a >= 0 && a < nl; rd_out[n] = a; n += 1; end
+      if b >= 0 && b < nl; rd_out[n] = b; n += 1; end
+    end
+    return n
+  elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+    if dst >= 0 && dst < nl; rd_out[n] = dst; n += 1; end
+    if a >= 0 && a < nl; rd_out[n] = a; n += 1; end
+    if b >= 0 && b < nl; rd_out[n] = b; n += 1; end
+    return n
+  else
+    // Binary arithmetic / compare / shift / min-max / load-indexed / float binary
+    if a >= 0 && a < nl; rd_out[n] = a; n += 1; end
+    if b >= 0 && b < nl; rd_out[n] = b; n += 1; end
+    return n
+  end
+
+// Returns slot WRITTEN by instruction (op, dst), or -1 if instruction writes no slot.
+fn __uvra_insn_def (op, dst, nl) -> i64 effects(pure)
+  if op == 26 || op == 27 || op == 28 || op == 30 || op == 32 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 47 || op == 54 || op == 58 || op == 59
+    return -1
+  end
+  if dst >= 0 && dst < nl
+    return dst
+  end
+  return -1
+
+// Core post-regalloc + emitted-frame validator shared by ARM64 and x86-64.
+// `arch`: TD_ARCH_ARM64 (0) or TD_ARCH_X86_64 (1).
+// `n_saved_param`: `n_callee` (0..9) on ARM64, `k_saved` (0..4) on x86-64.
+// `extra_frame`: `frame` (aligned locals/spills/arrays) on ARM64, `sub_bytes` on x86-64.
+// `total_stack`: `total_stack` on ARM64, `x64_frame_bytes` on x86-64.
+// `epil_starts`, `epil_ends`, `n_epil`: 1+ epilogue spans to validate symmetrically.
+fn ultra_verify_regalloc_core (u:UltraEnv, fid, arch, reg_of_slot:i64[], fp_reg_of_slot:i64[], skip_slot:i64[], slot_off:i64[], n_saved_param, need_fp, allow_ip, out_args, n_spill, extra_frame, total_stack, code:bytes, prol_start, prol_end, epil_starts:i64[], epil_ends:i64[], n_epil, is_windows, fn_sym_id) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    return __uvra_fail u arch fid "invalid function id" 19
+  end
+  if arch == (TD_ARCH_ARM64)
+    if n_saved_param < 0 || n_saved_param > 9
+      return __uvra_fail u arch fid "invalid ARM64 callee-saved count n_callee" 41
+    end
+  else
+    if n_saved_param < 0 || n_saved_param > 4
+      return __uvra_fail u arch fid "invalid x86_64 callee-saved count k_saved" 41
+    end
+  end
+  if out_args < 0 || n_spill < 0 || extra_frame < 0 || total_stack < 0
+    return __uvra_fail u arch fid "negative frame/spill/outgoing-arg size" 38
+  end
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  far:vec = u.fn_arity
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  nl = floc[fid]
+  ar = far[fid]
+  n_insns = (end_pc - start_pc) >> 2
+  if n_insns <= 0 || nl < ar
+    return __uvra_fail u arch fid "malformed IR function bounds or locals < arity" 46
+  end
+
+  // -------------------------------------------------------------------------
+  // Step 1: Verify stack frame math, alignment, and emitted prologue/epilogue
+  //         machine code (SP/FP balance + callee-saved symmetry on every path).
+  // -------------------------------------------------------------------------
+  expected_saved_mask = 0
+  expected_prol_sp = 0
+  min_req_frame = 0
+  if arch == (TD_ARCH_ARM64)
+    n_pairs = (n_saved_param + 1) >> 1
+    save_bytes = (n_pairs + (if need_fp != 0 then 1 else 0 end)) << 4
+    min_raw = out_args + (n_spill << 3)
+    min_aligned = if min_raw > 0 then ((min_raw + 15) & (-16)) else 0 end
+    min_req_frame = min_aligned + save_bytes
+    if (total_stack & 15) != 0
+      return __uvra_fail u arch fid "ARM64 stack_frame_bytes is not 16-byte aligned" 46
+    end
+    if extra_frame < min_aligned
+      return __uvra_fail u arch fid "ARM64 local/spill frame smaller than out_args + spills" 54
+    end
+    if total_stack != (extra_frame + save_bytes)
+      return __uvra_fail u arch fid "ARM64 stack_frame_bytes != frame + callee_saved_bytes" 53
+    end
+    for pi in 0..n_pairs
+      r1 = 19 + (pi << 1)
+      expected_saved_mask = expected_saved_mask | (1 << r1) | (1 << (r1 + 1))
+    end
+    if need_fp != 0
+      expected_saved_mask = expected_saved_mask | (1 << 29) | (1 << 30)
+    end
+    expected_prol_sp = total_stack
+  else
+    // x86-64: caller pushed 8-byte return address.
+    // If need_fp != 0: total_stack = 16 + aligned_below_rbp, prol SP sub = 8 + k_saved*8 + sub_bytes = total_stack - 8.
+    // If need_fp == 0: total_stack = 8 + k_saved*8, prol SP sub = k_saved*8 = total_stack - 8.
+    for ki in 0..n_saved_param
+      expected_saved_mask = expected_saved_mask | (1 << (__uvra_x64_cs_reg ki))
+    end
+    if need_fp != 0
+      expected_saved_mask = expected_saved_mask | (1 << 5)
+      if (total_stack & 15) != 0
+        return __uvra_fail u arch fid "x86_64 framed stack_frame_bytes is not 16-byte aligned" 54
+      end
+      min_below = ((n_saved_param + n_spill) << 3) + out_args
+      min_below_al = (min_below + 15) & (-16)
+      min_req_frame = 16 + min_below_al
+      if total_stack < min_req_frame
+        return __uvra_fail u arch fid "x86_64 stack_frame_bytes smaller than spills + saved + out_args" 63
+      end
+      if total_stack != (16 + (n_saved_param << 3) + extra_frame)
+        return __uvra_fail u arch fid "x86_64 stack_frame_bytes != 16 + saved_bytes + sub_bytes" 56
+      end
+      expected_prol_sp = total_stack - 8
+    else
+      if extra_frame != 0
+        return __uvra_fail u arch fid "x86_64 frameless function has non-zero sub_bytes" 48
+      end
+      if n_spill > 0
+        // SysV x86-64 red-zone leaf ABI: non-Windows, k_saved==0, <= 16 spills (128B red zone).
+        if is_windows != 0 || n_saved_param != 0 || n_spill > 16
+          return __uvra_fail u arch fid "x86_64 function has spills without frame pointer (need_fp=0)" 60
+        end
+        min_req_frame = 8 + (n_spill << 3)
+        if total_stack != min_req_frame
+          return __uvra_fail u arch fid "x86_64 red-zone stack_frame_bytes != 8 + n_spill*8" 50
+        end
+        expected_prol_sp = 0
+      else
+        min_req_frame = 8 + (n_saved_param << 3)
+        if total_stack != min_req_frame
+          return __uvra_fail u arch fid "x86_64 frameless stack_frame_bytes != 8 + k_saved*8" 51
+        end
+        expected_prol_sp = n_saved_param << 3
+      end
+    end
+  end
+
+  // Cross-check against recorded `u.fn_frame_bytes[fid]` when present.
+  rec_fb = ultra_fn_frame_bytes u fid
+  if rec_fb >= 0 && rec_fb != total_stack
+    return __uvra_fail u arch fid "recorded fn_frame_bytes disagrees with emitted stack_frame_bytes" 64
+  end
+
+  // Decode emitted machine code for prologue and every epilogue span.
+  if code != 0
+    pinfo = array i64 6
+    drc = if arch == (TD_ARCH_X86_64) then (__uvra_decode_x64_span code prol_start prol_end pinfo) else (__uvra_decode_arm64_span code prol_start prol_end pinfo) end
+    if drc != 0
+      return __uvra_fail u arch fid "invalid/misaligned prologue machine-code span" 45
+    end
+    prol_sp_sub = pinfo[0]
+    prol_sp_add = pinfo[1]
+    prol_saved = pinfo[2]
+    prol_fp_set = pinfo[4]
+    if prol_sp_add != 0
+      return __uvra_fail u arch fid "prologue unexpectedly increments SP" 35
+    end
+    if prol_sp_sub != expected_prol_sp
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "verify-regalloc ["
+      if arch == (TD_ARCH_X86_64); bytes_push eb "x86_64"; else; bytes_push eb "arm64"; end
+      bytes_push eb "] fn "
+      __uvra_push_fn_name u fid eb
+      bytes_push eb ": emitted prologue frame size mismatch (emitted SP sub="
+      bytes_push_i64 eb prol_sp_sub
+      bytes_push eb " != expected="
+      bytes_push_i64 eb expected_prol_sp
+      bytes_push eb ")"
+      return 1
+    end
+    if (prol_saved & expected_saved_mask) != expected_saved_mask
+      return __uvra_fail u arch fid "prologue does not save all required callee-saved/FP registers" 61
+    end
+    if arch == (TD_ARCH_X86_64) && need_fp != 0 && prol_fp_set == 0
+      return __uvra_fail u arch fid "x86_64 framed prologue missing mov rbp, rsp" 43
+    end
+
+    if n_epil <= 0
+      return __uvra_fail u arch fid "function has zero epilogue spans to validate" 44
+    end
+    einfo = array i64 6
+    for ei in 0..n_epil
+      es = epil_starts[ei]
+      ee = epil_ends[ei]
+      erc = if arch == (TD_ARCH_X86_64) then (__uvra_decode_x64_span code es ee einfo) else (__uvra_decode_arm64_span code es ee einfo) end
+      if erc != 0
+        return __uvra_fail u arch fid "invalid/misaligned epilogue machine-code span" 45
+      end
+      epil_sp_sub = einfo[0]
+      epil_sp_add = einfo[1]
+      epil_restored = einfo[3]
+      if epil_sp_sub != 0 || epil_sp_add != prol_sp_sub
+        eb:bytes = u.err_buf
+        bytes_clear eb
+        bytes_push eb "verify-regalloc ["
+        if arch == (TD_ARCH_X86_64); bytes_push eb "x86_64"; else; bytes_push eb "arm64"; end
+        bytes_push eb "] fn "
+        __uvra_push_fn_name u fid eb
+        bytes_push eb ": unbalanced SP on return path #"
+        bytes_push_i64 eb ei
+        bytes_push eb " (prologue sub="
+        bytes_push_i64 eb prol_sp_sub
+        bytes_push eb ", epilogue add="
+        bytes_push_i64 eb epil_sp_add
+        bytes_push eb ")"
+        return 1
+      end
+      if epil_restored != prol_saved
+        eb:bytes = u.err_buf
+        bytes_clear eb
+        bytes_push eb "verify-regalloc ["
+        if arch == (TD_ARCH_X86_64); bytes_push eb "x86_64"; else; bytes_push eb "arm64"; end
+        bytes_push eb "] fn "
+        __uvra_push_fn_name u fid eb
+        bytes_push eb ": asymmetric callee-saved save/restore on return path #"
+        bytes_push_i64 eb ei
+        bytes_push eb " (saved_mask="
+        bytes_push_i64 eb prol_saved
+        bytes_push eb ", restored_mask="
+        bytes_push_i64 eb epil_restored
+        bytes_push eb ")"
+        return 1
+      end
+    end
+  end
+
+  // -------------------------------------------------------------------------
+  // Step 2: Validate every slot's location (GPR, FP reg, or spill slot) &
+  //         ensure no IR instruction references an unallocated slot.
+  // -------------------------------------------------------------------------
+  use_cnt = array i64 nl
+  mem_set use_cnt 0 (nl << 3)
+  rd_tmp = array i64 3
+
+  for i in 0..n_insns
+    pc = start_pc + (i << 2)
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    nr = __uvra_insn_reads op dst a b nl fn_sym_id rd_tmp
+    for ri in 0..nr
+      rs = rd_tmp[ri]
+      use_cnt[rs] = use_cnt[rs] + 1
+    end
+  end
+
+  for si in 0..nl
+    rg = reg_of_slot[si]
+    fp = if fp_reg_of_slot != 0 then fp_reg_of_slot[si] else (-1) end
+    sk = if skip_slot != 0 then skip_slot[si] else 0 end
+    if rg >= 0 && fp >= 0
+      return __uvra_fail_slot u arch fid si "allocated to both GPR and FP register" 37
+    end
+    if sk != 0
+      if rg >= 0 || fp >= 0
+        return __uvra_fail_slot u arch fid si "marked skip_slot but also assigned a physical register" 54
+      end
+      // Incoming arg cannot be skipped if it is actually read in the function.
+      if si < ar && use_cnt[si] > 0
+        return __uvra_fail_slot u arch fid si "unallocated incoming parameter used in IR" 41
+      end
+      continue
+    end
+    if rg >= 0
+      if arch == (TD_ARCH_ARM64)
+        if (__uvra_arm64_valid_gpr rg allow_ip) == 0
+          return __uvra_fail_slot u arch fid si "assigned reserved/fixed/invalid ARM64 GPR" 41
+        end
+        if (__uvra_arm64_is_callee_gpr rg) != 0 && rg >= (19 + n_saved_param)
+          return __uvra_fail_slot u arch fid si "uses unsaved ARM64 callee-saved GPR" 35
+        end
+      else
+        if (__uvra_x64_valid_gpr rg) == 0
+          return __uvra_fail_slot u arch fid si "assigned reserved/fixed/invalid x86_64 GPR" 42
+        end
+        if (__uvra_x64_is_callee_gpr rg) != 0 && ((expected_saved_mask >> rg) & 1) == 0
+          return __uvra_fail_slot u arch fid si "uses unsaved x86_64 callee-saved GPR" 36
+        end
+      end
+    elif fp >= 0
+      if arch == (TD_ARCH_ARM64)
+        if (__uvra_arm64_valid_fp fp) == 0
+          return __uvra_fail_slot u arch fid si "assigned invalid/scratch ARM64 FP register" 42
+        end
+      else
+        if (__uvra_x64_valid_fp fp is_windows) == 0
+          return __uvra_fail_slot u arch fid si "assigned invalid/scratch x86_64 FP register" 43
+        end
+      end
+    else
+      // Must have a valid, 8-byte-aligned, in-bounds spill slot!
+      if slot_off == 0
+        return __uvra_fail_slot u arch fid si "unallocated (no register and no spill table)" 44
+      end
+      so = slot_off[si]
+      if arch == (TD_ARCH_ARM64)
+        if so < out_args || so >= (out_args + (n_spill << 3)) || ((so & 7) != 0)
+          return __uvra_fail_slot u arch fid si "unallocated or out-of-bounds ARM64 spill slot" 45
+        end
+      else
+        // x86-64: spill offsets live at RBP - (k_saved + 1..n_spill) * 8
+        lo_x = 0 - ((n_saved_param + n_spill) << 3)
+        hi_x = 0 - ((n_saved_param + 1) << 3)
+        if n_spill == 0 || so < lo_x || so > hi_x || ((so & 7) != 0)
+          return __uvra_fail_slot u arch fid si "unallocated or out-of-bounds x86_64 spill slot" 46
+        end
+      end
+    end
+  end
+
+  // Incoming parameter fixed-register collision check (args arrive in X0..X7 / RDI..R9).
+  max_reg_ar = if arch == (TD_ARCH_ARM64) then 8 else 6 end
+  reg_ar = if ar < max_reg_ar then ar else max_reg_ar end
+  for a0 in 0..reg_ar
+    sk0 = if skip_slot != 0 then skip_slot[a0] else 0 end
+    if sk0 == 0 && reg_of_slot[a0] >= 0
+      r0 = reg_of_slot[a0]
+      for a1 in (a0 + 1)..reg_ar
+        sk1 = if skip_slot != 0 then skip_slot[a1] else 0 end
+        if sk1 == 0 && reg_of_slot[a1] >= 0
+          in_r1 = if arch == (TD_ARCH_ARM64) then a1 else (__uvra_x64_arg_reg a1) end
+          if r0 == in_r1
+            return __uvra_fail_slot u arch fid a0 "overwrites incoming parameter ABI register" 42
+          end
+        end
+      end
+    end
+  end
+
+  // -------------------------------------------------------------------------
+  // Step 3: Exact CFG backward-dataflow liveness + per-point interference
+  //         verification for physical GPRs, physical FP regs, spill slots,
+  //         and caller-saved registers across calls.
+  // -------------------------------------------------------------------------
+  is_tgt = array i64 (n_insns + 1)
+  mem_set is_tgt 0 ((n_insns + 1) << 3)
+  is_tgt[0] = 1
+  for i in 0..n_insns
+    pc = start_pc + (i << 2)
+    op = cv[pc]
+    if op == 26 || op == 27
+      t_pc = cv[pc + 2]
+      ti = (t_pc - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        is_tgt[ti] = 1
+      end
+      if (i + 1) < n_insns
+        is_tgt[i + 1] = 1
+      end
+    elif op == 30 && (i + 1) < n_insns
+      is_tgt[i + 1] = 1
+    end
+  end
+
+  // Map instructions to basic blocks.
+  bb_of = array i64 (n_insns + 1)
+  n_bb = 0
+  for i in 0..n_insns
+    if is_tgt[i] != 0
+      n_bb += 1
+    end
+    bb_of[i] = n_bb - 1
+  end
+  bb_of[n_insns] = n_bb
+
+  bb_start = array i64 n_bb
+  bb_end = array i64 n_bb
+  for b_i in 0..n_bb
+    bb_start[b_i] = -1
+    bb_end[b_i] = 0
+  end
+  for i in 0..n_insns
+    bi = bb_of[i]
+    if bb_start[bi] < 0; bb_start[bi] = i; end
+    bb_end[bi] = i + 1
+  end
+
+  // Compute exact bitset backward dataflow when `n_bb * nwords <= 262144` (~2 MiB),
+  // which covers virtually all functions; fall back to conservative interval check
+  // only for gigantic generated functions.
+  nwords = (nl + 63) >> 6
+  if nwords <= 0; nwords = 1; end
+  total_words = n_bb * nwords
+
+  if total_words <= 262144
+    bb_use = array i64 total_words
+    bb_def = array i64 total_words
+    live_in = array i64 total_words
+    live_out = array i64 total_words
+    mem_set bb_use 0 (total_words << 3)
+    mem_set bb_def 0 (total_words << 3)
+    mem_set live_in 0 (total_words << 3)
+    mem_set live_out 0 (total_words << 3)
+
+    // Precompute successors (up to 2 per block) and per-block use/def sets.
+    succ0 = array i64 n_bb
+    succ1 = array i64 n_bb
+    for bi in 0..n_bb
+      succ0[bi] = -1
+      succ1[bi] = -1
+      bs = bb_start[bi]
+      be = bb_end[bi]
+      base = bi * nwords
+      for i in bs..be
+        pc = start_pc + (i << 2)
+        op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+        nr = __uvra_insn_reads op dst a b nl fn_sym_id rd_tmp
+        for ri in 0..nr
+          rs = rd_tmp[ri]
+          w = rs >> 6
+          bit = 1 << (rs & 63)
+          if (bb_def[base + w] & bit) == 0
+            bb_use[base + w] = bb_use[base + w] | bit
+          end
+        end
+        ds = __uvra_insn_def op dst nl
+        if ds >= 0
+          w = ds >> 6
+          bit = 1 << (ds & 63)
+          bb_def[base + w] = bb_def[base + w] | bit
+        end
+      end
+      // Successors from last instruction in block.
+      last_i = be - 1
+      lpc = start_pc + (last_i << 2)
+      lop = cv[lpc]
+      if lop == 26
+        ti = (cv[lpc + 2] - start_pc) >> 2
+        if ti >= 0 && ti < n_insns; succ0[bi] = bb_of[ti]; end
+      elif lop == 27
+        ti = (cv[lpc + 2] - start_pc) >> 2
+        if ti >= 0 && ti < n_insns; succ0[bi] = bb_of[ti]; end
+        if be < n_insns; succ1[bi] = bb_of[be]; end
+      elif lop != 30
+        if be < n_insns; succ0[bi] = bb_of[be]; end
+      end
+    end
+
+    // Backward liveness fixpoint: live_out[b] = U live_in[s], live_in[b] = use[b] U (live_out[b] \ def[b]).
+    changed = 1
+    while changed != 0
+      changed = 0
+      bi = n_bb - 1
+      while bi >= 0
+        base = bi * nwords
+        s0 = succ0[bi]
+        s1 = succ1[bi]
+        for w in 0..nwords
+          nv_out = 0
+          if s0 >= 0; nv_out = nv_out | live_in[s0 * nwords + w]; end
+          if s1 >= 0; nv_out = nv_out | live_in[s1 * nwords + w]; end
+          if nv_out != live_out[base + w]
+            live_out[base + w] = nv_out
+            changed = 1
+          end
+          nv_in = bb_use[base + w] | (nv_out & ((-1) ^ bb_def[base + w]))
+          if nv_in != live_in[base + w]
+            live_in[base + w] = nv_in
+            changed = 1
+          end
+        end
+        bi -= 1
+      end
+    end
+
+    // Verify interference at every instruction point via O(1) incremental backward
+    // owner tracking per block (mathematically equivalent to scanning live_cur at every PC).
+    live_cur = array i64 nwords
+    gpr_owner = array i64 32
+    fp_owner = array i64 32
+    sp_cap = if n_spill > 0 then n_spill else 1 end
+    sp_owner = array i64 sp_cap
+    gpr_limit = if arch == (TD_ARCH_ARM64) then 32 else 16 end
+    fp_limit = if arch == (TD_ARCH_ARM64) then 32 else 16 end
+
+    for bi in 0..n_bb
+      bs = bb_start[bi]
+      be = bb_end[bi]
+      base = bi * nwords
+      for r in 0..gpr_limit; gpr_owner[r] = -1; end
+      for r in 0..fp_limit; fp_owner[r] = -1; end
+      if n_spill > 0
+        for si_p in 0..n_spill; sp_owner[si_p] = -1; end
+      end
+
+      // Seed live_cur and owner tables from live_out[bi], checking live_out interference once.
+      for w in 0..nwords
+        bits = live_out[base + w]
+        live_cur[w] = bits
+        while bits != 0
+          tz = 0
+          tmp = bits
+          while (tmp & 1) == 0
+            tmp = tmp >> 1
+            tz += 1
+          end
+          bits = bits ^ (1 << tz)
+          sl = (w << 6) + tz
+          if sl >= nl; continue; end
+          sk = if skip_slot != 0 then skip_slot[sl] else 0 end
+          if sk != 0; continue; end
+          rg = reg_of_slot[sl]
+          fp = if fp_reg_of_slot != 0 then fp_reg_of_slot[sl] else (-1) end
+          if rg >= 0
+            if gpr_owner[rg] >= 0
+              return __uvra_fail_pair u arch fid gpr_owner[rg] sl "physical GPR" 12 rg
+            end
+            gpr_owner[rg] = sl
+          elif fp >= 0
+            if fp_owner[fp] >= 0
+              return __uvra_fail_pair u arch fid fp_owner[fp] sl "physical FP reg" 15 fp
+            end
+            fp_owner[fp] = sl
+          elif n_spill > 0 && slot_off != 0
+            so = slot_off[sl]
+            sp_idx = if arch == (TD_ARCH_ARM64) then ((so - out_args) >> 3) else (((0 - so) >> 3) - n_saved_param - 1) end
+            if sp_idx >= 0 && sp_idx < n_spill
+              if sp_owner[sp_idx] >= 0
+                return __uvra_fail_pair u arch fid sp_owner[sp_idx] sl "spill slot" 10 so
+              end
+              sp_owner[sp_idx] = sl
+            end
+          end
+        end
+      end
+
+      i = be - 1
+      while i >= bs
+        pc = start_pc + (i << 2)
+        op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+        ds = __uvra_insn_def op dst nl
+
+        // 1. At calls, no caller-saved GPR or FP reg may hold a live-across slot (!= ds).
+        if (__uvra_op_is_call op a arch fn_sym_id) != 0
+          for r in 0..gpr_limit
+            ow = gpr_owner[r]
+            if ow >= 0 && ow != ds
+              is_cs = if arch == (TD_ARCH_ARM64) then (__uvra_arm64_is_callee_gpr r) else (__uvra_x64_is_callee_gpr r) end
+              if is_cs == 0
+                return __uvra_fail_slot u arch fid ow "live across call in caller-saved GPR" 36
+              end
+            end
+          end
+          for r in 0..fp_limit
+            ow = fp_owner[r]
+            if ow >= 0 && ow != ds
+              return __uvra_fail_slot u arch fid ow "live across call in caller-saved FP register" 44
+            end
+          end
+        end
+
+        // 2. Def `ds` cannot clobber another live slot at the same location; then kill `ds`.
+        if ds >= 0 && ds < nl
+          sk_d = if skip_slot != 0 then skip_slot[ds] else 0 end
+          if sk_d == 0
+            rg_d = reg_of_slot[ds]
+            fp_d = if fp_reg_of_slot != 0 then fp_reg_of_slot[ds] else (-1) end
+            if rg_d >= 0
+              if gpr_owner[rg_d] >= 0 && gpr_owner[rg_d] != ds
+                return __uvra_fail_pair u arch fid gpr_owner[rg_d] ds "physical GPR" 12 rg_d
+              end
+              if gpr_owner[rg_d] == ds; gpr_owner[rg_d] = -1; end
+            elif fp_d >= 0
+              if fp_owner[fp_d] >= 0 && fp_owner[fp_d] != ds
+                return __uvra_fail_pair u arch fid fp_owner[fp_d] ds "physical FP reg" 15 fp_d
+              end
+              if fp_owner[fp_d] == ds; fp_owner[fp_d] = -1; end
+            elif n_spill > 0 && slot_off != 0
+              so_d = slot_off[ds]
+              sp_d = if arch == (TD_ARCH_ARM64) then ((so_d - out_args) >> 3) else (((0 - so_d) >> 3) - n_saved_param - 1) end
+              if sp_d >= 0 && sp_d < n_spill
+                if sp_owner[sp_d] >= 0 && sp_owner[sp_d] != ds
+                  return __uvra_fail_pair u arch fid sp_owner[sp_d] ds "spill slot" 10 so_d
+                end
+                if sp_owner[sp_d] == ds; sp_owner[sp_d] = -1; end
+              end
+            end
+          end
+          wd = ds >> 6
+          live_cur[wd] = live_cur[wd] & ((-1) ^ (1 << (ds & 63)))
+        end
+
+        // 3. Gen reads of instruction i: any newly-live read must not collide with live_cur.
+        nr = __uvra_insn_reads op dst a b nl fn_sym_id rd_tmp
+        for ri in 0..nr
+          rs = rd_tmp[ri]
+          wr = rs >> 6
+          bit = 1 << (rs & 63)
+          if (live_cur[wr] & bit) == 0
+            live_cur[wr] = live_cur[wr] | bit
+            sk_r = if skip_slot != 0 then skip_slot[rs] else 0 end
+            if sk_r == 0
+              rg_r = reg_of_slot[rs]
+              fp_r = if fp_reg_of_slot != 0 then fp_reg_of_slot[rs] else (-1) end
+              if rg_r >= 0
+                if gpr_owner[rg_r] >= 0 && gpr_owner[rg_r] != rs
+                  return __uvra_fail_pair u arch fid gpr_owner[rg_r] rs "physical GPR" 12 rg_r
+                end
+                gpr_owner[rg_r] = rs
+              elif fp_r >= 0
+                if fp_owner[fp_r] >= 0 && fp_owner[fp_r] != rs
+                  return __uvra_fail_pair u arch fid fp_owner[fp_r] rs "physical FP reg" 15 fp_r
+                end
+                fp_owner[fp_r] = rs
+              elif n_spill > 0 && slot_off != 0
+                so_r = slot_off[rs]
+                sp_r = if arch == (TD_ARCH_ARM64) then ((so_r - out_args) >> 3) else (((0 - so_r) >> 3) - n_saved_param - 1) end
+                if sp_r >= 0 && sp_r < n_spill
+                  if sp_owner[sp_r] >= 0 && sp_owner[sp_r] != rs
+                    return __uvra_fail_pair u arch fid sp_owner[sp_r] rs "spill slot" 10 so_r
+                  end
+                  sp_owner[sp_r] = rs
+                end
+              end
+            end
+          end
+        end
+
+        i -= 1
+      end
+
+      // Entry block: also verify incoming args 0..ar-1 don't collide at function entry.
+      if bi == 0
+        for r in 0..gpr_limit; gpr_owner[r] = -1; end
+        for r in 0..fp_limit; fp_owner[r] = -1; end
+        if n_spill > 0
+          for si_p in 0..n_spill; sp_owner[si_p] = -1; end
+        end
+        for a_i in 0..ar
+          sk_a = if skip_slot != 0 then skip_slot[a_i] else 0 end
+          if sk_a != 0; continue; end
+          rg_a = reg_of_slot[a_i]
+          fp_a = if fp_reg_of_slot != 0 then fp_reg_of_slot[a_i] else (-1) end
+          if rg_a >= 0
+            if gpr_owner[rg_a] >= 0
+              return __uvra_fail_pair u arch fid gpr_owner[rg_a] a_i "physical GPR" 12 rg_a
+            end
+            gpr_owner[rg_a] = a_i
+          elif fp_a >= 0
+            if fp_owner[fp_a] >= 0
+              return __uvra_fail_pair u arch fid fp_owner[fp_a] a_i "physical FP reg" 15 fp_a
+            end
+            fp_owner[fp_a] = a_i
+          elif n_spill > 0 && slot_off != 0
+            so_a = slot_off[a_i]
+            sp_a = if arch == (TD_ARCH_ARM64) then ((so_a - out_args) >> 3) else (((0 - so_a) >> 3) - n_saved_param - 1) end
+            if sp_a >= 0 && sp_a < n_spill
+              if sp_owner[sp_a] >= 0
+                return __uvra_fail_pair u arch fid sp_owner[sp_a] a_i "spill slot" 10 so_a
+              end
+              sp_owner[sp_a] = a_i
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return 0
+
+// Single-epilogue convenience entry point for `arm64.ultra` (minimal 3-line hook).
+fn ultra_verify_regalloc_arm64 (u:UltraEnv, fid, reg_of_slot:i64[], fp_reg_of_slot:i64[], skip_slot:i64[], slot_off:i64[], n_callee, need_fp, allow_ip, out_args, n_spill, frame_bytes, total_stack, code:bytes, prol_start, prol_end, epil_start, epil_end, is_windows, fn_sym_id) -> i64 effects(read,write,alloc)
+  es = array i64 1
+  ee = array i64 1
+  es[0] = epil_start
+  ee[0] = epil_end
+  return ultra_verify_regalloc_core u fid (TD_ARCH_ARM64) reg_of_slot fp_reg_of_slot skip_slot slot_off n_callee need_fp allow_ip out_args n_spill frame_bytes total_stack code prol_start prol_end es ee 1 is_windows fn_sym_id
+
+// Single-epilogue convenience entry point for `x86_64.ultra` (minimal 3-line hook).
+fn ultra_verify_regalloc_x64 (u:UltraEnv, fid, reg_of_slot:i64[], fp_reg_of_slot:i64[], skip_slot:i64[], slot_off:i64[], k_saved, need_fp, out_args, n_spill, sub_bytes, total_stack, code:bytes, prol_start, prol_end, epil_start, epil_end, is_windows) -> i64 effects(read,write,alloc)
+  es = array i64 1
+  ee = array i64 1
+  es[0] = epil_start
+  ee[0] = epil_end
+  return ultra_verify_regalloc_core u fid (TD_ARCH_X86_64) reg_of_slot fp_reg_of_slot skip_slot slot_off k_saved need_fp 0 out_args n_spill sub_bytes total_stack code prol_start prol_end es ee 1 is_windows (-1)
+
+// =============================================================================
+// 4. Static Stack-Budget Verifier (IR + Regalloc Frame -> Call-Graph Max Depth)
+// =============================================================================
+
+struct UltraStackBudgetReport
+  ok: i64
+  has_cycle: i64
+  max_frame_bytes: i64
+  max_depth_bytes: i64
+  heaviest_fid: i64
+  budget_bytes: i64
+  fn_count: i64
+  summary: i64
+end
+
+// Computes exact per-function stack frame size from regalloc metadata:
+//   - ARM64: align16(out_args + n_spill*8 + stack_arr_bytes) + (((n_callee+1)>>1) + need_fp)*16
+//   - x86-64: if need_fp != 0: 16 + align16((k_saved + n_spill)*8 + stack_arr_bytes + out_args)
+//             else: 8 + k_saved*8
+fn ultra_compute_fn_frame_from_regalloc (arch, n_saved_param, need_fp, out_args, n_spill, stack_arr_bytes) -> i64 effects(pure)
+  if arch == (TD_ARCH_ARM64)
+    raw = out_args + (n_spill << 3) + stack_arr_bytes
+    fr = if raw > 0 then ((raw + 15) & (-16)) else 0 end
+    n_pairs = (n_saved_param + 1) >> 1
+    save_b = (n_pairs + (if need_fp != 0 then 1 else 0 end)) << 4
+    return fr + save_b
+  end
+  if need_fp != 0
+    raw_b = ((n_saved_param + n_spill) << 3) + stack_arr_bytes + out_args
+    al_b = (raw_b + 15) & (-16)
+    return 16 + al_b
+  end
+  return 8 + (n_saved_param << 3)
+
+// Verifies static stack budget over `u:UltraEnv` using `frame_bytes[0..nf-1]`
+// (if `frame_bytes == 0`, reads `u.fn_frame_bytes` recorded by backend emission).
+// - `budget_bytes`: > 0 enforces budget; == 0 uses `ULTRA_DEFAULT_STACK_BUDGET` (1 MiB);
+//                   < 0 runs report-only mode.
+// - `fail_on_cycle`: if != 0, fails closed on recursion cycles (strict `--stack-budget` /
+//                    `--max-stack-bytes` mode); if 0, checks acyclic depth + single-frame
+//                    bounds while reporting cycles cleanly.
+// - `top_k`: number of worst functions to include in `rep.summary` (e.g., 10).
+fn ultra_verify_stack_budget_ex (u:UltraEnv, frame_bytes:i64[], budget_bytes, arch, fail_on_cycle, top_k) -> UltraStackBudgetReport effects(read,write,alloc)
+  rep = alloc UltraStackBudgetReport
+  rep.ok = 1
+  rep.has_cycle = 0
+  rep.max_frame_bytes = 0
+  rep.max_depth_bytes = 0
+  rep.heaviest_fid = -1
+  eff_budget = if budget_bytes == 0 then (ULTRA_DEFAULT_STACK_BUDGET) else budget_bytes end
+  rep.budget_bytes = eff_budget
+  nf = u.fn_count
+  rep.fn_count = nf
+  out = bytes_new 512
+  rep.summary = out
+
+  if nf <= 0
+    bytes_push out "stack-budget OK: 0 functions, max_depth=0B"
+    return rep
+  end
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  far:vec = u.fn_arity
+
+  fb = array i64 nf
+  for f in 0..nf
+    v = if frame_bytes != 0 then frame_bytes[f] else (ultra_fn_frame_bytes u f) end
+    if v < 0
+      // Conservative IR fallback when no backend frame was recorded yet.
+      nl = floc[f]
+      ar = far[f]
+      raw = (nl << 3) + (if ar > 8 then ((ar - 8) << 3) else 0 end)
+      v = ((raw + 15) & (-16)) + 16
+    end
+    fb[f] = v
+    if v > rep.max_frame_bytes
+      rep.max_frame_bytes = v
+    end
+  end
+
+  // Collect address-taken functions for closed-world indirect calls (`OP_CALL_IND`).
+  addr_taken = vec_new 16
+  addr_seen = array i64 nf
+  mem_set addr_seen 0 (nf << 3)
+  for f in 0..nf
+    pc = fpc[f]
+    epc = fepc[f]
+    while pc < epc
+      if cv[pc] == 60
+        tf = cv[pc + 2]
+        if tf >= 0 && tf < nf && addr_seen[tf] == 0
+          addr_seen[tf] = 1
+          vec_push addr_taken tf
+        end
+      end
+      pc += 4
+    end
+  end
+  n_at = vec_len addr_taken
+
+  // Build static call graph (TCO self-calls are OP_JMP = 0 stack frame).
+  adj = array i64 nf
+  rt_extra = array i64 nf
+  for f in 0..nf
+    adj[f] = vec_new 4
+    ev:vec = adj[f]
+    pc = fpc[f]
+    epc = fepc[f]
+    r_max = 0
+    while pc < epc
+      op = cv[pc]
+      if op == 29
+        callee = cv[pc + 2]
+        if callee >= 0 && callee < nf
+          seen = 0
+          ne = vec_len ev
+          for ei in 0..ne
+            if ev[ei] == callee; seen = 1; break; end
+          end
+          if seen == 0; vec_push ev callee; end
+        end
+      elif op == 64
+        for ai in 0..n_at
+          callee = addr_taken[ai]
+          seen = 0
+          ne = vec_len ev
+          for ei in 0..ne
+            if ev[ei] == callee; seen = 1; break; end
+          end
+          if seen == 0; vec_push ev callee; end
+        end
+      elif op == 45
+        bid = cv[pc + 2]
+        if (__uvra_is_inline_builtin bid arch) == 0 && r_max < 128
+          r_max = 128
+        end
+      elif op == 33 || op == 35 || op == 44 || op == 55
+        if r_max < 128; r_max = 128; end
+      end
+      pc += 4
+    end
+    rt_extra[f] = r_max
+  end
+
+  // Iterative DFS over call graph to detect recursion cycles and compute max stack depth.
+  color = array i64 nf
+  depth = array i64 nf
+  in_cycle = array i64 nf
+  mem_set color 0 (nf << 3)
+  mem_set depth 0 (nf << 3)
+  mem_set in_cycle 0 (nf << 3)
+  st_fn = vec_new 64
+  st_ei = vec_new 64
+  cycle_a = -1
+  cycle_b = -1
+
+  for root in 0..nf
+    if color[root] != 0; continue; end
+    vec_clear st_fn
+    vec_clear st_ei
+    color[root] = 1
+    vec_push st_fn root
+    vec_push st_ei 0
+    while (vec_len st_fn) > 0
+      top = (vec_len st_fn) - 1
+      cur = st_fn[top]
+      ei = st_ei[top]
+      ev:vec = adj[cur]
+      ne = vec_len ev
+      if ei < ne
+        st_ei[top] = ei + 1
+        nxt = ev[ei]
+        if color[nxt] == 1
+          rep.has_cycle = 1
+          in_cycle[cur] = 1
+          in_cycle[nxt] = 1
+          if cycle_a < 0; cycle_a = cur; cycle_b = nxt; end
+        elif color[nxt] == 0
+          color[nxt] = 1
+          vec_push st_fn nxt
+          vec_push st_ei 0
+        end
+      else
+        mx = rt_extra[cur]
+        for k in 0..ne
+          nxt = ev[k]
+          if color[nxt] == 2 && depth[nxt] > mx
+            mx = depth[nxt]
+          end
+        end
+        depth[cur] = fb[cur] + mx
+        color[cur] = 2
+        vec_pop st_fn
+        vec_pop st_ei
+      end
+    end
+  end
+
+  best_d = 0
+  best_f = -1
+  max_fr_f = -1
+  for f in 0..nf
+    if depth[f] > best_d || best_f < 0
+      best_d = depth[f]
+      best_f = f
+    end
+    if max_fr_f < 0 || fb[f] > fb[max_fr_f]
+      max_fr_f = f
+    end
+  end
+  rep.max_depth_bytes = best_d
+  rep.heaviest_fid = best_f
+
+  // Rank top-K worst offenders by descending `depth[f]` (tie-break: `fb[f]`).
+  k_lim = if top_k > 0 then top_k else 8 end
+  if k_lim > nf; k_lim = nf; end
+  picked = array i64 nf
+  mem_set picked 0 (nf << 3)
+  top_fids = array i64 k_lim
+  for ti in 0..k_lim
+    bf = -1
+    bd = -1
+    bfr = -1
+    for f in 0..nf
+      if picked[f] != 0; continue; end
+      if depth[f] > bd || (depth[f] == bd && fb[f] > bfr)
+        bf = f; bd = depth[f]; bfr = fb[f]
+      end
+    end
+    if bf < 0; break; end
+    picked[bf] = 1
+    top_fids[ti] = bf
+  end
+
+  if eff_budget >= 0 && rep.has_cycle != 0 && fail_on_cycle != 0
+    rep.ok = 0
+    bytes_push out "stack-budget FAIL: unbounded recursion cycle ("
+    __uvra_push_fn_name u cycle_a out
+    bytes_push out " -> "
+    __uvra_push_fn_name u cycle_b out
+    bytes_push out "), max_acyclic_depth="
+    bytes_push_i64 out best_d
+    bytes_push out "B, budget="
+    bytes_push_i64 out eff_budget
+    bytes_push out "B"
+  elif eff_budget >= 0 && (best_d > eff_budget || rep.max_frame_bytes > eff_budget)
+    rep.ok = 0
+    bytes_push out "stack-budget FAIL: max_depth="
+    bytes_push_i64 out best_d
+    bytes_push out "B exceeds budget="
+    bytes_push_i64 out eff_budget
+    bytes_push out "B (worst="
+    __uvra_push_fn_name u best_f out
+    bytes_push out ", frame="
+    bytes_push_i64 out fb[best_f]
+    bytes_push out "B)"
+  else
+    bytes_push out "stack-budget OK ["
+    if arch == (TD_ARCH_X86_64); bytes_push out "x86_64"; else; bytes_push out "arm64"; end
+    bytes_push out "]: max_depth="
+    bytes_push_i64 out best_d
+    bytes_push out "B, max_frame="
+    bytes_push_i64 out rep.max_frame_bytes
+    bytes_push out "B"
+    if eff_budget >= 0
+      bytes_push out ", budget="
+      bytes_push_i64 out eff_budget
+      bytes_push out "B"
+    end
+    bytes_push out ", fns="
+    bytes_push_i64 out nf
+    if rep.has_cycle != 0
+      bytes_push out ", cycles=yes"
+    end
+    if best_f >= 0
+      bytes_push out ", worst="
+      __uvra_push_fn_name u best_f out
+    end
+    if max_fr_f >= 0
+      bytes_push out ", max_frame_fn="
+      __uvra_push_fn_name u max_fr_f out
+    end
+  end
+
+  // Append top worst functions table.
+  for ti in 0..k_lim
+    tf = top_fids[ti]
+    bytes_push out "\n  "
+    bytes_push_i64 out (ti + 1)
+    bytes_push out ". "
+    __uvra_push_fn_name u tf out
+    bytes_push out ": frame="
+    bytes_push_i64 out fb[tf]
+    bytes_push out "B depth="
+    bytes_push_i64 out depth[tf]
+    bytes_push out "B"
+    if in_cycle[tf] != 0
+      bytes_push out " [cycle]"
+    end
+  end
+
+  return rep

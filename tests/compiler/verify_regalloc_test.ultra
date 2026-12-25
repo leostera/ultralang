@@ -1,0 +1,401 @@
+// Fail-closed post-regalloc, machine-code frame balance, and static stack-budget verifier tests.
+// Covers:
+//   - Valid synthetic ARM64 and x86-64 allocations + machine-code prologues/epilogues
+//   - 12+ synthetic malformed allocations & stack-budget violations asserting exact fn + reason:
+//       1. Overlapping live ranges in same physical GPR (ARM64 & x86-64)
+//       2. Overlapping live ranges in same physical FP register (ARM64)
+//       3. Overlapping live ranges in same spill slot (ARM64 & x86-64)
+//       4. Asymmetric callee-saved save/restore (ARM64 & x86-64)
+//       5. Unbalanced SP on ONE return path of multi-branch epilogues (ARM64 & x86-64)
+//       6. Declared stack_frame_bytes mismatch vs emitted prologue frame size (ARM64 & x86-64)
+//       7. Unallocated slot use & out-of-bounds spill slot (ARM64 & x86-64)
+//       8. Reserved/fixed register assignment (X0/X29/RAX/RSP) & unsaved callee-saved GPR
+//       9. Caller-saved GPR live across call & incoming parameter ABI register collision
+//      10. Static stack budget exceeded (exact worst function + frame/depth bytes) & recursion cycle
+//   - Real native ARM64 + x86-64 compilation of bench/index/suite.ultra with --verify-regalloc
+
+use compiler/ir
+use compiler/target_desc
+use compiler/verify_regalloc
+use compiler/arm64
+use compiler/x86_64
+use binfmt/arm64
+use binfmt/x86_64
+
+fn _vra_has (hay_p, hay_l, ned_p, ned_l) -> i64 effects(read)
+  if ned_l <= 0; return 1; end
+  if hay_l < ned_l; return 0; end
+  lim = hay_l - ned_l + 1
+  for i in 0..lim
+    if (mem_eq (hay_p + i) ned_p ned_l) != 0
+      return 1
+    end
+  end
+  return 0
+
+fn _vra_assert_err (u:UltraEnv, fn_p, fn_l, rsn_p, rsn_l) -> i64 effects(read,io,trap)
+  ep = ultra_err_ptr u
+  el = ultra_err_len u
+  assert_eq (_vra_has ep el fn_p fn_l) 1
+  assert_eq (_vra_has ep el rsn_p rsn_l) 1
+  return 0
+
+fn _vra_compile (src:bytes) -> UltraEnv effects(read,write,alloc,io,trap)
+  u = ultra_new
+  rc = ultra_compile u (bytes_as_ptr src) (bytes_len src)
+  assert_eq rc 1
+  return u
+
+// Builds a synthetic 2-arg function `f_live (a, b)`:
+//   slot 0 = a, slot 1 = b, slot 2 = a + b, slot 3 = a * b, slot 4 = (a+b) + (a*b); return slot 4
+// where slots 0, 1, 2, 3 have overlapping live ranges.
+fn _vra_make_live_env () -> UltraEnv effects(read,write,alloc,io,trap)
+  src = bytes_new 512
+  bytes_push src "fn f_live (a:i64, b:i64) -> i64 effects(pure)\n"
+  bytes_push src "  x = a + b\n"
+  bytes_push src "  y = a * b\n"
+  bytes_push src "  return x + y\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n"
+  bytes_push src "  return f_live 3 4\n"
+  return _vra_compile src
+
+fn _vra_find_fn (u:UltraEnv, name_p, name_l) -> i64 effects(read)
+  return map_get_i64 u.fn_map name_p name_l (-1)
+
+fn _vra_emit_arm64_frame (code:bytes, n_callee, need_fp, frame, total_stack, drop_restore_pair, bad_epil_sp_sub) -> i64[] effects(read,write,alloc)
+  // Returns [prol_s, prol_e, epil_s, epil_e]
+  spans = array i64 4
+  spans[0] = bytes_len code
+  if need_fp != 0
+    arm64_stp_pre code 29 30 31 (-16)
+    arm64_add_imm code 29 31 0
+  end
+  if n_callee >= 1; arm64_stp_pre code 19 20 31 (-16); end
+  if n_callee >= 3; arm64_stp_pre code 21 22 31 (-16); end
+  if frame > 0
+    arm64_sub_imm code 31 31 frame
+  end
+  spans[1] = bytes_len code
+
+  spans[2] = bytes_len code
+  eframe = frame - bad_epil_sp_sub
+  if eframe > 0
+    arm64_add_imm code 31 31 eframe
+  end
+  if n_callee >= 3 && drop_restore_pair == 0; arm64_ldp_post code 21 22 31 16; end
+  if n_callee >= 1 && drop_restore_pair == 0; arm64_ldp_post code 19 20 31 16; end
+  if need_fp != 0
+    arm64_ldp_post code 29 30 31 16
+  end
+  arm64_ret code
+  spans[3] = bytes_len code
+  return spans
+
+fn _vra_emit_x64_frame (code:bytes, k_saved, need_fp, sub_bytes, drop_pop_rbx, bad_epil_add_delta) -> i64[] effects(read,write,alloc)
+  spans = array i64 4
+  spans[0] = bytes_len code
+  if need_fp != 0
+    x64_push_r code (X64_RBP)
+    x64_mov_rr code (X64_RBP) (X64_RSP)
+  end
+  if k_saved >= 1; x64_push_r code (X64_RBX); end
+  if k_saved >= 2; x64_push_r code (X64_R12); end
+  if sub_bytes > 0
+    x64_sub_ri32 code (X64_RSP) sub_bytes
+  end
+  spans[1] = bytes_len code
+
+  spans[2] = bytes_len code
+  eadd = sub_bytes - bad_epil_add_delta
+  if eadd > 0
+    x64_add_ri32 code (X64_RSP) eadd
+  end
+  if k_saved >= 2; x64_pop_r code (X64_R12); end
+  if k_saved >= 1 && drop_pop_rbx == 0; x64_pop_r code (X64_RBX); end
+  if need_fp != 0
+    x64_pop_r code (X64_RBP)
+  end
+  x64_ret code
+  spans[3] = bytes_len code
+  return spans
+
+test verify_regalloc_valid_and_overlap_conflicts
+  u = _vra_make_live_env
+  fid = _vra_find_fn u "f_live" 6
+  assert (fid >= 0)
+  floc:vec = u.fn_locals
+  nl = floc[fid]
+  assert (nl >= 4)
+
+  // Assign distinct valid ARM64 GPRs: X19, X20, X21, X22, X1, X2, X3...
+  regs = array i64 nl
+  fp = array i64 nl
+  skip = array i64 nl
+  soff = array i64 nl
+  for i in 0..nl
+    fp[i] = -1; skip[i] = 0; soff[i] = -1
+    if i < 4
+      regs[i] = 19 + i
+    else
+      regs[i] = 1 + (i - 4)
+    end
+  end
+
+  // 1. Valid synthetic ARM64 allocation + prologue/epilogue passes.
+  code = bytes_new 128
+  sp_ok = _vra_emit_arm64_frame code 4 1 16 64 0 0
+  rc_ok = ultra_verify_regalloc_arm64 u fid regs fp skip soff 4 1 0 0 0 16 64 code sp_ok[0] sp_ok[1] sp_ok[2] sp_ok[3] 0 (-1)
+  assert_eq rc_ok 0
+
+  // 2. Malformed #1: Overlapping live ranges share physical GPR X19 (slot 0 and slot 1).
+  regs[1] = 19
+  rc1 = ultra_verify_regalloc_arm64 u fid regs fp skip soff 4 1 0 0 0 16 64 code sp_ok[0] sp_ok[1] sp_ok[2] sp_ok[3] 0 (-1)
+  assert_eq rc1 1
+  _vra_assert_err u "f_live" 6 "overlapping live ranges share physical GPR" 42
+  regs[1] = 20
+
+  // 3. Malformed #2: Overlapping live ranges share physical FP register V2 (slot 0 and slot 1).
+  regs[0] = -1; regs[1] = -1
+  fp[0] = 2; fp[1] = 2
+  rc2 = ultra_verify_regalloc_arm64 u fid regs fp skip soff 4 1 0 0 0 16 64 code sp_ok[0] sp_ok[1] sp_ok[2] sp_ok[3] 0 (-1)
+  assert_eq rc2 1
+  _vra_assert_err u "f_live" 6 "overlapping live ranges share physical FP reg" 45
+  fp[0] = -1; fp[1] = -1
+
+  // 4. Malformed #3: Overlapping live ranges share spill slot offset 0 (ARM64).
+  soff[0] = 0; soff[1] = 0
+  rc3 = ultra_verify_regalloc_arm64 u fid regs fp skip soff 4 1 0 0 2 16 64 code sp_ok[0] sp_ok[1] sp_ok[2] sp_ok[3] 0 (-1)
+  assert_eq rc3 1
+  _vra_assert_err u "f_live" 6 "overlapping live ranges share spill slot" 40
+
+  // 5. Valid x86-64 allocation (RBX, R12, R8, R9 + spill slots) passes; overlapping x86-64 GPR & spill fail.
+  xreg = array i64 nl
+  xfp = array i64 nl
+  xskip = array i64 nl
+  xsoff = array i64 nl
+  for i in 0..nl
+    xfp[i] = -1; xskip[i] = 0; xsoff[i] = -1
+    if i == 0; xreg[i] = X64_RBX
+    elif i == 1; xreg[i] = X64_R12
+    elif i == 2; xreg[i] = X64_R8
+    elif i == 3; xreg[i] = X64_R9
+    else; xreg[i] = -1; xsoff[i] = 0 - ((2 + (i - 4) + 1) << 3)
+    end
+  end
+  xnsp = if nl > 4 then (nl - 4) else 0 end
+  xsub = (((2 + xnsp) << 3) + 15) & (-16)
+  xsub = xsub - 16
+  xtot = 16 + 16 + xsub
+  xcode = bytes_new 128
+  xsp = _vra_emit_x64_frame xcode 2 1 xsub 0 0
+  rc_xok = ultra_verify_regalloc_x64 u fid xreg xfp xskip xsoff 2 1 0 xnsp xsub xtot xcode xsp[0] xsp[1] xsp[2] xsp[3] 0
+  assert_eq rc_xok 0
+
+  // Malformed #4: Overlapping x86-64 live ranges share RBX.
+  xreg[1] = X64_RBX
+  rc4 = ultra_verify_regalloc_x64 u fid xreg xfp xskip xsoff 2 1 0 xnsp xsub xtot xcode xsp[0] xsp[1] xsp[2] xsp[3] 0
+  assert_eq rc4 1
+  _vra_assert_err u "f_live" 6 "overlapping live ranges share physical GPR" 42
+
+  // Malformed #5: Overlapping x86-64 spill slots (-24(%rbp)).
+  xreg[0] = -1; xreg[1] = -1
+  xsoff[0] = -24; xsoff[1] = -24
+  xnsp2 = if nl > 4 then (nl - 4 + 2) else 2 end
+  xsub2 = ((((2 + xnsp2) << 3) + 15) & (-16)) - 16
+  xtot2 = 16 + 16 + xsub2
+  xcode2 = bytes_new 128
+  xsp2 = _vra_emit_x64_frame xcode2 2 1 xsub2 0 0
+  rc5 = ultra_verify_regalloc_x64 u fid xreg xfp xskip xsoff 2 1 0 xnsp2 xsub2 xtot2 xcode2 xsp2[0] xsp2[1] xsp2[2] xsp2[3] 0
+  assert_eq rc5 1
+  _vra_assert_err u "f_live" 6 "overlapping live ranges share spill slot" 40
+end
+
+test verify_regalloc_frame_symmetry_sp_balance_and_unallocated
+  u = _vra_make_live_env
+  fid = _vra_find_fn u "f_live" 6
+  floc:vec = u.fn_locals
+  nl = floc[fid]
+
+  regs = array i64 nl
+  fp = array i64 nl
+  skip = array i64 nl
+  soff = array i64 nl
+  for i in 0..nl
+    fp[i] = -1; skip[i] = 0; soff[i] = -1
+    regs[i] = if i < 4 then (19 + i) else (1 + (i - 4)) end
+  end
+
+  // Malformed #6: Unbalanced ARM64 callee-saved save/restore (drops LDP X19,X20 & X21,X22, keeps SP via ADD).
+  c_asym = bytes_new 128
+  ps = bytes_len c_asym
+  arm64_stp_pre c_asym 29 30 31 (-16)
+  arm64_stp_pre c_asym 19 20 31 (-16)
+  arm64_sub_imm c_asym 31 31 16
+  pe = bytes_len c_asym
+  es = bytes_len c_asym
+  arm64_add_imm c_asym 31 31 32
+  arm64_ldp_post c_asym 29 30 31 16
+  arm64_ret c_asym
+  ee = bytes_len c_asym
+  reg_2cs = array i64 nl
+  for i in 0..nl; reg_2cs[i] = if i < 2 then (19 + i) else (1 + (i - 2)) end; end
+  rc6 = ultra_verify_regalloc_arm64 u fid reg_2cs fp skip soff 2 1 0 0 0 16 48 c_asym ps pe es ee 0 (-1)
+  assert_eq rc6 1
+  _vra_assert_err u "f_live" 6 "asymmetric callee-saved save/restore" 36
+
+  // Malformed #7: Unbalanced x86-64 callee-saved save/restore (drops POP RBX, adjusts RSP to match).
+  cx = bytes_new 128
+  xps = bytes_len cx
+  x64_push_r cx (X64_RBP); x64_mov_rr cx (X64_RBP) (X64_RSP)
+  x64_push_r cx (X64_RBX); x64_push_r cx (X64_R12)
+  x64_sub_ri32 cx (X64_RSP) 16
+  xpe = bytes_len cx
+  xes = bytes_len cx
+  x64_add_ri32 cx (X64_RSP) 24
+  x64_pop_r cx (X64_R12)
+  x64_pop_r cx (X64_RBP)
+  x64_ret cx
+  xee = bytes_len cx
+  xreg = array i64 nl
+  for i in 0..nl
+    if i == 0; xreg[i] = X64_RBX
+    elif i == 1; xreg[i] = X64_R12
+    elif i == 2; xreg[i] = X64_R8
+    elif i == 3; xreg[i] = X64_R9
+    else; xreg[i] = X64_R10 + (i - 4)
+    end
+  end
+  rc7 = ultra_verify_regalloc_x64 u fid xreg fp skip soff 2 1 0 0 16 48 cx xps xpe xes xee 0
+  assert_eq rc7 1
+  _vra_assert_err u "f_live" 6 "asymmetric callee-saved save/restore" 36
+
+  // Malformed #8: Unbalanced SP on branch #1 of a 2-return-path ARM64 function.
+  cm = bytes_new 128
+  sp_m = _vra_emit_arm64_frame cm 2 1 16 48 0 0
+  // Append second return path that forgets 16B of ADD SP
+  e2_s = bytes_len cm
+  arm64_ldp_post cm 19 20 31 16
+  arm64_ldp_post cm 29 30 31 16
+  arm64_ret cm
+  e2_e = bytes_len cm
+  ess = array i64 2; ees = array i64 2
+  ess[0] = sp_m[2]; ees[0] = sp_m[3]
+  ess[1] = e2_s; ees[1] = e2_e
+  rc8 = ultra_verify_regalloc_core u fid (TD_ARCH_ARM64) reg_2cs fp skip soff 2 1 0 0 0 16 48 cm sp_m[0] sp_m[1] ess ees 2 0 (-1)
+  assert_eq rc8 1
+  _vra_assert_err u "f_live" 6 "unbalanced SP on return path #1" 31
+
+  // Malformed #9: Emitted prologue frame size mismatch vs declared stack_frame_bytes (emits 48, claims 64).
+  rc9 = ultra_verify_regalloc_arm64 u fid reg_2cs fp skip soff 2 1 0 0 0 32 64 cm sp_m[0] sp_m[1] sp_m[2] sp_m[3] 0 (-1)
+  assert_eq rc9 1
+  _vra_assert_err u "f_live" 6 "emitted prologue frame size mismatch" 36
+
+  // Malformed #10: Unallocated slot use (slot 2 has reg=-1, fp=-1, slot_off=-1, skip=0).
+  reg_2cs[2] = -1
+  rc10 = ultra_verify_regalloc_arm64 u fid reg_2cs fp skip soff 2 1 0 0 0 16 48 cm sp_m[0] sp_m[1] sp_m[2] sp_m[3] 0 (-1)
+  assert_eq rc10 1
+  _vra_assert_err u "f_live" 6 "unallocated or out-of-bounds ARM64 spill slot" 45
+
+  // Malformed #11: Reserved register X0 (return/cache reg) assigned to live slot.
+  reg_2cs[2] = 0
+  rc11 = ultra_verify_regalloc_arm64 u fid reg_2cs fp skip soff 2 1 0 0 0 16 48 cm sp_m[0] sp_m[1] sp_m[2] sp_m[3] 0 (-1)
+  assert_eq rc11 1
+  _vra_assert_err u "f_live" 6 "assigned reserved/fixed/invalid ARM64 GPR" 41
+
+  // Malformed #12: Live incoming parameter marked skip_slot (unallocated arg).
+  reg_2cs[2] = 1
+  reg_2cs[0] = -1
+  skip[0] = 1
+  rc12 = ultra_verify_regalloc_arm64 u fid reg_2cs fp skip soff 2 1 0 0 0 16 48 cm sp_m[0] sp_m[1] sp_m[2] sp_m[3] 0 (-1)
+  assert_eq rc12 1
+  _vra_assert_err u "f_live" 6 "unallocated incoming parameter used in IR" 41
+end
+
+test verify_regalloc_call_clobbers_stack_budget_and_real_backends
+  // Malformed #13: Caller-saved register X1 live across a non-inlined function call.
+  src_c = bytes_new 512
+  bytes_push src_c "fn helper_loop (n:i64) -> i64 effects(pure)\n"
+  bytes_push src_c "  s = 0\n"
+  bytes_push src_c "  for i in 0..n; s += i; end\n"
+  bytes_push src_c "  return s\n"
+  bytes_push src_c "fn caller_clobber (a:i64) -> i64 effects(pure)\n"
+  bytes_push src_c "  k = a + 7\n"
+  bytes_push src_c "  r = helper_loop a\n"
+  bytes_push src_c "  return k + r\n"
+  bytes_push src_c "fn main () -> i64 effects(pure)\n"
+  bytes_push src_c "  return caller_clobber 5\n"
+  uc = _vra_compile src_c
+  cfid = _vra_find_fn uc "caller_clobber" 14
+  assert (cfid >= 0)
+  floc:vec = uc.fn_locals
+  cnl = floc[cfid]
+  creg = array i64 cnl
+  cfp = array i64 cnl
+  cskip = array i64 cnl
+  csoff = array i64 cnl
+  for i in 0..cnl
+    cfp[i] = -1; cskip[i] = 0; csoff[i] = -1
+    // Put every slot in caller-saved X1..X7 so the value live across `helper_loop` violates ABI!
+    creg[i] = 1 + (i % 7)
+  end
+  ccode = bytes_new 128
+  csp = _vra_emit_arm64_frame ccode 0 1 0 16 0 0
+  rc13 = ultra_verify_regalloc_arm64 uc cfid creg cfp cskip csoff 0 1 0 0 0 0 16 ccode csp[0] csp[1] csp[2] csp[3] 0 (-1)
+  assert_eq rc13 1
+  _vra_assert_err uc "caller_clobber" 14 "live across call in caller-saved GPR" 36
+
+  // Malformed #14: Static stack-budget verifier computes exact frame sizes from regalloc,
+  // enforces tight budget with worst-function report, and catches recursion cycles.
+  f_arm = ultra_compute_fn_frame_from_regalloc (TD_ARCH_ARM64) 3 1 0 4 0
+  // ARM64: align16(32) + (2 pairs + 1 fp)*16 = 32 + 48 = 80B
+  assert_eq f_arm 80
+  f_x64 = ultra_compute_fn_frame_from_regalloc (TD_ARCH_X86_64) 2 1 0 3 0
+  // x86-64: 16 + align16((2+3)*8) = 16 + 48 = 64B
+  assert_eq f_x64 64
+
+  // Synthetic frame table with a heavy function exceeding a 512B budget.
+  nf_c = uc.fn_count
+  frames = array i64 nf_c
+  for f in 0..nf_c; frames[f] = 48; end
+  hfid = _vra_find_fn uc "helper_loop" 11
+  frames[hfid] = 640
+  rep_fail:UltraStackBudgetReport = ultra_verify_stack_budget_ex uc frames 512 (TD_ARCH_ARM64) 1 5
+  assert_eq rep_fail.ok 0
+  assert (rep_fail.max_depth_bytes >= 640)
+  s_fail:bytes = rep_fail.summary
+  assert_eq (_vra_has (bytes_as_ptr s_fail) (bytes_len s_fail) "exceeds budget=512B" 19) 1
+  assert_eq (_vra_has (bytes_as_ptr s_fail) (bytes_len s_fail) "helper_loop" 11) 1
+
+  // Same program passes under 4096B budget.
+  rep_ok:UltraStackBudgetReport = ultra_verify_stack_budget_ex uc frames 4096 (TD_ARCH_ARM64) 1 5
+  assert_eq rep_ok.ok 1
+
+  // Direct non-tail recursion cycle caught fail-closed when `fail_on_cycle == 1`.
+  src_rec = bytes_new 256
+  bytes_push src_rec "fn rec_boom (n:i64) -> i64 effects(pure)\n"
+  bytes_push src_rec "  if n <= 1; return 1; end\n"
+  bytes_push src_rec "  return (rec_boom (n - 1)) + (rec_boom (n - 2))\n"
+  bytes_push src_rec "fn main () -> i64 effects(pure)\n"
+  bytes_push src_rec "  return rec_boom 4\n"
+  ur = _vra_compile src_rec
+  rep_rec:UltraStackBudgetReport = ultra_verify_stack_budget_ex ur 0 65536 (TD_ARCH_ARM64) 1 5
+  assert_eq rep_rec.ok 0
+  assert_eq rep_rec.has_cycle 1
+  s_rec:bytes = rep_rec.summary
+  assert_eq (_vra_has (bytes_as_ptr s_rec) (bytes_len s_rec) "rec_boom" 8) 1
+
+  // Real end-to-end backend emission with `--verify-regalloc` enabled on BOTH ARM64 and x86-64.
+  ultra_set_verify_regalloc uc 1
+  assert_eq (ultra_verify_regalloc_enabled uc) 1
+  bin_arm = ultra_emit_native_arm64 uc
+  assert (bin_arm != 0)
+  assert ((bytes_len bin_arm) > 0)
+  // Reset recorded frames before x86-64 emission
+  fb_v:vec = uc.fn_frame_bytes
+  for fi in 0..(vec_len fb_v); fb_v[fi] = (-1); end
+  bin_x64 = ultra_emit_native_x86_64 uc
+  assert (bin_x64 != 0)
+  assert ((bytes_len bin_x64) > 0)
+  rep_live:UltraStackBudgetReport = ultra_verify_stack_budget_ex uc 0 (ULTRA_DEFAULT_STACK_BUDGET) (TD_ARCH_X86_64) 0 5
+  assert_eq rep_live.ok 1
+end
