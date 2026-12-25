@@ -639,9 +639,13 @@ fn resolve_ipv4_with_config (host:bytes, hosts_path:bytes, resolv_path:bytes, dn
   if host == 0 || (bytes_len host) == 0 || out_ips == 0 || max_ips <= 0
     return RESOLVE_ERR_INVALID
   end
-  // 1. Direct IPv4 literal fast path
+  // 1. Direct IPv4 literal fast path (and reject IPv6 literals without hitting DNS)
   if (ipv4_parse host out_ips) != 0
     return 1
+  end
+  v6_chk = bytes_new 16
+  if (ipv6_parse host v6_chk) != 0
+    return RESOLVE_ERR_NOT_FOUND
   end
 
   // 2. `/etc/hosts` (or custom hosts file)
@@ -702,4 +706,518 @@ fn resolve_ipv4 (host:bytes, out_ip_u32:i64[]) -> i64 effects(read,write,alloc,i
     return RESOLVE_OK
   end
   return rc
+end
+
+// =============================================================================
+// 8. IPv6 Parsing, Formatting, `/etc/hosts` Lookup & DNS-over-TCP AAAA Resolver
+// =============================================================================
+
+fn _res_hex_val (c:i64) -> i64 effects(pure)
+  if c >= '0' && c <= '9'; return c - '0'; end
+  if c >= 'a' && c <= 'f'; return 10 + (c - 'a'); end
+  if c >= 'A' && c <= 'F'; return 10 + (c - 'A'); end
+  return -1
+end
+
+// Strictly parses an RFC 4291 IPv6 literal (with optional RFC 3986 `[...]` brackets,
+// single `::` zero-compression, and optional embedded IPv4 tail like `::ffff:192.0.2.1`)
+// into 16 network-order bytes in `out_ip16`. Returns 1 on success, 0 otherwise.
+fn ipv6_parse_slice (p: ptr u8, len:i64, out_ip16:bytes) -> i64 effects(read,write,alloc)
+  if p == 0 || len < 2 || len > 47 || out_ip16 == 0
+    return 0
+  end
+  start = 0
+  end_i = len
+  if p[0] == '['
+    if p[len - 1] != ']' || len < 4
+      return 0
+    end
+    start = 1
+    end_i = len - 1
+  elif p[len - 1] == ']'
+    return 0
+  end
+
+  n = end_i - start
+  if n < 2 || n > 45
+    return 0
+  end
+
+  // Reject any stray brackets or whitespace/zone characters inside address body
+  for k in start..end_i
+    ch = p[k]
+    if ch == '[' || ch == ']' || ch == '%' || ch <= 32
+      return 0
+    end
+  end
+
+  head = stack_array i64 8
+  tail = stack_array i64 8
+  h_cnt = 0
+  t_cnt = 0
+  seen_cc = 0
+  pos = start
+
+  // Leading `::`
+  if p[pos] == ':'
+    if pos + 1 >= end_i || p[pos + 1] != ':'
+      return 0
+    end
+    seen_cc = 1
+    pos += 2
+    if pos == end_i
+      bytes_clear out_ip16
+      for i in 0..16; bytes_push_u8 out_ip16 0; end
+      return 1
+    end
+  end
+
+  ip4_box = array i64 1
+  while pos < end_i
+    // Check if the remainder is an embedded IPv4 dotted-quad tail
+    has_dot = 0
+    scan = pos
+    while scan < end_i && p[scan] != ':'
+      if p[scan] == '.'; has_dot = 1; end
+      scan += 1
+    end
+    if has_dot != 0
+      if scan != end_i
+        return 0
+      end
+      if (ipv4_parse_slice (p + pos) (end_i - pos) ip4_box) == 0
+        return 0
+      end
+      v4 = ip4_box[0]
+      hi16 = (v4 >> 16) & 0xFFFF
+      lo16 = v4 & 0xFFFF
+      if seen_cc == 0
+        if h_cnt + 2 > 8; return 0; end
+        head[h_cnt] = hi16
+        head[h_cnt + 1] = lo16
+        h_cnt += 2
+      else
+        if h_cnt + t_cnt + 2 > 7; return 0; end
+        tail[t_cnt] = hi16
+        tail[t_cnt + 1] = lo16
+        t_cnt += 2
+      end
+      pos = end_i
+      break
+    end
+
+    // Parse 1..4 hex digits
+    g_start = pos
+    val = 0
+    while pos < end_i && p[pos] != ':'
+      hv = _res_hex_val p[pos]
+      if hv < 0
+        return 0
+      end
+      val = (val << 4) | hv
+      pos += 1
+    end
+    digits = pos - g_start
+    if digits <= 0 || digits > 4
+      return 0
+    end
+
+    if seen_cc == 0
+      if h_cnt >= 8; return 0; end
+      head[h_cnt] = val
+      h_cnt += 1
+    else
+      if h_cnt + t_cnt >= 7; return 0; end
+      tail[t_cnt] = val
+      t_cnt += 1
+    end
+
+    if pos == end_i
+      break
+    end
+    // Must be `:` separator (or `::` compression)
+    if p[pos] != ':'
+      return 0
+    end
+    pos += 1
+    if pos == end_i
+      // Trailing single `:` is invalid
+      return 0
+    end
+    if p[pos] == ':'
+      if seen_cc != 0
+        return 0
+      end
+      seen_cc = 1
+      pos += 1
+      if pos < end_i && p[pos] == ':'
+        // `:::` is invalid
+        return 0
+      end
+      if pos == end_i
+        break
+      end
+    end
+  end
+
+  if seen_cc == 0
+    if h_cnt != 8
+      return 0
+    end
+  else
+    if h_cnt + t_cnt >= 8
+      return 0
+    end
+  end
+
+  bytes_clear out_ip16
+  zeros = 8 - (h_cnt + t_cnt)
+  for i in 0..h_cnt
+    bytes_push_u8 out_ip16 ((head[i] >> 8) & 255)
+    bytes_push_u8 out_ip16 (head[i] & 255)
+  end
+  for i in 0..zeros
+    bytes_push_u8 out_ip16 0
+    bytes_push_u8 out_ip16 0
+  end
+  for i in 0..t_cnt
+    bytes_push_u8 out_ip16 ((tail[i] >> 8) & 255)
+    bytes_push_u8 out_ip16 (tail[i] & 255)
+  end
+  return 1
+end
+
+fn ipv6_parse (s:bytes, out_ip16:bytes) -> i64 effects(read,write,alloc)
+  if s == 0; return 0; end
+  return ipv6_parse_slice (bytes_as_ptr s) (bytes_len s) out_ip16
+end
+
+fn ipv6_format (ip16:bytes, out:bytes) -> i64 effects(read,write,alloc)
+  if ip16 == 0 || (bytes_len ip16) != 16 || out == 0
+    return 0
+  end
+  bytes_clear out
+  return if (dns_format_ipv6 ip16 out) >= 0 then 1 else 0 end
+end
+
+fn _res_push_unique_ip6 (out_ips:vec, max_ips:i64, ip16:bytes) -> i64 effects(read,write,alloc)
+  cnt = vec_len out_ips
+  if cnt >= max_ips || ip16 == 0 || (bytes_len ip16) != 16
+    return cnt
+  end
+  np = bytes_as_ptr ip16
+  for i in 0..cnt
+    ex:bytes = out_ips[i]
+    if (bytes_len ex) == 16 && (mem_eq (bytes_as_ptr ex) np 16) != 0
+      return cnt
+    end
+  end
+  copy = bytes_new 16
+  bytes_push copy np 16
+  vec_push out_ips copy
+  return cnt + 1
+end
+
+// Parses `/etc/hosts` content in `data` and collects up to `max_ips` unique 16-byte IPv6
+// addresses (`bytes` entries appended into `out_ips: vec`) matching `host` (case-insensitive).
+// Skips IPv4 entries and scoped `%zone` link-local entries. Returns count (>= 0).
+fn resolve_parse_hosts_v6 (data:bytes, host:bytes, out_ips:vec, max_ips:i64) -> i64 effects(read,write,alloc)
+  if data == 0 || host == 0 || out_ips == 0 || max_ips <= 0
+    return 0
+  end
+  hp = bytes_as_ptr host
+  hl = bytes_len host
+  dp = bytes_as_ptr data
+  dlen = bytes_len data
+  ip6_tmp = bytes_new 16
+  pos = 0
+  while pos < dlen && (vec_len out_ips) < max_ips
+    line_start = pos
+    while pos < dlen && dp[pos] != '\n'
+      pos += 1
+    end
+    line_end = pos
+    if pos < dlen && dp[pos] == '\n'
+      pos += 1
+    end
+
+    eff_end = line_start
+    while eff_end < line_end && dp[eff_end] != '#'
+      eff_end += 1
+    end
+
+    p = line_start
+    while p < eff_end && (_res_is_ws dp[p]) != 0
+      p += 1
+    end
+    if p >= eff_end; continue; end
+
+    ip_start = p
+    while p < eff_end && (_res_is_ws dp[p]) == 0
+      p += 1
+    end
+    ip_len = p - ip_start
+    if (ipv6_parse_slice (dp + ip_start) ip_len ip6_tmp) == 0
+      continue
+    end
+
+    matched = 0
+    while p < eff_end
+      while p < eff_end && (_res_is_ws dp[p]) != 0
+        p += 1
+      end
+      if p >= eff_end; break; end
+      t_start = p
+      while p < eff_end && (_res_is_ws dp[p]) == 0
+        p += 1
+      end
+      if (_res_host_eq (dp + t_start) (p - t_start) hp hl) != 0
+        matched = 1
+        break
+      end
+    end
+    if matched != 0
+      _ = _res_push_unique_ip6 out_ips max_ips ip6_tmp
+    end
+  end
+  return vec_len out_ips
+end
+
+// Extracts matching AAAA records for `target_name` (following any in-packet CNAME chain).
+// Returns > 0 (count), 0 (none; check `next_cname_out`), or `RESOLVE_ERR_CNAME_LOOP`.
+fn _res_extract_answers_v6 (recs:vec, target_name:bytes, visited:vec, out_ips:vec, max_ips:i64, next_cname_out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear next_cname_out
+  cur = bytes_new (bytes_len target_name)
+  bytes_push cur (bytes_as_ptr target_name) (bytes_len target_name)
+  nrec = vec_len recs
+
+  hops = 0
+  while hops <= RESOLVE_MAX_CNAME_DEPTH
+    before = vec_len out_ips
+    cp = bytes_as_ptr cur
+    cl = bytes_len cur
+    for i in 0..nrec
+      rec:DnsRecord = recs[i]
+      if rec.rtype == DNS_TYPE_AAAA && rec.rclass == DNS_CLASS_IN
+        nm:bytes = dns_record_name rec
+        if (_res_host_eq (bytes_as_ptr nm) (bytes_len nm) cp cl) != 0
+          rd:bytes = dns_record_rdata rec
+          if (bytes_len rd) == 16
+            _ = _res_push_unique_ip6 out_ips max_ips rd
+          end
+        end
+      end
+    end
+    if (vec_len out_ips) > before
+      return vec_len out_ips
+    end
+
+    found_cname = 0
+    cname_target = bytes_new 64
+    for i in 0..nrec
+      rec:DnsRecord = recs[i]
+      if rec.rtype == DNS_TYPE_CNAME && rec.rclass == DNS_CLASS_IN
+        nm:bytes = dns_record_name rec
+        if (_res_host_eq (bytes_as_ptr nm) (bytes_len nm) cp cl) != 0
+          rd:bytes = dns_record_rdata rec
+          if (_res_normalize_host rd cname_target) != 0
+            found_cname = 1
+            break
+          end
+        end
+      end
+    end
+    if found_cname == 0
+      if hops > 0
+        bytes_push next_cname_out (bytes_as_ptr cur) (bytes_len cur)
+      end
+      return 0
+    end
+
+    if (_res_visited_has visited cname_target) != 0
+      return RESOLVE_ERR_CNAME_LOOP
+    end
+    hops += 1
+    if (vec_len visited) >= RESOLVE_MAX_CNAME_DEPTH
+      return RESOLVE_ERR_CNAME_LOOP
+    end
+    copy_v = bytes_new (bytes_len cname_target)
+    bytes_push copy_v (bytes_as_ptr cname_target) (bytes_len cname_target)
+    vec_push visited copy_v
+    bytes_clear cur
+    bytes_push cur (bytes_as_ptr cname_target) (bytes_len cname_target)
+  end
+  return RESOLVE_ERR_CNAME_LOOP
+end
+
+// Resolves `host` AAAA records via DNS-over-TCP against IPv4 `ns_ips[0..ns_count]` on `port`.
+// Follows CNAME chains (in-packet and multi-query) up to `RESOLVE_MAX_CNAME_DEPTH`.
+// Clears `out_ips` and pushes unique 16-byte `bytes` entries. Returns count (>= 1) or negative `RESOLVE_ERR_*`.
+fn resolve_dns_tcp_ipv6_all (host:bytes, ns_ips:i64[], ns_count:i64, port:i64, timeout_ms:i64, retries:i64, out_ips:vec, max_ips:i64) -> i64 effects(read,write,alloc,io)
+  if host == 0 || ns_ips == 0 || ns_count <= 0 || out_ips == 0 || max_ips <= 0
+    return RESOLVE_ERR_INVALID
+  end
+  vec_clear out_ips
+  cur_name = bytes_new 64
+  if (_res_normalize_host host cur_name) == 0
+    return RESOLVE_ERR_INVALID
+  end
+  eff_retries = if retries <= 0 then 1 else retries end
+  eff_port = if port <= 0 then RESOLVE_DNS_PORT else port end
+
+  visited = vec_new 16
+  first_v = bytes_new (bytes_len cur_name)
+  bytes_push first_v (bytes_as_ptr cur_name) (bytes_len cur_name)
+  vec_push visited first_v
+
+  resp = bytes_new 512
+  hdr:DnsHeader = dns_header_new
+  recs = vec_new 8
+  next_cname = bytes_new 64
+
+  for hop in 0..(RESOLVE_MAX_CNAME_DEPTH + 1)
+    last_err = RESOLVE_ERR_NOT_FOUND
+    got_answer = 0
+    for attempt in 0..eff_retries
+      for ni in 0..ns_count
+        txid = ((clock_ns) ^ ((hop + 1) * 40503) ^ ((attempt + 1) * 1301) ^ ((ni + 1) * 257) ^ 0xA6A6) & 0xFFFF
+        if txid == 0; txid = 1; end
+        qpkt:bytes = dns_build_query txid cur_name DNS_TYPE_AAAA
+        if qpkt == 0
+          return RESOLVE_ERR_INVALID
+        end
+
+        rc_ex = _res_tcp_exchange ns_ips[ni] eff_port qpkt resp timeout_ms
+        if rc_ex != RESOLVE_OK
+          last_err = rc_ex
+          continue
+        end
+
+        if (dns_parse_header resp hdr) < 0
+          last_err = RESOLVE_ERR_PROTOCOL
+          continue
+        end
+        if hdr.qr != 1 || hdr.id != txid
+          last_err = RESOLVE_ERR_PROTOCOL
+          continue
+        end
+        if hdr.rcode == DNS_RCODE_NXDOMAIN
+          return RESOLVE_ERR_NXDOMAIN
+        end
+        if hdr.rcode != DNS_RCODE_OK
+          last_err = RESOLVE_ERR_PROTOCOL
+          continue
+        end
+        if (dns_parse_answers resp recs) < 0
+          last_err = RESOLVE_ERR_PROTOCOL
+          continue
+        end
+
+        ex = _res_extract_answers_v6 recs cur_name visited out_ips max_ips next_cname
+        if ex > 0
+          return ex
+        elif ex < 0
+          return ex
+        end
+        if (bytes_len next_cname) > 0
+          bytes_clear cur_name
+          bytes_push cur_name (bytes_as_ptr next_cname) (bytes_len next_cname)
+          got_answer = 1
+          break
+        end
+        return RESOLVE_ERR_NOT_FOUND
+      end
+      if got_answer != 0; break; end
+    end
+    if got_answer == 0
+      return last_err
+    end
+  end
+  return RESOLVE_ERR_CNAME_LOOP
+end
+
+// Full configurable IPv6 resolver:
+//   1. Direct IPv6 literal (raw or `[...]` bracketed); rejects IPv4 literals with `RESOLVE_ERR_NOT_FOUND`
+//   2. `hosts_path` IPv6 entries (if non-zero)
+//   3. `resolv_path` -> DNS-over-TCP AAAA on `dns_port`
+// Clears `out_ips` and pushes unique 16-byte `bytes` entries. Returns count (>= 1) or negative `RESOLVE_ERR_*`.
+fn resolve_ipv6_with_config (host:bytes, hosts_path:bytes, resolv_path:bytes, dns_port:i64, timeout_ms:i64, retries:i64, out_ips:vec, max_ips:i64) -> i64 effects(read,write,alloc,io)
+  if host == 0 || (bytes_len host) == 0 || out_ips == 0 || max_ips <= 0
+    return RESOLVE_ERR_INVALID
+  end
+  vec_clear out_ips
+
+  // 1. Direct IPv6 literal fast path (and reject IPv4 literals without hitting DNS)
+  ip6_lit = bytes_new 16
+  if (ipv6_parse host ip6_lit) != 0
+    vec_push out_ips ip6_lit
+    return 1
+  end
+  ip4_chk = array i64 1
+  if (ipv4_parse host ip4_chk) != 0
+    return RESOLVE_ERR_NOT_FOUND
+  end
+
+  // 2. `/etc/hosts` IPv6 entries
+  if hosts_path != 0 && (bytes_len hosts_path) > 0
+    hdata = file_read (bytes_as_ptr hosts_path) (bytes_len hosts_path)
+    if hdata != 0
+      hcnt = resolve_parse_hosts_v6 hdata host out_ips max_ips
+      if hcnt > 0
+        return hcnt
+      end
+    end
+  end
+
+  // 3. Probe native socket/poll support (stubbed `-1` on Windows/Wasm)
+  tgt = native_image_target
+  if tgt < 0
+    probe_pfd = net_poll_new
+    if probe_pfd < 0
+      return RESOLVE_ERR_UNSUPPORTED
+    end
+    _ = net_poll_close probe_pfd
+  end
+
+  // 4. `/etc/resolv.conf` -> DNS-over-TCP AAAA
+  ns_ips = array i64 RESOLVE_MAX_NAMESERVERS
+  ns_cnt = 0
+  if resolv_path != 0 && (bytes_len resolv_path) > 0
+    rdata = file_read (bytes_as_ptr resolv_path) (bytes_len resolv_path)
+    if rdata != 0
+      ns_cnt = resolve_parse_resolv_conf rdata ns_ips RESOLVE_MAX_NAMESERVERS
+    end
+  end
+  if ns_cnt <= 0
+    return RESOLVE_ERR_NO_NAMESERVER
+  end
+  return resolve_dns_tcp_ipv6_all host ns_ips ns_cnt dns_port timeout_ms retries out_ips max_ips
+end
+
+// Resolves `host` to up to `max_ips` IPv6 addresses (16-byte `bytes` entries in `out_ips`).
+// Lookup order: IPv6 literal -> `/etc/hosts` -> `/etc/resolv.conf` DNS-over-TCP AAAA `:53`.
+// Returns count (>= 1) on success, or negative `RESOLVE_ERR_*`.
+fn resolve_ipv6_all (host:bytes, out_ips:vec, max_ips:i64) -> i64 effects(read,write,alloc,io)
+  hp = bytes_new 16
+  bytes_push hp "/etc/hosts"
+  rp = bytes_new 24
+  bytes_push rp "/etc/resolv.conf"
+  return resolve_ipv6_with_config host hp rp RESOLVE_DNS_PORT RESOLVE_DEFAULT_TIMEOUT_MS RESOLVE_DEFAULT_RETRIES out_ips max_ips
+end
+
+// Resolves `host` to a single 16-byte IPv6 address written to `out_ip16`.
+// Returns `RESOLVE_OK` (0) on success, or negative `RESOLVE_ERR_*` on error.
+fn resolve_ipv6 (host:bytes, out_ip16:bytes) -> i64 effects(read,write,alloc,io)
+  if out_ip16 == 0
+    return RESOLVE_ERR_INVALID
+  end
+  v = vec_new 1
+  rc = resolve_ipv6_all host v 1
+  if rc > 0 && (vec_len v) > 0
+    first:bytes = v[0]
+    bytes_clear out_ip16
+    bytes_push out_ip16 (bytes_as_ptr first) (bytes_len first)
+    return RESOLVE_OK
+  end
+  return if rc < 0 then rc else RESOLVE_ERR_NOT_FOUND end
 end

@@ -504,6 +504,98 @@ fn win_tcp_resolve_ipv4 (host:bytes, out_ip_u32:i64[]) -> i64 effects(read,write
   return rc
 end
 
+// Resolves `host` to up to `max_ips` IPv6 addresses (16-byte `bytes` entries in `out_ips`)
+// via `ws2_32.dll` `getaddrinfo` (`AF_INET6`). Returns count (>= 1) or negative `RESOLVE_ERR_*`.
+fn win_tcp_resolve_ipv6_all (host:bytes, out_ips:vec, max_ips:i64) -> i64 effects(read,write,alloc,io,state)
+  if host == 0 || (bytes_len host) == 0 || out_ips == 0 || max_ips <= 0
+    return RESOLVE_ERR_INVALID
+  end
+  vec_clear out_ips
+  ip6_lit = bytes_new 16
+  if (ipv6_parse host ip6_lit) != 0
+    vec_push out_ips ip6_lit
+    return 1
+  end
+  ip4_chk = array i64 1
+  if (ipv4_parse host ip4_chk) != 0
+    return RESOLVE_ERR_NOT_FOUND
+  end
+  if (win_tcp_init) == 0 || _wt_getaddrinfo == 0 || _wt_freeaddrinfo == 0
+    return RESOLVE_ERR_UNSUPPORTED
+  end
+
+  hlen = bytes_len host
+  cstr = bytes_new (hlen + 1)
+  bytes_push cstr (bytes_as_ptr host) hlen
+  bytes_push_u8 cstr 0
+
+  hints = bytes_new 48
+  mem_set (bytes_as_ptr hints) 0 48
+  _wt_write_u32_le (bytes_as_ptr hints) 4 _WT_AF_INET6
+  _wt_write_u32_le (bytes_as_ptr hints) 8 _WT_SOCK_STREAM
+  _wt_write_u32_le (bytes_as_ptr hints) 12 _WT_IPPROTO_TCP
+
+  res_box = bytes_new 8
+  mem_set (bytes_as_ptr res_box) 0 8
+
+  rc = _wt_sext32 (ffi_call(_wt_getaddrinfo, (bytes_as_ptr cstr), 0, (bytes_as_ptr hints), (bytes_as_ptr res_box)))
+  res64 = ptr_cast(i64, bytes_as_ptr res_box)
+  head = res64[0]
+  if rc != 0 || head == 0
+    if head != 0
+      _ = ffi_call(_wt_freeaddrinfo, head)
+    end
+    return RESOLVE_ERR_NOT_FOUND
+  end
+
+  cur = head
+  while cur != 0 && (vec_len out_ips) < max_ips
+    cur32 = ptr_cast(i32, cur)
+    cur64 = ptr_cast(i64, cur)
+    fam = cur32[1]
+    alen = cur64[2]
+    if fam == _WT_AF_INET6 && cur64[4] != 0 && alen >= 28
+      sap = ptr_cast(u8, cur64[4])
+      dup = 0
+      cur_cnt = vec_len out_ips
+      for i in 0..cur_cnt
+        ex:bytes = out_ips[i]
+        if (bytes_len ex) == 16 && (mem_eq (bytes_as_ptr ex) (sap + 8) 16) != 0
+          dup = 1
+          break
+        end
+      end
+      if dup == 0
+        e6 = bytes_new 16
+        bytes_push e6 (sap + 8) 16
+        vec_push out_ips e6
+      end
+    end
+    cur = cur64[5]
+  end
+
+  _ = ffi_call(_wt_freeaddrinfo, head)
+  if (vec_len out_ips) <= 0
+    return RESOLVE_ERR_NOT_FOUND
+  end
+  return vec_len out_ips
+end
+
+fn win_tcp_resolve_ipv6 (host:bytes, out_ip16:bytes) -> i64 effects(read,write,alloc,io,state)
+  if out_ip16 == 0
+    return RESOLVE_ERR_INVALID
+  end
+  v = vec_new 1
+  rc = win_tcp_resolve_ipv6_all host v 1
+  if rc > 0 && (vec_len v) > 0
+    first:bytes = v[0]
+    bytes_clear out_ip16
+    bytes_push out_ip16 (bytes_as_ptr first) (bytes_len first)
+    return RESOLVE_OK
+  end
+  return if rc < 0 then rc else RESOLVE_ERR_NOT_FOUND end
+end
+
 // =============================================================================
 // 7. Unified Cross-OS Transport Interface (for `net/tls13` & `net/http1`)
 // =============================================================================
@@ -570,8 +662,22 @@ fn net_resolve_ipv4_all (host:bytes, out_ips:i64[], max_ips:i64) -> i64 effects(
   return resolve_ipv4_all host out_ips max_ips
 end
 
+fn net_resolve_ipv6 (host:bytes, out_ip16:bytes) -> i64 effects(read,write,alloc,io,state)
+  if (net_is_windows) != 0
+    return win_tcp_resolve_ipv6 host out_ip16
+  end
+  return resolve_ipv6 host out_ip16
+end
+
+fn net_resolve_ipv6_all (host:bytes, out_ips:vec, max_ips:i64) -> i64 effects(read,write,alloc,io,state)
+  if (net_is_windows) != 0
+    return win_tcp_resolve_ipv6_all host out_ips max_ips
+  end
+  return resolve_ipv6_all host out_ips max_ips
+end
+
 // =============================================================================
-// 8. Multi-Address Connect (`net_tcp_connect_any`) for `net/tls13` & `net/http1`
+// 8. Dual-Stack Multi-Address Connect (`net_tcp_connect_any`) for `net/tls13` & `net/http1`
 // =============================================================================
 
 fn _net_rem_ms (deadline_ns:i64) -> i64 effects(read,io)
@@ -612,43 +718,186 @@ fn net_tcp_connect_ips (ips:i64[], count:i64, port:i64, timeout_ms:i64) -> i64 e
   return if saw_timeout != 0 then -2 else -1 end
 end
 
-// Resolves `host` (multi-A, up to 8 IPv4 candidates) via `net_resolve_ipv4_all` and
-// attempts `net_tcp_connect_timeout` in order until one succeeds.
-// Returns:
-//   >= 0 : connected socket handle (Unix fd or Win64 SOCKET)
-//   -2   : connect timeout (`net_tcp_connect_timeout` / budget expired)
-//   < 0  : negative `RESOLVE_ERR_*` if resolution failed (e.g. `-3` NXDOMAIN, `-4` DNS timeout),
-//          or `-1` if all connect attempts failed.
-fn net_tcp_connect_any (host:bytes, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
-  if host == 0 || (bytes_len host) == 0 || port <= 0 || port > 65535
-    return RESOLVE_ERR_INVALID
+// Dual-stack Happy-Eyeballs-style interleaved connect across IPv4 (`v4_ips[0..v4_cnt]`)
+// and IPv6 (`v6_ips[0..v6_cnt]`, 16-byte `bytes` elements) within a shared `timeout_ms` budget.
+// When `prefer_v6 == 0`, interleaves `v4[0], v6[0], v4[1], v6[1], ...`; otherwise `v6[0], v4[0], ...`.
+// Returns handle >= 0 on success, -2 if timed out / budget expired, else -1.
+fn net_tcp_connect_dual (v4_ips:i64[], v4_cnt:i64, v6_ips:vec, v6_cnt:i64, port:i64, timeout_ms:i64, prefer_v6:i64) -> i64 effects(read,write,alloc,io,state)
+  if port <= 0 || port > 65535
+    return -1
   end
-  ips = array i64 _NET_CONNECT_MAX_IPS
-  cnt = net_resolve_ipv4_all host ips _NET_CONNECT_MAX_IPS
-  if cnt <= 0
-    return if cnt < 0 then cnt else RESOLVE_ERR_NOT_FOUND end
+  n4 = if v4_ips != 0 && v4_cnt > 0 then v4_cnt else 0 end
+  n6 = if v6_ips != 0 && v6_cnt > 0 then v6_cnt else 0 end
+  if n4 == 0 && n6 == 0
+    return -1
   end
-  return net_tcp_connect_ips ips cnt port timeout_ms
+  has_deadline = if timeout_ms > 0 then 1 else 0 end
+  deadline_ns = if has_deadline != 0 then (clock_ns) + (timeout_ms * 1000000) else 0 end
+  saw_timeout = 0
+  i4 = 0
+  i6 = 0
+  turn_v6 = if prefer_v6 != 0 then 1 else 0 end
+
+  while i4 < n4 || i6 < n6
+    rem_ms = 0
+    if has_deadline != 0
+      rem_ms = _net_rem_ms deadline_ns
+      if rem_ms <= 0
+        return -2
+      end
+    end
+
+    use_v6 = 0
+    if turn_v6 != 0
+      if i6 < n6
+        use_v6 = 1
+      else
+        use_v6 = 0
+      end
+    else
+      if i4 < n4
+        use_v6 = 0
+      else
+        use_v6 = 1
+      end
+    end
+
+    fd = -1
+    if use_v6 != 0
+      ip6:bytes = v6_ips[i6]
+      i6 += 1
+      fd = net_tcp_connect6 ip6 port rem_ms
+    else
+      ip4 = v4_ips[i4]
+      i4 += 1
+      fd = net_tcp_connect_timeout ip4 port rem_ms
+    end
+    if fd >= 0
+      return fd
+    end
+    if fd == (-2)
+      saw_timeout = 1
+    end
+    turn_v6 = 1 - turn_v6
+  end
+  return if saw_timeout != 0 then -2 else -1 end
 end
 
-// Configurable variant of `net_tcp_connect_any` allowing custom `hosts_path`, `resolv_path`,
-// and `dns_port` on Unix (deterministic loopback testing without env vars).
+// Configurable dual-stack `net_tcp_connect_any`:
+//   1. Fast paths for IPv4 literals (`127.0.0.1`) and IPv6 literals (`::1` or `[::1]`)
+//   2. On Unix: checks `hosts_path` for BOTH IPv4 and IPv6 first (avoids unnecessary DNS
+//      queries for local `/etc/hosts` aliases), then falls through to DNS-over-TCP A + AAAA
+//   3. On Windows: resolves both `AF_INET` and `AF_INET6` via `ws2_32.dll` `getaddrinfo`
+//   4. Interleaves A + AAAA candidates (`v4[0], v6[0], v4[1], v6[1], ...`) within shared timeout.
 fn net_tcp_connect_any_with_config (host:bytes, hosts_path:bytes, resolv_path:bytes, dns_port:i64, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
   if host == 0 || (bytes_len host) == 0 || port <= 0 || port > 65535
     return RESOLVE_ERR_INVALID
   end
-  ips = array i64 _NET_CONNECT_MAX_IPS
-  cnt = 0
+
+  // 1a. IPv4 literal fast path
+  lit4 = array i64 1
+  if (ipv4_parse host lit4) != 0
+    return net_tcp_connect_timeout lit4[0] port timeout_ms
+  end
+  // 1b. IPv6 literal fast path (accepts both `::1` and bracketed `[::1]`)
+  lit6 = bytes_new 16
+  if (ipv6_parse host lit6) != 0
+    return net_tcp_connect6 lit6 port timeout_ms
+  end
+
+  has_deadline = if timeout_ms > 0 then 1 else 0 end
+  deadline_ns = if has_deadline != 0 then (clock_ns) + (timeout_ms * 1000000) else 0 end
+
+  v4_ips = array i64 _NET_CONNECT_MAX_IPS
+  v6_ips = vec_new _NET_CONNECT_MAX_IPS
+  v4_cnt = 0
+  v6_cnt = 0
+  v4_err = RESOLVE_ERR_NOT_FOUND
+  v6_err = RESOLVE_ERR_NOT_FOUND
+
   if (net_is_windows) != 0
-    cnt = win_tcp_resolve_ipv4_all host ips _NET_CONNECT_MAX_IPS
+    r4 = win_tcp_resolve_ipv4_all host v4_ips _NET_CONNECT_MAX_IPS
+    if r4 > 0; v4_cnt = r4; else; v4_err = r4; end
+    r6 = win_tcp_resolve_ipv6_all host v6_ips _NET_CONNECT_MAX_IPS
+    if r6 > 0; v6_cnt = r6; else; v6_err = r6; end
   else
-    dns_tmo = if timeout_ms > 0 then timeout_ms else RESOLVE_DEFAULT_TIMEOUT_MS end
-    cnt = resolve_ipv4_with_config host hosts_path resolv_path dns_port dns_tmo RESOLVE_DEFAULT_RETRIES ips _NET_CONNECT_MAX_IPS
+    // 2. Check hosts file for BOTH IPv4 and IPv6 before hitting DNS
+    if hosts_path != 0 && (bytes_len hosts_path) > 0
+      hdata = file_read (bytes_as_ptr hosts_path) (bytes_len hosts_path)
+      if hdata != 0
+        v4_cnt = resolve_parse_hosts hdata host v4_ips _NET_CONNECT_MAX_IPS
+        v6_cnt = resolve_parse_hosts_v6 hdata host v6_ips _NET_CONNECT_MAX_IPS
+      end
+    end
+
+    // 3. Miss in hosts -> query DNS-over-TCP for A and AAAA
+    if v4_cnt == 0 && v6_cnt == 0
+      dns_tmo = if timeout_ms > 0 then timeout_ms else RESOLVE_DEFAULT_TIMEOUT_MS end
+      // Empty hosts_path since we already checked hosts above
+      no_hosts = bytes_new 1
+      r4 = resolve_ipv4_with_config host no_hosts resolv_path dns_port dns_tmo RESOLVE_DEFAULT_RETRIES v4_ips _NET_CONNECT_MAX_IPS
+      if r4 > 0
+        v4_cnt = r4
+      else
+        v4_err = r4
+      end
+
+      // Skip redundant AAAA query on authoritative NXDOMAIN or unsupported/no-nameserver
+      if v4_err == RESOLVE_ERR_NXDOMAIN || v4_err == RESOLVE_ERR_UNSUPPORTED || v4_err == RESOLVE_ERR_NO_NAMESERVER
+        return v4_err
+      end
+
+      tmo6 = dns_tmo
+      if has_deadline != 0
+        tmo6 = _net_rem_ms deadline_ns
+      end
+      if tmo6 > 0 || has_deadline == 0
+        r6 = resolve_ipv6_with_config host no_hosts resolv_path dns_port (if tmo6 > 0 then tmo6 else dns_tmo end) RESOLVE_DEFAULT_RETRIES v6_ips _NET_CONNECT_MAX_IPS
+        if r6 > 0
+          v6_cnt = r6
+        else
+          v6_err = r6
+        end
+      elif v4_cnt == 0
+        return RESOLVE_ERR_TIMEOUT
+      end
+    end
   end
-  if cnt <= 0
-    return if cnt < 0 then cnt else RESOLVE_ERR_NOT_FOUND end
+
+  if v4_cnt == 0 && v6_cnt == 0
+    if v4_err == RESOLVE_ERR_TIMEOUT || v6_err == RESOLVE_ERR_TIMEOUT
+      return RESOLVE_ERR_TIMEOUT
+    end
+    if v4_err == RESOLVE_ERR_NXDOMAIN || v6_err == RESOLVE_ERR_NXDOMAIN
+      return RESOLVE_ERR_NXDOMAIN
+    end
+    return if v4_err < 0 then v4_err else v6_err end
   end
-  return net_tcp_connect_ips ips cnt port timeout_ms
+
+  conn_tmo = timeout_ms
+  if has_deadline != 0
+    conn_tmo = _net_rem_ms deadline_ns
+    if conn_tmo <= 0
+      return -2
+    end
+  end
+  return net_tcp_connect_dual v4_ips v4_cnt v6_ips v6_cnt port conn_tmo 0
+end
+
+// Dual-stack hostname connect (keeps exact signature & return codes):
+// Resolves A + AAAA (literals including `[::1]` -> `/etc/hosts` -> DNS-over-TCP `:53` / WinSock2),
+// interleaves IPv4 & IPv6 candidates within `timeout_ms`, first success wins.
+// Returns:
+//   >= 0 : connected socket handle (Unix fd or Win64 SOCKET)
+//   -2   : connect timeout / deadline expired
+//   < 0  : negative `RESOLVE_ERR_*` if resolution failed (`-3` NXDOMAIN, `-4` DNS timeout),
+//          or `-1` if all connect attempts failed.
+fn net_tcp_connect_any (host:bytes, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  hp = bytes_new 16
+  bytes_push hp "/etc/hosts"
+  rp = bytes_new 24
+  bytes_push rp "/etc/resolv.conf"
+  return net_tcp_connect_any_with_config host hp rp RESOLVE_DNS_PORT port timeout_ms
 end
 
 // =============================================================================
