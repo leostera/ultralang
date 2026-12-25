@@ -14,6 +14,7 @@
 //   live       tls_ch_to_done       (phase == 1) ~> (phase >= 7)
 //   live       tls_hrr_to_done      (phase == 2) ~> (phase >= 7)
 
+use std/checker
 use std/checker_live
 
 // =============================================================================
@@ -286,4 +287,79 @@ test tls13_uncapped_hrr_livelock_caught_and_sf_resolved
   r_sf = live_check_leads_to g in_sh done
   assert_eq (live_result_status r_sf) LIVE_OK
   assert ((live_result_prunes r_sf) >= 1)
+end
+
+test tls13_declarative_checker_liveness_and_hrr_lasso
+  // End-to-end declarative `state` + `inv` + `wf`/`sf` + `eventually`/`live` via `std/checker`
+  base = bytes_new 1024
+  bytes_push base "state Tls13Decl\n"
+  bytes_push base "reg phase 0..9 0\n"
+  bytes_push base "reg hrr_seen 0..1 0\n"
+  bytes_push base "reg key_level 0..2 0\n"
+  bytes_push base "inv tls_hs_keys expr phase < 3 || phase >= 8 || key_level >= 1\n"
+  bytes_push base "inv tls_app_keys expr phase != 7 || key_level == 2\n"
+  bytes_push base "tx SEND_CH ()\n  guard phase == 0\n  phase = 1\n"
+  bytes_push base "tx RECV_SH ()\n  guard phase == 1\n  phase = 3\n  key_level = 1\n"
+  bytes_push base "tx RECV_HRR ()\n  guard phase == 1 && hrr_seen == 0\n  phase = 2\n  hrr_seen = 1\n"
+  bytes_push base "tx RECV_SH_AFTER_HRR ()\n  guard phase == 2\n  phase = 3\n  key_level = 1\n"
+  bytes_push base "tx RECV_SECOND_HRR_ERR ()\n  guard phase == 2 && hrr_seen == 1\n  phase = 9\n"
+  bytes_push base "tx RECV_EE ()\n  guard phase == 3\n  phase = 4\n"
+  bytes_push base "tx RECV_CERT ()\n  guard phase == 4\n  phase = 5\n"
+  bytes_push base "tx RECV_CV ()\n  guard phase == 5\n  phase = 6\n"
+  bytes_push base "tx RECV_FIN ()\n  guard phase == 6\n  phase = 7\n  key_level = 2\n"
+  bytes_push base "tx SEND_ALERT ()\n  guard phase >= 1 && phase <= 6\n  phase = 9\n"
+  bytes_push base "tx CLOSE_NOTIFY ()\n  guard phase == 7\n  phase = 8\n"
+
+  // 1. Valid RFC 8446 handshake with declarative `wf` + `eventually` + `live` => OK & exhaustive!
+  spec_ok = bytes_new 1536
+  bytes_push spec_ok (bytes_as_ptr base) (bytes_len base)
+  bytes_push spec_ok "wf SEND_CH\nwf RECV_SH\nwf RECV_SH_AFTER_HRR\nwf RECV_EE\nwf RECV_CERT\nwf RECV_CV\nwf RECV_FIN\n"
+  bytes_push spec_ok "eventually tls_terminates phase >= 7\n"
+  bytes_push spec_ok "live tls_ch_to_done phase == 1 ~> phase >= 7\n"
+  bytes_push spec_ok "live tls_hrr_to_done phase == 2 ~> phase >= 7\n"
+
+  ch_ok = checker_parse (bytes_as_ptr spec_ok) (bytes_len spec_ok)
+  assert_eq (checker_live_prop_count ch_ok) 3
+  assert_eq (checker_fair_count ch_ok) 7
+  assert_eq (checker_run ch_ok 4096) 1
+  assert_eq (checker_exhaustive ch_ok) 1
+  assert ((checker_states ch_ok) >= 12)
+
+  // 2. Drop fairness => fails `tls_terminates` via stuttering lasso!
+  spec_nf = bytes_new 1536
+  bytes_push spec_nf (bytes_as_ptr base) (bytes_len base)
+  bytes_push spec_nf "eventually tls_terminates phase >= 7\n"
+  ch_nf = checker_parse (bytes_as_ptr spec_nf) (bytes_len spec_nf)
+  assert_eq (checker_run ch_nf 4096) 0
+  vb = bytes_new 64
+  tb = bytes_new 256
+  checker_violated_inv ch_nf vb
+  checker_trace ch_nf tb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "tls_terminates")
+  assert ((bytes_len tb) > 0)
+
+  // 3. Uncapped HRR livelock bug: second HRR loops phase 2 -> 1 under `wf` => FAILS `tls_ch_to_done`!
+  hrr_bug = bytes_new 1536
+  bytes_push hrr_bug "state Tls13HrrBug\nreg phase 0..9 0\nreg key_level 0..2 0\n"
+  bytes_push hrr_bug "tx SEND_CH ()\n  guard phase == 0\n  phase = 1\n"
+  bytes_push hrr_bug "tx RECV_SH ()\n  guard phase == 1\n  phase = 3\n  key_level = 1\n"
+  bytes_push hrr_bug "tx RECV_HRR ()\n  guard phase == 1\n  phase = 2\n"
+  bytes_push hrr_bug "tx RECV_SH_AFTER_HRR ()\n  guard phase == 2\n  phase = 3\n  key_level = 1\n"
+  bytes_push hrr_bug "tx RECV_SECOND_HRR_BUG ()\n  guard phase == 2\n  phase = 1\n"
+  bytes_push hrr_bug "tx FINISH ()\n  guard phase == 3\n  phase = 7\n  key_level = 2\n"
+  bytes_push hrr_bug "wf SEND_CH\nwf RECV_SH\nwf RECV_SH_AFTER_HRR\nwf FINISH\n"
+  bytes_push hrr_bug "live tls_ch_to_done phase == 1 ~> phase >= 7\n"
+
+  ch_bug = checker_parse (bytes_as_ptr hrr_bug) (bytes_len hrr_bug)
+  assert_eq (checker_run ch_bug 4096) 0
+  checker_violated_inv ch_bug vb
+  checker_trace ch_bug tb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "tls_ch_to_done")
+  assert ((bytes_len tb) > 10)
+
+  // 4. Add `sf RECV_SH_AFTER_HRR` => Emerson-Lei eliminates the HRR livelock => OK!
+  bytes_push hrr_bug "sf RECV_SH_AFTER_HRR\n"
+  ch_sf = checker_parse (bytes_as_ptr hrr_bug) (bytes_len hrr_bug)
+  assert_eq (checker_run ch_sf 4096) 1
+  assert_eq (checker_exhaustive ch_sf) 1
 end
