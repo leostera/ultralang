@@ -91,6 +91,27 @@ fn _ww_mem_limits (wasm:bytes, out:i64[]) -> i64 effects(read,write)
   end
   return 0
 
+// Count custom sections (section id 0) in a Wasm module.
+fn _ww_count_custom_sections (wasm:bytes) -> i64 effects(read,write)
+  p = bytes_as_ptr wasm
+  n = bytes_len wasm
+  if n < 8
+    return -1
+  end
+  pos_ref = stack_array i64 1
+  pos_ref[0] = 8
+  cnt = 0
+  while pos_ref[0] < n
+    sid = p[pos_ref[0]]
+    pos_ref[0] = pos_ref[0] + 1
+    sz = _ww_uleb p n pos_ref
+    if sid == 0
+      cnt += 1
+    end
+    pos_ref[0] = pos_ref[0] + sz
+  end
+  return cnt
+
 // Extract function signature `[n_params, p0.., n_res, r0..]` for exported fn `name`.
 fn _ww_export_sig (wasm:bytes, name_p:ptr u8, name_l:i64, sig_out:bytes) -> i64 effects(read,write,alloc)
   bytes_clear sig_out
@@ -427,4 +448,77 @@ test wasm_workers_live_node_ptr_i32_and_zero_growth
     path_remove wpath 30
     assert_eq rc 0
   end
+end
+
+test wasm_visibility_hides_private_and_honors_export_whitelist
+  // 1. Default bare wasm hides `_private`, `__mN__*`, and `__test__*` from exports.
+  src_priv = bytes_new 1024
+  bytes_push src_priv "fn _priv_helper (x:i32) -> i32 effects(pure)\n  return x + 1\n"
+  bytes_push src_priv "fn __m1__out_byte (x:i32) -> i32 effects(pure)\n  return x & 255\n"
+  bytes_push src_priv "fn pub_entry (x:i32) -> i32 effects(pure)\n  return __m1__out_byte (_priv_helper x)\n"
+  bytes_push src_priv "test _internal_self_test\n  assert_eq (pub_entry 41) 42\n"
+
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_as_ptr src_priv) (bytes_len src_priv)) 1
+  w1:bytes = ultra_emit_native_wasm_opts u1 0 1
+  assert (w1 != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr w1) (bytes_len w1)) 1
+  names1 = bytes_new 128
+  cnt1 = _ww_scan_exports w1 names1
+  assert_eq cnt1 1
+  assert_eq (str_eq (bytes_as_ptr names1) (bytes_len names1) "pub_entry") 1
+
+  // 2. Entry module `export` whitelist (`#@export`) drives Wasm export list + DCE automatically;
+  //    dependency `#@mod 1`'s `#@export` does NOT hijack entry module exports.
+  src_vis = bytes_new 1536
+  bytes_push src_vis "#@mod 1 dep.ultra\n"
+  bytes_push src_vis "#@export dep_pub\n"
+  bytes_push src_vis "fn _dep_priv (x:i32) -> i32 effects(pure)\n  return x * 2\n"
+  bytes_push src_vis "fn dep_pub (x:i32) -> i32 effects(pure)\n  return _dep_priv x\n"
+  bytes_push src_vis "fn dep_dead_heavy (n:i64) -> i64 effects(read,write,alloc)\n  m = map_new\n  b = bytes_new 256\n  bytes_push b \"unused-dep-string\"\n  map_set_i64 m (bytes_as_ptr b) (bytes_len b) n\n  return map_len m\n"
+  bytes_push src_vis "#@mod 2 entry.ultra\n"
+  bytes_push src_vis "#@unaliased 1\n"
+  bytes_push src_vis "#@export pub_a dep_pub\n"
+  bytes_push src_vis "reg g_v 0..4294967295 0\n"
+  bytes_push src_vis "fn pub_a (x:i32) -> i32 effects(read,write,state)\n  reg_set g_v (dep_pub x)\n  return g_v\n"
+  bytes_push src_vis "fn not_exported (x:i32) -> i32 effects(pure)\n  return x + 99\n"
+
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_as_ptr src_vis) (bytes_len src_vis)) 1
+  w2:bytes = ultra_emit_native_wasm_opts u2 0 1
+  assert (w2 != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr w2) (bytes_len w2)) 1
+  names2 = bytes_new 128
+  cnt2 = _ww_scan_exports w2 names2
+  assert_eq cnt2 3
+  assert_eq (str_eq (bytes_as_ptr names2) (bytes_len names2) "memory,pub_a,dep_pub") 1
+  assert ((bytes_len w2) < 400)
+
+  // 3. Explicit --wasm-exports overrides source `#@export` whitelist (narrows to `pub_a`).
+  opts3:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  opts3.exports_p = "pub_a"
+  opts3.exports_l = 5
+  w3:bytes = ultra_emit_native_wasm_ex u2 opts3
+  assert (w3 != 0)
+  names3 = bytes_new 128
+  cnt3 = _ww_scan_exports w3 names3
+  assert_eq cnt3 2
+  assert_eq (str_eq (bytes_as_ptr names3) (bytes_len names3) "memory,pub_a") 1
+end
+
+test wasm_strip_removes_all_custom_sections
+  src = bytes_new 512
+  bytes_push src "reg g_s 0..4294967295 0\n"
+  bytes_push src "fn inc (d:i32) -> i32 effects(read,write,state)\n  reg_set g_s (g_s + d)\n  return g_s\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  w_full:bytes = ultra_emit_native_wasm_opts u 0 0
+  w_strip:bytes = ultra_emit_native_wasm_opts u 0 1
+  assert (w_full != 0 && w_strip != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr w_full) (bytes_len w_full)) 1
+  assert_eq (wasm_validate_basic (bytes_as_ptr w_strip) (bytes_len w_strip)) 1
+  assert_eq (_ww_count_custom_sections w_full) 1
+  assert_eq (_ww_count_custom_sections w_strip) 0
+  assert ((bytes_len w_strip) < (bytes_len w_full))
 end
