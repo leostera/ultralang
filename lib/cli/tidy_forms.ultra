@@ -1,0 +1,812 @@
+// `ultra tidy` rewrites for forms UltraLang removed:
+//   add a b, and a b, not a, sel c a b   ->  a + b, a & b, !a, if c then a else b end
+//   a and b, a or b                      ->  a && b, a || b
+//   vec_len v, bytes_len b, map_len m    ->  v.len, b.len, m.len
+//   for i a b                            ->  for i in a..b
+//   Enum::Variant, int                   ->  Enum.Variant, i64
+// A word is left alone where the file or the function declares it as a name.
+
+use std/removed_words
+
+// Token kinds: 1 identifier, 2 number, 3 string or character, 4 operator, 5 open bracket, 6 close.
+struct TidyForms
+  p:ptr u8
+  n:i64
+  kind:vec
+  s:vec
+  e:vec
+  names:map
+  locals:map
+  changes:i64
+  prec:i64
+  truth:i64
+  lengths:i64
+end
+
+fn _tf_new () -> TidyForms effects(read,write,alloc)
+  t:TidyForms = alloc TidyForms
+  t.p = ptr_cast(u8, 0)
+  t.n = 0
+  t.kind = vec_new 64
+  t.s = vec_new 64
+  t.e = vec_new 64
+  t.names = map_new 16
+  t.locals = map_new 16
+  t.changes = 0
+  t.prec = 0
+  t.truth = 0
+  t.lengths = 0
+  return t
+end
+
+fn _tf_is_word_ch (c) -> i64 effects(pure)
+  return if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' then 1 else 0 end
+end
+
+fn _tf_push (t:TidyForms, k, s, e) -> i64 effects(read,write,alloc)
+  vec_push t.kind k
+  vec_push t.s s
+  vec_push t.e e
+  t.n = t.n + 1
+  return 0
+end
+
+// Splits code p[from..l] into tokens. Stops at a comment or a `#@` line and returns where the code ends.
+fn _tf_lex (t:TidyForms, p:ptr u8, from, l) -> i64 effects(read,write,alloc)
+  vec_clear t.kind
+  vec_clear t.s
+  vec_clear t.e
+  t.n = 0
+  t.p = p
+  i = from
+  while i < l
+    c = p[i]
+    if c == ' ' || c == '\t' || c == '\r'; i += 1; continue; end
+    if c == '#' || (c == '/' && i + 1 < l && p[i + 1] == '/'); return i; end
+    s = i
+    if c == '"' || c == '\''
+      i += 1
+      while i < l && p[i] != c
+        i += if p[i] == '\\' then 2 else 1 end
+      end
+      i += 1
+      if i > l; i = l; end
+      _tf_push t 3 s i
+      continue
+    end
+    if c >= '0' && c <= '9'
+      i += 1
+      while i < l
+        d = p[i]
+        if (_tf_is_word_ch d) != 0; i += 1; continue; end
+        if d == '.' && i + 1 < l && p[i + 1] >= '0' && p[i + 1] <= '9'; i += 1; continue; end
+        if (d == '-' || d == '+') && (p[i - 1] == 'e' || p[i - 1] == 'E') && p[s + 1] != 'x' && p[s + 1] != 'X'; i += 1; continue; end
+        break
+      end
+      _tf_push t 2 s i
+      continue
+    end
+    if (_tf_is_word_ch c) != 0
+      i += 1
+      while i < l && (_tf_is_word_ch p[i]) != 0; i += 1; end
+      _tf_push t 1 s i
+      continue
+    end
+    if c == '(' || c == '[' || c == '{'; i += 1; _tf_push t 5 s i; continue; end
+    if c == ')' || c == ']' || c == '}'; i += 1; _tf_push t 6 s i; continue; end
+    d = if i + 1 < l then p[i + 1] else 0 end
+    w = 1
+    if d == c && (c == '.' || c == '&' || c == '|' || c == '<' || c == '>' || c == '=' || c == ':'); w = 2
+    elif d == '=' && (c == '!' || c == '<' || c == '>' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^'); w = 2
+    elif d == '>' && (c == '-' || c == '='); w = 2
+    end
+    if w == 2 && (c == '<' || c == '>') && d == c && i + 2 < l && p[i + 2] == '='; w = 3; end
+    i += w
+    _tf_push t 4 s i
+  end
+  return l
+end
+
+fn _tf_is (t:TidyForms, i, w:ptr u8, l) -> i64 effects(read)
+  if i < 0 || i >= t.n; return 0; end
+  s = vec_get t.s i
+  if (vec_get t.e i) - s != l; return 0; end
+  return mem_eq (t.p + s) w l
+end
+
+// 1 when token i is a name the file or the current function declares.
+fn _tf_is_name (t:TidyForms, i) -> i64 effects(read)
+  p = t.p + (vec_get t.s i)
+  l = (vec_get t.e i) - (vec_get t.s i)
+  return if (map_has t.names p l) != 0 || (map_has t.locals p l) != 0 then 1 else 0 end
+end
+
+fn _tf_touches (t:TidyForms, i) -> i64 effects(read)
+  return if i > 0 && i < t.n && (vec_get t.s i) == (vec_get t.e (i - 1)) then 1 else 0 end
+end
+
+fn _tf_close (t:TidyForms, i, hi) -> i64 effects(read)
+  d = 0
+  j = i
+  while j < hi
+    k = vec_get t.kind j
+    if k == 5; d += 1; end
+    if k == 6
+      d -= 1
+      if d == 0; return j; end
+    end
+    j += 1
+  end
+  return hi
+end
+
+fn _tf_is_keyword (t:TidyForms, i) -> i64 effects(read)
+  if (_tf_is t i "if" 2) != 0 || (_tf_is t i "in" 2) != 0 || (_tf_is t i "is" 2) != 0; return 1; end
+  if (_tf_is t i "then" 4) != 0 || (_tf_is t i "else" 4) != 0 || (_tf_is t i "elif" 4) != 0; return 1; end
+  if (_tf_is t i "while" 5) != 0 || (_tf_is t i "match" 5) != 0 || (_tf_is t i "guard" 5) != 0; return 1; end
+  if (_tf_is t i "return" 6) != 0 || (_tf_is t i "assert" 6) != 0 || (_tf_is t i "end" 3) != 0; return 1; end
+  if (_tf_is t i "and" 3) != 0 || (_tf_is t i "or" 2) != 0 || (_tf_is t i "not" 3) != 0
+    return if (_tf_is_name t i) == 0 then 1 else 0 end
+  end
+  return 0
+end
+
+// 1 when token i ends a value, so an operator or an argument follows it.
+fn _tf_ends_value (t:TidyForms, i) -> i64 effects(read)
+  if i < 0 || i >= t.n; return 0; end
+  k = vec_get t.kind i
+  if k == 2 || k == 3 || k == 6; return 1; end
+  // `inv ok expr a == b`
+  if i == 2 && (_tf_is t i "expr" 4) != 0 && (_tf_names_property t) != 0; return 0; end
+  return if k == 1 && (_tf_is_keyword t i) == 0 then 1 else 0 end
+end
+
+// Index after the atom at i with its fields, calls and indexes, or i when no atom starts there.
+fn _tf_atom_end (t:TidyForms, i, hi) -> i64 effects(read)
+  if i >= hi; return i; end
+  k = vec_get t.kind i
+  if k == 4
+    if (_tf_is t i "-" 1) == 0 && (_tf_is t i "!" 1) == 0 && (_tf_is t i "~" 1) == 0; return i; end
+    if i + 1 >= hi || (_tf_touches t (i + 1)) == 0; return i; end
+    j = _tf_atom_end t (i + 1) hi
+    return if j == i + 1 then i else j end
+  end
+  if k == 6 || (_tf_is_keyword t i) != 0; return i; end
+  j = i + 1
+  if k == 5
+    j = _tf_close t i hi
+    if j >= hi; return i; end
+    j += 1
+  end
+  while j < hi && (_tf_touches t j) != 0
+    if ((_tf_is t j "." 1) != 0 || (_tf_is t j "::" 2) != 0) && j + 1 < hi && (vec_get t.kind (j + 1)) == 1; j += 2; continue; end
+    if (_tf_is t j "?" 1) != 0; j += 1; continue; end
+    if (vec_get t.kind j) != 5 || k == 2; break; end
+    m = _tf_close t j hi
+    if m >= hi; break; end
+    j = m + 1
+  end
+  return j
+end
+
+// Operator codes: low byte precedence as the compiler has it, then the spelling's index below.
+fn _tf_binary (t:TidyForms, i) -> i64 effects(read)
+  if (vec_get t.kind i) != 1; return 0; end
+  l = (vec_get t.e i) - (vec_get t.s i)
+  if l == 2
+    if (_tf_is t i "eq" 2) != 0; return 6 | (1 << 8); end
+    if (_tf_is t i "ne" 2) != 0; return 6 | (2 << 8); end
+    if (_tf_is t i "lt" 2) != 0; return 6 | (3 << 8); end
+    if (_tf_is t i "le" 2) != 0; return 6 | (4 << 8); end
+    if (_tf_is t i "gt" 2) != 0; return 6 | (5 << 8); end
+    if (_tf_is t i "ge" 2) != 0; return 6 | (6 << 8); end
+    if (_tf_is t i "or" 2) != 0; return 3 | (7 << 8); end
+  elif l == 3
+    if (_tf_is t i "and" 3) != 0; return 5 | (8 << 8); end
+    if (_tf_is t i "xor" 3) != 0; return 4 | (9 << 8); end
+    if (_tf_is t i "add" 3) != 0; return 8 | (10 << 8); end
+    if (_tf_is t i "sub" 3) != 0; return 8 | (11 << 8); end
+    if (_tf_is t i "mul" 3) != 0; return 9 | (12 << 8); end
+    if (_tf_is t i "div" 3) != 0; return 9 | (13 << 8); end
+    if (_tf_is t i "mod" 3) != 0 || (_tf_is t i "rem" 3) != 0; return 9 | (14 << 8); end
+    if (_tf_is t i "shl" 3) != 0; return 7 | (15 << 8); end
+    if (_tf_is t i "shr" 3) != 0; return 7 | (16 << 8); end
+  end
+  return 0
+end
+
+fn _tf_spelling (id) -> str effects(read)
+  match id
+    1 => return "=="
+    2 => return "!="
+    3 => return "<"
+    4 => return "<="
+    5 => return ">"
+    6 => return ">="
+    7 => return "|"
+    8 => return "&"
+    9 => return "^"
+    10 => return "+"
+    11 => return "-"
+    12 => return "*"
+    13 => return "/"
+    14 => return "%"
+    15 => return "<<"
+    16 => return ">>"
+    17 => return "||"
+    18 => return "&&"
+    _ => return ""
+  end
+  return ""
+end
+
+// How many operands the removed word at i takes, or 0 when it is not one here.
+fn _tf_word_arity (t:TidyForms, i, hi) -> i64 effects(read)
+  if i >= hi || (vec_get t.kind i) != 1; return 0; end
+  l = (vec_get t.e i) - (vec_get t.s i)
+  if l < 2 || l > 3; return 0; end
+  n = 0
+  if (_tf_binary t i) != 0; n = 2
+  elif (_tf_is t i "not" 3) != 0 || (_tf_is t i "neg" 3) != 0; n = 1
+  elif (_tf_is t i "sel" 3) != 0; n = 3
+  end
+  if n == 0 || (_tf_is_name t i) != 0 || (i == 1 && (_tf_names_property t) != 0); return 0; end
+  if (_tf_is t (i - 1) "." 1) != 0 || (_tf_is t (i - 1) "fn" 2) != 0 || (_tf_is t (i - 1) "call" 4) != 0; return 0; end
+  if (_tf_word_at t (i + 1) hi) == 0 && (_tf_atom_end t (i + 1) hi) == i + 1; return 0; end
+  return n
+end
+
+// 1 when the line declares a named property of a model: `inv neg x >= 0`.
+fn _tf_names_property (t:TidyForms) -> i64 effects(read)
+  return if (_tf_is t 0 "inv" 3) != 0 || (_tf_is t 0 "goal" 4) != 0 || (_tf_is t 0 "terminal" 8) != 0 || (_tf_is t 0 "step_inv" 8) != 0 then 1 else 0 end
+end
+
+fn _tf_word_at (t:TidyForms, i, hi) -> i64 effects(read)
+  if i >= hi; return 0; end
+  return if (_tf_binary t i) != 0 || (_tf_is t i "not" 3) != 0 || (_tf_is t i "neg" 3) != 0 || (_tf_is t i "sel" 3) != 0 then 1 else 0 end
+end
+
+// 1 vec, 2 bytes, 3 map, 4 str for the length builtins.
+fn _tf_len_word (t:TidyForms, i) -> i64 effects(read)
+  if t.lengths == 0 || i < 0 || i >= t.n || (vec_get t.kind i) != 1; return 0; end
+  if (_tf_is t (i - 1) "." 1) != 0 || (_tf_is t (i - 1) "fn" 2) != 0 || (_tf_is t (i - 1) "call" 4) != 0; return 0; end
+  k = 0
+  if (_tf_is t i "vec_len" 7) != 0; k = 1
+  elif (_tf_is t i "bytes_len" 9) != 0; k = 2
+  elif (_tf_is t i "map_len" 7) != 0; k = 3
+  elif (_tf_is t i "str_len" 7) != 0; k = 4
+  end
+  if k != 0 && (_tf_is_name t i) != 0; return 0; end
+  return k
+end
+
+fn _tf_precedence (t:TidyForms, i) -> i64 effects(read)
+  if i >= t.n; return 0; end
+  if (vec_get t.kind i) == 1
+    if (_tf_is t i "and" 3) != 0; return 2; end
+    if (_tf_is t i "or" 2) != 0; return 1; end
+    return if (_tf_is t i "is" 2) != 0 then 6 else 0 end
+  end
+  if (vec_get t.kind i) != 4; return 0; end
+  if (_tf_is t i "||" 2) != 0; return 1; end
+  if (_tf_is t i "&&" 2) != 0; return 2; end
+  if (_tf_is t i "|" 1) != 0; return 3; end
+  if (_tf_is t i "^" 1) != 0; return 4; end
+  if (_tf_is t i "&" 1) != 0; return 5; end
+  if (_tf_is t i "==" 2) != 0 || (_tf_is t i "!=" 2) != 0 || (_tf_is t i "<" 1) != 0 || (_tf_is t i ">" 1) != 0 || (_tf_is t i "<=" 2) != 0 || (_tf_is t i ">=" 2) != 0; return 6; end
+  if (_tf_is t i "<<" 2) != 0 || (_tf_is t i ">>" 2) != 0; return 7; end
+  if (_tf_is t i "+" 1) != 0 || (_tf_is t i "-" 1) != 0; return 8; end
+  if (_tf_is t i "*" 1) != 0 || (_tf_is t i "/" 1) != 0 || (_tf_is t i "%" 1) != 0; return 9; end
+  return 0
+end
+
+// Precedence of tokens lo..hi as written: 100 for one atom, 95 with a sign, 0 when the text
+// must keep its parentheses (a call with arguments, an if expression).
+fn _tf_span_precedence (t:TidyForms, lo, hi) -> i64 effects(read,write)
+  t.truth = 0
+  if lo >= hi || (_tf_is t lo "if" 2) != 0; return 0; end
+  best = 100
+  i = lo
+  while i < hi
+    j = _tf_atom_end t i hi
+    if j == i; return 0; end
+    if (vec_get t.kind i) == 4 && best > 95; best = 95; end
+    i = j
+    if i >= hi; break; end
+    pr = _tf_precedence t i
+    if pr == 0; return 0; end
+    if pr < best; best = pr; end
+    i += 1
+  end
+  t.truth = if best <= 2 || best == 6 || (best == 95 && (_tf_is t lo "!" 1) != 0) then 1 else 0 end
+  return best
+end
+
+fn _tf_is_bits (pr) -> i64 effects(pure)
+  return if (pr >= 3 && pr <= 5) || pr == 7 then 1 else 0 end
+end
+
+fn _tf_put (out:bytes, b:bytes, wrap) -> i64 effects(read,write,alloc)
+  if wrap != 0; bytes_push_u8 out '('; end
+  bytes_push out (bytes_as_ptr b) (bytes_len b)
+  if wrap != 0; bytes_push_u8 out ')'; end
+  return 0
+end
+
+// Writes tokens lo..hi, rewritten, and leaves their precedence in t.prec.
+fn _tf_expr (t:TidyForms, lo, hi, out:bytes) -> i64 effects(read,write,alloc)
+  if (_tf_word_arity t lo hi) != 0
+    b = bytes_new 64
+    if (_tf_word t lo hi b) == hi
+      bytes_push out (bytes_as_ptr b) (bytes_len b)
+      return 1
+    end
+  end
+  if (_tf_len_word t lo) != 0 && lo + 1 < hi && (_tf_atom_end t (lo + 1) hi) == hi
+    _tf_emit t lo hi out
+    t.prec = 100
+    t.truth = 0
+    return 1
+  end
+  _tf_emit t lo hi out
+  t.prec = _tf_span_precedence t lo hi
+  return 1
+end
+
+// Writes one operand and returns the index after it, or 0 when there is none.
+fn _tf_operand (t:TidyForms, i, hi, out:bytes) -> i64 effects(read,write,alloc)
+  if (_tf_word_arity t i hi) != 0; return _tf_word t i hi out; end
+  j = _tf_atom_end t i hi
+  if j == i; return 0; end
+  if (_tf_is t i "(" 1) != 0 && (_tf_close t i hi) == j - 1
+    _tf_expr t (i + 1) (j - 1) out
+    if t.prec == 0
+      inner = bytes_new (bytes_len out)
+      bytes_push inner (bytes_as_ptr out) (bytes_len out)
+      bytes_clear out
+      _tf_put out inner 1
+      t.prec = 100
+    end
+    return j
+  end
+  _tf_emit t i j out
+  t.prec = if (vec_get t.kind i) == 4 then 95 else 100 end
+  t.truth = if (_tf_is t i "!" 1) != 0 || (_tf_is t i "true" 4) != 0 || (_tf_is t i "false" 5) != 0 then 1 else 0 end
+  return j
+end
+
+// Writes the removed word at i as an operator with its operands. Returns the index after them.
+fn _tf_word (t:TidyForms, i, hi, out:bytes) -> i64 effects(read,write,alloc)
+  n = _tf_word_arity t i hi
+  if n == 0; return 0; end
+  parts = vec_new 3
+  precs = vec_new 3
+  truths = vec_new 3
+  j = i + 1
+  if (_tf_is t j "(" 1) != 0 && (_tf_touches t j) != 0
+    m = _tf_close t j hi
+    if m >= hi; return 0; end
+    a = j + 1
+    k = a
+    while k <= m
+      if k == m || (_tf_is t k "," 1) != 0
+        b = bytes_new 32
+        _tf_expr t a k b
+        vec_push parts b; vec_push precs t.prec; vec_push truths t.truth
+        a = k + 1
+        k = a
+        continue
+      end
+      k = if (vec_get t.kind k) == 5 then (_tf_close t k m) + 1 else k + 1 end
+    end
+    if (vec_len parts) != n; return 0; end
+    j = m + 1
+  else
+    for k in 0..n
+      b = bytes_new 32
+      j = _tf_operand t j hi b
+      if j == 0; return 0; end
+      vec_push parts b; vec_push precs t.prec; vec_push truths t.truth
+    end
+  end
+  t.changes = t.changes + 1
+  a_b:bytes = vec_get parts 0
+  pa = vec_get precs 0
+  if n == 1
+    if (_tf_is t i "not" 3) != 0 && (_tf_invert a_b pa) != 0
+      bytes_push out (bytes_as_ptr a_b) (bytes_len a_b)
+      t.prec = 6
+      t.truth = 1
+      return j
+    end
+    bytes_push_u8 out (if (_tf_is t i "not" 3) != 0 then '!' else '-' end)
+    _tf_put out a_b (if pa < 100 then 1 else 0 end)
+    t.prec = 95
+    t.truth = _tf_is t i "not" 3
+    return j
+  end
+  b_b:bytes = vec_get parts 1
+  pb = vec_get precs 1
+  if n == 3
+    c_b:bytes = vec_get parts 2
+    bytes_push out "if " 3
+    bytes_push out (bytes_as_ptr a_b) (bytes_len a_b)
+    bytes_push out " then " 6
+    _tf_put out b_b (if (_tf_if_at b_b) == 3 then 1 else 0 end)
+    at = _tf_if_at c_b
+    if at != 0
+      bytes_push out " elif " 6
+      bytes_push out ((bytes_as_ptr c_b) + at) ((bytes_len c_b) - at - (if at == 4 then 1 else 0 end))
+    else
+      bytes_push out " else " 6
+      bytes_push out (bytes_as_ptr c_b) (bytes_len c_b)
+      bytes_push out " end" 4
+    end
+    t.prec = 0
+    t.truth = 0
+    return j
+  end
+  op = _tf_binary t i
+  id = op >> 8
+  pr = op & 255
+  // A bitwise word between two truth values is the logical operator.
+  if (id == 7 || id == 8) && (vec_get truths 0) != 0 && (vec_get truths 1) != 0
+    id += 10
+    pr = if id == 17 then 1 else 2 end
+  end
+  if (id == 10 || id == 11) && pb == 95 && (bytes_len b_b) > 1 && (vec_get precs 1) == 95 && (ptr_cast(u8, (bytes_as_ptr b_b))[0]) == '-' && (ptr_cast(u8, (bytes_as_ptr b_b))[1]) >= '0' && (ptr_cast(u8, (bytes_as_ptr b_b))[1]) <= '9'
+    pos = bytes_new 16
+    bytes_push pos ((bytes_as_ptr b_b) + 1) ((bytes_len b_b) - 1)
+    b_b = pos
+    pb = 100
+    id = 21 - id
+  end
+  wa = if pa < pr || (pa == 6 && pr == 6) || (pa < 90 && pa != pr && ((_tf_is_bits pr) != 0 || (_tf_is_bits pa) != 0)) then 1 else 0 end
+  same = if id == 7 || id == 8 || id == 9 || id == 17 || id == 18 then 1 else 0 end
+  wb = if pb < pr || (pb == pr && same == 0) || (pb < 90 && pb != pr && ((_tf_is_bits pr) != 0 || (_tf_is_bits pb) != 0)) then 1 else 0 end
+  _tf_put out a_b wa
+  bytes_push_u8 out ' '
+  sp = _tf_spelling id
+  bytes_push out sp (str_len sp)
+  bytes_push_u8 out ' '
+  _tf_put out b_b wb
+  t.prec = pr
+  t.truth = if pr <= 2 || pr == 6 then 1 else 0 end
+  return j
+end
+
+// Where the condition starts when b is one if expression, 4 with parentheses around it, else 0.
+fn _tf_if_at (b:bytes) -> i64 effects(read)
+  p = ptr_cast(u8, (bytes_as_ptr b))
+  l = bytes_len b
+  if l < 9; return 0; end
+  if (mem_eq p "if " 3) != 0 && (mem_eq (p + l - 4) " end" 4) != 0; return 3; end
+  if (mem_eq p "(if " 4) == 0; return 0; end
+  d = 0
+  i = 0
+  while i < l
+    c = p[i]
+    if c == '"' || c == '\''
+      i += 1
+      while i < l && p[i] != c; i += if p[i] == '\\' then 2 else 1 end; end
+    elif c == '('; d += 1
+    elif c == ')'
+      d -= 1
+      if d == 0; return if i == l - 1 then 4 else 0 end; end
+    end
+    i += 1
+  end
+  return 0
+end
+
+// Turns `a == b` into `a != b` and back, in place. Returns 0 when b is not one plain equality.
+fn _tf_invert (b:bytes, pr) -> i64 effects(read,write)
+  if pr != 6; return 0; end
+  p = ptr_cast(u8, (bytes_as_ptr b))
+  l = bytes_len b
+  at = -1
+  d = 0
+  i = 0
+  while i < l
+    c = p[i]
+    if c == '"' || c == '\''
+      i += 1
+      while i < l && p[i] != c; i += if p[i] == '\\' then 2 else 1 end; end
+    elif c == '(' || c == '['; d += 1
+    elif c == ')' || c == ']'; d -= 1
+    elif d == 0 && c == ' ' && i + 3 < l && p[i + 2] == '=' && p[i + 3] == ' ' && (p[i + 1] == '=' || p[i + 1] == '!')
+      if at >= 0; return 0; end
+      at = i + 1
+    end
+    i += 1
+  end
+  if at < 0; return 0; end
+  p[at] = if p[at] == '=' then '!' else '=' end
+  return 1
+end
+
+// 1 when the rewritten expression of precedence pr before token next needs parentheses at i.
+fn _tf_needs_parens (t:TidyForms, lo, i, next, hi, pr) -> i64 effects(read)
+  if pr >= 100; return 0; end
+  if next < hi
+    pn = _tf_precedence t next
+    if pn != 0 && (pr < pn || (pr == 6 && pn == 6) || (pr != pn && ((_tf_is_bits pn) != 0 || (_tf_is_bits pr) != 0))); return 1; end
+  end
+  if i <= lo; return 0; end
+  if (_tf_ends_value t (i - 1)) != 0
+    if i == 2 && (_tf_names_property t) != 0; return 0; end
+    return 1
+  end
+  pp = _tf_precedence t (i - 1)
+  if pp != 0; return if pr <= pp || (_tf_is_bits pp) != 0 || (_tf_is_bits pr) != 0 then 1 else 0 end; end
+  return if (_tf_is t (i - 1) "!" 1) != 0 || (_tf_is t (i - 1) "~" 1) != 0 then 1 else 0 end
+end
+
+// 1 when no operator stands next to the parentheses at i and m.
+fn _tf_stands_alone (t:TidyForms, lo, i, m, hi) -> i64 effects(read)
+  if m + 1 < hi && (_tf_is t (m + 1) ";" 1) == 0 && (_tf_is t (m + 1) "," 1) == 0 && (_tf_is t (m + 1) "then" 4) == 0; return 0; end
+  if i == lo || (vec_get t.kind (i - 1)) == 1; return 1; end
+  return if (_tf_is t (i - 1) "=" 1) != 0 || (_tf_is t (i - 1) ";" 1) != 0 || (_tf_is t (i - 1) "," 1) != 0 || (_tf_is t (i - 1) "=>" 2) != 0 then 1 else 0 end
+end
+
+fn _tf_emit (t:TidyForms, lo, hi, out:bytes) -> i64 effects(read,write,alloc)
+  p = t.p
+  i = lo
+  while i < hi
+    s = vec_get t.s i
+    e = vec_get t.e i
+    if i > lo; bytes_push out (p + (vec_get t.e (i - 1))) (s - (vec_get t.e (i - 1))); end
+    k = vec_get t.kind i
+    if k == 1
+      infix = if (_tf_ends_value t (i - 1)) != 0 && i > lo && (_tf_is t (i - 1) "is" 2) == 0 then 1 else 0 end
+      if (_tf_is t i "and" 3) != 0 || (_tf_is t i "or" 2) != 0
+        if infix != 0 && i + 1 < hi && (_tf_is_name t i) == 0
+          bytes_push out (if e - s == 3 then "&&" else "||" end) 2
+          t.changes = t.changes + 1
+          i += 1
+          continue
+        end
+      end
+      if (_tf_word_arity t i hi) != 0 && !((_tf_is t i "not" 3) != 0 && (_tf_is t (i - 1) "is" 2) != 0)
+        b = bytes_new 64
+        j = _tf_word t i hi b
+        if j != 0
+          _tf_put out b (_tf_needs_parens t lo i j hi t.prec)
+          i = j
+          continue
+        end
+      end
+      if (_tf_len_word t i) != 0
+        j = _tf_atom_end t (i + 1) hi
+        if j > i + 1 && (vec_get t.kind (i + 1)) != 4
+          if (_tf_is t (i + 1) "(" 1) != 0 && (_tf_close t (i + 1) hi) == j - 1
+            b = bytes_new 32
+            _tf_expr t (i + 2) (j - 1) b
+            _tf_put out b (if t.prec == 100 then 0 else 1 end)
+          else
+            _tf_emit t (i + 1) j out
+          end
+          bytes_push out ".len" 4
+          t.changes = t.changes + 1
+          i = j
+          continue
+        end
+      end
+      if t.lengths != 0 && (_tf_is t i "for" 3) != 0 && (i == lo || (_tf_is t (i - 1) ";" 1) != 0) && i + 2 < hi && (vec_get t.kind (i + 1)) == 1 && (_tf_is t (i + 2) "in" 2) == 0
+        a = _tf_atom_end t (i + 2) hi
+        z = if a > i + 2 then (_tf_atom_end t a hi) else a end
+        if z > a && (z == hi || (_tf_is t z ";" 1) != 0)
+          bytes_push out "for " 4
+          bytes_push out (p + (vec_get t.s (i + 1))) ((vec_get t.e (i + 1)) - (vec_get t.s (i + 1)))
+          bytes_push out " in " 4
+          b = bytes_new 32
+          _tf_operand t (i + 2) a b
+          _tf_put out b (if t.prec < 8 then 1 else 0 end)
+          bytes_push out ".." 2
+          bytes_clear b
+          _tf_operand t a z b
+          _tf_put out b (if t.prec < 8 then 1 else 0 end)
+          t.changes = t.changes + 1
+          i = z
+          continue
+        end
+      end
+      if (_tf_is t i "int" 3) != 0 && ((_tf_is t (i - 1) ":" 1) != 0 || (_tf_is t (i - 1) "->" 2) != 0 || (_tf_is t (i - 1) "<" 1) != 0 || (_tf_is t (i - 1) "ptr" 3) != 0 || (_tf_is t (i - 1) "?" 1) != 0 || ((_tf_is t (i - 1) "," 1) != 0 && (_tf_is t (i + 1) ">" 1) != 0))
+        bytes_push out "i64" 3
+        t.changes = t.changes + 1
+        i += 1
+        continue
+      end
+    elif k == 5 && (_tf_is t i "(" 1) != 0
+      m = _tf_close t i hi
+      if m < hi
+        call_paren = if (_tf_touches t i) != 0 && i > lo && (_tf_ends_value t (i - 1)) != 0 then 1 else 0 end
+        // `if (eq a b)` and `x = (not y)` lose their parentheses, an argument or an operand does not.
+        if (i == lo || (_tf_ends_value t (i - 1)) == 0) && (_tf_word_arity t (i + 1) m) != 0
+          b = bytes_new 32
+          if (_tf_word t (i + 1) m b) == m && (t.prec == 95 || (_tf_stands_alone t lo i m hi) != 0)
+            bytes_push out (bytes_as_ptr b) (bytes_len b)
+            i = m + 1
+            continue
+          end
+        end
+        if call_paren == 0 && (_tf_len_word t (i + 1)) != 0 && (_tf_atom_end t (i + 2) m) == m && (vec_get t.kind (i + 2)) != 4
+          _tf_emit t (i + 1) m out
+        else
+          bytes_push_u8 out '('
+          _tf_emit t (i + 1) m out
+          bytes_push_u8 out ')'
+        end
+        i = m + 1
+        continue
+      end
+    elif k == 4 && (_tf_is t i "::" 2) != 0 && (_tf_touches t i) != 0 && (_tf_touches t (i + 1)) != 0 && (vec_get t.kind (i + 1)) == 1
+      bytes_push_u8 out '.'
+      t.changes = t.changes + 1
+      i += 1
+      continue
+    end
+    bytes_push out (p + s) (e - s)
+    i += 1
+  end
+  return 0
+end
+
+// Records a removed word that the file declares at the top level: it is not an operator there.
+fn _tf_note_global (t:TidyForms) -> i64 effects(read,write,alloc)
+  if t.n < 2 || ((_tf_word_at t 1 t.n) == 0 && (_tf_len_word t 1) == 0); return 0; end
+  if (_tf_is t 0 "fn" 2) != 0 || (_tf_is t 0 "tx" 2) != 0 || (_tf_is t 0 "fiber" 5) != 0 || (_tf_is t 0 "reg" 3) != 0 || (_tf_is t 0 "const" 5) != 0 || (_tf_is t 0 "static" 6) != 0 || (_tf_is t 0 "state" 5) != 0
+    map_set_i64 t.names (t.p + (vec_get t.s 1)) ((vec_get t.e 1) - (vec_get t.s 1)) 1
+  end
+  return 0
+end
+
+// Records the removed words a line of a function declares as parameters or locals.
+fn _tf_note_locals (t:TidyForms, header) -> i64 effects(read,write,alloc)
+  for i in 0..t.n
+    if (vec_get t.kind i) != 1 || ((_tf_word_at t i t.n) == 0 && (_tf_len_word t i) == 0); continue; end
+    if (_tf_is t (i - 1) "." 1) != 0; continue; end
+    named = if (_tf_is t (i + 1) "=" 1) != 0 || (_tf_is t (i + 1) ":" 1) != 0 || (_tf_is t (i + 1) "+=" 2) != 0 || (_tf_is t (i + 1) "-=" 2) != 0 then 1 else 0 end
+    if (_tf_is t (i - 1) "for" 3) != 0; named = 1; end
+    if header != 0 && ((_tf_is t (i - 1) "(" 1) != 0 || (_tf_is t (i - 1) "," 1) != 0) && ((_tf_is t (i + 1) "," 1) != 0 || (_tf_is t (i + 1) ")" 1) != 0); named = 1; end
+    if named != 0; map_set_i64 t.locals (t.p + (vec_get t.s i)) ((vec_get t.e i) - (vec_get t.s i)) 1; end
+  end
+  return 0
+end
+
+// Types the untyped parameters whose length the body asks for: `fn f (v)` with `vec_len v`
+// becomes `fn f (v:vec)`. Writes the header to out and returns 1 when it typed any.
+fn _tf_type_params (t:TidyForms, types:map, out:bytes) -> i64 effects(read,write,alloc)
+  if (map_len types) == 0; return 0; end
+  open = -1
+  for i in 0..t.n
+    if (_tf_is t i "(" 1) != 0; open = i; break; end
+  end
+  if open < 0; return 0; end
+  m = _tf_close t open t.n
+  if m >= t.n; return 0; end
+  done = 0
+  from = vec_get t.s 0
+  for i in (open + 1)..m
+    if (vec_get t.kind i) != 1 || ((_tf_is t (i - 1) "(" 1) == 0 && (_tf_is t (i - 1) "," 1) == 0) || ((_tf_is t (i + 1) "," 1) == 0 && (_tf_is t (i + 1) ")" 1) == 0); continue; end
+    k = map_get_i64 types (t.p + (vec_get t.s i)) ((vec_get t.e i) - (vec_get t.s i)) 0
+    if k < 1; continue; end
+    bytes_push out (t.p + from) ((vec_get t.e i) - from)
+    ty = if k == 1 then ":vec" elif k == 2 then ":bytes" elif k == 3 then ":map" else ":str" end
+    bytes_push out ty (str_len ty)
+    from = vec_get t.e i
+    done = 1
+  end
+  if done != 0; t.changes = t.changes + 1; bytes_push out (t.p + from) ((vec_get t.e (t.n - 1)) - from); end
+  return done
+end
+
+// Notes the plain names whose length the line asks for, or -1 when two lines disagree.
+fn _tf_note_lengths (t:TidyForms, types:map) -> i64 effects(read,write,alloc)
+  for i in 0..t.n
+    k = _tf_len_word t i
+    if k == 0 || i + 1 >= t.n || (vec_get t.kind (i + 1)) != 1 || (_tf_atom_end t (i + 1) t.n) != i + 2; continue; end
+    np = t.p + (vec_get t.s (i + 1)); nl = (vec_get t.e (i + 1)) - (vec_get t.s (i + 1))
+    old = map_get_i64 types np nl k
+    map_set_i64 types np nl (if old == k then k else -1 end)
+  end
+  return 0
+end
+
+fn _tf_line_end (p:ptr u8, i, n) -> i64 effects(read)
+  while i < n && p[i] != '\n'; i += 1; end
+  return i
+end
+
+// 1 when `for` at p[i] is followed by a name and `in`.
+fn _tf_for_has_in (p:ptr u8, i, n) -> i64 effects(read)
+  while i < n && p[i] == ' '; i += 1; end
+  while i < n && (_tf_is_word_ch p[i]) != 0; i += 1; end
+  while i < n && p[i] == ' '; i += 1; end
+  return if i + 3 <= n && (mem_eq (p + i) "in " 3) != 0 then 1 else 0 end
+end
+
+// 1 when src may hold a removed form, so most files cost one scan.
+fn _tf_may_need (p:ptr u8, n, lengths) -> i64 effects(read)
+  i = 0
+  while i < n
+    c = p[i]
+    if c == ':' && i + 1 < n && p[i + 1] == ':'; return 1; end
+    if (_tf_is_word_ch c) == 0; i += 1; continue; end
+    s = i
+    while i < n && (_tf_is_word_ch p[i]) != 0; i += 1; end
+    l = i - s
+    q = p + s
+    if lengths != 0 && l == 3 && c == 'f' && (mem_eq q "for" 3) != 0 && (_tf_for_has_in p i n) == 0; return 1; end
+    if l == 3 && c == 'i' && (mem_eq q "int" 3) != 0; return 1; end
+    if lengths != 0 && (l == 7 || l == 9) && (mem_eq (q + l - 4) "_len" 4) != 0; return 1; end
+    if (l == 2 || l == 3) && (str_len (removed_word q l 0)) != 0; return 1; end
+  end
+  return 0
+end
+
+// Rewrites src into out. Returns how many forms it replaced. The length builtins and
+// `for i a b` are rewritten only when lengths is set.
+fn tidy_pass_removed_forms (src:bytes, out:bytes, lengths) -> i64 effects(read,write,alloc)
+  p = ptr_cast(u8, (bytes_as_ptr src))
+  n = bytes_len src
+  bytes_clear out
+  if (_tf_may_need p n lengths) == 0
+    bytes_push out p n
+    return 0
+  end
+  t = _tf_new
+  t.lengths = lengths
+  i = 0
+  while i < n
+    e = _tf_line_end p i n
+    if (_tf_is_word_ch p[i]) != 0
+      _tf_lex t p i e
+      _tf_note_global t
+    end
+    i = e + 1
+  end
+  i = 0
+  while i < n
+    e = _tf_line_end p i n
+    ce = _tf_lex t p i e
+    if t.n == 0
+      bytes_push out (p + i) (e - i)
+    else
+      first = vec_get t.s 0
+      last = vec_get t.e (t.n - 1)
+      bytes_push out (p + i) (first - i)
+      wrote = 0
+      if first == i && (_tf_is t 0 "end" 3) == 0
+        t.locals = map_new 16
+        _tf_note_locals t 1
+        types = map_new 8
+        b = _tf_new
+        b.names = t.names
+        b.locals = t.locals
+        b.lengths = lengths
+        q = e + 1
+        while q < n && (p[q] == ' ' || p[q] == '\t' || p[q] == '\n' || p[q] == '/')
+          qe = _tf_line_end p q n
+          _tf_lex b p q qe
+          _tf_note_locals b 0
+          _tf_note_lengths b types
+          q = qe + 1
+        end
+        hdr = bytes_new 128
+        if (_tf_type_params t types hdr) != 0
+          _tf_lex b (ptr_cast(u8, (bytes_as_ptr hdr))) 0 (bytes_len hdr)
+          _tf_emit b 0 b.n out
+          t.changes = t.changes + b.changes
+          wrote = 1
+        end
+      end
+      if wrote == 0; _tf_emit t 0 t.n out; end
+      bytes_push out (p + last) (e - last)
+    end
+    if e < n; bytes_push_u8 out '\n'; end
+    i = e + 1
+  end
+  if (bytes_len out) == n && (mem_eq (bytes_as_ptr out) p n) != 0; return 0; end
+  return if t.changes > 0 then t.changes else 1 end
+end
