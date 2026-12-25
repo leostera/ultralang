@@ -1,19 +1,23 @@
 // UltraLang Pure Standard Library: crypto/chacha20poly1305
-// Constant-time pure-Ultra RFC 8439 ChaCha20, Poly1305 (radix-2^26), and
+// Constant-time pure-Ultra RFC 8439 ChaCha20 (hoisted key state + 64-bit loads/XORs),
+// 4-block precomputed-power Poly1305 (radix-2^26 with r, r^2, r^3, r^4), and
 // AEAD_CHACHA20_POLY1305 (`ext:0`, zero OS deps, zero heap allocs).
 
 const POLY1305_STATE_WORDS = 14
 
 fn _cc_tag16_eq (a: ptr u8, b: ptr u8) -> i64 effects(read)
   diff = 0
-  for i in 0..16
+  comptime for i in 0..16
     diff = diff | ((a[i] ^ b[i]) & 255)
   end
   return ((ushr (diff | (0 - diff)) 63) ^ 1) & 1
 end
 
 fn _cc_zero64 (p: ptr u8) -> i64 effects(write)
-  for i in 0..64; p[i] = 0; end
+  p64: ptr i64 = ptr_cast(i64, p)
+  comptime for i in 0..8
+    p64[i] = 0
+  end
   return 0
 end
 
@@ -29,90 +33,87 @@ fn _cc_store4 (p: ptr u8, off: i64, v: i64) -> i64 effects(write)
   return 0
 end
 
-// RFC 8439 §2.3 ChaCha20 block function: computes 64-byte keystream block into `out64`.
-fn chacha20_block (out64: ptr u8, key32: ptr u8, counter: i64, nonce12: ptr u8) -> i64 effects(read,write)
-  c0 = 0x61707865
-  c1 = 0x3320646e
-  c2 = 0x79622d32
-  c3 = 0x6b206574
-  k0 = _cc_load4 key32 0
-  k1 = _cc_load4 key32 4
-  k2 = _cc_load4 key32 8
-  k3 = _cc_load4 key32 12
-  k4 = _cc_load4 key32 16
-  k5 = _cc_load4 key32 20
-  k6 = _cc_load4 key32 24
-  k7 = _cc_load4 key32 28
-  ctr = counter & 0xFFFFFFFF
-  n0 = _cc_load4 nonce12 0
-  n1 = _cc_load4 nonce12 4
-  n2 = _cc_load4 nonce12 8
+// Load ChaCha20 key32 + nonce12 once into `st16` (16 x i64 words, low 32 bits each).
+fn _cc_init_state (st16: ptr i64, key32: ptr u8, nonce12: ptr u8) -> i64 effects(read,write)
+  kp64: ptr i64 = ptr_cast(i64, key32)
+  kw0 = kp64[0]; kw1 = kp64[1]; kw2 = kp64[2]; kw3 = kp64[3]
+  np64: ptr i64 = ptr_cast(i64, nonce12)
+  nw0 = np64[0]
+  st16[0] = 0x61707865; st16[1] = 0x3320646e; st16[2] = 0x79622d32; st16[3] = 0x6b206574
+  st16[4] = kw0 & 0xFFFFFFFF; st16[5] = ushr kw0 32
+  st16[6] = kw1 & 0xFFFFFFFF; st16[7] = ushr kw1 32
+  st16[8] = kw2 & 0xFFFFFFFF; st16[9] = ushr kw2 32
+  st16[10] = kw3 & 0xFFFFFFFF; st16[11] = ushr kw3 32
+  st16[12] = 0
+  st16[13] = nw0 & 0xFFFFFFFF; st16[14] = ushr nw0 32
+  st16[15] = _cc_load4 nonce12 8
+  return 0
+end
 
-  x0 = c0; x1 = c1; x2 = c2; x3 = c3
-  x4 = k0; x5 = k1; x6 = k2; x7 = k3
-  x8 = k4; x9 = k5; x10 = k6; x11 = k7
-  x12 = ctr; x13 = n0; x14 = n1; x15 = n2
+// Zero-spill lazy-masked ChaCha20 20-round core: writes 8 x i64 keystream words into `out64`.
+// Eliminates redundant 32-bit masks on additions and rotations (only masks once before right-shift)
+// and horizontally schedules the 4 independent quarter-rounds for wide out-of-order issue.
+fn _cc_core_block (out64: ptr i64, st16: ptr i64, ctr: i64) -> i64 effects(read,write)
+  x0 = st16[0]; x1 = st16[1]; x2 = st16[2]; x3 = st16[3]
+  x4 = st16[4]; x5 = st16[5]; x6 = st16[6]; x7 = st16[7]
+  x8 = st16[8]; x9 = st16[9]; x10 = st16[10]; x11 = st16[11]
+  x12 = ctr & 0xFFFFFFFF; x13 = st16[13]; x14 = st16[14]; x15 = st16[15]
 
-  for r in 0..10
-    // Column rounds: (0,4,8,12), (1,5,9,13), (2,6,10,14), (3,7,11,15)
-    x0 = (x0 + x4) & 0xFFFFFFFF; x12 = x12 ^ x0; x12 = ((x12 << 16) | (x12 >> 16)) & 0xFFFFFFFF
-    x8 = (x8 + x12) & 0xFFFFFFFF; x4 = x4 ^ x8; x4 = ((x4 << 12) | (x4 >> 20)) & 0xFFFFFFFF
-    x0 = (x0 + x4) & 0xFFFFFFFF; x12 = x12 ^ x0; x12 = ((x12 << 8) | (x12 >> 24)) & 0xFFFFFFFF
-    x8 = (x8 + x12) & 0xFFFFFFFF; x4 = x4 ^ x8; x4 = ((x4 << 7) | (x4 >> 25)) & 0xFFFFFFFF
+  for r in 0..5
+    comptime for u in 0..2
+      // Column rounds (4 independent chains interleaved for ILP)
+      x0 += x4; x1 += x5; x2 += x6; x3 += x7
+      x12 = (x12 ^ x0) & 0xFFFFFFFF; x13 = (x13 ^ x1) & 0xFFFFFFFF; x14 = (x14 ^ x2) & 0xFFFFFFFF; x15 = (x15 ^ x3) & 0xFFFFFFFF
+      x12 = (x12 << 16) | (ushr x12 16); x13 = (x13 << 16) | (ushr x13 16); x14 = (x14 << 16) | (ushr x14 16); x15 = (x15 << 16) | (ushr x15 16)
 
-    x1 = (x1 + x5) & 0xFFFFFFFF; x13 = x13 ^ x1; x13 = ((x13 << 16) | (x13 >> 16)) & 0xFFFFFFFF
-    x9 = (x9 + x13) & 0xFFFFFFFF; x5 = x5 ^ x9; x5 = ((x5 << 12) | (x5 >> 20)) & 0xFFFFFFFF
-    x1 = (x1 + x5) & 0xFFFFFFFF; x13 = x13 ^ x1; x13 = ((x13 << 8) | (x13 >> 24)) & 0xFFFFFFFF
-    x9 = (x9 + x13) & 0xFFFFFFFF; x5 = x5 ^ x9; x5 = ((x5 << 7) | (x5 >> 25)) & 0xFFFFFFFF
+      x8 += x12; x9 += x13; x10 += x14; x11 += x15
+      x4 = (x4 ^ x8) & 0xFFFFFFFF; x5 = (x5 ^ x9) & 0xFFFFFFFF; x6 = (x6 ^ x10) & 0xFFFFFFFF; x7 = (x7 ^ x11) & 0xFFFFFFFF
+      x4 = (x4 << 12) | (ushr x4 20); x5 = (x5 << 12) | (ushr x5 20); x6 = (x6 << 12) | (ushr x6 20); x7 = (x7 << 12) | (ushr x7 20)
 
-    x2 = (x2 + x6) & 0xFFFFFFFF; x14 = x14 ^ x2; x14 = ((x14 << 16) | (x14 >> 16)) & 0xFFFFFFFF
-    x10 = (x10 + x14) & 0xFFFFFFFF; x6 = x6 ^ x10; x6 = ((x6 << 12) | (x6 >> 20)) & 0xFFFFFFFF
-    x2 = (x2 + x6) & 0xFFFFFFFF; x14 = x14 ^ x2; x14 = ((x14 << 8) | (x14 >> 24)) & 0xFFFFFFFF
-    x10 = (x10 + x14) & 0xFFFFFFFF; x6 = x6 ^ x10; x6 = ((x6 << 7) | (x6 >> 25)) & 0xFFFFFFFF
+      x0 += x4; x1 += x5; x2 += x6; x3 += x7
+      x12 = (x12 ^ x0) & 0xFFFFFFFF; x13 = (x13 ^ x1) & 0xFFFFFFFF; x14 = (x14 ^ x2) & 0xFFFFFFFF; x15 = (x15 ^ x3) & 0xFFFFFFFF
+      x12 = (x12 << 8) | (ushr x12 24); x13 = (x13 << 8) | (ushr x13 24); x14 = (x14 << 8) | (ushr x14 24); x15 = (x15 << 8) | (ushr x15 24)
 
-    x3 = (x3 + x7) & 0xFFFFFFFF; x15 = x15 ^ x3; x15 = ((x15 << 16) | (x15 >> 16)) & 0xFFFFFFFF
-    x11 = (x11 + x15) & 0xFFFFFFFF; x7 = x7 ^ x11; x7 = ((x7 << 12) | (x7 >> 20)) & 0xFFFFFFFF
-    x3 = (x3 + x7) & 0xFFFFFFFF; x15 = x15 ^ x3; x15 = ((x15 << 8) | (x15 >> 24)) & 0xFFFFFFFF
-    x11 = (x11 + x15) & 0xFFFFFFFF; x7 = x7 ^ x11; x7 = ((x7 << 7) | (x7 >> 25)) & 0xFFFFFFFF
+      x8 += x12; x9 += x13; x10 += x14; x11 += x15
+      x4 = (x4 ^ x8) & 0xFFFFFFFF; x5 = (x5 ^ x9) & 0xFFFFFFFF; x6 = (x6 ^ x10) & 0xFFFFFFFF; x7 = (x7 ^ x11) & 0xFFFFFFFF
+      x4 = (x4 << 7) | (ushr x4 25); x5 = (x5 << 7) | (ushr x5 25); x6 = (x6 << 7) | (ushr x6 25); x7 = (x7 << 7) | (ushr x7 25)
 
-    // Diagonal rounds: (0,5,10,15), (1,6,11,12), (2,7,8,13), (3,4,9,14)
-    x0 = (x0 + x5) & 0xFFFFFFFF; x15 = x15 ^ x0; x15 = ((x15 << 16) | (x15 >> 16)) & 0xFFFFFFFF
-    x10 = (x10 + x15) & 0xFFFFFFFF; x5 = x5 ^ x10; x5 = ((x5 << 12) | (x5 >> 20)) & 0xFFFFFFFF
-    x0 = (x0 + x5) & 0xFFFFFFFF; x15 = x15 ^ x0; x15 = ((x15 << 8) | (x15 >> 24)) & 0xFFFFFFFF
-    x10 = (x10 + x15) & 0xFFFFFFFF; x5 = x5 ^ x10; x5 = ((x5 << 7) | (x5 >> 25)) & 0xFFFFFFFF
+      // Diagonal rounds (4 independent chains interleaved for ILP)
+      x0 += x5; x1 += x6; x2 += x7; x3 += x4
+      x15 = (x15 ^ x0) & 0xFFFFFFFF; x12 = (x12 ^ x1) & 0xFFFFFFFF; x13 = (x13 ^ x2) & 0xFFFFFFFF; x14 = (x14 ^ x3) & 0xFFFFFFFF
+      x15 = (x15 << 16) | (ushr x15 16); x12 = (x12 << 16) | (ushr x12 16); x13 = (x13 << 16) | (ushr x13 16); x14 = (x14 << 16) | (ushr x14 16)
 
-    x1 = (x1 + x6) & 0xFFFFFFFF; x12 = x12 ^ x1; x12 = ((x12 << 16) | (x12 >> 16)) & 0xFFFFFFFF
-    x11 = (x11 + x12) & 0xFFFFFFFF; x6 = x6 ^ x11; x6 = ((x6 << 12) | (x6 >> 20)) & 0xFFFFFFFF
-    x1 = (x1 + x6) & 0xFFFFFFFF; x12 = x12 ^ x1; x12 = ((x12 << 8) | (x12 >> 24)) & 0xFFFFFFFF
-    x11 = (x11 + x12) & 0xFFFFFFFF; x6 = x6 ^ x11; x6 = ((x6 << 7) | (x6 >> 25)) & 0xFFFFFFFF
+      x10 += x15; x11 += x12; x8 += x13; x9 += x14
+      x5 = (x5 ^ x10) & 0xFFFFFFFF; x6 = (x6 ^ x11) & 0xFFFFFFFF; x7 = (x7 ^ x8) & 0xFFFFFFFF; x4 = (x4 ^ x9) & 0xFFFFFFFF
+      x5 = (x5 << 12) | (ushr x5 20); x6 = (x6 << 12) | (ushr x6 20); x7 = (x7 << 12) | (ushr x7 20); x4 = (x4 << 12) | (ushr x4 20)
 
-    x2 = (x2 + x7) & 0xFFFFFFFF; x13 = x13 ^ x2; x13 = ((x13 << 16) | (x13 >> 16)) & 0xFFFFFFFF
-    x8 = (x8 + x13) & 0xFFFFFFFF; x7 = x7 ^ x8; x7 = ((x7 << 12) | (x7 >> 20)) & 0xFFFFFFFF
-    x2 = (x2 + x7) & 0xFFFFFFFF; x13 = x13 ^ x2; x13 = ((x13 << 8) | (x13 >> 24)) & 0xFFFFFFFF
-    x8 = (x8 + x13) & 0xFFFFFFFF; x7 = x7 ^ x8; x7 = ((x7 << 7) | (x7 >> 25)) & 0xFFFFFFFF
+      x0 += x5; x1 += x6; x2 += x7; x3 += x4
+      x15 = (x15 ^ x0) & 0xFFFFFFFF; x12 = (x12 ^ x1) & 0xFFFFFFFF; x13 = (x13 ^ x2) & 0xFFFFFFFF; x14 = (x14 ^ x3) & 0xFFFFFFFF
+      x15 = (x15 << 8) | (ushr x15 24); x12 = (x12 << 8) | (ushr x12 24); x13 = (x13 << 8) | (ushr x13 24); x14 = (x14 << 8) | (ushr x14 24)
 
-    x3 = (x3 + x4) & 0xFFFFFFFF; x14 = x14 ^ x3; x14 = ((x14 << 16) | (x14 >> 16)) & 0xFFFFFFFF
-    x9 = (x9 + x14) & 0xFFFFFFFF; x4 = x4 ^ x9; x4 = ((x4 << 12) | (x4 >> 20)) & 0xFFFFFFFF
-    x3 = (x3 + x4) & 0xFFFFFFFF; x14 = x14 ^ x3; x14 = ((x14 << 8) | (x14 >> 24)) & 0xFFFFFFFF
-    x9 = (x9 + x14) & 0xFFFFFFFF; x4 = x4 ^ x9; x4 = ((x4 << 7) | (x4 >> 25)) & 0xFFFFFFFF
+      x10 += x15; x11 += x12; x8 += x13; x9 += x14
+      x5 = (x5 ^ x10) & 0xFFFFFFFF; x6 = (x6 ^ x11) & 0xFFFFFFFF; x7 = (x7 ^ x8) & 0xFFFFFFFF; x4 = (x4 ^ x9) & 0xFFFFFFFF
+      x5 = (x5 << 7) | (ushr x5 25); x6 = (x6 << 7) | (ushr x6 25); x7 = (x7 << 7) | (ushr x7 25); x4 = (x4 << 7) | (ushr x4 25)
+    end
   end
 
-  _ = _cc_store4 out64 0  ((x0 + c0) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 4  ((x1 + c1) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 8  ((x2 + c2) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 12 ((x3 + c3) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 16 ((x4 + k0) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 20 ((x5 + k1) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 24 ((x6 + k2) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 28 ((x7 + k3) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 32 ((x8 + k4) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 36 ((x9 + k5) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 40 ((x10 + k6) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 44 ((x11 + k7) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 48 ((x12 + ctr) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 52 ((x13 + n0) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 56 ((x14 + n1) & 0xFFFFFFFF)
-  _ = _cc_store4 out64 60 ((x15 + n2) & 0xFFFFFFFF)
+  out64[0] = ((x0 + st16[0]) & 0xFFFFFFFF) | (((x1 + st16[1]) & 0xFFFFFFFF) << 32)
+  out64[1] = ((x2 + st16[2]) & 0xFFFFFFFF) | (((x3 + st16[3]) & 0xFFFFFFFF) << 32)
+  out64[2] = ((x4 + st16[4]) & 0xFFFFFFFF) | (((x5 + st16[5]) & 0xFFFFFFFF) << 32)
+  out64[3] = ((x6 + st16[6]) & 0xFFFFFFFF) | (((x7 + st16[7]) & 0xFFFFFFFF) << 32)
+  out64[4] = ((x8 + st16[8]) & 0xFFFFFFFF) | (((x9 + st16[9]) & 0xFFFFFFFF) << 32)
+  out64[5] = ((x10 + st16[10]) & 0xFFFFFFFF) | (((x11 + st16[11]) & 0xFFFFFFFF) << 32)
+  out64[6] = ((x12 + (ctr & 0xFFFFFFFF)) & 0xFFFFFFFF) | (((x13 + st16[13]) & 0xFFFFFFFF) << 32)
+  out64[7] = ((x14 + st16[14]) & 0xFFFFFFFF) | (((x15 + st16[15]) & 0xFFFFFFFF) << 32)
+  return 64
+end
+
+// RFC 8439 §2.3 ChaCha20 block function: computes 64-byte keystream block into `out64`.
+fn chacha20_block (out64: ptr u8, key32: ptr u8, counter: i64, nonce12: ptr u8) -> i64 effects(read,write)
+  st16 = stack_array i64 16
+  _ = _cc_init_state st16 key32 nonce12
+  _ = _cc_core_block (ptr_cast(i64, out64)) st16 counter
+  comptime for i in 0..16; st16[i] = 0; end
   return 64
 end
 
@@ -122,30 +123,33 @@ fn _chacha20_xor_masked (out: ptr? u8, input: ptr? u8, len: i64, key32: ptr u8, 
   if len == 0; return 0; end
   if out == 0; return -1; end
   if input == 0; return -1; end
+
   nmask = mask ^ -1
+  st16 = stack_array i64 16
+  _ = _cc_init_state st16 key32 nonce12
   ks = stack_array u8 64
   ks64: ptr i64 = ptr_cast(i64, ks)
   pos = 0
   ctr = counter & 0xFFFFFFFF
-  while pos < len
-    _ = chacha20_block ks key32 ctr nonce12
-    rem = len - pos
-    if rem >= 64
-      po64: ptr i64 = ptr_cast(i64, ptr_add out pos)
-      pi64: ptr i64 = ptr_cast(i64, ptr_add input pos)
-      for w in 0..8
-        po64[w] = (po64[w] & nmask) | ((pi64[w] ^ ks64[w]) & mask)
-      end
-      pos += 64
-    else
-      for j in 0..rem
-        out[pos + j] = ((out[pos + j] & nmask) | ((input[pos + j] ^ ks[j]) & mask)) & 255
-      end
-      pos += rem
+  while pos + 64 <= len
+    _ = _cc_core_block ks64 st16 ctr
+    po64: ptr i64 = ptr_cast(i64, ptr_add out pos)
+    pi64: ptr i64 = ptr_cast(i64, ptr_add input pos)
+    comptime for w in 0..8
+      po64[w] = (po64[w] & nmask) | ((pi64[w] ^ ks64[w]) & mask)
     end
+    pos += 64
     ctr = (ctr + 1) & 0xFFFFFFFF
   end
+  rem = len - pos
+  if rem > 0
+    _ = _cc_core_block ks64 st16 ctr
+    for j in 0..rem
+      out[pos + j] = ((out[pos + j] & nmask) | ((input[pos + j] ^ ks[j]) & mask)) & 255
+    end
+  end
   _ = _cc_zero64 ks
+  comptime for i in 0..16; st16[i] = 0; end
   return len
 end
 
@@ -154,20 +158,142 @@ fn chacha20_xor (out: ptr? u8, input: ptr? u8, len: i64, key32: ptr u8, counter:
   return _chacha20_xor_masked out input len key32 counter nonce12 -1
 end
 
-// ---- RFC 8439 §2.5 Poly1305 (5-limb radix-2^26, constant-time, zero alloc) ----
+// ---- RFC 8439 §2.5 Poly1305 (5-limb radix-2^26, zero-spill 4-block precomputed r^2/r^3/r^4) ----
+
+fn _p1305_mul (out: ptr i64, a: ptr i64, b: ptr i64) -> i64 effects(read,write)
+  a0 = a[0]; a1 = a[1]; a2 = a[2]; a3 = a[3]; a4 = a[4]
+  b0 = b[0]; b1 = b[1]; b2 = b[2]; b3 = b[3]; b4 = b[4]
+  sb1 = b1 * 5; sb2 = b2 * 5; sb3 = b3 * 5; sb4 = b4 * 5
+  d0 = a0 * b0 + a1 * sb4 + a2 * sb3 + a3 * sb2 + a4 * sb1
+  d1 = a0 * b1 + a1 * b0  + a2 * sb4 + a3 * sb3 + a4 * sb2
+  d2 = a0 * b2 + a1 * b1  + a2 * b0  + a3 * sb4 + a4 * sb3
+  d3 = a0 * b3 + a1 * b2  + a2 * b1  + a3 * b0  + a4 * sb4
+  d4 = a0 * b4 + a1 * b3  + a2 * b2  + a3 * b1  + a4 * b0
+  c = d0 >> 26; a0 = d0 & 0x3FFFFFF; d1 += c
+  c = d1 >> 26; a1 = d1 & 0x3FFFFFF; d2 += c
+  c = d2 >> 26; a2 = d2 & 0x3FFFFFF; d3 += c
+  c = d3 >> 26; a3 = d3 & 0x3FFFFFF; d4 += c
+  c = d4 >> 26; a4 = d4 & 0x3FFFFFF; a0 += c * 5
+  c = a0 >> 26; a0 = a0 & 0x3FFFFFF; a1 += c
+  out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3; out[4] = a4
+  return 0
+end
+
+// Store 5 limbs + 4 pre-scaled 5*limb values into `pw[off..off+9]`.
+fn _p1305_store_pow (pw: ptr i64, off: i64, r: ptr i64) -> i64 effects(read,write)
+  pw[off]     = r[0]
+  pw[off + 1] = r[1]
+  pw[off + 2] = r[2]
+  pw[off + 3] = r[3]
+  pw[off + 4] = r[4]
+  pw[off + 5] = r[1] * 5
+  pw[off + 6] = r[2] * 5
+  pw[off + 7] = r[3] * 5
+  pw[off + 8] = r[4] * 5
+  return 0
+end
 
 fn _p1305_blocks (st: ptr i64, m: ptr u8, nblk: i64, hibit: i64) -> i64 effects(read,write)
+  h0 = st[5]; h1 = st[6]; h2 = st[7]; h3 = st[8]; h4 = st[9]
+  b = 0
+  off = 0
+
+  // 4-block parallel path with precomputed r^1, r^2, r^3, r^4 in compact stack array `pw[36]`
+  if nblk >= 8
+    p2 = stack_array i64 5
+    p3 = stack_array i64 5
+    p4 = stack_array i64 5
+    _ = _p1305_mul p2 st st
+    _ = _p1305_mul p3 p2 st
+    _ = _p1305_mul p4 p2 p2
+    pw = stack_array i64 36
+    _ = _p1305_store_pow pw 0 st
+    _ = _p1305_store_pow pw 9 p2
+    _ = _p1305_store_pow pw 18 p3
+    _ = _p1305_store_pow pw 27 p4
+
+    while b + 4 <= nblk
+      mp64: ptr i64 = ptr_cast(i64, ptr_add m off)
+
+      // Block 0: (h + b0) * r^4 (pw[27..35])
+      lo = mp64[0]; hi = mp64[1]
+      a0 = h0 + (lo & 0x3FFFFFF)
+      a1 = h1 + ((ushr lo 26) & 0x3FFFFFF)
+      a2 = h2 + (((ushr lo 52) | (hi << 12)) & 0x3FFFFFF)
+      a3 = h3 + ((ushr hi 14) & 0x3FFFFFF)
+      a4 = h4 + ((ushr hi 40) | hibit)
+      d0 = a0 * pw[27] + a1 * pw[35] + a2 * pw[34] + a3 * pw[33] + a4 * pw[32]
+      d1 = a0 * pw[28] + a1 * pw[27] + a2 * pw[35] + a3 * pw[34] + a4 * pw[33]
+      d2 = a0 * pw[29] + a1 * pw[28] + a2 * pw[27] + a3 * pw[35] + a4 * pw[34]
+      d3 = a0 * pw[30] + a1 * pw[29] + a2 * pw[28] + a3 * pw[27] + a4 * pw[35]
+      d4 = a0 * pw[31] + a1 * pw[30] + a2 * pw[29] + a3 * pw[28] + a4 * pw[27]
+
+      // Block 1: + b1 * r^3 (pw[18..26])
+      lo = mp64[2]; hi = mp64[3]
+      a0 = lo & 0x3FFFFFF
+      a1 = (ushr lo 26) & 0x3FFFFFF
+      a2 = ((ushr lo 52) | (hi << 12)) & 0x3FFFFFF
+      a3 = (ushr hi 14) & 0x3FFFFFF
+      a4 = (ushr hi 40) | hibit
+      d0 += a0 * pw[18] + a1 * pw[26] + a2 * pw[25] + a3 * pw[24] + a4 * pw[23]
+      d1 += a0 * pw[19] + a1 * pw[18] + a2 * pw[26] + a3 * pw[25] + a4 * pw[24]
+      d2 += a0 * pw[20] + a1 * pw[19] + a2 * pw[18] + a3 * pw[26] + a4 * pw[25]
+      d3 += a0 * pw[21] + a1 * pw[20] + a2 * pw[19] + a3 * pw[18] + a4 * pw[26]
+      d4 += a0 * pw[22] + a1 * pw[21] + a2 * pw[20] + a3 * pw[19] + a4 * pw[18]
+
+      // Block 2: + b2 * r^2 (pw[9..17])
+      lo = mp64[4]; hi = mp64[5]
+      a0 = lo & 0x3FFFFFF
+      a1 = (ushr lo 26) & 0x3FFFFFF
+      a2 = ((ushr lo 52) | (hi << 12)) & 0x3FFFFFF
+      a3 = (ushr hi 14) & 0x3FFFFFF
+      a4 = (ushr hi 40) | hibit
+      d0 += a0 * pw[9]  + a1 * pw[17] + a2 * pw[16] + a3 * pw[15] + a4 * pw[14]
+      d1 += a0 * pw[10] + a1 * pw[9]  + a2 * pw[17] + a3 * pw[16] + a4 * pw[15]
+      d2 += a0 * pw[11] + a1 * pw[10] + a2 * pw[9]  + a3 * pw[17] + a4 * pw[16]
+      d3 += a0 * pw[12] + a1 * pw[11] + a2 * pw[10] + a3 * pw[9]  + a4 * pw[17]
+      d4 += a0 * pw[13] + a1 * pw[12] + a2 * pw[11] + a3 * pw[10] + a4 * pw[9]
+
+      // Block 3: + b3 * r (pw[0..8])
+      lo = mp64[6]; hi = mp64[7]
+      a0 = lo & 0x3FFFFFF
+      a1 = (ushr lo 26) & 0x3FFFFFF
+      a2 = ((ushr lo 52) | (hi << 12)) & 0x3FFFFFF
+      a3 = (ushr hi 14) & 0x3FFFFFF
+      a4 = (ushr hi 40) | hibit
+      d0 += a0 * pw[0] + a1 * pw[8] + a2 * pw[7] + a3 * pw[6] + a4 * pw[5]
+      d1 += a0 * pw[1] + a1 * pw[0] + a2 * pw[8] + a3 * pw[7] + a4 * pw[6]
+      d2 += a0 * pw[2] + a1 * pw[1] + a2 * pw[0] + a3 * pw[8] + a4 * pw[7]
+      d3 += a0 * pw[3] + a1 * pw[2] + a2 * pw[1] + a3 * pw[0] + a4 * pw[8]
+      d4 += a0 * pw[4] + a1 * pw[3] + a2 * pw[2] + a3 * pw[1] + a4 * pw[0]
+
+      c = d0 >> 26; h0 = d0 & 0x3FFFFFF; d1 += c
+      c = d1 >> 26; h1 = d1 & 0x3FFFFFF; d2 += c
+      c = d2 >> 26; h2 = d2 & 0x3FFFFFF; d3 += c
+      c = d3 >> 26; h3 = d3 & 0x3FFFFFF; d4 += c
+      c = d4 >> 26; h4 = d4 & 0x3FFFFFF; h0 += c * 5
+      c = h0 >> 26; h0 = h0 & 0x3FFFFFF; h1 += c
+
+      b += 4
+      off += 64
+    end
+
+    comptime for i in 0..5
+      p2[i] = 0; p3[i] = 0; p4[i] = 0
+    end
+    for i in 0..36; pw[i] = 0; end
+  end
+
   r0 = st[0]; r1 = st[1]; r2 = st[2]; r3 = st[3]; r4 = st[4]
   s1 = r1 * 5; s2 = r2 * 5; s3 = r3 * 5; s4 = r4 * 5
-  h0 = st[5]; h1 = st[6]; h2 = st[7]; h3 = st[8]; h4 = st[9]
-
-  off = 0
-  for b in 0..nblk
-    h0 = h0 + ((_cc_load4 m off) & 0x3FFFFFF)
-    h1 = h1 + (((_cc_load4 m (off + 3)) >> 2) & 0x3FFFFFF)
-    h2 = h2 + (((_cc_load4 m (off + 6)) >> 4) & 0x3FFFFFF)
-    h3 = h3 + (((_cc_load4 m (off + 9)) >> 6) & 0x3FFFFFF)
-    h4 = h4 + (((_cc_load4 m (off + 12)) >> 8) | hibit)
+  while b < nblk
+    mp64: ptr i64 = ptr_cast(i64, ptr_add m off)
+    lo = mp64[0]; hi = mp64[1]
+    h0 = h0 + (lo & 0x3FFFFFF)
+    h1 = h1 + ((ushr lo 26) & 0x3FFFFFF)
+    h2 = h2 + (((ushr lo 52) | (hi << 12)) & 0x3FFFFFF)
+    h3 = h3 + ((ushr hi 14) & 0x3FFFFFF)
+    h4 = h4 + ((ushr hi 40) | hibit)
 
     d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
     d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
@@ -181,6 +307,7 @@ fn _p1305_blocks (st: ptr i64, m: ptr u8, nblk: i64, hibit: i64) -> i64 effects(
     c = d3 >> 26; h3 = d3 & 0x3FFFFFF; d4 += c
     c = d4 >> 26; h4 = d4 & 0x3FFFFFF; h0 += c * 5
     c = h0 >> 26; h0 = h0 & 0x3FFFFFF; h1 += c
+    b += 1
     off += 16
   end
 
@@ -256,113 +383,118 @@ fn poly1305_final (st: ptr i64, buf16: ptr u8, left: i64, tag16: ptr u8) -> i64 
   c = h4 >> 26; h4 = h4 & 0x3FFFFFF; h0 += c * 5
   c = h0 >> 26; h0 = h0 & 0x3FFFFFF; h1 += c
 
-  // Compute g = h + 5 - 2^130; select g iff h >= 2^130 - 5
   g0 = h0 + 5; c = g0 >> 26; g0 = g0 & 0x3FFFFFF
   g1 = h1 + c; c = g1 >> 26; g1 = g1 & 0x3FFFFFF
   g2 = h2 + c; c = g2 >> 26; g2 = g2 & 0x3FFFFFF
   g3 = h3 + c; c = g3 >> 26; g3 = g3 & 0x3FFFFFF
   g4 = h4 + c - 67108864
 
-  // mask is -1 if g4 < 0 (keep h), 0 if g4 >= 0 (select g)
-  mask = (g4 >> 63)
-  nmask = mask ^ -1
-  g0 = g0 & nmask; g1 = g1 & nmask; g2 = g2 & nmask; g3 = g3 & nmask; g4 = g4 & nmask
-  h0 = (h0 & mask) | g0
-  h1 = (h1 & mask) | g1
-  h2 = (h2 & mask) | g2
-  h3 = (h3 & mask) | g3
-  h4 = (h4 & mask) | g4
+  mask = (g4 >> 63) ^ -1
+  h0 = (h0 & (mask ^ -1)) | (g0 & mask)
+  h1 = (h1 & (mask ^ -1)) | (g1 & mask)
+  h2 = (h2 & (mask ^ -1)) | (g2 & mask)
+  h3 = (h3 & (mask ^ -1)) | (g3 & mask)
+  h4 = (h4 & (mask ^ -1)) | (g4 & mask)
 
-  // Pack 5x26-bit limbs into 4x32-bit words and add s = st[10..13] mod 2^128
-  f0 = ((h0 | (h1 << 26)) & 0xFFFFFFFF) + st[10]
-  f1 = (((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF) + st[11] + (f0 >> 32)
-  f2 = (((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF) + st[12] + (f1 >> 32)
-  f3 = (((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF) + st[13] + (f2 >> 32)
+  f0 = (h0 | (h1 << 26)) & 0xFFFFFFFF
+  f1 = ((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF
+  f2 = ((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF
+  f3 = ((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF
 
-  _ = _cc_store4 tag16 0  (f0 & 0xFFFFFFFF)
-  _ = _cc_store4 tag16 4  (f1 & 0xFFFFFFFF)
-  _ = _cc_store4 tag16 8  (f2 & 0xFFFFFFFF)
-  _ = _cc_store4 tag16 12 (f3 & 0xFFFFFFFF)
+  t = f0 + st[10]; f0 = t & 0xFFFFFFFF; c = t >> 32
+  t = f1 + st[11] + c; f1 = t & 0xFFFFFFFF; c = t >> 32
+  t = f2 + st[12] + c; f2 = t & 0xFFFFFFFF; c = t >> 32
+  t = f3 + st[13] + c; f3 = t & 0xFFFFFFFF
+
+  _ = _cc_store4 tag16 0 f0
+  _ = _cc_store4 tag16 4 f1
+  _ = _cc_store4 tag16 8 f2
+  _ = _cc_store4 tag16 12 f3
 
   for i in 0..14; st[i] = 0; end
+  for i in 0..16; buf16[i] = 0; end
   return 16
 end
 
 fn poly1305_mac (tag16: ptr u8, msg: ptr? u8, msg_len: i64, key32: ptr u8) -> i64 effects(read,write)
-  if msg_len < 0 || (msg_len > 0 && msg == 0); return 0; end
   st = stack_array i64 14
-  buf = stack_array u8 16
+  buf16 = stack_array u8 16
   _ = poly1305_init st key32
-  left = 0
-  if msg_len > 0
-    left = poly1305_update st buf left msg msg_len
-  end
-  return poly1305_final st buf left tag16
+  left = poly1305_update st buf16 0 msg msg_len
+  return poly1305_final st buf16 left tag16
 end
 
 // ---- RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 ----
 
-fn _aead_cc_compute_tag (tag16: ptr u8, otk32: ptr u8, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64) -> i64 effects(read,write)
-  st = stack_array i64 14
-  buf = stack_array u8 16
-  zeros = stack_array u8 16
-  for i in 0..16; zeros[i] = 0; end
-
-  _ = poly1305_init st otk32
-  left = 0
-  if aad_len > 0
-    left = poly1305_update st buf left aad aad_len
-    pad_a = (16 - (aad_len & 15)) & 15
-    if pad_a > 0; left = poly1305_update st buf left zeros pad_a; end
-  end
-  if ct_len > 0
-    left = poly1305_update st buf left ct ct_len
-    pad_c = (16 - (ct_len & 15)) & 15
-    if pad_c > 0; left = poly1305_update st buf left zeros pad_c; end
-  end
-  lens = stack_array u8 16
-  _ = _cc_store4 lens 0  (aad_len & 0xFFFFFFFF)
-  _ = _cc_store4 lens 4  ((aad_len >> 32) & 0xFFFFFFFF)
-  _ = _cc_store4 lens 8  (ct_len & 0xFFFFFFFF)
-  _ = _cc_store4 lens 12 ((ct_len >> 32) & 0xFFFFFFFF)
-  left = poly1305_update st buf left lens 16
-  return poly1305_final st buf left tag16
-end
-
-// Encrypt `pt[0..pt_len]` into `ct[0..pt_len]` and write 16-byte tag to `tag16`.
-// Supports in-place encryption (`ct == pt`) and zero-length `aad` / `pt`.
-// Returns 1 on success, 0 on invalid arguments.
-fn chacha20_poly1305_seal (ct: ptr? u8, tag16: ptr u8, key32: ptr u8, nonce12: ptr u8, aad: ptr? u8, aad_len: i64, pt: ptr? u8, pt_len: i64) -> i64 effects(read,write)
-  if aad_len < 0 || pt_len < 0; return 0; end
-  if aad_len > 0 && aad == 0; return 0; end
-  if pt_len > 0 && (pt == 0 || ct == 0); return 0; end
-
+fn _aead_poly1305_tag (tag16: ptr u8, key32: ptr u8, nonce12: ptr u8, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64) -> i64 effects(read,write)
   otk = stack_array u8 64
   _ = chacha20_block otk key32 0 nonce12
-  if pt_len > 0
-    _ = chacha20_xor ct pt pt_len key32 1 nonce12
+
+  st = stack_array i64 14
+  buf16 = stack_array u8 16
+  _ = poly1305_init st otk
+  left = 0
+
+  zeros = stack_array u8 16
+  comptime for i in 0..16; zeros[i] = 0; end
+
+  if aad_len > 0
+    left = poly1305_update st buf16 left aad aad_len
+    apad = (16 - (aad_len & 15)) & 15
+    if apad > 0
+      left = poly1305_update st buf16 left zeros apad
+    end
   end
-  _ = _aead_cc_compute_tag tag16 otk aad aad_len ct pt_len
+
+  if ct_len > 0
+    left = poly1305_update st buf16 left ct ct_len
+    cpad = (16 - (ct_len & 15)) & 15
+    if cpad > 0
+      left = poly1305_update st buf16 left zeros cpad
+    end
+  end
+
+  lens = stack_array u8 16
+  l64: ptr i64 = ptr_cast(i64, lens)
+  l64[0] = aad_len
+  l64[1] = ct_len
+  left = poly1305_update st buf16 left lens 16
+
+  _ = poly1305_final st buf16 left tag16
   _ = _cc_zero64 otk
+  return 16
+end
+
+// Seal plaintext `pt[0..pt_len]` into `ct_out[0..pt_len]` and 16-byte `tag_out16`.
+// Supports in-place encryption (`ct_out == pt`). Returns `1` on success, `0` on invalid args.
+fn chacha20_poly1305_seal (ct_out: ptr? u8, tag_out16: ptr u8, key32: ptr u8, nonce12: ptr u8, aad: ptr? u8, aad_len: i64, pt: ptr? u8, pt_len: i64) -> i64 effects(read,write)
+  if aad_len < 0 || pt_len < 0; return 0; end
+  if aad_len > 0 && aad == 0; return 0; end
+  if pt_len > 0 && (pt == 0 || ct_out == 0); return 0; end
+
+  if pt_len > 0
+    _ = _chacha20_xor_masked ct_out pt pt_len key32 1 nonce12 -1
+  end
+  _ = _aead_poly1305_tag tag_out16 key32 nonce12 aad aad_len ct_out pt_len
   return 1
 end
 
-// Verify `tag16` in constant time BEFORE decrypting `ct[0..ct_len]` into `pt[0..ct_len]`.
-// Returns 1 if authentic (and decrypted), 0 if authentication fails or args invalid.
-fn chacha20_poly1305_open (pt: ptr? u8, key32: ptr u8, nonce12: ptr u8, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64, tag16: ptr u8) -> i64 effects(read,write)
+// Open ciphertext `ct[0..ct_len]` verifying 16-byte `tag16` in constant time.
+// Returns `1` if authentication succeeded (writing plaintext to `pt_out`), or `0` on failure
+// (leaving `pt_out` untouched without branching on the secret tag comparison).
+fn chacha20_poly1305_open (pt_out: ptr? u8, key32: ptr u8, nonce12: ptr u8, aad: ptr? u8, aad_len: i64, ct: ptr? u8, ct_len: i64, tag16: ptr u8) -> i64 effects(read,write)
   if aad_len < 0 || ct_len < 0; return 0; end
   if aad_len > 0 && aad == 0; return 0; end
-  if ct_len > 0 && (ct == 0 || pt == 0); return 0; end
+  if ct_len > 0 && (ct == 0 || pt_out == 0); return 0; end
 
-  otk = stack_array u8 64
-  _ = chacha20_block otk key32 0 nonce12
   expected = stack_array u8 16
-  _ = _aead_cc_compute_tag expected otk aad aad_len ct ct_len
+  _ = _aead_poly1305_tag expected key32 nonce12 aad aad_len ct ct_len
   ok = _cc_tag16_eq expected tag16
   for i in 0..16; expected[i] = 0; end
-  _ = _cc_zero64 otk
+
   if ct_len > 0
-    _ = _chacha20_xor_masked pt ct ct_len key32 1 nonce12 (0 - ok)
+    mask = 0 - ok
+    _ = _chacha20_xor_masked pt_out ct ct_len key32 1 nonce12 mask
   end
   return ok
 end
