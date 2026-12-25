@@ -398,3 +398,545 @@ end
 fn ui_linux_reveal_file (path_p:i64, path_l:i64) -> i64 effects(read,write,alloc,io)
   return ui_linux_reveal_file_with_ops 0 path_p path_l
 end
+
+// =============================================================================
+// 4. Single-Instance via Linux Abstract Unix Domain Socket (`@ultralang.<id>`)
+// =============================================================================
+
+const _UI_AF_UNIX      = 1
+const _UI_SOCK_STREAM  = 1
+const _UI_F_SETFL      = 4
+const _UI_O_NONBLOCK   = 2048
+
+struct UiLinuxSingleInstance
+  h_libc:     i64
+  fd:         i64
+  is_primary: i64
+  app_id:     bytes
+  fn_socket:  i64
+  fn_bind:    i64
+  fn_listen:  i64
+  fn_accept:  i64
+  fn_connect: i64
+  fn_send:    i64
+  fn_recv:    i64
+  fn_fcntl:   i64
+  fn_close:   i64
+end
+
+fn __uld_build_abstract_addr (app_id_p:i64, app_id_l:i64, out_addr:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_addr
+  for i in 0..112; bytes_push_u8 out_addr 0; end
+  ap = bytes_as_ptr out_addr
+  ap[0] = _UI_AF_UNIX
+  ap[1] = 0
+  // sun_path[0] = 0 (abstract namespace), followed by "ultralang.<app_id>"
+  ap[2] = 0
+  prefix = "ultralang."
+  for i in 0..10
+    ap[3 + i] = (ptr_read_u8 prefix i)
+  end
+  n = if app_id_l > 90 then 90 else app_id_l end
+  for i in 0..n
+    ap[13 + i] = (ptr_read_u8 app_id_p i)
+  end
+  return 2 + 1 + 10 + n
+end
+
+// Acquire a single-instance lock using a Linux abstract Unix domain socket.
+// Returns `UiLinuxSingleInstance` with `is_primary == 1` if primary, `0` if already running,
+// or `0` (null) on non-Linux / invalid argument.
+fn ui_linux_single_instance_acquire (app_id_p:i64, app_id_l:i64) -> UiLinuxSingleInstance effects(read,write,alloc,io)
+  if app_id_p == 0 || app_id_l <= 0; return 0; end
+  h = dl_open "libc.so.6"
+  if h == 0; return 0; end
+  f_sock = dl_sym h "socket"
+  f_bind = dl_sym h "bind"
+  f_lstn = dl_sym h "listen"
+  f_acpt = dl_sym h "accept"
+  f_conn = dl_sym h "connect"
+  f_send = dl_sym h "send"
+  f_recv = dl_sym h "recv"
+  f_fcnt = dl_sym h "fcntl"
+  f_clos = dl_sym h "close"
+  if f_sock == 0 || f_bind == 0 || f_lstn == 0 || f_acpt == 0 || f_conn == 0 || f_clos == 0
+    dl_close h
+    return 0
+  end
+  fd = ((ffi_call(f_sock, _UI_AF_UNIX, _UI_SOCK_STREAM, 0)) << 32) >> 32
+  if fd < 0
+    dl_close h
+    return 0
+  end
+  addr = bytes_new 112
+  alen = __uld_build_abstract_addr app_id_p app_id_l addr
+  rc_b = ((ffi_call(f_bind, fd, (bytes_ptr addr), alen)) << 32) >> 32
+
+  si = alloc UiLinuxSingleInstance
+  si.h_libc     = h
+  si.fn_socket  = f_sock
+  si.fn_bind    = f_bind
+  si.fn_listen  = f_lstn
+  si.fn_accept  = f_acpt
+  si.fn_connect = f_conn
+  si.fn_send    = f_send
+  si.fn_recv    = f_recv
+  si.fn_fcntl   = f_fcnt
+  si.fn_close   = f_clos
+  si.app_id     = bytes_new app_id_l
+  bytes_push si.app_id app_id_p app_id_l
+
+  if rc_b == 0
+    _ = ffi_call(f_lstn, fd, 8)
+    if f_fcnt != 0
+      _ = ffi_call(f_fcnt, fd, _UI_F_SETFL, _UI_O_NONBLOCK)
+    end
+    si.fd         = fd
+    si.is_primary = 1
+  else
+    _ = ffi_call(f_clos, fd)
+    si.fd         = -1
+    si.is_primary = 0
+  end
+  return si
+end
+
+// Send an activation payload (e.g. CLI file path) to the primary instance over the abstract socket.
+// Returns `UI_LDSK_OK` (0) on success, negative error code on failure.
+fn ui_linux_single_instance_notify (app_id_p:i64, app_id_l:i64, payload_p:i64, payload_l:i64) -> i64 effects(read,write,alloc,io)
+  if app_id_p == 0 || app_id_l <= 0; return UI_LDSK_ERR_INVALID_ARG; end
+  h = dl_open "libc.so.6"
+  if h == 0; return UI_LDSK_ERR_UNAVAILABLE; end
+  f_sock = dl_sym h "socket"
+  f_conn = dl_sym h "connect"
+  f_send = dl_sym h "send"
+  f_clos = dl_sym h "close"
+  if f_sock == 0 || f_conn == 0 || f_send == 0 || f_clos == 0
+    dl_close h
+    return UI_LDSK_ERR_UNAVAILABLE
+  end
+  fd = ((ffi_call(f_sock, _UI_AF_UNIX, _UI_SOCK_STREAM, 0)) << 32) >> 32
+  if fd < 0
+    dl_close h
+    return UI_LDSK_ERR_FAILED
+  end
+  addr = bytes_new 112
+  alen = __uld_build_abstract_addr app_id_p app_id_l addr
+  rc_c = ((ffi_call(f_conn, fd, (bytes_ptr addr), alen)) << 32) >> 32
+  if rc_c != 0
+    _ = ffi_call(f_clos, fd)
+    dl_close h
+    return UI_LDSK_ERR_FAILED
+  end
+  if payload_p != 0 && payload_l > 0
+    _ = ffi_call(f_send, fd, payload_p, payload_l, 0)
+  end
+  _ = ffi_call(f_clos, fd)
+  dl_close h
+  return UI_LDSK_OK
+end
+
+// Non-blocking poll for one incoming activation payload from a secondary launch.
+// Returns byte length received (> 0), 0 if no client pending or empty payload, or < 0 on error.
+fn ui_linux_single_instance_poll (si:UiLinuxSingleInstance, out_payload:bytes) -> i64 effects(read,write,alloc,io)
+  if si == 0 || si.is_primary == 0 || si.fd < 0 || out_payload == 0; return -1; end
+  bytes_clear out_payload
+  cfd = ((ffi_call(si.fn_accept, si.fd, 0, 0)) << 32) >> 32
+  if cfd < 0; return 0; end
+  buf = bytes_new 4096
+  for i in 0..4096; bytes_push_u8 buf 0; end
+  n = 0
+  if si.fn_recv != 0
+    got = ((ffi_call(si.fn_recv, cfd, (bytes_ptr buf), 4096, 0)) << 32) >> 32
+    if got > 0
+      bytes_push out_payload (bytes_ptr buf) got
+      n = got
+    end
+  end
+  if si.fn_close != 0; _ = ffi_call(si.fn_close, cfd); end
+  return n
+end
+
+fn ui_linux_single_instance_close (si:UiLinuxSingleInstance) -> i64 effects(read,write,alloc,io)
+  if si == 0; return 0; end
+  if si.fd >= 0 && si.fn_close != 0
+    _ = ffi_call(si.fn_close, si.fd)
+    si.fd = -1
+  end
+  if si.h_libc != 0
+    dl_close si.h_libc
+    si.h_libc = 0
+  end
+  return 0
+end
+
+// =============================================================================
+// 5. StatusNotifierItem Tray (`libdbus-1.so.3` -> `org.kde.StatusNotifierWatcher`)
+// =============================================================================
+
+struct UiLinuxTrayCtx
+  h_dbus:       i64
+  conn:         i64
+  bus_name:     bytes
+  dbus_ok:      i64
+  bus_name_ok:  i64
+  watcher_ok:   i64
+  fn_unref:     i64
+  fn_rel_name:  i64
+end
+
+// Register a StatusNotifierItem service name on the session D-Bus and notify
+// `org.kde.StatusNotifierWatcher` (fail-closed if D-Bus or watcher is absent).
+fn ui_linux_tray_open (bus_name_p:i64, bus_name_l:i64) -> UiLinuxTrayCtx effects(read,write,alloc,io)
+  if bus_name_p == 0 || bus_name_l <= 0; return 0; end
+  h = dl_open "libdbus-1.so.3"
+  if h == 0; return 0; end
+  f_err_init = dl_sym h "dbus_error_init"
+  f_err_free = dl_sym h "dbus_error_free"
+  f_bus_get  = dl_sym h "dbus_bus_get"
+  f_req_name = dl_sym h "dbus_bus_request_name"
+  f_rel_name = dl_sym h "dbus_bus_release_name"
+  f_new_call = dl_sym h "dbus_message_new_method_call"
+  f_app_args = dl_sym h "dbus_message_append_args"
+  f_send_blk = dl_sym h "dbus_connection_send_with_reply_and_block"
+  f_msg_unrf = dl_sym h "dbus_message_unref"
+  f_con_unrf = dl_sym h "dbus_connection_unref"
+  if f_err_init == 0 || f_bus_get == 0 || f_req_name == 0 || f_new_call == 0 || f_app_args == 0 || f_send_blk == 0
+    dl_close h
+    return 0
+  end
+  err_b = bytes_new 64
+  for i in 0..64; bytes_push_u8 err_b 0; end
+  ep = bytes_ptr err_b
+  ffi_call(f_err_init, ep)
+  conn = ffi_call(f_bus_get, 0, ep) // DBUS_BUS_SESSION = 0
+  if conn == 0
+    if f_err_free != 0; ffi_call(f_err_free, ep); end
+    dl_close h
+    return 0
+  end
+
+  bn = __uld_cstr bus_name_p bus_name_l
+  rc_name = ((ffi_call(f_req_name, conn, (bytes_ptr bn), 0, ep)) << 32) >> 32
+  if f_err_free != 0; ffi_call(f_err_free, ep); end
+  ffi_call(f_err_init, ep)
+
+  watcher_ok = 0
+  msg = ffi_call(f_new_call, "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem")
+  if msg != 0
+    sp = array i64 1
+    sp[0] = bytes_ptr bn
+    // DBUS_TYPE_STRING = 115 ('s'), DBUS_TYPE_INVALID = 0
+    _ = ffi_call(f_app_args, msg, 115, sp, 0)
+    rep = ffi_call(f_send_blk, conn, msg, 1500, ep)
+    if rep != 0
+      watcher_ok = 1
+      if f_msg_unrf != 0; ffi_call(f_msg_unrf, rep); end
+    end
+    if f_msg_unrf != 0; ffi_call(f_msg_unrf, msg); end
+  end
+  if f_err_free != 0; ffi_call(f_err_free, ep); end
+
+  t = alloc UiLinuxTrayCtx
+  t.h_dbus      = h
+  t.conn        = conn
+  t.bus_name    = bn
+  t.dbus_ok     = 1
+  t.bus_name_ok = if rc_name >= 1 then 1 else 0 end
+  t.watcher_ok  = watcher_ok
+  t.fn_unref    = f_con_unrf
+  t.fn_rel_name = f_rel_name
+  return t
+end
+
+fn ui_linux_tray_close (t:UiLinuxTrayCtx) -> i64 effects(read,write,alloc,io)
+  if t == 0; return 0; end
+  if t.conn != 0
+    if t.fn_rel_name != 0 && t.bus_name != 0
+      _ = ffi_call(t.fn_rel_name, t.conn, (bytes_ptr t.bus_name), 0)
+    end
+    if t.fn_unref != 0; ffi_call(t.fn_unref, t.conn); end
+    t.conn = 0
+  end
+  if t.h_dbus != 0
+    dl_close t.h_dbus
+    t.h_dbus = 0
+  end
+  return 0
+end
+
+// =============================================================================
+// 6. IBus IME Client (`libibus-1.0.so.5`)
+// =============================================================================
+
+struct UiLinuxIBusCtx
+  h_ibus:         i64
+  h_gobj:         i64
+  bus:            i64
+  ic:             i64
+  connected:      i64
+  fn_set_cursor:  i64
+  fn_focus_in:    i64
+  fn_focus_out:   i64
+  fn_unref:       i64
+end
+
+// Connect to the running `ibus-daemon` via `libibus-1.0.so.5` and create an input context.
+// Returns `0` (fail-closed) when `libibus-1.0.so.5` or `ibus-daemon` is unavailable.
+fn ui_linux_ibus_open () -> UiLinuxIBusCtx effects(read,write,alloc,io)
+  h = dl_open "libibus-1.0.so.5"
+  if h == 0; return 0; end
+  f_init = dl_sym h "ibus_init"
+  f_new  = dl_sym h "ibus_bus_new"
+  f_conn = dl_sym h "ibus_bus_is_connected"
+  f_cic  = dl_sym h "ibus_bus_create_input_context"
+  f_caps = dl_sym h "ibus_input_context_set_capabilities"
+  f_cur  = dl_sym h "ibus_input_context_set_cursor_location"
+  f_fin  = dl_sym h "ibus_input_context_focus_in"
+  f_fout = dl_sym h "ibus_input_context_focus_out"
+  if f_init == 0 || f_new == 0 || f_conn == 0 || f_cic == 0
+    dl_close h
+    return 0
+  end
+  ffi_call(f_init)
+  bus = ffi_call(f_new)
+  if bus == 0
+    dl_close h
+    return 0
+  end
+  is_c = (ffi_call(f_conn, bus)) & 0xFFFFFFFF
+  if is_c == 0
+    dl_close h
+    return 0
+  end
+  ic = ffi_call(f_cic, bus, "ultralang")
+  if ic == 0
+    dl_close h
+    return 0
+  end
+  // IBUS_CAP_PREEDIT_TEXT (1) | IBUS_CAP_FOCUS (8) | IBUS_CAP_SURROUNDING_TEXT (32) = 41
+  if f_caps != 0; ffi_call(f_caps, ic, 41); end
+  if f_fin != 0; ffi_call(f_fin, ic); end
+
+  h_g = dl_open "libgobject-2.0.so.0"
+  ib = alloc UiLinuxIBusCtx
+  ib.h_ibus        = h
+  ib.h_gobj        = h_g
+  ib.bus           = bus
+  ib.ic            = ic
+  ib.connected     = 1
+  ib.fn_set_cursor = f_cur
+  ib.fn_focus_in   = f_fin
+  ib.fn_focus_out  = f_fout
+  ib.fn_unref      = if h_g != 0 then (dl_sym h_g "g_object_unref") else 0 end
+  return ib
+end
+
+fn ui_linux_ibus_set_cursor (ib:UiLinuxIBusCtx, x:i64, y:i64, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+  if ib == 0 || ib.ic == 0 || ib.fn_set_cursor == 0; return UI_LDSK_ERR_UNAVAILABLE; end
+  ffi_call(ib.fn_set_cursor, ib.ic, x, y, w, h)
+  return UI_LDSK_OK
+end
+
+fn ui_linux_ibus_close (ib:UiLinuxIBusCtx) -> i64 effects(read,write,alloc,io)
+  if ib == 0; return 0; end
+  if ib.ic != 0
+    if ib.fn_focus_out != 0; ffi_call(ib.fn_focus_out, ib.ic); end
+    if ib.fn_unref != 0; ffi_call(ib.fn_unref, ib.ic); end
+    ib.ic = 0
+  end
+  if ib.bus != 0
+    if ib.fn_unref != 0; ffi_call(ib.fn_unref, ib.bus); end
+    ib.bus = 0
+  end
+  if ib.h_gobj != 0; dl_close ib.h_gobj; ib.h_gobj = 0; end
+  if ib.h_ibus != 0; dl_close ib.h_ibus; ib.h_ibus = 0; end
+  return 0
+end
+
+// =============================================================================
+// 7. Native GTK3 File Chooser Dialog (`libgtk-3.so.0`)
+// =============================================================================
+
+struct UiLinuxGtkFileDialog
+  h_gtk:          i64
+  h_gdk:          i64
+  dlg:            i64
+  xid:            i64
+  fn_run:         i64
+  fn_get_fn:      i64
+  fn_destroy:     i64
+  fn_pending:     i64
+  fn_iter:        i64
+  fn_g_free:      i64
+end
+
+// Create and show a native GTK3 `GtkFileChooserDialog` (`is_save = 0` Open, `1` Save).
+// Returns `0` (fail-closed) when `libgtk-3.so.0` or display is unavailable.
+fn ui_linux_gtk_file_dialog_create (title_p:i64, title_l:i64, desc_p:i64, desc_l:i64, pat_p:i64, pat_l:i64, is_save:i64) -> UiLinuxGtkFileDialog effects(read,write,alloc,io)
+  h_gtk = dl_open "libgtk-3.so.0"
+  if h_gtk == 0; return 0; end
+  f_init = dl_sym h_gtk "gtk_init_check"
+  f_new  = dl_sym h_gtk "gtk_file_chooser_dialog_new"
+  f_fnew = dl_sym h_gtk "gtk_file_filter_new"
+  f_fnam = dl_sym h_gtk "gtk_file_filter_set_name"
+  f_fpat = dl_sym h_gtk "gtk_file_filter_add_pattern"
+  f_addf = dl_sym h_gtk "gtk_file_chooser_add_filter"
+  f_show = dl_sym h_gtk "gtk_widget_show_all"
+  f_run  = dl_sym h_gtk "gtk_dialog_run"
+  f_gfn  = dl_sym h_gtk "gtk_file_chooser_get_filename"
+  f_dest = dl_sym h_gtk "gtk_widget_destroy"
+  f_pend = dl_sym h_gtk "gtk_events_pending"
+  f_iter = dl_sym h_gtk "gtk_main_iteration_do"
+  f_gwin = dl_sym h_gtk "gtk_widget_get_window"
+  if f_init == 0 || f_new == 0 || f_show == 0 || f_dest == 0
+    dl_close h_gtk
+    return 0
+  end
+  if ((ffi_call(f_init, 0, 0)) & 0xFFFFFFFF) == 0
+    dl_close h_gtk
+    return 0
+  end
+  ct = if title_p != 0 && title_l > 0 then (__uld_cstr title_p title_l) else (__uld_cstr "Open File" 9) end
+  action = if is_save != 0 then 1 else 0 end // GTK_FILE_CHOOSER_ACTION_OPEN=0, SAVE=1
+  ok_lbl = if is_save != 0 then "_Save" else "_Open" end
+  // GTK_RESPONSE_CANCEL = -6, GTK_RESPONSE_ACCEPT = -3
+  dlg = ffi_call(f_new, (bytes_ptr ct), 0, action, "_Cancel", -6, ok_lbl, -3, 0)
+  if dlg == 0
+    dl_close h_gtk
+    return 0
+  end
+  if f_fnew != 0 && f_addf != 0 && pat_p != 0 && pat_l > 0
+    flt = ffi_call(f_fnew)
+    if flt != 0
+      if f_fnam != 0 && desc_p != 0 && desc_l > 0
+        cd = __uld_cstr desc_p desc_l
+        ffi_call(f_fnam, flt, (bytes_ptr cd))
+      end
+      if f_fpat != 0
+        cp = __uld_cstr pat_p pat_l
+        ffi_call(f_fpat, flt, (bytes_ptr cp))
+      end
+      ffi_call(f_addf, dlg, flt)
+    end
+  end
+  ffi_call(f_show, dlg)
+
+  if f_pend != 0 && f_iter != 0
+    it = 0
+    while it < 64 && ((ffi_call(f_pend)) & 0xFFFFFFFF) != 0
+      _ = ffi_call(f_iter, 0)
+      it += 1
+    end
+  end
+
+  xid = 0
+  h_gdk = dl_open "libgdk-3.so.0"
+  if h_gdk != 0 && f_gwin != 0
+    f_xid = dl_sym h_gdk "gdk_x11_window_get_xid"
+    gwin = ffi_call(f_gwin, dlg)
+    if f_xid != 0 && gwin != 0
+      xid = ffi_call(f_xid, gwin)
+    end
+  end
+  h_gl = dl_open "libglib-2.0.so.0"
+  f_gf = if h_gl != 0 then (dl_sym h_gl "g_free") else 0 end
+  if h_gl != 0; dl_close h_gl; end
+
+  d = alloc UiLinuxGtkFileDialog
+  d.h_gtk      = h_gtk
+  d.h_gdk      = h_gdk
+  d.dlg        = dlg
+  d.xid        = xid
+  d.fn_run     = f_run
+  d.fn_get_fn  = f_gfn
+  d.fn_destroy = f_dest
+  d.fn_pending = f_pend
+  d.fn_iter    = f_iter
+  d.fn_g_free  = f_gf
+  return d
+end
+
+fn ui_linux_gtk_file_dialog_pump (d:UiLinuxGtkFileDialog, max_iters:i64) -> i64 effects(read,write,alloc,io)
+  if d == 0 || d.fn_pending == 0 || d.fn_iter == 0; return 0; end
+  cnt = 0
+  while cnt < max_iters && ((ffi_call(d.fn_pending)) & 0xFFFFFFFF) != 0
+    _ = ffi_call(d.fn_iter, 0)
+    cnt += 1
+  end
+  return cnt
+end
+
+fn ui_linux_gtk_file_dialog_destroy (d:UiLinuxGtkFileDialog) -> i64 effects(read,write,alloc,io)
+  if d == 0; return 0; end
+  if d.dlg != 0 && d.fn_destroy != 0
+    ffi_call(d.fn_destroy, d.dlg)
+    d.dlg = 0
+    ui_linux_gtk_file_dialog_pump d 32
+  end
+  if d.h_gdk != 0; dl_close d.h_gdk; d.h_gdk = 0; end
+  if d.h_gtk != 0; dl_close d.h_gtk; d.h_gtk = 0; end
+  return 0
+end
+
+// =============================================================================
+// 8. Freedesktop `.desktop` + Shared-MIME Association (`xdg-mime`)
+// =============================================================================
+
+// Register a user-scoped Freedesktop MIME type + `.desktop` handler under `$HOME/.local/share`
+// and set it as default via `xdg-mime default`. Returns `UI_LDSK_OK` (0) on success.
+fn ui_linux_mime_register (desktop_id_p:i64, desktop_id_l:i64, mime_p:i64, mime_l:i64, ext_p:i64, ext_l:i64, name_p:i64, name_l:i64, exec_p:i64, exec_l:i64, out_log:bytes) -> i64 effects(read,write,alloc,io)
+  if desktop_id_p == 0 || desktop_id_l <= 0 || mime_p == 0 || mime_l <= 0 || ext_p == 0 || ext_l <= 0 || exec_p == 0 || exec_l <= 0
+    return UI_LDSK_ERR_INVALID_ARG
+  end
+  cmd = bytes_new 1024
+  bytes_push cmd "mkdir -p \"$HOME/.local/share/applications\" \"$HOME/.local/share/mime/packages\" && "
+  bytes_push cmd "printf '[Desktop Entry]\\nType=Application\\nName=%s\\nExec=%s %%f\\nTerminal=false\\nMimeType=%s;\\nCategories=Utility;\\n' "
+  ui_linux_shell_quote_push cmd (if name_p != 0 && name_l > 0 then name_p else desktop_id_p end) (if name_p != 0 && name_l > 0 then name_l else desktop_id_l end)
+  bytes_push_u8 cmd 32
+  ui_linux_shell_quote_push cmd exec_p exec_l
+  bytes_push_u8 cmd 32
+  ui_linux_shell_quote_push cmd mime_p mime_l
+  bytes_push cmd " > \"$HOME/.local/share/applications/"
+  bytes_push cmd desktop_id_p desktop_id_l
+  bytes_push cmd ".desktop\" && "
+  bytes_push cmd "printf '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\\n  <mime-type type=\"%s\">\\n    <glob pattern=\"*%s\"/>\\n  </mime-type>\\n</mime-info>\\n' "
+  ui_linux_shell_quote_push cmd mime_p mime_l
+  bytes_push_u8 cmd 32
+  ui_linux_shell_quote_push cmd ext_p ext_l
+  bytes_push cmd " > \"$HOME/.local/share/mime/packages/"
+  bytes_push cmd desktop_id_p desktop_id_l
+  bytes_push cmd ".xml\" && "
+  bytes_push cmd "(update-mime-database \"$HOME/.local/share/mime\" 2>/dev/null || true) && "
+  bytes_push cmd "(update-desktop-database \"$HOME/.local/share/applications\" 2>/dev/null || true) && "
+  bytes_push cmd "xdg-mime default "
+  // pass "<desktop_id>.desktop"
+  did_f = bytes_new (desktop_id_l + 8)
+  bytes_push did_f desktop_id_p desktop_id_l
+  bytes_push did_f ".desktop" 8
+  ui_linux_shell_quote_push cmd (bytes_ptr did_f) (bytes_len did_f)
+  bytes_push_u8 cmd 32
+  ui_linux_shell_quote_push cmd mime_p mime_l
+  log = if out_log != 0 then out_log else (bytes_new 128) end
+  bytes_clear log
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) log
+  return if rc == 0 then UI_LDSK_OK else UI_LDSK_ERR_FAILED end
+end
+
+// Query the default `.desktop` handler for `mime` via `xdg-mime query default`.
+fn ui_linux_mime_query (mime_p:i64, mime_l:i64, out_desktop:bytes) -> i64 effects(read,write,alloc,io)
+  if mime_p == 0 || mime_l <= 0 || out_desktop == 0; return UI_LDSK_ERR_INVALID_ARG; end
+  bytes_clear out_desktop
+  cmd = bytes_new (mime_l + 48)
+  bytes_push cmd "xdg-mime query default "
+  ui_linux_shell_quote_push cmd mime_p mime_l
+  raw = bytes_new 128
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) raw
+  if rc != 0; return UI_LDSK_ERR_FAILED; end
+  n = bytes_len raw
+  while n > 0 && ((raw[n - 1] & 255) == 10 || (raw[n - 1] & 255) == 13 || (raw[n - 1] & 255) == 32)
+    n -= 1
+  end
+  if n > 0; bytes_push out_desktop (bytes_ptr raw) n; end
+  return if n > 0 then UI_LDSK_OK else UI_LDSK_ERR_FAILED end
+end
