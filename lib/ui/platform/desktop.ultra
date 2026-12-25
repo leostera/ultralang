@@ -868,3 +868,295 @@ fn ui_desktop_keychain_available () -> i64 effects(read,write,alloc,io)
   dl_close h
   return if f1 != 0 && f2 != 0 && f3 != 0 && f4 != 0 then 1 else 0 end
 end
+
+// =============================================================================
+// 6. macOS System Menu Bar Tray (`NSStatusBar` / `NSStatusItem`)
+// =============================================================================
+
+struct UiMacStatusItem
+  plat:        UiMacPlatform
+  status_bar:  i64
+  status_item: i64
+  button:      i64
+end
+
+// Create a live macOS menu bar `NSStatusItem` (`NSVariableStatusItemLength = -1.0`),
+// optionally setting its title, tooltip, and attached `NSMenu*`.
+fn ui_macos_tray_create (p:UiMacPlatform, title_p:i64, title_l:i64, tip_p:i64, tip_l:i64, opt_ns_menu:i64) -> UiMacStatusItem effects(read,write,alloc,io)
+  if p == 0 || p.has_appkit == 0 || p.fn_get_class == 0; return 0; end
+  cls_sb = ffi_call(p.fn_get_class, "NSStatusBar")
+  if cls_sb == 0; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  sb = ffi_call(p.fn_msg_send, cls_sb, (ffi_call(p.fn_reg_sel, "systemStatusBar")))
+  if sb == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return 0
+  end
+  sel_item = ffi_call(p.fn_reg_sel, "statusItemWithLength:")
+  ia = p.iargs; fa = p.fargs; fo = p.fout
+  ia[0] = sb; ia[1] = sel_item
+  fa[0] = f64_bits (-1.0) // NSVariableStatusItemLength
+  item = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, fo)
+  if item == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return 0
+  end
+  // Retain item across autorelease pool pop
+  _ = ffi_call(p.fn_msg_send, item, (ffi_call(p.fn_reg_sel, "retain")))
+  btn = ffi_call(p.fn_msg_send, item, (ffi_call(p.fn_reg_sel, "button")))
+  if btn != 0
+    if title_p != 0 && title_l > 0
+      ffi_call(p.fn_msg_send, btn, (ffi_call(p.fn_reg_sel, "setTitle:")), (__udsk_nsstr p title_p title_l))
+    end
+    if tip_p != 0 && tip_l > 0
+      ffi_call(p.fn_msg_send, btn, (ffi_call(p.fn_reg_sel, "setToolTip:")), (__udsk_nsstr p tip_p tip_l))
+    end
+  end
+  if opt_ns_menu != 0
+    ffi_call(p.fn_msg_send, item, (ffi_call(p.fn_reg_sel, "setMenu:")), opt_ns_menu)
+  end
+  ffi_call(p.fn_pool_pop, pool)
+
+  tr = alloc UiMacStatusItem
+  tr.plat        = p
+  tr.status_bar  = sb
+  tr.status_item = item
+  tr.button      = btn
+  return tr
+end
+
+fn ui_macos_tray_set_title (tr:UiMacStatusItem, title_p:i64, title_l:i64) -> i64 effects(read,write,alloc,io)
+  if tr == 0 || tr.plat == 0 || tr.button == 0 || title_p == 0 || title_l <= 0; return -1; end
+  p:UiMacPlatform = tr.plat
+  pool = ffi_call(p.fn_pool_push)
+  ffi_call(p.fn_msg_send, tr.button, (ffi_call(p.fn_reg_sel, "setTitle:")), (__udsk_nsstr p title_p title_l))
+  ffi_call(p.fn_pool_pop, pool)
+  return 0
+end
+
+fn ui_macos_tray_destroy (tr:UiMacStatusItem) -> i64 effects(read,write,alloc,io)
+  if tr == 0 || tr.plat == 0 || tr.status_item == 0; return 0; end
+  p:UiMacPlatform = tr.plat
+  pool = ffi_call(p.fn_pool_push)
+  if tr.status_bar != 0
+    ffi_call(p.fn_msg_send, tr.status_bar, (ffi_call(p.fn_reg_sel, "removeStatusItem:")), tr.status_item)
+  end
+  ffi_call(p.fn_msg_send, tr.status_item, (ffi_call(p.fn_reg_sel, "release")))
+  ffi_call(p.fn_pool_pop, pool)
+  tr.status_item = 0
+  tr.button      = 0
+  return 0
+end
+
+// =============================================================================
+// 7. macOS Single-Instance (`flock` + `AF_UNIX` Handoff) & `NSDistributedNotificationCenter`
+// =============================================================================
+
+const _UMAC_AF_UNIX     = 1
+const _UMAC_SOCK_STREAM = 1
+const _UMAC_F_SETFL     = 4
+const _UMAC_O_NONBLOCK  = 4
+const _UMAC_O_CREAT_RW  = 0x0202
+const _UMAC_LOCK_EX_NB  = 6
+
+struct UiMacSingleInstance
+  h_sys:      i64
+  lock_fd:    i64
+  sock_fd:    i64
+  is_primary: i64
+  lock_path:  bytes
+  sock_path:  bytes
+  fn_accept:  i64
+  fn_recv:    i64
+  fn_close:   i64
+  fn_unlink:  i64
+end
+
+fn __udsk_build_path (prefix_p:i64, prefix_l:i64, id_p:i64, id_l:i64, suf_p:i64, suf_l:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (prefix_l + id_l + suf_l + 2)
+  bytes_push b prefix_p prefix_l
+  n = if id_l > 64 then 64 else id_l end
+  for i in 0..n
+    c = ptr_read_u8 id_p i
+    ok = if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45 || c == 95 then 1 else 0 end
+    bytes_push_u8 b (if ok != 0 then c else 95 end)
+  end
+  bytes_push b suf_p suf_l
+  bytes_push_u8 b 0
+  return b
+end
+
+fn __udsk_fill_darwin_sun (sock_path:bytes, out_sun:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_sun
+  for i in 0..108; bytes_push_u8 out_sun 0; end
+  pl = (bytes_len sock_path) - 1 // exclude trailing NUL
+  if pl > 100; pl = 100; end
+  alen = 2 + pl + 1
+  ap = bytes_as_ptr out_sun
+  ap[0] = alen
+  ap[1] = _UMAC_AF_UNIX
+  for i in 0..pl
+    ap[2 + i] = (sock_path[i] & 255)
+  end
+  return alen
+end
+
+// Acquire a single-instance lock (`flock` + `AF_UNIX` server socket under `/tmp`).
+// Returns `UiMacSingleInstance` with `is_primary == 1` if primary, `0` if already running.
+fn ui_macos_single_instance_acquire (app_id_p:i64, app_id_l:i64) -> UiMacSingleInstance effects(read,write,alloc,io)
+  if app_id_p == 0 || app_id_l <= 0; return 0; end
+  h = dl_open "libSystem.B.dylib"
+  if h == 0; return 0; end
+  f_open   = dl_sym h "open"
+  f_flock  = dl_sym h "flock"
+  f_unlink = dl_sym h "unlink"
+  f_sock   = dl_sym h "socket"
+  f_bind   = dl_sym h "bind"
+  f_lstn   = dl_sym h "listen"
+  f_acpt   = dl_sym h "accept"
+  f_recv   = dl_sym h "recv"
+  f_fcnt   = dl_sym h "fcntl"
+  f_clos   = dl_sym h "close"
+  if f_open == 0 || f_flock == 0 || f_sock == 0 || f_bind == 0 || f_lstn == 0 || f_acpt == 0 || f_clos == 0
+    dl_close h
+    return 0
+  end
+
+  lp = __udsk_build_path "/tmp/ultralang." 15 app_id_p app_id_l ".lock" 5
+  sp = __udsk_build_path "/tmp/ultralang." 15 app_id_p app_id_l ".sock" 5
+  lfd = ((ffi_call(f_open, (bytes_ptr lp), _UMAC_O_CREAT_RW, 0x180)) << 32) >> 32 // 0600
+  if lfd < 0
+    dl_close h
+    return 0
+  end
+  rc_fl = ((ffi_call(f_flock, lfd, _UMAC_LOCK_EX_NB)) << 32) >> 32
+
+  si = alloc UiMacSingleInstance
+  si.h_sys     = h
+  si.lock_path = lp
+  si.sock_path = sp
+  si.fn_accept = f_acpt
+  si.fn_recv   = f_recv
+  si.fn_close  = f_clos
+  si.fn_unlink = f_unlink
+
+  if rc_fl == 0
+    // We own the exclusive lock: unlink any stale socket and bind fresh listener
+    if f_unlink != 0; _ = ffi_call(f_unlink, (bytes_ptr sp)); end
+    sfd = ((ffi_call(f_sock, _UMAC_AF_UNIX, _UMAC_SOCK_STREAM, 0)) << 32) >> 32
+    if sfd >= 0
+      sun = bytes_new 108
+      alen = __udsk_fill_darwin_sun sp sun
+      rc_b = ((ffi_call(f_bind, sfd, (bytes_ptr sun), alen)) << 32) >> 32
+      if rc_b == 0
+        _ = ffi_call(f_lstn, sfd, 8)
+        if f_fcnt != 0; _ = ffi_call(f_fcnt, sfd, _UMAC_F_SETFL, _UMAC_O_NONBLOCK); end
+      else
+        _ = ffi_call(f_clos, sfd)
+        sfd = -1
+      end
+    end
+    si.lock_fd    = lfd
+    si.sock_fd    = sfd
+    si.is_primary = 1
+  else
+    _ = ffi_call(f_clos, lfd)
+    si.lock_fd    = -1
+    si.sock_fd    = -1
+    si.is_primary = 0
+  end
+  return si
+end
+
+// Send an activation payload (e.g. file path / URI) from a secondary launch to the primary instance.
+fn ui_macos_single_instance_notify (app_id_p:i64, app_id_l:i64, payload_p:i64, payload_l:i64) -> i64 effects(read,write,alloc,io)
+  if app_id_p == 0 || app_id_l <= 0; return -1; end
+  h = dl_open "libSystem.B.dylib"
+  if h == 0; return -1; end
+  f_sock = dl_sym h "socket"
+  f_conn = dl_sym h "connect"
+  f_send = dl_sym h "send"
+  f_clos = dl_sym h "close"
+  if f_sock == 0 || f_conn == 0 || f_send == 0 || f_clos == 0
+    dl_close h
+    return -1
+  end
+  sp = __udsk_build_path "/tmp/ultralang." 15 app_id_p app_id_l ".sock" 5
+  fd = ((ffi_call(f_sock, _UMAC_AF_UNIX, _UMAC_SOCK_STREAM, 0)) << 32) >> 32
+  if fd < 0
+    dl_close h
+    return -2
+  end
+  sun = bytes_new 108
+  alen = __udsk_fill_darwin_sun sp sun
+  rc_c = ((ffi_call(f_conn, fd, (bytes_ptr sun), alen)) << 32) >> 32
+  if rc_c != 0
+    _ = ffi_call(f_clos, fd)
+    dl_close h
+    return -3
+  end
+  if payload_p != 0 && payload_l > 0
+    _ = ffi_call(f_send, fd, payload_p, payload_l, 0)
+  end
+  _ = ffi_call(f_clos, fd)
+  dl_close h
+  return 0
+end
+
+// Non-blocking poll for one incoming activation payload from a secondary instance.
+fn ui_macos_single_instance_poll (si:UiMacSingleInstance, out_payload:bytes) -> i64 effects(read,write,alloc,io)
+  if si == 0 || si.is_primary == 0 || si.sock_fd < 0 || out_payload == 0; return -1; end
+  bytes_clear out_payload
+  cfd = ((ffi_call(si.fn_accept, si.sock_fd, 0, 0)) << 32) >> 32
+  if cfd < 0; return 0; end
+  buf = bytes_new 4096
+  for i in 0..4096; bytes_push_u8 buf 0; end
+  n = 0
+  if si.fn_recv != 0
+    got = ((ffi_call(si.fn_recv, cfd, (bytes_ptr buf), 4096, 0)) << 32) >> 32
+    if got > 0
+      bytes_push out_payload (bytes_ptr buf) got
+      n = got
+    end
+  end
+  if si.fn_close != 0; _ = ffi_call(si.fn_close, cfd); end
+  return n
+end
+
+fn ui_macos_single_instance_close (si:UiMacSingleInstance) -> i64 effects(read,write,alloc,io)
+  if si == 0; return 0; end
+  if si.sock_fd >= 0 && si.fn_close != 0
+    _ = ffi_call(si.fn_close, si.sock_fd)
+    si.sock_fd = -1
+  end
+  if si.is_primary != 0 && si.fn_unlink != 0 && si.sock_path != 0
+    _ = ffi_call(si.fn_unlink, (bytes_ptr si.sock_path))
+  end
+  if si.lock_fd >= 0 && si.fn_close != 0
+    _ = ffi_call(si.fn_close, si.lock_fd)
+    si.lock_fd = -1
+  end
+  if si.h_sys != 0
+    dl_close si.h_sys
+    si.h_sys = 0
+  end
+  return 0
+end
+
+// Post a cross-process notification via `NSDistributedNotificationCenter`.
+fn ui_macos_distributed_notify_post (p:UiMacPlatform, name_p:i64, name_l:i64, obj_p:i64, obj_l:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.fn_get_class == 0 || name_p == 0 || name_l <= 0; return -1; end
+  cls_dnc = ffi_call(p.fn_get_class, "NSDistributedNotificationCenter")
+  if cls_dnc == 0; return -1; end
+  pool = ffi_call(p.fn_pool_push)
+  dc = ffi_call(p.fn_msg_send, cls_dnc, (ffi_call(p.fn_reg_sel, "defaultCenter")))
+  if dc == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return -1
+  end
+  ns_name = __udsk_nsstr p name_p name_l
+  ns_obj  = if obj_p != 0 && obj_l > 0 then (__udsk_nsstr p obj_p obj_l) else 0 end
+  ffi_call(p.fn_msg_send, dc, (ffi_call(p.fn_reg_sel, "postNotificationName:object:")), ns_name, ns_obj)
+  ffi_call(p.fn_pool_pop, pool)
+  return 0
+end
