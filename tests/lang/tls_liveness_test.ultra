@@ -1,0 +1,289 @@
+// End-to-end TLS 1.3 Handshake Liveness & Fairness Specification
+// Mirrors `lib/net/tls/handshake.ultra::TlsHandshakeState` (RFC 8446):
+//   0=Start, 1=ExpectServerHello, 2=ExpectServerHelloAfterHrr,
+//   3=ExpectEncryptedExtensions, 4=ExpectCertificate, 5=ExpectCertificateVerify,
+//   6=ExpectFinished, 7=Traffic, 8=Closed, 9=Error
+//
+// Safety invariants are checked by `ultra check` (COI-sliced BFS).
+// Liveness & fairness properties are checked via `std/checker_live` over the
+// exact reachable BFS state graph (ready for direct `wf`/`sf`/`live`/`eventually`
+// syntax once `lib/std/checker.ultra` wires the liveness hook):
+//   wf SEND_CH, wf RECV_SH, wf RECV_SH_AFTER_HRR, wf RECV_EE,
+//   wf RECV_CERT, wf RECV_CV, wf RECV_FIN
+//   eventually tls_terminates       (phase >= 7)
+//   live       tls_ch_to_done       (phase == 1) ~> (phase >= 7)
+//   live       tls_hrr_to_done      (phase == 2) ~> (phase >= 7)
+
+use std/checker_live
+
+// =============================================================================
+// 1. COI-Verified TLS 1.3 Handshake Safety Spec (`ultra check`)
+// =============================================================================
+
+state Tls13Handshake
+reg phase 0..9 0
+reg hrr_seen 0..1 0
+reg key_level 0..2 0
+
+inv tls_phase_valid reg_bound phase <= 9
+inv tls_hs_keys_before_encrypted expr phase < 3 || phase >= 8 || key_level >= 1
+inv tls_app_keys_iff_traffic expr (phase != 7) || (key_level == 2)
+inv tls_hrr_state_implies_flag expr (phase != 2) || (hrr_seen == 1)
+inv tls_start_is_clean expr (phase != 0) || (hrr_seen == 0 && key_level == 0)
+
+tx SEND_CH () effects(state)
+  guard phase == 0
+  phase = 1
+
+tx RECV_SH () effects(state)
+  guard phase == 1
+  phase = 3
+  key_level = 1
+
+tx RECV_HRR () effects(state)
+  guard phase == 1 && hrr_seen == 0
+  phase = 2
+  hrr_seen = 1
+
+tx RECV_SH_AFTER_HRR () effects(state)
+  guard phase == 2
+  phase = 3
+  key_level = 1
+
+tx RECV_SECOND_HRR_ERR () effects(state)
+  guard phase == 2 && hrr_seen == 1
+  phase = 9
+
+tx RECV_EE () effects(state)
+  guard phase == 3
+  phase = 4
+
+tx RECV_CERT () effects(state)
+  guard phase == 4
+  phase = 5
+
+tx RECV_CV () effects(state)
+  guard phase == 5
+  phase = 6
+
+tx RECV_FIN () effects(state)
+  guard phase == 6
+  phase = 7
+  key_level = 2
+
+tx SEND_ALERT () effects(state)
+  guard phase >= 1 && phase <= 6
+  phase = 9
+
+tx CLOSE_NOTIFY () effects(state)
+  guard phase == 7
+  phase = 8
+
+// =============================================================================
+// 2. Reachable BFS CSR Graph Builder & Liveness Driver
+// =============================================================================
+// Dense state encoding: sid = phase * 6 + hrr_seen * 3 + key_level (0..59)
+
+const TLS_TX_SEND_CH = 0
+const TLS_TX_RECV_SH = 1
+const TLS_TX_RECV_HRR = 2
+const TLS_TX_RECV_SH_HRR = 3
+const TLS_TX_SECOND_HRR = 4
+const TLS_TX_RECV_EE = 5
+const TLS_TX_RECV_CERT = 6
+const TLS_TX_RECV_CV = 7
+const TLS_TX_RECV_FIN = 8
+const TLS_TX_ALERT = 9
+const TLS_TX_CLOSE = 10
+
+fn __tls_enc (phase:i64, hrr:i64, keys:i64) -> i64 effects(pure)
+  return phase * 6 + hrr * 3 + keys
+
+fn __tls_push_state (enc_to_id:vec, id_to_enc:vec, q:vec, enc:i64) -> i64 effects(read,write,alloc)
+  id = vec_get enc_to_id enc
+  if id >= 0
+    return id
+  end
+  nid = vec_len id_to_enc
+  vec_set enc_to_id enc nid
+  vec_push id_to_enc enc
+  vec_push q nid
+  return nid
+
+// Explores the exact reachable state graph of Tls13Handshake via BFS.
+// When `bug_uncapped_hrr != 0`, injects the RFC 8446 bug where a second HRR from
+// `ExpectServerHelloAfterHrr` loops back to `ExpectServerHello` instead of `Error`.
+fn __tls_build_graph (bug_uncapped_hrr:i64, out_id_to_enc:vec) -> LiveGraph effects(read,write,alloc)
+  enc_to_id = vec_new 60
+  for _i in 0..60
+    vec_push enc_to_id -1
+  end
+  vec_clear out_id_to_enc
+  q = vec_new 32
+
+  g = live_graph_new 0 1
+  n0 = bytes_new 16; bytes_push n0 "SEND_CH"; live_graph_set_tx_name g TLS_TX_SEND_CH n0
+  n1 = bytes_new 16; bytes_push n1 "RECV_SH"; live_graph_set_tx_name g TLS_TX_RECV_SH n1
+  n2 = bytes_new 16; bytes_push n2 "RECV_HRR"; live_graph_set_tx_name g TLS_TX_RECV_HRR n2
+  n3 = bytes_new 20; bytes_push n3 "RECV_SH_AFTER_HRR"; live_graph_set_tx_name g TLS_TX_RECV_SH_HRR n3
+  n4 = bytes_new 20; bytes_push n4 "RECV_SECOND_HRR"; live_graph_set_tx_name g TLS_TX_SECOND_HRR n4
+  n5 = bytes_new 16; bytes_push n5 "RECV_EE"; live_graph_set_tx_name g TLS_TX_RECV_EE n5
+  n6 = bytes_new 16; bytes_push n6 "RECV_CERT"; live_graph_set_tx_name g TLS_TX_RECV_CERT n6
+  n7 = bytes_new 16; bytes_push n7 "RECV_CV"; live_graph_set_tx_name g TLS_TX_RECV_CV n7
+  n8 = bytes_new 16; bytes_push n8 "RECV_FIN"; live_graph_set_tx_name g TLS_TX_RECV_FIN n8
+  n9 = bytes_new 16; bytes_push n9 "SEND_ALERT"; live_graph_set_tx_name g TLS_TX_ALERT n9
+  n10 = bytes_new 16; bytes_push n10 "CLOSE_NOTIFY"; live_graph_set_tx_name g TLS_TX_CLOSE n10
+
+  s0 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 0 0 0)
+  live_graph_add_init g s0
+
+  qh = 0
+  while qh < (vec_len q)
+    u = vec_get q qh
+    qh += 1
+    enc = vec_get out_id_to_enc u
+    phase = enc / 6
+    rem = enc - phase * 6
+    hrr = rem / 3
+    keys = rem - hrr * 3
+
+    if phase == 0
+      v = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 1 hrr keys)
+      live_graph_add_edge g u v TLS_TX_SEND_CH -1
+    elif phase == 1
+      v1 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 3 hrr 1)
+      live_graph_add_edge g u v1 TLS_TX_RECV_SH -1
+      if hrr == 0 || bug_uncapped_hrr != 0
+        v2 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 2 1 keys)
+        live_graph_add_edge g u v2 TLS_TX_RECV_HRR -1
+      end
+      va = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 9 hrr keys)
+      live_graph_add_edge g u va TLS_TX_ALERT -1
+    elif phase == 2
+      v1 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 3 hrr 1)
+      live_graph_add_edge g u v1 TLS_TX_RECV_SH_HRR -1
+      if bug_uncapped_hrr != 0
+        // Buggy second HRR retries ClientHello instead of aborting with unexpected_message!
+        v2 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 1 1 keys)
+        live_graph_add_edge g u v2 TLS_TX_SECOND_HRR -1
+      else
+        v2 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 9 hrr keys)
+        live_graph_add_edge g u v2 TLS_TX_SECOND_HRR -1
+      end
+      va = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 9 hrr keys)
+      live_graph_add_edge g u va TLS_TX_ALERT -1
+    elif phase == 3
+      v1 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 4 hrr keys)
+      live_graph_add_edge g u v1 TLS_TX_RECV_EE -1
+      va = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 9 hrr keys)
+      live_graph_add_edge g u va TLS_TX_ALERT -1
+    elif phase == 4
+      v1 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 5 hrr keys)
+      live_graph_add_edge g u v1 TLS_TX_RECV_CERT -1
+      va = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 9 hrr keys)
+      live_graph_add_edge g u va TLS_TX_ALERT -1
+    elif phase == 5
+      v1 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 6 hrr keys)
+      live_graph_add_edge g u v1 TLS_TX_RECV_CV -1
+      va = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 9 hrr keys)
+      live_graph_add_edge g u va TLS_TX_ALERT -1
+    elif phase == 6
+      v1 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 7 hrr 2)
+      live_graph_add_edge g u v1 TLS_TX_RECV_FIN -1
+      va = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 9 hrr keys)
+      live_graph_add_edge g u va TLS_TX_ALERT -1
+    elif phase == 7
+      v1 = __tls_push_state enc_to_id out_id_to_enc q (__tls_enc 8 hrr keys)
+      live_graph_add_edge g u v1 TLS_TX_CLOSE -1
+    end
+  end
+
+  live_graph_set_num_states g (vec_len out_id_to_enc)
+  live_graph_set_exhaustive g 1
+  live_graph_seal g
+  return g
+
+fn __tls_phase_mask (id_to_enc:vec, want_phase:i64) -> vec effects(read,write,alloc)
+  n = vec_len id_to_enc
+  m = vec_new n
+  for i in 0..n
+    ph = (vec_get id_to_enc i) / 6
+    if ph == want_phase; vec_push m 1; else; vec_push m 0; end
+  end
+  return m
+
+fn __tls_done_mask (id_to_enc:vec) -> vec effects(read,write,alloc)
+  n = vec_len id_to_enc
+  m = vec_new n
+  for i in 0..n
+    ph = (vec_get id_to_enc i) / 6
+    if ph >= 7; vec_push m 1; else; vec_push m 0; end
+  end
+  return m
+
+fn __tls_add_forward_wf (g:LiveGraph) -> i64 effects(read,write,alloc)
+  live_graph_add_wf_tx g TLS_TX_SEND_CH
+  live_graph_add_wf_tx g TLS_TX_RECV_SH
+  live_graph_add_wf_tx g TLS_TX_RECV_SH_HRR
+  live_graph_add_wf_tx g TLS_TX_RECV_EE
+  live_graph_add_wf_tx g TLS_TX_RECV_CERT
+  live_graph_add_wf_tx g TLS_TX_RECV_CV
+  live_graph_add_wf_tx g TLS_TX_RECV_FIN
+  return 0
+
+// =============================================================================
+// 3. End-to-End Liveness Tests (Progress + HRR Livelock Lasso)
+// =============================================================================
+
+test tls13_handshake_liveness_progress_holds_under_wf
+  id_to_enc = vec_new 32
+  g = __tls_build_graph 0 id_to_enc
+  assert ((vec_len id_to_enc) >= 12)
+
+  done = __tls_done_mask id_to_enc
+  in_sh = __tls_phase_mask id_to_enc 1
+  in_hrr = __tls_phase_mask id_to_enc 2
+
+  // 1. Without fairness: stuttering before handshake completes violates `eventually(done)`
+  r_nofair = live_check_eventually g done
+  assert_eq (live_result_status r_nofair) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_EVENTUALLY done done r_nofair) 1
+
+  // 2. With weak fairness on forward handshake steps: all 3 progress properties HOLD!
+  __tls_add_forward_wf g
+  lc = live_checker_new g
+  p1 = bytes_new 24; bytes_push p1 "tls_terminates"
+  p2 = bytes_new 24; bytes_push p2 "tls_ch_to_done"
+  p3 = bytes_new 24; bytes_push p3 "tls_hrr_to_done"
+  live_checker_add_eventually lc p1 done
+  live_checker_add_leads_to lc p2 in_sh done
+  live_checker_add_leads_to lc p3 in_hrr done
+
+  assert_eq (live_checker_run lc) LIVE_OK
+  assert_eq lc.props_checked 3
+  assert_eq lc.exhaustive 1
+  assert (lc.total_sccs > 0)
+end
+
+test tls13_uncapped_hrr_livelock_caught_and_sf_resolved
+  id_to_enc = vec_new 32
+  g = __tls_build_graph 1 id_to_enc
+  done = __tls_done_mask id_to_enc
+  in_sh = __tls_phase_mask id_to_enc 1
+
+  // 1. Under weak fairness alone: RECV_SH_AFTER_HRR is disabled in ExpectServerHello,
+  //    and RECV_SH is disabled in ExpectServerHelloAfterHrr => 2-state HRR livelock lasso!
+  __tls_add_forward_wf g
+  r_bug = live_check_leads_to g in_sh done
+  assert_eq (live_result_status r_bug) LIVE_FAIL
+  assert_eq r_bug.fair_cycle_size 2
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO in_sh done r_bug) 1
+  assert ((bytes_len r_bug.trace_buf) > 16)
+
+  // 2. Upgrading RECV_SH_AFTER_HRR to strong fairness (`sf`): Emerson-Lei prunes the
+  //    HRR state where RECV_SH_AFTER_HRR is infinitely often enabled => progress holds!
+  live_graph_add_sf_tx g TLS_TX_RECV_SH_HRR
+  r_sf = live_check_leads_to g in_sh done
+  assert_eq (live_result_status r_sf) LIVE_OK
+  assert ((live_result_prunes r_sf) >= 1)
+end

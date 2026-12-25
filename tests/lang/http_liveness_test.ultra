@@ -1,0 +1,356 @@
+// End-to-end HTTP/1.1 Parser & Chunked Body Liveness Specification
+// Mirrors `lib/net/http1.ultra` request/response/chunked/redirect state machine:
+//   0=IDLE, 1=STATUS_LINE, 2=HEADERS, 3=BODY_CL, 4=CHUNK_SIZE,
+//   5=CHUNK_DATA, 6=CHUNK_CRLF, 7=TRAILERS, 8=DONE, 9=ERR
+//
+// Safety invariants are checked by `ultra check` (COI-sliced BFS).
+// Liveness & fairness properties are checked via `std/checker_live` over the
+// exact reachable BFS state graph (ready for direct `wf`/`sf`/`live`/`eventually`
+// syntax once `lib/std/checker.ultra` wires the liveness hook):
+//   wf * (or per-tx wf on parser steps)
+//   eventually http_terminates       (phase == 8 || phase == 9)
+//   live       http_req_to_done      (phase == 1) ~> (phase == 8 || phase == 9)
+//   live       http_chunk_to_done    (phase == 4) ~> (phase == 8 || phase == 9)
+
+use std/checker_live
+
+// =============================================================================
+// 1. COI-Verified HTTP/1.1 Parser Safety Spec (`ultra check`)
+// =============================================================================
+
+state Http1Parser
+reg phase 0..9 0
+reg hdrs 0..2 0
+reg chunks 0..2 0
+reg redirects 0..2 0
+
+inv http_phase_valid reg_bound phase <= 9
+inv http_hdrs_bounded reg_bound hdrs <= 2
+inv http_chunks_bounded reg_bound chunks <= 2
+inv http_redirects_bounded reg_bound redirects <= 2
+inv http_idle_clean expr (phase != 0) || (hdrs == 0 && chunks == 0)
+
+tx SEND_REQ () effects(state)
+  guard phase == 0
+  phase = 1
+
+tx PARSE_STATUS_OK () effects(state)
+  guard phase == 1
+  phase = 2
+
+tx PARSE_REDIRECT () effects(state)
+  guard phase == 1 && redirects < 2
+  redirects += 1
+  phase = 1
+
+tx REDIRECT_LIMIT_ERR () effects(state)
+  guard phase == 1 && redirects == 2
+  phase = 9
+
+tx PARSE_HEADER () effects(state)
+  guard phase == 2 && hdrs < 2
+  hdrs += 1
+
+tx HEADER_LIMIT_ERR () effects(state)
+  guard phase == 2 && hdrs == 2
+  phase = 9
+
+tx FINISH_HDRS_NONE () effects(state)
+  guard phase == 2
+  phase = 8
+
+tx FINISH_HDRS_CL () effects(state)
+  guard phase == 2
+  phase = 3
+
+tx FINISH_HDRS_CHUNKED () effects(state)
+  guard phase == 2
+  phase = 4
+
+tx READ_CL_BODY () effects(state)
+  guard phase == 3
+  phase = 8
+
+tx READ_CHUNK_NONZERO () effects(state)
+  guard phase == 4 && chunks < 2
+  chunks += 1
+  phase = 5
+
+tx CHUNK_LIMIT_ERR () effects(state)
+  guard phase == 4 && chunks == 2
+  phase = 9
+
+tx READ_CHUNK_ZERO () effects(state)
+  guard phase == 4
+  phase = 7
+
+tx READ_CHUNK_DATA () effects(state)
+  guard phase == 5
+  phase = 6
+
+tx READ_CHUNK_CRLF () effects(state)
+  guard phase == 6
+  phase = 4
+
+tx READ_TRAILERS_DONE () effects(state)
+  guard phase == 7
+  phase = 8
+
+tx PARSE_ERR () effects(state)
+  guard phase >= 1 && phase <= 7
+  phase = 9
+
+tx KEEPALIVE_RESET () effects(state)
+  guard phase == 8
+  phase = 0
+  hdrs = 0
+  chunks = 0
+  redirects = 0
+
+// =============================================================================
+// 2. Reachable BFS CSR Graph Builder & Liveness Driver
+// =============================================================================
+// Dense state encoding: sid = (((phase * 3) + hdrs) * 3 + chunks) * 3 + redirects (0..269)
+
+const HTTP_TX_SEND_REQ = 0
+const HTTP_TX_STATUS_OK = 1
+const HTTP_TX_REDIRECT = 2
+const HTTP_TX_REDIR_ERR = 3
+const HTTP_TX_HEADER = 4
+const HTTP_TX_HDR_ERR = 5
+const HTTP_TX_END_NONE = 6
+const HTTP_TX_END_CL = 7
+const HTTP_TX_END_CHUNKED = 8
+const HTTP_TX_BODY_CL = 9
+const HTTP_TX_CHUNK_NZ = 10
+const HTTP_TX_CHUNK_ERR = 11
+const HTTP_TX_CHUNK_ZERO = 12
+const HTTP_TX_CHUNK_DATA = 13
+const HTTP_TX_CHUNK_CRLF = 14
+const HTTP_TX_TRAILERS = 15
+const HTTP_TX_ERR = 16
+const HTTP_TX_KEEPALIVE = 17
+
+fn __http_enc (phase:i64, hdrs:i64, chunks:i64, redirs:i64) -> i64 effects(pure)
+  return (((phase * 3) + hdrs) * 3 + chunks) * 3 + redirs
+
+fn __http_push (enc_to_id:vec, id_to_enc:vec, q:vec, enc:i64) -> i64 effects(read,write,alloc)
+  id = vec_get enc_to_id enc
+  if id >= 0
+    return id
+  end
+  nid = vec_len id_to_enc
+  vec_set enc_to_id enc nid
+  vec_push id_to_enc enc
+  vec_push q nid
+  return nid
+
+// `bug_mode`:
+//   0 = valid bounded parser (max 2 hdrs, max 2 chunks, max 2 redirects)
+//   1 = unbounded chunked body bug (CHUNK_SIZE -> CHUNK_DATA -> CHUNK_CRLF -> CHUNK_SIZE forever)
+//   2 = unbounded redirect loop bug (302 loops back to STATUS_LINE via HEADERS without cap)
+fn __http_build_graph (bug_mode:i64, out_id_to_enc:vec) -> LiveGraph effects(read,write,alloc)
+  enc_to_id = vec_new 270
+  for _i in 0..270
+    vec_push enc_to_id -1
+  end
+  vec_clear out_id_to_enc
+  q = vec_new 128
+
+  g = live_graph_new 0 1
+  t10 = bytes_new 16; bytes_push t10 "CHUNK_NZ"; live_graph_set_tx_name g HTTP_TX_CHUNK_NZ t10
+  t12 = bytes_new 16; bytes_push t12 "CHUNK_ZERO"; live_graph_set_tx_name g HTTP_TX_CHUNK_ZERO t12
+  t13 = bytes_new 16; bytes_push t13 "CHUNK_DATA"; live_graph_set_tx_name g HTTP_TX_CHUNK_DATA t13
+  t14 = bytes_new 16; bytes_push t14 "CHUNK_CRLF"; live_graph_set_tx_name g HTTP_TX_CHUNK_CRLF t14
+  t2 = bytes_new 16; bytes_push t2 "REDIRECT"; live_graph_set_tx_name g HTTP_TX_REDIRECT t2
+
+  s0 = __http_push enc_to_id out_id_to_enc q (__http_enc 0 0 0 0)
+  live_graph_add_init g s0
+
+  qh = 0
+  while qh < (vec_len q)
+    u = vec_get q qh
+    qh += 1
+    enc = vec_get out_id_to_enc u
+    redirs = enc % 3
+    t1 = enc / 3
+    chunks = t1 % 3
+    t2v = t1 / 3
+    hdrs = t2v % 3
+    phase = t2v / 3
+
+    if phase == 0
+      v = __http_push enc_to_id out_id_to_enc q (__http_enc 1 0 0 0)
+      live_graph_add_edge g u v HTTP_TX_SEND_REQ -1
+    elif phase == 1
+      v1 = __http_push enc_to_id out_id_to_enc q (__http_enc 2 hdrs chunks redirs)
+      live_graph_add_edge g u v1 HTTP_TX_STATUS_OK -1
+      if bug_mode == 2
+        // Bug: uncapped redirect alternates STATUS_LINE <-> HEADERS (resets hdrs) forever!
+        v2 = __http_push enc_to_id out_id_to_enc q (__http_enc 2 0 0 redirs)
+        live_graph_add_edge g u v2 HTTP_TX_REDIRECT -1
+      elif redirs < 2
+        v2 = __http_push enc_to_id out_id_to_enc q (__http_enc 1 0 0 (redirs + 1))
+        live_graph_add_edge g u v2 HTTP_TX_REDIRECT -1
+      else
+        v2 = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+        live_graph_add_edge g u v2 HTTP_TX_REDIR_ERR -1
+      end
+      ve = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+      live_graph_add_edge g u ve HTTP_TX_ERR -1
+    elif phase == 2
+      if bug_mode == 2
+        // Follow redirect back to STATUS_LINE without incrementing redirect counter
+        vr = __http_push enc_to_id out_id_to_enc q (__http_enc 1 0 0 redirs)
+        live_graph_add_edge g u vr HTTP_TX_REDIRECT -1
+      end
+      if hdrs < 2
+        vh = __http_push enc_to_id out_id_to_enc q (__http_enc 2 (hdrs + 1) chunks redirs)
+        live_graph_add_edge g u vh HTTP_TX_HEADER -1
+      else
+        vh = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+        live_graph_add_edge g u vh HTTP_TX_HDR_ERR -1
+      end
+      v_none = __http_push enc_to_id out_id_to_enc q (__http_enc 8 hdrs chunks redirs)
+      live_graph_add_edge g u v_none HTTP_TX_END_NONE -1
+      v_cl = __http_push enc_to_id out_id_to_enc q (__http_enc 3 hdrs chunks redirs)
+      live_graph_add_edge g u v_cl HTTP_TX_END_CL -1
+      v_ch = __http_push enc_to_id out_id_to_enc q (__http_enc 4 hdrs chunks redirs)
+      live_graph_add_edge g u v_ch HTTP_TX_END_CHUNKED -1
+      ve = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+      live_graph_add_edge g u ve HTTP_TX_ERR -1
+    elif phase == 3
+      vd = __http_push enc_to_id out_id_to_enc q (__http_enc 8 hdrs chunks redirs)
+      live_graph_add_edge g u vd HTTP_TX_BODY_CL -1
+      ve = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+      live_graph_add_edge g u ve HTTP_TX_ERR -1
+    elif phase == 4
+      if bug_mode == 1
+        // Bug: uncapped chunked body never tracks chunk count (chunks stays capped at 0)
+        vnz = __http_push enc_to_id out_id_to_enc q (__http_enc 5 hdrs 0 redirs)
+        live_graph_add_edge g u vnz HTTP_TX_CHUNK_NZ -1
+      elif chunks < 2
+        vnz = __http_push enc_to_id out_id_to_enc q (__http_enc 5 hdrs (chunks + 1) redirs)
+        live_graph_add_edge g u vnz HTTP_TX_CHUNK_NZ -1
+      else
+        verr = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+        live_graph_add_edge g u verr HTTP_TX_CHUNK_ERR -1
+      end
+      vz = __http_push enc_to_id out_id_to_enc q (__http_enc 7 hdrs chunks redirs)
+      live_graph_add_edge g u vz HTTP_TX_CHUNK_ZERO -1
+      ve = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+      live_graph_add_edge g u ve HTTP_TX_ERR -1
+    elif phase == 5
+      vcr = __http_push enc_to_id out_id_to_enc q (__http_enc 6 hdrs chunks redirs)
+      live_graph_add_edge g u vcr HTTP_TX_CHUNK_DATA -1
+      ve = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+      live_graph_add_edge g u ve HTTP_TX_ERR -1
+    elif phase == 6
+      vcs = __http_push enc_to_id out_id_to_enc q (__http_enc 4 hdrs chunks redirs)
+      live_graph_add_edge g u vcs HTTP_TX_CHUNK_CRLF -1
+      ve = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+      live_graph_add_edge g u ve HTTP_TX_ERR -1
+    elif phase == 7
+      vd = __http_push enc_to_id out_id_to_enc q (__http_enc 8 hdrs chunks redirs)
+      live_graph_add_edge g u vd HTTP_TX_TRAILERS -1
+      ve = __http_push enc_to_id out_id_to_enc q (__http_enc 9 hdrs chunks redirs)
+      live_graph_add_edge g u ve HTTP_TX_ERR -1
+    elif phase == 8
+      // Keep-alive reset back to IDLE
+      vi = __http_push enc_to_id out_id_to_enc q (__http_enc 0 0 0 0)
+      live_graph_add_edge g u vi HTTP_TX_KEEPALIVE -1
+    end
+  end
+
+  live_graph_set_num_states g (vec_len out_id_to_enc)
+  live_graph_set_exhaustive g 1
+  live_graph_seal g
+  return g
+
+fn __http_phase_mask (id_to_enc:vec, want_phase:i64) -> vec effects(read,write,alloc)
+  n = vec_len id_to_enc
+  m = vec_new n
+  for i in 0..n
+    ph = (vec_get id_to_enc i) / 27
+    if ph == want_phase; vec_push m 1; else; vec_push m 0; end
+  end
+  return m
+
+fn __http_done_mask (id_to_enc:vec) -> vec effects(read,write,alloc)
+  n = vec_len id_to_enc
+  m = vec_new n
+  for i in 0..n
+    ph = (vec_get id_to_enc i) / 27
+    if ph == 8 || ph == 9; vec_push m 1; else; vec_push m 0; end
+  end
+  return m
+
+// =============================================================================
+// 3. End-to-End Liveness Tests (Bounded Progress + Chunked/Redirect Livelocks)
+// =============================================================================
+
+test http1_parser_and_chunked_body_progress_holds
+  id_to_enc = vec_new 128
+  g = __http_build_graph 0 id_to_enc
+  assert ((vec_len id_to_enc) >= 40)
+
+  in_status = __http_phase_mask id_to_enc 1
+  in_chunk = __http_phase_mask id_to_enc 4
+  done_or_err = __http_done_mask id_to_enc
+
+  // 1. Without fairness: stuttering in IDLE/STATUS_LINE fails `eventually(done_or_err)`
+  r_nf = live_check_eventually g done_or_err
+  assert_eq (live_result_status r_nf) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_EVENTUALLY done_or_err done_or_err r_nf) 1
+
+  // 2. Under `wf *` (system progress): every request and every chunked body terminates!
+  live_graph_add_wf_all g
+  lc = live_checker_new g
+  p1 = bytes_new 24; bytes_push p1 "http_terminates"
+  p2 = bytes_new 24; bytes_push p2 "http_req_to_done"
+  p3 = bytes_new 24; bytes_push p3 "http_chunk_to_done"
+  live_checker_add_eventually lc p1 done_or_err
+  live_checker_add_leads_to lc p2 in_status done_or_err
+  live_checker_add_leads_to lc p3 in_chunk done_or_err
+
+  assert_eq (live_checker_run lc) LIVE_OK
+  assert_eq lc.props_checked 3
+  assert_eq lc.exhaustive 1
+  assert (lc.total_sccs > 0)
+end
+
+test http1_unbounded_chunked_body_livelock_caught_and_sf_resolved
+  id_to_enc = vec_new 128
+  g = __http_build_graph 1 id_to_enc
+  in_chunk = __http_phase_mask id_to_enc 4
+  done_or_err = __http_done_mask id_to_enc
+
+  // Under `wf *` + `wf CHUNK_ZERO`: CHUNK_ZERO is disabled during CHUNK_DATA and
+  // CHUNK_CRLF, so the 3-state loop CHUNK_SIZE -> CHUNK_DATA -> CHUNK_CRLF -> CHUNK_SIZE
+  // is a weakly-fair infinite chunk livelock!
+  live_graph_add_wf_all g
+  live_graph_add_wf_tx g HTTP_TX_CHUNK_ZERO
+  r_bug = live_check_leads_to g in_chunk done_or_err
+  assert_eq (live_result_status r_bug) LIVE_FAIL
+  assert_eq r_bug.fair_cycle_size 3
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO in_chunk done_or_err r_bug) 1
+
+  // Under `sf CHUNK_ZERO`: CHUNK_ZERO is infinitely often enabled at CHUNK_SIZE =>
+  // Emerson-Lei prunes CHUNK_SIZE, destroying the 3-cycle => progress HOLDS!
+  live_graph_add_sf_tx g HTTP_TX_CHUNK_ZERO
+  r_sf = live_check_leads_to g in_chunk done_or_err
+  assert_eq (live_result_status r_sf) LIVE_OK
+  assert ((live_result_prunes r_sf) >= 1)
+end
+
+test http1_unbounded_redirect_loop_livelock_caught
+  id_to_enc = vec_new 128
+  g = __http_build_graph 2 id_to_enc
+  in_status = __http_phase_mask id_to_enc 1
+  done_or_err = __http_done_mask id_to_enc
+
+  live_graph_add_wf_all g
+  r_bug = live_check_leads_to g in_status done_or_err
+  assert_eq (live_result_status r_bug) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO in_status done_or_err r_bug) 1
+end
