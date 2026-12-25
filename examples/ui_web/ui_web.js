@@ -637,6 +637,8 @@ async function createWebGPUPresenter(canvas, ex, initW, initH, dpr, scaleFp) {
   const bh0 = Math.max(1, Math.round(initH * dpr));
   canvas.width = bw0;
   canvas.height = bh0;
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const renderer = await createWebGPURenderer({ device, format, ex });
   const ctx = canvas.getContext('webgpu');
   if (!ctx) { device.destroy(); return null; }
   ctx.configure({ device, format, alphaMode: 'opaque' });
