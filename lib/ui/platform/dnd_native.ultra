@@ -1,0 +1,890 @@
+// UltraLang UI Toolkit: Native 3-OS Drag & Drop Receivers (`ui/platform/dnd_native`, RFD0033 M4)
+//
+// 100% pure UltraLang dynamic FFI (`ext:0`, zero C/ObjC glue, wasm32-compilable & fail-closed
+// on non-host OSes). Feeds external OS file drops into `ui/dnd`'s unified `UiDropQueue`:
+//   1. macOS Cocoa `NSDraggingDestination` (`UltraUiDropView` subclass of `NSView`,
+//      `registerForDraggedTypes: @[public.file-url, NSFilenamesPboardType]`, W^X `ffi_callback_ref`
+//      implementing `draggingEntered:` / `draggingUpdated:` / `draggingExited:` /
+//      `prepareForDragOperation:` / `performDragOperation:`).
+//   2. Windows Win32 `shell32.dll` (`DragAcceptFiles`, `WM_DROPFILES`, `DragQueryPoint`,
+//      `DragQueryFileW`, `DragFinish`) + `comptime`-verified 20-byte `DROPFILES` layout.
+//   3. Linux X11 `XDND v5` protocol (`XdndAware`, `XdndEnter`, `XdndPosition` -> `XdndStatus`,
+//      `XdndLeave`, `XdndDrop` -> `XConvertSelection(XdndSelection, text/uri-list)` ->
+//      `SelectionNotify` -> `ui_dnd_parse_uri_list` -> `XdndFinished`), supporting BOTH
+//      live `libX11.so.6` and deterministic headless `UiX11MockOps` testing.
+
+use ui/dnd
+use ui/platform/macos
+use ui/platform/windows
+use ui/platform/linux
+
+// =============================================================================
+// 1. Windows Win32 `DROPFILES` Struct & Live `shell32.dll` Drop Bridge
+// =============================================================================
+
+// Exact 20-byte Win32 `DROPFILES` C-ABI header (`<shlobj_core.h>`, LP64/LLP64 identical).
+struct WinDropFilesHdr
+  pFiles: i32 // offset to double-NUL file list (20)
+  pt_x:   i32
+  pt_y:   i32
+  fNC:    i32 // 0 = client coords, 1 = non-client coords
+  fWide:  i32 // 1 = UTF-16LE, 0 = ANSI
+end
+
+comptime assert sizeof(WinDropFilesHdr) == 20
+comptime assert offsetof(WinDropFilesHdr, pFiles) == 0
+comptime assert offsetof(WinDropFilesHdr, pt_x)   == 4
+comptime assert offsetof(WinDropFilesHdr, pt_y)   == 8
+comptime assert offsetof(WinDropFilesHdr, fNC)    == 12
+comptime assert offsetof(WinDropFilesHdr, fWide)  == 16
+
+// Build a spec-compliant Win32 `DROPFILES` (`fWide = 1`) memory block from UTF-8 file paths.
+// Usable for headless unit tests and live Win32 `GlobalAlloc(GHND)` + `WM_DROPFILES` proofs.
+fn ui_win_dnd_build_hdrop_bytes (paths: vec, x: i64, y: i64) -> bytes effects(read,write,alloc)
+  out = bytes_new 64
+  for i in 0..20; bytes_push_u8 out 0; end
+  if paths != 0
+    cnt = vec_len paths
+    w16 = bytes_new 512
+    for j in 0..512; bytes_push_u8 w16 0; end
+    w16p = bytes_ptr w16
+    for pi in 0..cnt
+      pb:bytes = paths[pi]
+      if pb == 0 || (bytes_len pb) == 0; continue; end
+      nu = ui_win_utf8_to_utf16le (bytes_ptr pb) (bytes_len pb) w16p 512
+      if nu > 0
+        // Includes trailing NUL code unit (`(nu + 1) * 2` bytes)
+        bytes_push out w16p ((nu + 1) * 2)
+      end
+    end
+  end
+  // Final terminating NUL UTF-16LE code unit (double-NUL list end)
+  bytes_push_u8 out 0
+  bytes_push_u8 out 0
+  p = bytes_ptr out
+  ptr_write_u32 p 0  20
+  ptr_write_i32 p 4  x
+  ptr_write_i32 p 8  y
+  ptr_write_u32 p 12 0
+  ptr_write_u32 p 16 1
+  return out
+end
+
+// Parse a Win32 `DROPFILES` (`fWide = 1` or `fWide = 0`) memory block into `out_xy[0..2]`
+// and `out_paths` (`vec` of UTF-8 `bytes`). Returns number of paths parsed, or -1 if malformed.
+fn ui_win_dnd_parse_hdrop_bytes (buf_p: i64, buf_l: i64, out_xy: i64[], out_paths: vec) -> i64 effects(read,write,alloc)
+  if buf_p == 0 || buf_l < 22 || out_paths == 0; return -1; end
+  p_files = ptr_read_u32 buf_p 0
+  px      = ptr_read_i32 buf_p 4
+  py      = ptr_read_i32 buf_p 8
+  f_wide  = ptr_read_u32 buf_p 16
+  if p_files < 20 || p_files >= buf_l; return -1; end
+  if out_xy != 0
+    out_xy[0] = px
+    out_xy[1] = py
+  end
+
+  added = 0
+  off = p_files
+  if f_wide != 0
+    u8buf = bytes_new 1024
+    for j in 0..1024; bytes_push_u8 u8buf 0; end
+    u8p = bytes_ptr u8buf
+    while off + 1 < buf_l
+      u0 = ptr_read_u16 buf_p off
+      if u0 == 0; break; end
+      max_u = (buf_l - off) >> 1
+      ulen = 0
+      while ulen < max_u && (ptr_read_u16 buf_p (off + (ulen << 1))) != 0
+        ulen += 1
+      end
+      n8 = ui_win_utf16le_to_utf8 (buf_p + off) ulen u8p 1024
+      if n8 > 0
+        pb = bytes_new n8
+        bytes_push pb u8p n8
+        vec_push out_paths pb
+        added += 1
+      end
+      off = off + ((ulen + 1) << 1)
+    end
+  else
+    while off < buf_l
+      c0 = ptr_read_u8 buf_p off
+      if c0 == 0; break; end
+      s = off
+      while off < buf_l && (ptr_read_u8 buf_p off) != 0
+        off += 1
+      end
+      if off > s
+        pb = bytes_new (off - s)
+        bytes_push pb (buf_p + s) (off - s)
+        vec_push out_paths pb
+        added += 1
+      end
+      off += 1
+    end
+  end
+  return added
+end
+
+struct UiWinDropBridge
+  win:                UiWinWindow
+  queue:              UiDropQueue
+  h_shell32:          i64
+  fn_DragAcceptFiles: i64
+  fn_DragQueryFileW:  i64
+  fn_DragQueryPoint:  i64
+  fn_DragFinish:      i64
+  cb_ref:             i64
+  pt_buf:             bytes // 8-byte Win32 POINT { i32 x, i32 y }
+  w16_buf:            bytes // 2048-byte UTF-16LE path scratch
+  u8_buf:             bytes // 2048-byte UTF-8 path scratch
+  drop_count:         i64
+  attached:           i64
+end
+
+reg _uiwdnd_cb_ref = 0
+
+fn __uiwdnd_on_dropfiles (ctx_ptr: i64, hdrop: i64) -> i64 effects(read,write,alloc,io)
+  if ctx_ptr == 0 || hdrop == 0; return 0; end
+  br:UiWinDropBridge = ctx_ptr
+  if br.queue == 0 || br.fn_DragQueryFileW == 0; return 0; end
+
+  px = 0
+  py = 0
+  if br.fn_DragQueryPoint != 0 && br.pt_buf != 0
+    ptp = bytes_ptr br.pt_buf
+    ptr_write_i32 ptp 0 0
+    ptr_write_i32 ptp 4 0
+    ffi_call(br.fn_DragQueryPoint, hdrop, ptp)
+    px = ptr_read_i32 ptp 0
+    py = ptr_read_i32 ptp 4
+  end
+
+  cnt = (ffi_call(br.fn_DragQueryFileW, hdrop, 0xFFFFFFFF, 0, 0)) & 0xFFFFFFFF
+  paths = vec_new (if cnt > 0 && cnt < 256 then cnt else 4 end)
+  w16p = bytes_ptr br.w16_buf
+  u8p  = bytes_ptr br.u8_buf
+  max_c = (bytes_len br.w16_buf) >> 1
+  u8cap = bytes_len br.u8_buf
+  i = 0
+  while i < cnt && i < 1024
+    nc = (ffi_call(br.fn_DragQueryFileW, hdrop, i, w16p, max_c)) & 0xFFFFFFFF
+    if nc > 0 && nc < max_c
+      n8 = ui_win_utf16le_to_utf8 w16p nc u8p u8cap
+      if n8 > 0
+        pb = bytes_new n8
+        bytes_push pb u8p n8
+        vec_push paths pb
+      end
+    end
+    i += 1
+  end
+
+  if br.fn_DragFinish != 0
+    ffi_call(br.fn_DragFinish, hdrop)
+  end
+
+  if (vec_len paths) > 0
+    ui_drop_queue_push_files br.queue (f64_from_i64 px) (f64_from_i64 py) UI_DND_COPY paths
+    br.drop_count = br.drop_count + 1
+  end
+  return 1
+end
+
+// Attach live Win32 `WM_DROPFILES` (`shell32.dll`) receiver to `w`, pushing drops into `q`.
+// Fails closed cleanly on non-Windows hosts (`return 0`).
+fn ui_win_dnd_attach (w: UiWinWindow, q: UiDropQueue) -> UiWinDropBridge effects(read,write,alloc,io,state)
+  if w == 0 || w.hwnd == 0 || q == 0; return 0; end
+  h_sh = dl_open "shell32.dll"
+  if h_sh == 0; return 0; end
+  fn_acc = dl_sym(h_sh, "DragAcceptFiles")
+  fn_qf  = dl_sym(h_sh, "DragQueryFileW")
+  fn_qp  = dl_sym(h_sh, "DragQueryPoint")
+  fn_fin = dl_sym(h_sh, "DragFinish")
+  if fn_acc == 0 || fn_qf == 0 || fn_fin == 0
+    return 0
+  end
+
+  cb = reg_get _uiwdnd_cb_ref
+  if cb == 0
+    cb = ffi_callback_ref(__uiwdnd_on_dropfiles)
+    reg_set _uiwdnd_cb_ref cb
+  end
+  if cb == 0; return 0; end
+
+  br = alloc UiWinDropBridge
+  br.win                = w
+  br.queue              = q
+  br.h_shell32          = h_sh
+  br.fn_DragAcceptFiles = fn_acc
+  br.fn_DragQueryFileW  = fn_qf
+  br.fn_DragQueryPoint  = fn_qp
+  br.fn_DragFinish      = fn_fin
+  br.cb_ref             = cb
+  br.pt_buf             = bytes_new 8
+  for i in 0..8; bytes_push_u8 br.pt_buf 0; end
+  br.w16_buf            = bytes_new 2048
+  for i in 0..2048; bytes_push_u8 br.w16_buf 0; end
+  br.u8_buf             = bytes_new 2048
+  for i in 0..2048; bytes_push_u8 br.u8_buf 0; end
+  br.drop_count         = 0
+  br.attached           = 1
+
+  w.drop_fn  = cb
+  w.drop_ctx = br
+  ffi_call(fn_acc, w.hwnd, 1)
+  return br
+end
+
+fn ui_win_dnd_detach (br: UiWinDropBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  if br.attached != 0 && br.win != 0
+    w:UiWinWindow = br.win
+    if w.hwnd != 0 && br.fn_DragAcceptFiles != 0
+      ffi_call(br.fn_DragAcceptFiles, w.hwnd, 0)
+    end
+    w.drop_fn  = 0
+    w.drop_ctx = 0
+    br.attached = 0
+  end
+  return 1
+end
+
+// =============================================================================
+// 2. macOS Cocoa `NSDraggingDestination` Bridge (`UltraUiDropView`)
+// =============================================================================
+
+struct UiMacDropBridge
+  plat:       UiMacPlatform
+  win:        UiMacWindow
+  queue:      UiDropQueue
+  drop_view:  i64 // live `UltraUiDropView*` subview of `win.content_view`
+  enter_cnt:  i64
+  update_cnt: i64
+  exit_cnt:   i64
+  drop_cnt:   i64
+  attached:   i64
+end
+
+// Active macOS drop bridge registry (supports multiple windows without ObjC ivar bloat)
+reg _uimdnd_bridges   = 0
+reg _uimdnd_cls_ready = 0
+reg _uimdnd_cb_enter  = 0
+reg _uimdnd_cb_update = 0
+reg _uimdnd_cb_exit   = 0
+reg _uimdnd_cb_prep   = 0
+reg _uimdnd_cb_perf   = 0
+
+fn __uimdnd_find_bridge (view_id: i64) -> UiMacDropBridge effects(read,state)
+  bs:vec = reg_get _uimdnd_bridges
+  if view_id == 0 || bs == 0; return 0; end
+  n = vec_len bs
+  for i in 0..n
+    b:UiMacDropBridge = bs[i]
+    if b != 0 && b.drop_view == view_id
+      return b
+    end
+  end
+  return 0
+end
+
+fn __uimdnd_nsstr (p: UiMacPlatform, s_p: i64, s_l: i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.cls_nsstring == 0 || p.sel_str_utf8 == 0; return 0; end
+  c = bytes_new (s_l + 1)
+  if s_p != 0 && s_l > 0; bytes_push c s_p s_l; end
+  bytes_push_u8 c 0
+  return ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, (bytes_ptr c))
+end
+
+fn __uimdnd_cstr_len (p: i64) -> i64 effects(read)
+  if p == 0; return 0; end
+  n = 0
+  while n < 4096 && (ptr_read_u8 p n) != 0
+    n += 1
+  end
+  return n
+end
+
+// Extract local UTF-8 file paths from a live Cocoa `NSPasteboard*` (`NSFilenamesPboardType`
+// array, with fallback to `public.file-url`). Returns number of paths appended to `out_paths`.
+fn ui_macos_dnd_extract_pasteboard_files (p: UiMacPlatform, pb: i64, out_paths: vec) -> i64 effects(read,write,alloc,io)
+  if p == 0 || pb == 0 || out_paths == 0 || p.fn_msg_send == 0 || p.fn_reg_sel == 0; return 0; end
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+
+  // 1. Primary path: `[pb propertyListForType:@"NSFilenamesPboardType"]` -> `NSArray<NSString*>`
+  sel_plist = ffi_call(rs, "propertyListForType:")
+  sel_count = ffi_call(rs, "count")
+  sel_objat = ffi_call(rs, "objectAtIndex:")
+  sel_utf8  = ffi_call(rs, "UTF8String")
+  ns_type   = __uimdnd_nsstr p "NSFilenamesPboardType" 21
+  arr = ffi_call(ms, pb, sel_plist, ns_type)
+  added = 0
+  if arr != 0
+    cnt = ffi_call(ms, arr, sel_count)
+    i = 0
+    while i < cnt && i < 1024
+      ns_s = ffi_call(ms, arr, sel_objat, i)
+      if ns_s != 0
+        cptr = ffi_call(ms, ns_s, sel_utf8)
+        clen = __uimdnd_cstr_len cptr
+        if clen > 0
+          pb_out = bytes_new clen
+          bytes_push pb_out cptr clen
+          vec_push out_paths pb_out
+          added += 1
+        end
+      end
+      i += 1
+    end
+  end
+  if added > 0; return added; end
+
+  // 2. Fallback: `[pb stringForType:@"public.file-url"]` -> RFC 3986 file:// URI
+  sel_str_t = ffi_call(rs, "stringForType:")
+  ns_furl   = __uimdnd_nsstr p "public.file-url" 15
+  uri_s     = ffi_call(ms, pb, sel_str_t, ns_furl)
+  if uri_s != 0
+    uptr = ffi_call(ms, uri_s, sel_utf8)
+    ulen = __uimdnd_cstr_len uptr
+    if ulen > 0
+      dec = bytes_new ulen
+      if (ui_dnd_uri_decode_path uptr ulen dec) > 0
+        vec_push out_paths dec
+        added += 1
+      end
+    end
+  end
+  return added
+end
+
+fn __uimdnd_read_drag_loc (br: UiMacDropBridge, sender: i64, out_xy: f64[]) -> i64 effects(read,write,alloc,io)
+  if br == 0 || br.plat == 0 || sender == 0; return 0; end
+  p:UiMacPlatform = br.plat
+  sel_loc = ffi_call(p.fn_reg_sel, "draggingLocation")
+  ia = p.iargs
+  fo = p.fout
+  ia[0] = sender
+  ia[1] = sel_loc
+  ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+  lx = f64_from_bits fo[0]
+  ly_cocoa = f64_from_bits fo[1]
+  wh = if br.win != 0 then br.win.height else 0 end
+  ly = if wh > 0 then ((f64_from_i64 wh) - ly_cocoa) else ly_cocoa end
+  out_xy[0] = lx
+  out_xy[1] = ly
+  return 1
+end
+
+fn __uimdnd_imp_enter (self_id: i64, _sel_id: i64, sender: i64) -> i64 effects(read,write,alloc,io,state)
+  br = __uimdnd_find_bridge self_id
+  if br == 0 || br.queue == 0; return UI_DND_NONE; end
+  xy = array f64 2
+  xy[0] = 0.0; xy[1] = 0.0
+  __uimdnd_read_drag_loc br sender xy
+  br.enter_cnt = br.enter_cnt + 1
+  ui_drop_queue_set_hover br.queue 1 xy[0] xy[1] UI_DND_COPY
+  return UI_DND_COPY
+end
+
+fn __uimdnd_imp_update (self_id: i64, _sel_id: i64, sender: i64) -> i64 effects(read,write,alloc,io,state)
+  br = __uimdnd_find_bridge self_id
+  if br == 0 || br.queue == 0; return UI_DND_NONE; end
+  xy = array f64 2
+  xy[0] = 0.0; xy[1] = 0.0
+  __uimdnd_read_drag_loc br sender xy
+  br.update_cnt = br.update_cnt + 1
+  ui_drop_queue_set_hover br.queue 1 xy[0] xy[1] UI_DND_COPY
+  return UI_DND_COPY
+end
+
+fn __uimdnd_imp_exit (self_id: i64, _sel_id: i64, _sender: i64) -> i64 effects(read,write,state)
+  br = __uimdnd_find_bridge self_id
+  if br == 0 || br.queue == 0; return 0; end
+  br.exit_cnt = br.exit_cnt + 1
+  ui_drop_queue_set_hover br.queue 0 0.0 0.0 UI_DND_NONE
+  return 0
+end
+
+fn __uimdnd_imp_prepare (_self_id: i64, _sel_id: i64, _sender: i64) -> i64 effects(pure)
+  return 1
+end
+
+fn __uimdnd_imp_perform (self_id: i64, _sel_id: i64, sender: i64) -> i64 effects(read,write,alloc,io,state)
+  br = __uimdnd_find_bridge self_id
+  if br == 0 || br.plat == 0 || br.queue == 0 || sender == 0; return 0; end
+  p:UiMacPlatform = br.plat
+  sel_pb = ffi_call(p.fn_reg_sel, "draggingPasteboard")
+  pb = ffi_call(p.fn_msg_send, sender, sel_pb)
+  if pb == 0; return 0; end
+
+  paths = vec_new 4
+  n = ui_macos_dnd_extract_pasteboard_files p pb paths
+  xy = array f64 2
+  xy[0] = 0.0; xy[1] = 0.0
+  __uimdnd_read_drag_loc br sender xy
+  ui_drop_queue_set_hover br.queue 0 xy[0] xy[1] UI_DND_NONE
+  if n <= 0; return 0; end
+
+  ui_drop_queue_push_files br.queue xy[0] xy[1] UI_DND_COPY paths
+  br.drop_cnt = br.drop_cnt + 1
+  return 1
+end
+
+fn __uimdnd_ensure_view_class (p: UiMacPlatform) -> i64 effects(read,write,alloc,io,state)
+  if p == 0 || p.h_objc == 0 || p.fn_get_class == 0; return 0; end
+  cls = ffi_call(p.fn_get_class, "UltraUiDropView")
+  if cls != 0; return cls; end
+  if (reg_get _uimdnd_cls_ready) != 0; return 0; end
+
+  fn_ap = dl_sym(p.h_objc, "objc_allocateClassPair")
+  fn_am = dl_sym(p.h_objc, "class_addMethod")
+  fn_rp = dl_sym(p.h_objc, "objc_registerClassPair")
+  ns_view = ffi_call(p.fn_get_class, "NSView")
+  if fn_ap == 0 || fn_am == 0 || fn_rp == 0 || ns_view == 0; return 0; end
+
+  cb_en = reg_get _uimdnd_cb_enter
+  if cb_en == 0; cb_en = ffi_callback_ref(__uimdnd_imp_enter); reg_set _uimdnd_cb_enter cb_en; end
+  cb_up = reg_get _uimdnd_cb_update
+  if cb_up == 0; cb_up = ffi_callback_ref(__uimdnd_imp_update); reg_set _uimdnd_cb_update cb_up; end
+  cb_ex = reg_get _uimdnd_cb_exit
+  if cb_ex == 0; cb_ex = ffi_callback_ref(__uimdnd_imp_exit); reg_set _uimdnd_cb_exit cb_ex; end
+  cb_pr = reg_get _uimdnd_cb_prep
+  if cb_pr == 0; cb_pr = ffi_callback_ref(__uimdnd_imp_prepare); reg_set _uimdnd_cb_prep cb_pr; end
+  cb_pf = reg_get _uimdnd_cb_perf
+  if cb_pf == 0; cb_pf = ffi_callback_ref(__uimdnd_imp_perform); reg_set _uimdnd_cb_perf cb_pf; end
+  if cb_en == 0 || cb_pf == 0; return 0; end
+
+  cls = ffi_call(fn_ap, ns_view, "UltraUiDropView", 0)
+  if cls == 0; return 0; end
+  rs = p.fn_reg_sel
+  ffi_call(fn_am, cls, (ffi_call(rs, "draggingEntered:")),         cb_en, "Q@:@")
+  ffi_call(fn_am, cls, (ffi_call(rs, "draggingUpdated:")),         cb_up, "Q@:@")
+  ffi_call(fn_am, cls, (ffi_call(rs, "draggingExited:")),          cb_ex, "v@:@")
+  ffi_call(fn_am, cls, (ffi_call(rs, "prepareForDragOperation:")), cb_pr, "c@:@")
+  ffi_call(fn_am, cls, (ffi_call(rs, "performDragOperation:")),    cb_pf, "c@:@")
+  ffi_call(fn_rp, cls)
+  reg_set _uimdnd_cls_ready 1
+  return cls
+end
+
+// Attach a live Cocoa `NSDraggingDestination` drop receiver (`UltraUiDropView`) onto `win`.
+// Fails closed cleanly on non-macOS hosts (`return 0`).
+fn ui_macos_dnd_attach (p: UiMacPlatform, win: UiMacWindow, q: UiDropQueue) -> UiMacDropBridge effects(read,write,alloc,io,state)
+  if p == 0 || win == 0 || win.content_view == 0 || q == 0; return 0; end
+  cls = __uimdnd_ensure_view_class p
+  if cls == 0; return 0; end
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+
+  // Allocate & init `UltraUiDropView` sized to window bounds
+  v_alloc = ffi_call(ms, cls, p.sel_alloc)
+  if v_alloc == 0; return 0; end
+  sel_init_frame = ffi_call(rs, "initWithFrame:")
+  ia = p.iargs
+  fa = p.fargs
+  ia[0] = v_alloc
+  ia[1] = sel_init_frame
+  fa[0] = f64_bits 0.0
+  fa[1] = f64_bits 0.0
+  fa[2] = f64_bits (f64_from_i64 win.width)
+  fa[3] = f64_bits (f64_from_i64 win.height)
+  view = ffi_call_fp(ms, ia, 2, fa, 4, 0)
+  if view == 0; return 0; end
+
+  // Auto-resize with parent contentView (`NSViewWidthSizable | NSViewHeightSizable = 2 | 16 = 18`)
+  sel_autoresize = ffi_call(rs, "setAutoresizingMask:")
+  ffi_call(ms, view, sel_autoresize, 18)
+
+  // Register dragged types: `@[@"public.file-url", @"NSFilenamesPboardType"]`
+  cls_arr = ffi_call(p.fn_get_class, "NSMutableArray")
+  sel_arr = ffi_call(rs, "array")
+  sel_add = ffi_call(rs, "addObject:")
+  sel_reg = ffi_call(rs, "registerForDraggedTypes:")
+  if cls_arr != 0
+    types_arr = ffi_call(ms, cls_arr, sel_arr)
+    if types_arr != 0
+      t0 = __uimdnd_nsstr p "public.file-url" 15
+      t1 = __uimdnd_nsstr p "NSFilenamesPboardType" 21
+      if t0 != 0; ffi_call(ms, types_arr, sel_add, t0); end
+      if t1 != 0; ffi_call(ms, types_arr, sel_add, t1); end
+      ffi_call(ms, view, sel_reg, types_arr)
+    end
+  end
+
+  // Add transparent drop view as subview of `win.content_view`
+  sel_addsub = ffi_call(rs, "addSubview:")
+  ffi_call(ms, win.content_view, sel_addsub, view)
+
+  br = alloc UiMacDropBridge
+  br.plat       = p
+  br.win        = win
+  br.queue      = q
+  br.drop_view  = view
+  br.enter_cnt  = 0
+  br.update_cnt = 0
+  br.exit_cnt   = 0
+  br.drop_cnt   = 0
+  br.attached   = 1
+
+  bs:vec = reg_get _uimdnd_bridges
+  if bs == 0
+    bs = vec_new 4
+    reg_set _uimdnd_bridges bs
+  end
+  vec_push bs br
+  return br
+end
+
+fn ui_macos_dnd_detach (br: UiMacDropBridge) -> i64 effects(read,write,alloc,io,state)
+  if br == 0; return 0; end
+  if br.attached != 0 && br.drop_view != 0 && br.plat != 0
+    p:UiMacPlatform = br.plat
+    ms = p.fn_msg_send
+    rs = p.fn_reg_sel
+    ffi_call(ms, br.drop_view, (ffi_call(rs, "unregisterDraggedTypes")))
+    ffi_call(ms, br.drop_view, (ffi_call(rs, "removeFromSuperview")))
+    ffi_call(ms, br.drop_view, p.sel_release)
+    br.drop_view = 0
+    br.attached  = 0
+  end
+  return 1
+end
+
+// =============================================================================
+// 3. Linux X11 XDND v5 Protocol Bridge (`UiX11DropBridge`)
+// =============================================================================
+
+const UI_XDND_VERSION = 5
+// XClientMessageEvent offsets on LP64 (matches lib/ui/platform/linux.ultra):
+//   type(0), serial(8), send_event(16), display(24), window(32),
+//   message_type(40), format(48), data.l[0..4](56, 64, 72, 80, 88)
+const UI_X11_OFF_CM_MSGTYPE = 40
+const UI_X11_OFF_CM_FORMAT  = 48
+const UI_X11_OFF_CM_L0      = 56
+const UI_X11_OFF_CM_L1      = 64
+const UI_X11_OFF_CM_L2      = 72
+const UI_X11_OFF_CM_L3      = 80
+const UI_X11_OFF_CM_L4      = 88
+
+struct UiX11DropBridge
+  win:              UiLinuxWindow
+  queue:            UiDropQueue
+  atom_aware:       i64
+  atom_enter:       i64
+  atom_position:    i64
+  atom_status:      i64
+  atom_leave:       i64
+  atom_drop:        i64
+  atom_finished:    i64
+  atom_selection:   i64
+  atom_action_copy: i64
+  atom_uri_list:    i64
+  atom_data_prop:   i64
+  src_win:          i64
+  hover_x:          f64
+  hover_y:          f64
+  status_sent:      i64
+  finished_sent:    i64
+  drop_count:       i64
+  attached:         i64
+end
+
+reg _uixdnd_ffi_cb = 0
+
+fn __uixdnd_intern (p: UiLinuxPlatform, name_p: i64, name_l: i64, fallback_id: i64) -> i64 effects(read,write,alloc,io)
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_intern_atom != 0
+      a = call_ind ops.fn_intern_atom ops.ctx name_p name_l
+      if a != 0; return a; end
+    end
+    return fallback_id
+  end
+  if p.fn_intern_atom == 0; return 0; end
+  c = bytes_new (name_l + 1)
+  bytes_push c name_p name_l
+  bytes_push_u8 c 0
+  return ffi_call(p.fn_intern_atom, p.display, (bytes_ptr c), 0)
+end
+
+fn __uixdnd_send_cm (br: UiX11DropBridge, dst_win: i64, msg_type: i64, l0: i64, l1: i64, l2: i64, l3: i64, l4: i64) -> i64 effects(read,write,alloc,io)
+  if br == 0 || br.win == 0 || br.win.plat == 0 || dst_win == 0; return 0; end
+  p:UiLinuxPlatform = br.win.plat
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_send_sel_notify != 0
+      call_ind ops.fn_send_sel_notify ops.ctx dst_win msg_type l1
+    end
+    return 1
+  end
+  if p.fn_send_event == 0; return 0; end
+  eb = bytes_new UI_X11_XEVENT_SIZE
+  for i in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 eb 0; end
+  ep = bytes_ptr eb
+  ptr_write_u32 ep 0 UI_X11_EVT_CLIENT_MESSAGE
+  ptr_write_i64 ep 32 dst_win
+  ptr_write_i64 ep UI_X11_OFF_CM_MSGTYPE msg_type
+  ptr_write_u32 ep UI_X11_OFF_CM_FORMAT  32
+  ptr_write_i64 ep UI_X11_OFF_CM_L0      l0
+  ptr_write_i64 ep UI_X11_OFF_CM_L1      l1
+  ptr_write_i64 ep UI_X11_OFF_CM_L2      l2
+  ptr_write_i64 ep UI_X11_OFF_CM_L3      l3
+  ptr_write_i64 ep UI_X11_OFF_CM_L4      l4
+  ffi_call(p.fn_send_event, p.display, dst_win, 0, 0, ep)
+  if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+  return 1
+end
+
+// Handle one X11 XDND event (`ClientMessage` or `SelectionNotify`).
+// Returns: 0 = not an XDND event, 1 = handled XDND control message, 2 = completed file drop!
+fn ui_x11_dnd_handle_event (br: UiX11DropBridge, ev_ptr: i64, etype: i64) -> i64 effects(read,write,alloc,io)
+  if br == 0 || br.win == 0 || br.win.plat == 0 || br.queue == 0 || ev_ptr == 0; return 0; end
+  w:UiLinuxWindow = br.win
+  p:UiLinuxPlatform = w.plat
+  ops:UiX11MockOps = p.mock_ops
+
+  if etype == UI_X11_EVT_CLIENT_MESSAGE
+    mtype = ptr_read_i64 ev_ptr UI_X11_OFF_CM_MSGTYPE
+    l0    = ptr_read_i64 ev_ptr UI_X11_OFF_CM_L0
+    l2    = ptr_read_i64 ev_ptr UI_X11_OFF_CM_L2
+
+    if mtype == br.atom_enter
+      br.src_win = l0
+      ui_drop_queue_set_hover br.queue 1 br.hover_x br.hover_y UI_DND_COPY
+      return 1
+    elif mtype == br.atom_position
+      br.src_win = l0
+      rx = (l2 >> 16) & 0xFFFF
+      ry = l2 & 0xFFFF
+      br.hover_x = f64_from_i64 rx
+      br.hover_y = f64_from_i64 ry
+      ui_drop_queue_set_hover br.queue 1 br.hover_x br.hover_y UI_DND_COPY
+      // Reply XdndStatus: l0=our win, l1=1 (accept drop), l2=0, l3=0, l4=XdndActionCopy
+      __uixdnd_send_cm br br.src_win br.atom_status w.xwin 1 0 0 br.atom_action_copy
+      br.status_sent = br.status_sent + 1
+      return 1
+    elif mtype == br.atom_leave
+      br.src_win = 0
+      ui_drop_queue_set_hover br.queue 0 0.0 0.0 UI_DND_NONE
+      return 1
+    elif mtype == br.atom_drop
+      br.src_win = l0
+      ts = l2
+      if ops != 0
+        if ops.fn_convert_sel != 0
+          call_ind ops.fn_convert_sel ops.ctx br.atom_selection br.atom_uri_list br.atom_data_prop
+        end
+      elif p.fn_convert_sel != 0
+        ffi_call(p.fn_convert_sel, p.display, br.atom_selection, br.atom_uri_list, br.atom_data_prop, w.xwin, ts)
+        if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+      end
+      return 1
+    end
+    return 0
+  end
+
+  if etype == UI_X11_EVT_SELECTION_NOTIF
+    sel  = ptr_read_i64 ev_ptr UI_X11_OFF_SELNOT_SEL
+    prop = ptr_read_i64 ev_ptr UI_X11_OFF_SELNOT_PROP
+    if sel != br.atom_selection; return 0; end
+
+    raw = bytes_new 0
+    if prop != 0
+      if ops != 0
+        if ops.fn_get_prop != 0
+          call_ind ops.fn_get_prop ops.ctx w.xwin prop raw
+        end
+      elif p.fn_get_text_prop != 0
+        tp = bytes_new UI_X11_TEXTPROP_SIZE
+        for ti in 0..UI_X11_TEXTPROP_SIZE; bytes_push_u8 tp 0; end
+        tpp = bytes_ptr tp
+        ok = ffi_call(p.fn_get_text_prop, p.display, w.xwin, tpp, prop)
+        if ok != 0
+          val_p  = ptr_read_i64 tpp UI_X11_TEXTPROP_OFF_VAL
+          fmt    = ptr_read_i32 tpp UI_X11_TEXTPROP_OFF_FMT
+          nitems = ptr_read_i64 tpp UI_X11_TEXTPROP_OFF_NITEMS
+          if val_p != 0 && fmt == 8 && nitems > 0
+            bytes_push raw val_p nitems
+          end
+          if val_p != 0 && p.fn_free != 0; ffi_call(p.fn_free, val_p); end
+        end
+        if p.fn_delete_prop != 0
+          ffi_call(p.fn_delete_prop, p.display, w.xwin, prop)
+        end
+      end
+    end
+
+    paths = vec_new 4
+    n = ui_dnd_parse_uri_list (bytes_ptr raw) (bytes_len raw) paths
+    accepted = 0
+    if n > 0
+      ui_drop_queue_push_files br.queue br.hover_x br.hover_y UI_DND_COPY paths
+      br.drop_count = br.drop_count + 1
+      accepted = 1
+    end
+    ui_drop_queue_set_hover br.queue 0 br.hover_x br.hover_y UI_DND_NONE
+    if br.src_win != 0
+      __uixdnd_send_cm br br.src_win br.atom_finished w.xwin accepted (if accepted != 0 then br.atom_action_copy else 0 end) 0 0
+      br.finished_sent = br.finished_sent + 1
+      br.src_win = 0
+    end
+    return if accepted != 0 then 2 else 1 end
+  end
+
+  return 0
+end
+
+// Pure mock-compatible XDND handler (`fn_ref`, no `io`) for headless `UiX11MockOps` tests.
+fn __uixdnd_mock_hook (ctx_ptr: i64, ev_ptr: i64, etype: i64) -> i64 effects(read,write,alloc)
+  if ctx_ptr == 0 || ev_ptr == 0; return 0; end
+  br:UiX11DropBridge = ctx_ptr
+  if br.win == 0 || br.win.plat == 0 || br.queue == 0; return 0; end
+  w:UiLinuxWindow = br.win
+  p:UiLinuxPlatform = w.plat
+  ops:UiX11MockOps = p.mock_ops
+  if ops == 0; return 0; end
+
+  if etype == UI_X11_EVT_CLIENT_MESSAGE
+    mtype = ptr_read_i64 ev_ptr UI_X11_OFF_CM_MSGTYPE
+    l0    = ptr_read_i64 ev_ptr UI_X11_OFF_CM_L0
+    l2    = ptr_read_i64 ev_ptr UI_X11_OFF_CM_L2
+    if mtype == br.atom_enter
+      br.src_win = l0
+      ui_drop_queue_set_hover br.queue 1 br.hover_x br.hover_y UI_DND_COPY
+      return 1
+    elif mtype == br.atom_position
+      br.src_win = l0
+      br.hover_x = f64_from_i64 ((l2 >> 16) & 0xFFFF)
+      br.hover_y = f64_from_i64 (l2 & 0xFFFF)
+      ui_drop_queue_set_hover br.queue 1 br.hover_x br.hover_y UI_DND_COPY
+      if ops.fn_send_sel_notify != 0
+        call_ind ops.fn_send_sel_notify ops.ctx br.src_win br.atom_status 1
+      end
+      br.status_sent = br.status_sent + 1
+      return 1
+    elif mtype == br.atom_leave
+      br.src_win = 0
+      ui_drop_queue_set_hover br.queue 0 0.0 0.0 UI_DND_NONE
+      return 1
+    elif mtype == br.atom_drop
+      br.src_win = l0
+      if ops.fn_convert_sel != 0
+        call_ind ops.fn_convert_sel ops.ctx br.atom_selection br.atom_uri_list br.atom_data_prop
+      end
+      return 1
+    end
+    return 0
+  end
+
+  if etype == UI_X11_EVT_SELECTION_NOTIF
+    sel  = ptr_read_i64 ev_ptr UI_X11_OFF_SELNOT_SEL
+    prop = ptr_read_i64 ev_ptr UI_X11_OFF_SELNOT_PROP
+    if sel != br.atom_selection; return 0; end
+    raw = bytes_new 0
+    if prop != 0 && ops.fn_get_prop != 0
+      call_ind ops.fn_get_prop ops.ctx w.xwin prop raw
+    end
+    paths = vec_new 4
+    n = ui_dnd_parse_uri_list (bytes_ptr raw) (bytes_len raw) paths
+    accepted = 0
+    if n > 0
+      ui_drop_queue_push_files br.queue br.hover_x br.hover_y UI_DND_COPY paths
+      br.drop_count = br.drop_count + 1
+      accepted = 1
+    end
+    ui_drop_queue_set_hover br.queue 0 br.hover_x br.hover_y UI_DND_NONE
+    if br.src_win != 0
+      if ops.fn_send_sel_notify != 0
+        call_ind ops.fn_send_sel_notify ops.ctx br.src_win br.atom_finished accepted
+      end
+      br.finished_sent = br.finished_sent + 1
+      br.src_win = 0
+    end
+    return if accepted != 0 then 2 else 1 end
+  end
+  return 0
+end
+
+fn __uixdnd_ffi_hook (ctx_ptr: i64, ev_ptr: i64, etype: i64) -> i64 effects(read,write,alloc,io)
+  br:UiX11DropBridge = ctx_ptr
+  return ui_x11_dnd_handle_event br ev_ptr etype
+end
+
+// Attach an X11 XDND v5 drop receiver onto `win`, advertising `XdndAware = 5` and hooking
+// `ClientMessage` + `SelectionNotify` inside `ui_linux_poll_events`.
+fn ui_x11_dnd_attach (win: UiLinuxWindow, q: UiDropQueue) -> UiX11DropBridge effects(read,write,alloc,io,state)
+  if win == 0 || win.plat == 0 || win.xwin == 0 || q == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0; return 0; end
+
+  br = alloc UiX11DropBridge
+  br.win              = win
+  br.queue            = q
+  br.atom_aware       = __uixdnd_intern p "XdndAware"       9  401
+  br.atom_enter       = __uixdnd_intern p "XdndEnter"       9  402
+  br.atom_position    = __uixdnd_intern p "XdndPosition"    12 403
+  br.atom_status      = __uixdnd_intern p "XdndStatus"      10 404
+  br.atom_leave       = __uixdnd_intern p "XdndLeave"       9  405
+  br.atom_drop        = __uixdnd_intern p "XdndDrop"        8  406
+  br.atom_finished    = __uixdnd_intern p "XdndFinished"    12 407
+  br.atom_selection   = __uixdnd_intern p "XdndSelection"   13 408
+  br.atom_action_copy = __uixdnd_intern p "XdndActionCopy"  14 409
+  br.atom_uri_list    = __uixdnd_intern p "text/uri-list"   13 410
+  br.atom_data_prop   = __uixdnd_intern p "ULTRA_XDND_DATA" 15 411
+  br.src_win          = 0
+  br.hover_x          = 0.0
+  br.hover_y          = 0.0
+  br.status_sent      = 0
+  br.finished_sent    = 0
+  br.drop_count       = 0
+  br.attached         = 1
+
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_change_prop != 0
+      vb = bytes_new 8
+      for i in 0..8; bytes_push_u8 vb 0; end
+      ptr_write_i64 (bytes_ptr vb) 0 UI_XDND_VERSION
+      call_ind ops.fn_change_prop ops.ctx win.xwin br.atom_aware vb
+    end
+    win.dnd_hook_fn     = fn_ref __uixdnd_mock_hook
+    win.dnd_hook_ctx    = br
+    win.dnd_hook_is_ffi = 0
+  else
+    if p.fn_change_prop != 0 && br.atom_aware != 0
+      vb = bytes_new 8
+      for i in 0..8; bytes_push_u8 vb 0; end
+      ptr_write_i64 (bytes_ptr vb) 0 UI_XDND_VERSION
+      ffi_call(p.fn_change_prop, p.display, win.xwin, br.atom_aware, UI_X11_XA_ATOM, 32, UI_X11_PROP_MODE_REPLACE, (bytes_ptr vb), 1)
+      if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+    end
+    xcb = reg_get _uixdnd_ffi_cb
+    if xcb == 0
+      xcb = ffi_callback_ref(__uixdnd_ffi_hook)
+      reg_set _uixdnd_ffi_cb xcb
+    end
+    win.dnd_hook_fn     = xcb
+    win.dnd_hook_ctx    = br
+    win.dnd_hook_is_ffi = 1
+  end
+  return br
+end
+
+fn ui_x11_dnd_detach (br: UiX11DropBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  if br.attached != 0 && br.win != 0
+    w:UiLinuxWindow = br.win
+    p:UiLinuxPlatform = w.plat
+    if p != 0 && p.mock_ops == 0 && p.fn_delete_prop != 0 && br.atom_aware != 0
+      ffi_call(p.fn_delete_prop, p.display, w.xwin, br.atom_aware)
+      if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+    end
+    w.dnd_hook_fn     = 0
+    w.dnd_hook_ctx    = 0
+    w.dnd_hook_is_ffi = 0
+    br.attached       = 0
+  end
+  return 1
+end

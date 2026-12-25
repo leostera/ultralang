@@ -1,0 +1,522 @@
+// UltraLang UI Toolkit: Cross-Platform Drag & Drop Core (`ui/dnd`, RFD0033 M4)
+//
+// 100% pure UltraLang (`ext:0`, zero OS FFI, zero JS imports — works identically across
+// macOS, Linux, Windows, and Wasm32):
+//   1. RFC 2483 / RFC 3986 `text/uri-list` strict parser & encoder (`ui_dnd_uri_decode_path`,
+//      `ui_dnd_parse_uri_list`, `ui_dnd_format_uri_list`) — fail-closed on non-local hosts,
+//      malformed `%XX`, NUL bytes, and ASCII control characters.
+//   2. External OS File & Payload Drop Queue (`UiDropEvent`, `UiDropQueue`) fed by
+//      macOS `NSDraggingDestination`, Windows `WM_DROPFILES`, Linux X11 `XDND v5`, and Web.
+//   3. Intra-App Drag & Drop State Machine + Drop Zones (`UiDropZone`, `UiDragSession`)
+//      with drag-threshold hysteresis, topmost zone hit-testing, accept-mask filtering,
+//      and automatic list-reorder insertion-index calculation.
+
+// ---- Drag-and-Drop Operation Bitmask ----
+const UI_DND_NONE = 0
+const UI_DND_COPY = 1
+const UI_DND_MOVE = 2
+const UI_DND_LINK = 4
+
+// ---- Drag Payload Kinds ----
+const UI_DND_KIND_NONE   = 0
+const UI_DND_KIND_FILES  = 1
+const UI_DND_KIND_TEXT   = 2
+const UI_DND_KIND_CUSTOM = 3
+
+// ---- Intra-App Drag Session Phases ----
+const UI_DND_PHASE_IDLE      = 0
+const UI_DND_PHASE_PENDING   = 1
+const UI_DND_PHASE_DRAGGING  = 2
+const UI_DND_PHASE_DROPPED   = 3
+const UI_DND_PHASE_CANCELLED = 4
+
+// ---- External Drop Event & FIFO Queue ----
+
+struct UiDropEvent
+  kind:     i64   // UI_DND_KIND_*
+  x:        f64
+  y:        f64
+  ops_mask: i64   // UI_DND_*
+  paths:    vec   // vec of `bytes` (UTF-8 file paths when kind == UI_DND_KIND_FILES)
+  mime:     bytes // MIME type when kind == TEXT / CUSTOM
+  payload:  bytes // raw payload bytes when kind == TEXT / CUSTOM
+  accepted: i64
+end
+
+struct UiDropQueue
+  events:       vec
+  head:         i64
+  total_drops:  i64
+  hover_active: i64
+  hover_x:      f64
+  hover_y:      f64
+  hover_ops:    i64
+end
+
+// ---- Intra-App Drop Zones & Drag Session ----
+
+struct UiDropZone
+  id:          i64
+  x:           f64
+  y:           f64
+  w:           f64
+  h:           f64
+  accept_kind: i64
+  accept_ops:  i64
+  item_count:  i64
+  item_h:      f64
+end
+
+struct UiDragSession
+  phase:         i64
+  kind:          i64
+  source_id:     i64
+  source_index:  i64
+  ops_mask:      i64
+  start_x:       f64
+  start_y:       f64
+  cur_x:         f64
+  cur_y:         f64
+  threshold_px:  f64
+  hover_zone_id: i64
+  insert_index:  i64
+  accepted:      i64
+  mime:          bytes
+  payload:       bytes
+  zones:         vec
+end
+
+// =============================================================================
+// 1. Strict RFC 2483 / RFC 3986 `text/uri-list` Parser & Formatter
+// =============================================================================
+
+fn __udnd_hex_val (ch: i64) -> i64 effects(pure)
+  if ch >= '0' && ch <= '9'; return ch - '0'; end
+  if ch >= 'a' && ch <= 'f'; return ch - 'a' + 10; end
+  if ch >= 'A' && ch <= 'F'; return ch - 'A' + 10; end
+  return -1
+end
+
+fn __udnd_hex_char (n: i64) -> i64 effects(pure)
+  if n < 10; return '0' + n; end
+  return 'A' + (n - 10)
+end
+
+fn __udnd_is_ascii_alpha (ch: i64) -> i64 effects(pure)
+  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); return 1; end
+  return 0
+end
+
+fn __udnd_eq_ci (p: i64, off: i64, lit: i64, n: i64) -> i64 effects(read)
+  i = 0
+  while i < n
+    a = ptr_read_u8 p (off + i)
+    b = ptr_read_u8 lit i
+    if a >= 'A' && a <= 'Z'; a = a + 32; end
+    if b >= 'A' && b <= 'Z'; b = b + 32; end
+    if a != b; return 0; end
+    i += 1
+  end
+  return 1
+end
+
+// Decode a single `file://` URI into a local UTF-8 file path in `out`.
+// Accepts `file:///path` and `file://localhost/path` (case-insensitive scheme/host).
+// Strips leading `/` before a Windows drive letter (`file:///C:/foo` -> `C:/foo`).
+// Rejects remote hosts, invalid `%XX`, NUL bytes, and ASCII control chars (< 0x20).
+// Returns decoded byte length (> 0) on success, or -1 on invalid/rejected URI.
+fn ui_dnd_uri_decode_path (uri_p: i64, uri_l: i64, out: bytes) -> i64 effects(read,write,alloc)
+  if uri_p == 0 || out == 0 || uri_l < 8; return -1; end
+  if (__udnd_eq_ci uri_p 0 "file://" 7) == 0; return -1; end
+
+  pos = 7
+  // Authority check: must be empty (`file:///...`) or `localhost` (`file://localhost/...`).
+  if ptr_read_u8 uri_p pos == '/'
+    // empty host: path starts at `pos` (includes leading `/`)
+  elif uri_l >= 17 && (__udnd_eq_ci uri_p pos "localhost/" 10) != 0
+    pos = pos + 9 // leave leading `/`
+  else
+    return -1
+  end
+
+  // Strip leading `/` before Windows drive spec `file:///C:/...` or `file:///C%3A/...`
+  rem = uri_l - pos
+  if rem >= 3 && (ptr_read_u8 uri_p pos) == '/' && (__udnd_is_ascii_alpha (ptr_read_u8 uri_p (pos + 1))) != 0
+    c2 = ptr_read_u8 uri_p (pos + 2)
+    if c2 == ':'
+      pos = pos + 1
+    elif rem >= 5 && c2 == '%'
+      h1 = __udnd_hex_val (ptr_read_u8 uri_p (pos + 3))
+      h2 = __udnd_hex_val (ptr_read_u8 uri_p (pos + 4))
+      if h1 >= 0 && h2 >= 0 && ((h1 << 4) | h2) == ':'
+        pos = pos + 1
+      end
+    end
+  end
+
+  start_len = bytes_len out
+  i = pos
+  while i < uri_l
+    ch = ptr_read_u8 uri_p i
+    if ch == '%'
+      if i + 2 >= uri_l
+        bytes_clear out
+        return -1
+      end
+      hi = __udnd_hex_val (ptr_read_u8 uri_p (i + 1))
+      lo = __udnd_hex_val (ptr_read_u8 uri_p (i + 2))
+      if hi < 0 || lo < 0
+        bytes_clear out
+        return -1
+      end
+      dec = (hi << 4) | lo
+      if dec < 0x20 || dec == 0x7F
+        bytes_clear out
+        return -1
+      end
+      bytes_push_u8 out dec
+      i += 3
+    else
+      if ch < 0x20 || ch == 0x7F
+        bytes_clear out
+        return -1
+      end
+      bytes_push_u8 out ch
+      i += 1
+    end
+  end
+
+  written = (bytes_len out) - start_len
+  if written <= 0; return -1; end
+  return written
+end
+
+// Parse an RFC 2483 `text/uri-list` payload (`\r\n` or `\n` separated, ignoring blank lines
+// and `#` comments) and append each decoded local path (`bytes`) to `out_paths`.
+// Returns number of valid local file paths appended.
+fn ui_dnd_parse_uri_list (buf_p: i64, buf_l: i64, out_paths: vec) -> i64 effects(read,write,alloc)
+  if buf_p == 0 || buf_l <= 0 || out_paths == 0; return 0; end
+  added = 0
+  i = 0
+  while i < buf_l
+    line_s = i
+    while i < buf_l && (ptr_read_u8 buf_p i) != '\n' && (ptr_read_u8 buf_p i) != '\r'
+      i += 1
+    end
+    line_e = i
+    // Trim leading/trailing horizontal spaces
+    while line_s < line_e && ((ptr_read_u8 buf_p line_s) == ' ' || (ptr_read_u8 buf_p line_s) == '\t')
+      line_s += 1
+    end
+    while line_e > line_s && ((ptr_read_u8 buf_p (line_e - 1)) == ' ' || (ptr_read_u8 buf_p (line_e - 1)) == '\t')
+      line_e -= 1
+    end
+
+    line_len = line_e - line_s
+    if line_len > 0 && (ptr_read_u8 buf_p line_s) != '#'
+      pb = bytes_new line_len
+      n = ui_dnd_uri_decode_path (buf_p + line_s) line_len pb
+      if n > 0
+        vec_push out_paths pb
+        added += 1
+      end
+    end
+
+    while i < buf_l && ((ptr_read_u8 buf_p i) == '\r' || (ptr_read_u8 buf_p i) == '\n')
+      i += 1
+    end
+  end
+  return added
+end
+
+fn __udnd_is_uri_safe (b: i64) -> i64 effects(pure)
+  if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'); return 1; end
+  if b == '/' || b == '-' || b == '_' || b == '.' || b == '~' || b == ':'; return 1; end
+  return 0
+end
+
+// Encode a `vec` of UTF-8 local file path `bytes` into an RFC 2483 `text/uri-list` (`\r\n`).
+// Returns number of paths encoded.
+fn ui_dnd_format_uri_list (paths: vec, out: bytes) -> i64 effects(read,write,alloc)
+  if paths == 0 || out == 0; return 0; end
+  cnt = vec_len paths
+  written = 0
+  for pi in 0..cnt
+    pb:bytes = paths[pi]
+    if pb == 0 || (bytes_len pb) == 0; continue; end
+    pl = bytes_len pb
+    // Reject paths with embedded control characters or NUL
+    bad = 0
+    for k in 0..pl
+      ch = pb[k]
+      if ch < 0x20 || ch == 0x7F; bad = 1; break; end
+    end
+    if bad != 0; continue; end
+
+    bytes_push out "file://" 7
+    if pb[0] != '/'
+      bytes_push_u8 out '/'
+    end
+    for k in 0..pl
+      ch = pb[k]
+      if ch == '\\'
+        bytes_push_u8 out '/'
+      elif (__udnd_is_uri_safe ch) != 0
+        bytes_push_u8 out ch
+      else
+        bytes_push_u8 out '%'
+        bytes_push_u8 out (__udnd_hex_char ((ch >> 4) & 0xF))
+        bytes_push_u8 out (__udnd_hex_char (ch & 0xF))
+      end
+    end
+    bytes_push out "\r\n" 2
+    written += 1
+  end
+  return written
+end
+
+// =============================================================================
+// 2. External File & Payload Drop Queue (`UiDropEvent`, `UiDropQueue`)
+// =============================================================================
+
+fn ui_drop_queue_new () -> UiDropQueue effects(read,write,alloc)
+  q = alloc UiDropQueue
+  q.events       = vec_new 4
+  q.head         = 0
+  q.total_drops  = 0
+  q.hover_active = 0
+  q.hover_x      = 0.0
+  q.hover_y      = 0.0
+  q.hover_ops    = UI_DND_NONE
+  return q
+end
+
+fn ui_drop_queue_set_hover (q: UiDropQueue, active: i64, x: f64, y: f64, ops: i64) -> i64 effects(read,write)
+  if q == 0; return 0; end
+  q.hover_active = if active != 0 then 1 else 0 end
+  q.hover_x      = x
+  q.hover_y      = y
+  q.hover_ops    = ops
+  return 1
+end
+
+fn ui_drop_queue_push_files (q: UiDropQueue, x: f64, y: f64, ops: i64, paths: vec) -> i64 effects(read,write,alloc)
+  if q == 0 || paths == 0 || (vec_len paths) == 0; return 0; end
+  ev = alloc UiDropEvent
+  ev.kind     = UI_DND_KIND_FILES
+  ev.x        = x
+  ev.y        = y
+  ev.ops_mask = ops
+  ev.paths    = paths
+  ev.mime     = bytes_new 0
+  ev.payload  = bytes_new 0
+  ev.accepted = 1
+  vec_push q.events ev
+  q.total_drops = q.total_drops + 1
+  return 1
+end
+
+fn ui_drop_queue_push_text (q: UiDropQueue, x: f64, y: f64, ops: i64, mime_p: i64, mime_l: i64, data_p: i64, data_l: i64) -> i64 effects(read,write,alloc)
+  if q == 0 || data_p == 0 || data_l < 0; return 0; end
+  ev = alloc UiDropEvent
+  ev.kind     = UI_DND_KIND_TEXT
+  ev.x        = x
+  ev.y        = y
+  ev.ops_mask = ops
+  ev.paths    = vec_new 0
+  ev.mime     = bytes_new (if mime_l > 0 then mime_l else 0 end)
+  if mime_p != 0 && mime_l > 0; bytes_push ev.mime mime_p mime_l; end
+  ev.payload  = bytes_new data_l
+  if data_l > 0; bytes_push ev.payload data_p data_l; end
+  ev.accepted = 1
+  vec_push q.events ev
+  q.total_drops = q.total_drops + 1
+  return 1
+end
+
+fn ui_drop_queue_count (q: UiDropQueue) -> i64 effects(read)
+  if q == 0 || q.events == 0; return 0; end
+  rem = (vec_len q.events) - q.head
+  return if rem > 0 then rem else 0 end
+end
+
+fn ui_drop_queue_pop (q: UiDropQueue) -> UiDropEvent effects(read,write)
+  if q == 0 || q.events == 0; return 0; end
+  n = vec_len q.events
+  if q.head >= n; return 0; end
+  ev:UiDropEvent = q.events[q.head]
+  q.head = q.head + 1
+  if q.head >= n
+    vec_clear q.events
+    q.head = 0
+  end
+  return ev
+end
+
+fn ui_drop_queue_clear (q: UiDropQueue) -> i64 effects(read,write)
+  if q == 0; return 0; end
+  if q.events != 0; vec_clear q.events; end
+  q.head         = 0
+  q.hover_active = 0
+  return 1
+end
+
+// =============================================================================
+// 3. Intra-App Drag & Drop State Machine + Drop Zones (`UiDragSession`)
+// =============================================================================
+
+fn ui_drag_session_new () -> UiDragSession effects(read,write,alloc)
+  s = alloc UiDragSession
+  s.phase         = UI_DND_PHASE_IDLE
+  s.kind          = UI_DND_KIND_NONE
+  s.source_id     = 0
+  s.source_index  = -1
+  s.ops_mask      = UI_DND_NONE
+  s.start_x       = 0.0
+  s.start_y       = 0.0
+  s.cur_x         = 0.0
+  s.cur_y         = 0.0
+  s.threshold_px  = 5.0
+  s.hover_zone_id = 0
+  s.insert_index  = -1
+  s.accepted      = 0
+  s.mime          = bytes_new 0
+  s.payload       = bytes_new 0
+  s.zones         = vec_new 8
+  return s
+end
+
+fn ui_drag_begin_zones (s: UiDragSession) -> i64 effects(read,write)
+  if s == 0 || s.zones == 0; return 0; end
+  vec_clear s.zones
+  return 1
+end
+
+fn ui_drag_register_zone (s: UiDragSession, id: i64, x: f64, y: f64, w: f64, h: f64, accept_kind: i64, accept_ops: i64, item_count: i64, item_h: f64) -> i64 effects(read,write,alloc)
+  if s == 0 || s.zones == 0 || w <= 0.0 || h <= 0.0; return 0; end
+  z = alloc UiDropZone
+  z.id          = id
+  z.x           = x
+  z.y           = y
+  z.w           = w
+  z.h           = h
+  z.accept_kind = accept_kind
+  z.accept_ops  = accept_ops
+  z.item_count  = item_count
+  z.item_h      = item_h
+  vec_push s.zones z
+  return 1
+end
+
+fn ui_drag_pointer_down (s: UiDragSession, source_id: i64, source_index: i64, kind: i64, ops: i64, x: f64, y: f64, mime_p: i64, mime_l: i64, data_p: i64, data_l: i64) -> i64 effects(read,write,alloc)
+  if s == 0; return 0; end
+  s.phase         = UI_DND_PHASE_PENDING
+  s.kind          = kind
+  s.source_id     = source_id
+  s.source_index  = source_index
+  s.ops_mask      = ops
+  s.start_x       = x
+  s.start_y       = y
+  s.cur_x         = x
+  s.cur_y         = y
+  s.hover_zone_id = 0
+  s.insert_index  = -1
+  s.accepted      = 0
+  bytes_clear s.mime
+  if mime_p != 0 && mime_l > 0; bytes_push s.mime mime_p mime_l; end
+  bytes_clear s.payload
+  if data_p != 0 && data_l > 0; bytes_push s.payload data_p data_l; end
+  return 1
+end
+
+fn __udnd_update_hover_zone (s: UiDragSession, x: f64, y: f64) -> i64 effects(read,write)
+  s.hover_zone_id = 0
+  s.insert_index  = -1
+  s.accepted      = 0
+  if s.zones == 0; return 0; end
+  nz = vec_len s.zones
+  // Reverse iteration: topmost registered zone wins
+  zi = nz - 1
+  while zi >= 0
+    z:UiDropZone = s.zones[zi]
+    if z != 0 && x >= z.x && x <= (z.x + z.w) && y >= z.y && y <= (z.y + z.h)
+      kind_ok = (z.accept_kind == UI_DND_KIND_NONE) || (z.accept_kind == s.kind)
+      ops_ok  = (z.accept_ops & s.ops_mask) != 0
+      if kind_ok && ops_ok
+        s.hover_zone_id = z.id
+        s.accepted      = 1
+        if z.item_h > 0.0 && z.item_count >= 0
+          rel = (y - z.y + (z.item_h * 0.5)) / z.item_h
+          idx = i64_from_f64 rel
+          if idx < 0; idx = 0; end
+          if idx > z.item_count; idx = z.item_count; end
+          s.insert_index = idx
+        end
+        return 1
+      end
+    end
+    zi -= 1
+  end
+  return 0
+end
+
+// Update drag pointer position. Returns `s.phase` (`PENDING` or `DRAGGING`).
+fn ui_drag_pointer_move (s: UiDragSession, x: f64, y: f64) -> i64 effects(read,write)
+  if s == 0; return UI_DND_PHASE_IDLE; end
+  s.cur_x = x
+  s.cur_y = y
+  if s.phase == UI_DND_PHASE_PENDING
+    dx = x - s.start_x
+    dy = y - s.start_y
+    th = s.threshold_px
+    if (dx * dx + dy * dy) >= (th * th)
+      s.phase = UI_DND_PHASE_DRAGGING
+    end
+  end
+  if s.phase == UI_DND_PHASE_DRAGGING
+    __udnd_update_hover_zone s x y
+  end
+  return s.phase
+end
+
+// Finish drag on pointer release. Returns `1` iff dropped onto an accepting drop zone.
+fn ui_drag_pointer_up (s: UiDragSession, x: f64, y: f64) -> i64 effects(read,write)
+  if s == 0; return 0; end
+  s.cur_x = x
+  s.cur_y = y
+  if s.phase == UI_DND_PHASE_DRAGGING
+    __udnd_update_hover_zone s x y
+    if s.accepted != 0
+      s.phase = UI_DND_PHASE_DROPPED
+      return 1
+    end
+    s.phase = UI_DND_PHASE_CANCELLED
+    return 0
+  end
+  s.phase = UI_DND_PHASE_IDLE
+  s.hover_zone_id = 0
+  s.insert_index = -1
+  s.accepted = 0
+  return 0
+end
+
+fn ui_drag_cancel (s: UiDragSession) -> i64 effects(read,write)
+  if s == 0; return 0; end
+  s.phase         = UI_DND_PHASE_CANCELLED
+  s.hover_zone_id = 0
+  s.insert_index  = -1
+  s.accepted      = 0
+  return 1
+end
+
+// Compute post-removal target index when moving list item `from_idx` to insertion gap `insert_idx`
+// in a list of `count` elements. Returns `-1` on out-of-range inputs.
+fn ui_drag_compute_reorder_target (from_idx: i64, insert_idx: i64, count: i64) -> i64 effects(pure)
+  if count <= 0 || from_idx < 0 || from_idx >= count; return -1; end
+  ins = insert_idx
+  if ins < 0; ins = 0; end
+  if ins > count; ins = count; end
+  dst = if ins > from_idx then (ins - 1) else ins end
+  if dst >= count; dst = count - 1; end
+  return dst
+end

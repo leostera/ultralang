@@ -1,0 +1,327 @@
+// Cross-Platform Drag & Drop Verification (`ui/dnd` + `ui/platform/dnd_native` + `ui/platform/web`)
+
+use ui/event
+use ui/dnd
+use ui/platform/dnd_native
+use ui/platform/macos
+use ui/platform/windows
+use ui/platform/linux
+use ui/platform/web
+
+fn __str_eq (b: bytes, lit: i64, lit_l: i64) -> i64 effects(read)
+  if b == 0 || (bytes_len b) != lit_l; return 0; end
+  return mem_eq (bytes_ptr b) lit lit_l
+end
+
+test ui_dnd_uri_list_strict_parse_encode_and_fail_closed
+  // Valid POSIX, localhost, percent-encoded spaces/UTF-8, Windows drive URI, comments & CRLF
+  raw = "# comment line\r\nfile:///tmp/hello%20world.txt\r\nfile://localhost/Users/dev/caf%C3%A9.png\n\nfile:///C:/Users/leo/my%20doc.pdf\r\n"
+  paths = vec_new 4
+  n = ui_dnd_parse_uri_list raw (str_len raw) paths
+  assert_eq n 3
+  assert_eq (vec_len paths) 3
+  assert_eq (__str_eq paths[0] "/tmp/hello world.txt" 20) 1
+  assert_eq (__str_eq paths[1] "/Users/dev/caf\xC3\xA9.png" 20) 1
+  assert_eq (__str_eq paths[2] "C:/Users/leo/my doc.pdf" 23) 1
+
+  // Round-trip format -> parse
+  enc = bytes_new 128
+  assert_eq (ui_dnd_format_uri_list paths enc) 3
+  paths2 = vec_new 4
+  assert_eq (ui_dnd_parse_uri_list (bytes_ptr enc) (bytes_len enc) paths2) 3
+  assert_eq (__str_eq paths2[0] "/tmp/hello world.txt" 20) 1
+  assert_eq (__str_eq paths2[1] "/Users/dev/caf\xC3\xA9.png" 20) 1
+  assert_eq (__str_eq paths2[2] "C:/Users/leo/my doc.pdf" 23) 1
+
+  // Fail-closed security checks: remote host, non-file scheme, NUL/control bytes, bad %XX
+  bad = bytes_new 32
+  assert_eq (ui_dnd_uri_decode_path "http://example.com/a.txt" 24 bad) -1
+  assert_eq (ui_dnd_uri_decode_path "file://evil.example/etc/passwd" 30 bad) -1
+  assert_eq (ui_dnd_uri_decode_path "file:///tmp/a%00b.txt" 21 bad) -1
+  assert_eq (ui_dnd_uri_decode_path "file:///tmp/a%0Ab.txt" 21 bad) -1
+  assert_eq (ui_dnd_uri_decode_path "file:///tmp/trunc%2" 19 bad) -1
+  assert_eq (ui_dnd_uri_decode_path "file:///tmp/bad%ZZx" 19 bad) -1
+end
+
+test ui_dnd_intra_app_drag_session_zones_and_reorder
+  s = ui_drag_session_new
+  assert_eq s.phase UI_DND_PHASE_IDLE
+
+  // Register two overlapping zones: background zone 10 (TEXT) and topmost list zone 20 (CUSTOM, 4 items x 30px)
+  ui_drag_begin_zones s
+  ui_drag_register_zone s 10 0.0 0.0 400.0 300.0 UI_DND_KIND_TEXT UI_DND_COPY 0 0.0
+  ui_drag_register_zone s 20 20.0 40.0 200.0 120.0 UI_DND_KIND_CUSTOM (UI_DND_MOVE | UI_DND_COPY) 4 30.0
+
+  // Pointer down starts PENDING; small 2px jitter stays PENDING (< 5px threshold)
+  ui_drag_pointer_down s 101 0 UI_DND_KIND_CUSTOM UI_DND_MOVE 50.0 55.0 "application/x-task" 18 "task-0" 6
+  assert_eq s.phase UI_DND_PHASE_PENDING
+  assert_eq (ui_drag_pointer_move s 52.0 56.0) UI_DND_PHASE_PENDING
+  assert_eq s.hover_zone_id 0
+
+  // Moving past threshold into zone 20 activates DRAGGING and computes insert_index
+  // y=115 inside zone starting at y=40 (item_h=30): rel=(75+15)/30 = 3.0 -> insert_index=3
+  assert_eq (ui_drag_pointer_move s 80.0 115.0) UI_DND_PHASE_DRAGGING
+  assert_eq s.hover_zone_id 20
+  assert_eq s.accepted 1
+  assert_eq s.insert_index 3
+
+  // Moving outside zone 20 (over zone 10 which only accepts TEXT) rejects drop
+  assert_eq (ui_drag_pointer_move s 350.0 250.0) UI_DND_PHASE_DRAGGING
+  assert_eq s.hover_zone_id 0
+  assert_eq s.accepted 0
+
+  // Drop back on zone 20 succeeds
+  assert_eq (ui_drag_pointer_up s 80.0 115.0) 1
+  assert_eq s.phase UI_DND_PHASE_DROPPED
+  assert_eq s.hover_zone_id 20
+  assert_eq (ui_drag_compute_reorder_target 0 3 4) 2
+  assert_eq (ui_drag_compute_reorder_target 3 0 4) 0
+  assert_eq (ui_drag_compute_reorder_target 2 2 4) 2
+
+  // Cancel transitions to CANCELLED
+  ui_drag_pointer_down s 102 1 UI_DND_KIND_CUSTOM UI_DND_MOVE 50.0 55.0 0 0 0 0
+  ui_drag_pointer_move s 90.0 90.0
+  ui_drag_cancel s
+  assert_eq s.phase UI_DND_PHASE_CANCELLED
+  assert_eq s.accepted 0
+end
+
+test ui_dnd_win32_hdrop_roundtrip_and_non_windows_fail_closed
+  paths = vec_new 2
+  p0 = bytes_new 32; bytes_push p0 "C:\\Users\\leo\\hello.txt" 22
+  p1 = bytes_new 32; bytes_push p1 "D:\\data\\caf\xC3\xA9.png" 17
+  vec_push paths p0
+  vec_push paths p1
+
+  hdrop = ui_win_dnd_build_hdrop_bytes paths 144 96
+  assert ((bytes_len hdrop) > 24)
+  xy = array i64 2
+  xy[0] = 0; xy[1] = 0
+  out_paths = vec_new 2
+  n = ui_win_dnd_parse_hdrop_bytes (bytes_ptr hdrop) (bytes_len hdrop) xy out_paths
+  assert_eq n 2
+  assert_eq xy[0] 144
+  assert_eq xy[1] 96
+  assert_eq (__str_eq out_paths[0] "C:\\Users\\leo\\hello.txt" 22) 1
+  assert_eq (__str_eq out_paths[1] "D:\\data\\caf\xC3\xA9.png" 17) 1
+
+  // Malformed buffer fails closed
+  bad_xy = array i64 2
+  bad_out = vec_new 0
+  assert_eq (ui_win_dnd_parse_hdrop_bytes (bytes_ptr hdrop) 10 bad_xy bad_out) -1
+
+  // Null window fails closed cleanly
+  q = ui_drop_queue_new
+  assert_eq (ui_win_dnd_attach 0 q) 0
+end
+
+// ---- Mock X11 State for Deterministic XDND v5 Protocol Test ----
+struct _MockXdndState
+  events:        vec
+  head:          i64
+  aware_ver:     i64
+  conv_sel:      i64
+  conv_target:   i64
+  conv_prop:     i64
+  status_cnt:    i64
+  finished_cnt:  i64
+  uri_payload:   bytes
+end
+
+fn __mxd_pending (ctx: i64) -> i64 effects(read)
+  st:_MockXdndState = ctx
+  return (vec_len st.events) - st.head
+end
+
+fn __mxd_next_event (ctx: i64, out_ev: i64) -> i64 effects(read,write)
+  st:_MockXdndState = ctx
+  if st.head >= (vec_len st.events); return 0; end
+  eb:bytes = st.events[st.head]
+  st.head = st.head + 1
+  mem_copy out_ev (bytes_ptr eb) (bytes_len eb)
+  return 1
+end
+
+fn __mxd_change_prop (ctx: i64, _win: i64, _prop: i64, data: bytes) -> i64 effects(read,write)
+  st:_MockXdndState = ctx
+  if data != 0 && (bytes_len data) >= 8
+    st.aware_ver = ptr_read_i64 (bytes_ptr data) 0
+  end
+  return 0
+end
+
+fn __mxd_convert_sel (ctx: i64, sel: i64, target: i64, prop: i64) -> i64 effects(read,write)
+  st:_MockXdndState = ctx
+  st.conv_sel    = sel
+  st.conv_target = target
+  st.conv_prop   = prop
+  return 0
+end
+
+fn __mxd_get_prop (ctx: i64, _win: i64, _prop: i64, out_b: bytes) -> i64 effects(read,write,alloc)
+  st:_MockXdndState = ctx
+  if st.uri_payload != 0 && (bytes_len st.uri_payload) > 0
+    bytes_push out_b (bytes_ptr st.uri_payload) (bytes_len st.uri_payload)
+    return bytes_len st.uri_payload
+  end
+  return 0
+end
+
+fn __mxd_send_notify (ctx: i64, _dst: i64, msg_type: i64, _arg: i64) -> i64 effects(read,write)
+  st:_MockXdndState = ctx
+  if msg_type == 404; st.status_cnt = st.status_cnt + 1; end
+  if msg_type == 407; st.finished_cnt = st.finished_cnt + 1; end
+  return 0
+end
+
+fn __mxd_make_cm (msg_type: i64, l0: i64, l1: i64, l2: i64) -> bytes effects(read,write,alloc)
+  eb = bytes_new UI_X11_XEVENT_SIZE
+  for i in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 eb 0; end
+  ep = bytes_ptr eb
+  ptr_write_u32 ep 0 UI_X11_EVT_CLIENT_MESSAGE
+  ptr_write_i64 ep UI_X11_OFF_CM_MSGTYPE msg_type
+  ptr_write_u32 ep UI_X11_OFF_CM_FORMAT  32
+  ptr_write_i64 ep UI_X11_OFF_CM_L0      l0
+  ptr_write_i64 ep UI_X11_OFF_CM_L1      l1
+  ptr_write_i64 ep UI_X11_OFF_CM_L2      l2
+  return eb
+end
+
+fn __mxd_make_sel_notif (sel: i64, target: i64, prop: i64) -> bytes effects(read,write,alloc)
+  eb = bytes_new UI_X11_XEVENT_SIZE
+  for i in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 eb 0; end
+  ep = bytes_ptr eb
+  ptr_write_u32 ep 0 UI_X11_EVT_SELECTION_NOTIF
+  ptr_write_i64 ep UI_X11_OFF_SELNOT_SEL    sel
+  ptr_write_i64 ep UI_X11_OFF_SELNOT_TARGET target
+  ptr_write_i64 ep UI_X11_OFF_SELNOT_PROP   prop
+  return eb
+end
+
+test ui_dnd_x11_xdnd_v5_protocol_end_to_end
+  st = alloc _MockXdndState
+  st.events       = vec_new 8
+  st.head         = 0
+  st.aware_ver    = 0
+  st.conv_sel     = 0
+  st.conv_target  = 0
+  st.conv_prop    = 0
+  st.status_cnt   = 0
+  st.finished_cnt = 0
+  st.uri_payload  = bytes_new 64
+  bytes_push st.uri_payload "file:///tmp/drop%20one.txt\r\nfile:///tmp/two.md\r\n" 48
+
+  ops = alloc UiX11MockOps
+  ops.ctx                = st
+  ops.fn_pending         = fn_ref __mxd_pending
+  ops.fn_next_event      = fn_ref __mxd_next_event
+  ops.fn_change_prop     = fn_ref __mxd_change_prop
+  ops.fn_convert_sel     = fn_ref __mxd_convert_sel
+  ops.fn_get_prop        = fn_ref __mxd_get_prop
+  ops.fn_send_sel_notify = fn_ref __mxd_send_notify
+
+  p = ui_linux_open_with_ops ops
+  assert (p != 0)
+  win = ui_linux_window_create p "XDND" 4 400 300 1
+  assert (win != 0)
+  dq = ui_drop_queue_new
+  br = ui_x11_dnd_attach win dq
+  assert (br != 0)
+  assert_eq st.aware_ver UI_XDND_VERSION
+
+  // Push full XDND sequence: Enter -> Position(120, 85) -> Drop -> SelectionNotify
+  vec_push st.events (__mxd_make_cm br.atom_enter    777 0 0)
+  vec_push st.events (__mxd_make_cm br.atom_position 777 0 ((120 << 16) | 85))
+  vec_push st.events (__mxd_make_cm br.atom_drop     777 0 9999)
+  vec_push st.events (__mxd_make_sel_notif br.atom_selection br.atom_uri_list br.atom_data_prop)
+
+  evq = ui_event_queue_new
+  polled = ui_linux_poll_events win evq
+  assert_eq polled 4
+  assert_eq st.status_cnt 1
+  assert_eq st.finished_cnt 1
+  assert_eq st.conv_sel br.atom_selection
+  assert_eq st.conv_target br.atom_uri_list
+  assert_eq br.drop_count 1
+  assert_eq dq.hover_active 0
+
+  // Verify UI_EVT_FILE_DROP emitted on UiEventQueue & paths decoded in UiDropQueue
+  assert_eq (ui_event_queue_len evq) 1
+  uev = ui_event_queue_pop evq
+  assert_eq uev.kind UI_EVT_FILE_DROP
+
+  assert_eq (ui_drop_queue_count dq) 1
+  dev = ui_drop_queue_pop dq
+  assert_eq dev.kind UI_DND_KIND_FILES
+  assert_eq (i64_from_f64 dev.x) 120
+  assert_eq (i64_from_f64 dev.y) 85
+  assert_eq (vec_len dev.paths) 2
+  assert_eq (__str_eq dev.paths[0] "/tmp/drop one.txt" 17) 1
+  assert_eq (__str_eq dev.paths[1] "/tmp/two.md" 11) 1
+
+  ui_x11_dnd_detach br
+  assert_eq win.dnd_hook_fn 0
+  ui_linux_window_destroy win
+  ui_linux_close p
+end
+
+test ui_dnd_web_host_drop_bridge
+  h = ui_web_host_new 320 200
+  assert_eq (ui_web_host_drop_count h) 0
+  ui_web_host_drop_hover h 1 42.0 84.0 UI_DND_COPY
+  assert_eq h.drop_q.hover_active 1
+  n = ui_web_host_drop_uri_list h 42.0 84.0 UI_DND_COPY "file:///notes/readme.md\r\n" 25
+  assert_eq n 1
+  assert_eq h.drop_q.hover_active 0
+  assert_eq (ui_web_host_drop_count h) 1
+  ev = ui_web_host_pop_drop h
+  assert_eq (vec_len ev.paths) 1
+  assert_eq (__str_eq ev.paths[0] "/notes/readme.md" 16) 1
+  assert_eq (ui_web_host_drop_count h) 0
+end
+
+test ui_dnd_live_macos_cocoa_drop_view_and_pasteboard
+  if (ui_macos_available) == 0; return 0; end
+  p = ui_macos_open
+  if p == 0; return 0; end
+  win = ui_macos_window_create p "DnD Live" 8 360 240 0
+  assert (win != 0)
+  dq = ui_drop_queue_new
+  br = ui_macos_dnd_attach p win dq
+  assert (br != 0)
+  assert (br.drop_view != 0)
+
+  // Verify live ObjC view responds to NSDraggingDestination selectors
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+  sel_resp = ffi_call(rs, "respondsToSelector:")
+  assert_eq ((ffi_call(ms, br.drop_view, sel_resp, (ffi_call(rs, "draggingEntered:")))) & 0xFF) 1
+  assert_eq ((ffi_call(ms, br.drop_view, sel_resp, (ffi_call(rs, "performDragOperation:")))) & 0xFF) 1
+
+  // Populate a live unique NSPasteboard with NSFilenamesPboardType and verify extraction!
+  cls_pb = ffi_call(p.fn_get_class, "NSPasteboard")
+  pb = ffi_call(ms, cls_pb, (ffi_call(rs, "pasteboardWithUniqueName")))
+  assert (pb != 0)
+  cls_arr = ffi_call(p.fn_get_class, "NSMutableArray")
+  arr = ffi_call(ms, cls_arr, (ffi_call(rs, "array")))
+  ns_p0 = ffi_call(ms, p.cls_nsstring, p.sel_str_utf8, "/tmp/ultra_live_drop.txt")
+  ns_p1 = ffi_call(ms, p.cls_nsstring, p.sel_str_utf8, "/tmp/ultra_second.png")
+  ffi_call(ms, arr, (ffi_call(rs, "addObject:")), ns_p0)
+  ffi_call(ms, arr, (ffi_call(rs, "addObject:")), ns_p1)
+  ns_type = ffi_call(ms, p.cls_nsstring, p.sel_str_utf8, "NSFilenamesPboardType")
+  types_arr = ffi_call(ms, cls_arr, (ffi_call(rs, "array")))
+  ffi_call(ms, types_arr, (ffi_call(rs, "addObject:")), ns_type)
+  ffi_call(ms, pb, (ffi_call(rs, "declareTypes:owner:")), types_arr, 0)
+  ffi_call(ms, pb, (ffi_call(rs, "setPropertyList:forType:")), arr, ns_type)
+
+  got = vec_new 4
+  nc = ui_macos_dnd_extract_pasteboard_files p pb got
+  assert_eq nc 2
+  assert_eq (__str_eq got[0] "/tmp/ultra_live_drop.txt" 24) 1
+  assert_eq (__str_eq got[1] "/tmp/ultra_second.png" 21) 1
+
+  ffi_call(ms, pb, (ffi_call(rs, "releaseGlobally")))
+  ui_macos_dnd_detach br
+  ui_macos_window_destroy win
+  ui_macos_close p
+end
