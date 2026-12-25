@@ -1,0 +1,264 @@
+// UltraLang CLI: `ultrac bundle` — Native OS Installer Packager
+// Supports: deb | rpm | appimage | dmg | pkg | msi | msix | zip
+
+use binfmt/pkg
+use compiler
+use compiler/targets
+
+fn _cb_usage () -> i64 effects(read,io)
+  io_write 1 "Usage: ultrac bundle --format <deb|rpm|appimage|dmg|pkg|msi|msix|zip> [options] -o <out>\n"
+  io_write 1 "  --binary <path>       Compiled native executable (required for deb/rpm/appimage/msi/msix/zip)\n"
+  io_write 1 "  --app <Foo.app>       Built macOS .app bundle directory (required for dmg/pkg)\n"
+  io_write 1 "  --id <bundle.id>      Application ID (default: dev.ultralang.App)\n"
+  io_write 1 "  --name <Display>      Display name (default: UltraLang App)\n"
+  io_write 1 "  --exec <name>         Executable filename (default: ultraapp)\n"
+  io_write 1 "  --version <M.m>       Two-part version string (default: 0.89)\n"
+  io_write 1 "  --arch <x86_64|arm64> Target architecture (default: x86_64)\n"
+  io_write 1 "  --icon <icon.png>     Optional PNG icon path (falls back to built-in emblem)\n"
+  io_write 1 "  --maintainer <text>   Maintainer string\n"
+  io_write 1 "  --description <text>  One-line description\n"
+  io_write 1 "  -o <out>              Output installer path\n"
+  return 0
+end
+
+// Compile a tiny pure-Ultra Linux ELF64 AppImage self-extractor/runner supporting:
+//   `./Foo.AppImage --appimage-extract` -> extracts USTAR AppDir into `squashfs-root/`
+//   `./Foo.AppImage [args...]`          -> extracts to `/tmp/ultra_appimg_<t>/` & execs `AppRun`
+fn _cb_compile_appimage_runtime (is_arm64:i64) -> bytes effects(read,write,alloc,trap)
+  src = bytes_new 4096
+  bytes_push src "fn _oct (b:bytes, off:i64, n:i64) -> i64 effects(read)\n"
+  bytes_push src "  v = 0\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    c = b[off + i] & 255\n"
+  bytes_push src "    if c >= 48 && c <= 55; v = (v << 3) | (c - 48); end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return v\n"
+  bytes_push src "end\n"
+  bytes_push src "fn _u64le (b:bytes, off:i64) -> i64 effects(read)\n"
+  bytes_push src "  v = 0\n"
+  bytes_push src "  for i in 0..8; v = v | ((b[off + i] & 255) << (i << 3)); end\n"
+  bytes_push src "  return v\n"
+  bytes_push src "end\n"
+  bytes_push src "fn _mkdirs (p:bytes) -> i64 effects(read,write,alloc,io)\n"
+  bytes_push src "  n = bytes_len p\n"
+  bytes_push src "  for i in 1..n\n"
+  bytes_push src "    if (p[i] & 255) == 47; _ = dir_create (bytes_ptr p) i; end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  _ = dir_create (bytes_ptr p) n\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+  bytes_push src "fn _extract (self_b:bytes, pay_off:i64, pay_len:i64, root:bytes, verbose:i64) -> i64 effects(read,write,alloc,io)\n"
+  bytes_push src "  _mkdirs root\n"
+  bytes_push src "  pos = pay_off\n"
+  bytes_push src "  end_p = pay_off + pay_len\n"
+  bytes_push src "  while pos + 512 <= end_p\n"
+  bytes_push src "    if (self_b[pos] & 255) == 0; break; end\n"
+  bytes_push src "    nl = 0\n"
+  bytes_push src "    while nl < 100 && (self_b[pos + nl] & 255) != 0; nl += 1; end\n"
+  bytes_push src "    mode = _oct self_b (pos + 100) 8\n"
+  bytes_push src "    sz = _oct self_b (pos + 124) 12\n"
+  bytes_push src "    tf = self_b[pos + 156] & 255\n"
+  bytes_push src "    dst = bytes_new ((bytes_len root) + nl + 4)\n"
+  bytes_push src "    bytes_push dst (bytes_ptr root) (bytes_len root)\n"
+  bytes_push src "    bytes_push_u8 dst 47\n"
+  bytes_push src "    bytes_push dst ((bytes_ptr self_b) + pos) nl\n"
+  bytes_push src "    if tf == 53\n"
+  bytes_push src "      _mkdirs dst\n"
+  bytes_push src "    else\n"
+  bytes_push src "      // Ensure parent dir exists\n"
+  bytes_push src "      dn = bytes_len dst\n"
+  bytes_push src "      for k in 1..dn\n"
+  bytes_push src "        if (dst[k] & 255) == 47; _ = dir_create (bytes_ptr dst) k; end\n"
+  bytes_push src "      end\n"
+  bytes_push src "      if pos + 512 + sz <= end_p\n"
+  bytes_push src "        _ = file_write (bytes_ptr dst) (bytes_len dst) ((bytes_ptr self_b) + pos + 512) sz\n"
+  bytes_push src "        if (mode & 64) != 0\n"
+  bytes_push src "          ch = bytes_new ((bytes_len dst) + 16)\n"
+  bytes_push src "          bytes_push ch \"chmod +x '\" 10\n"
+  bytes_push src "          bytes_push ch (bytes_ptr dst) (bytes_len dst)\n"
+  bytes_push src "          bytes_push_u8 ch 39\n"
+  bytes_push src "          co = bytes_new 16\n"
+  bytes_push src "          _ = proc_exec (bytes_ptr ch) (bytes_len ch) co\n"
+  bytes_push src "        end\n"
+  bytes_push src "      end\n"
+  bytes_push src "    end\n"
+  bytes_push src "    if verbose != 0\n"
+  bytes_push src "      io_write 1 (bytes_ptr dst) (bytes_len dst)\n"
+  bytes_push src "      io_write 1 \"\\n\" 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    blks = (sz + 511) >> 9\n"
+  bytes_push src "    pos = pos + 512 + (blks << 9)\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,io)\n"
+  bytes_push src "  self_b:bytes = file_read \"/proc/self/exe\" 14\n"
+  bytes_push src "  n = if self_b != 0 then (bytes_len self_b) else 0 end\n"
+  bytes_push src "  if n < 32; io_write 2 \"appimage: failed to read /proc/self/exe\\n\" 38; return 2; end\n"
+  bytes_push src "  ft = n - 24\n"
+  bytes_push src "  if (mem_eq ((bytes_ptr self_b) + ft) \"UAPPIMG2\" 8) == 0\n"
+  bytes_push src "    io_write 2 \"appimage: invalid UAPPIMG2 footer\\n\" 34\n"
+  bytes_push src "    return 3\n"
+  bytes_push src "  end\n"
+  bytes_push src "  pay_off = _u64le self_b (ft + 8)\n"
+  bytes_push src "  pay_len = _u64le self_b (ft + 16)\n"
+  bytes_push src "  if pay_off <= 0 || pay_len <= 0 || pay_off + pay_len > ft; return 4; end\n"
+  bytes_push src "  if (arg_count) >= 1 && (arg_len 0) == 18 && (mem_eq (arg_ptr 0) \"--appimage-extract\" 18) != 0\n"
+  bytes_push src "    root = bytes_new 16\n"
+  bytes_push src "    bytes_push root \"squashfs-root\" 13\n"
+  bytes_push src "    return _extract self_b pay_off pay_len root 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  tmp = bytes_new 48\n"
+  bytes_push src "  bytes_push tmp \"/tmp/ultra_appimg_\" 18\n"
+  bytes_push src "  bytes_push_i64 tmp ((clock_ns) & 0xFFFFFF)\n"
+  bytes_push src "  _extract self_b pay_off pay_len tmp 0\n"
+  bytes_push src "  cmd = bytes_new 256\n"
+  bytes_push src "  bytes_push cmd \"'\" 1\n"
+  bytes_push src "  bytes_push cmd (bytes_ptr tmp) (bytes_len tmp)\n"
+  bytes_push src "  bytes_push cmd \"/AppRun'\" 8\n"
+  bytes_push src "  out = bytes_new 4096\n"
+  bytes_push src "  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) out\n"
+  bytes_push src "  if (bytes_len out) > 0; io_write 1 (bytes_ptr out) (bytes_len out); end\n"
+  bytes_push src "  rmc = bytes_new 96\n"
+  bytes_push src "  bytes_push rmc \"rm -rf '\" 8\n"
+  bytes_push src "  bytes_push rmc (bytes_ptr tmp) (bytes_len tmp)\n"
+  bytes_push src "  bytes_push rmc \"'\" 1\n"
+  bytes_push src "  rmo = bytes_new 16\n"
+  bytes_push src "  _ = proc_exec (bytes_ptr rmc) (bytes_len rmc) rmo\n"
+  bytes_push src "  return rc\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr src) (bytes_len src)) != 1; return bytes_new 0; end
+  tid = if is_arm64 != 0 then 3 else 4 end // 3=linux-arm64, 4=linux-x86_64
+  return native_target_emit_profile_ex u tid 0 1
+end
+
+fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
+  argc = arg_count
+  if argc < 2
+    _cb_usage
+    return 1
+  end
+
+  fmt_b  = bytes_new 16
+  bin_b  = bytes_new 128
+  app_b  = bytes_new 128
+  out_b  = bytes_new 128
+  id_b   = bytes_new 64; bytes_push id_b "dev.ultralang.App"
+  name_b = bytes_new 64; bytes_push name_b "UltraLang App"
+  exec_b = bytes_new 64; bytes_push exec_b "ultraapp"
+  ver_b  = bytes_new 32; bytes_push ver_b "0.89"
+  arch_b = bytes_new 16; bytes_push arch_b "x86_64"
+  ico_b  = bytes_new 128
+  mnt_b  = bytes_new 64; bytes_push mnt_b "UltraLang <dev@ultralang.dev>"
+  dsc_b  = bytes_new 128; bytes_push dsc_b "Built with UltraLang"
+
+  i = 1
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if (str_eq ap al "--help") != 0 || (str_eq ap al "-h") != 0
+      _cb_usage
+      return 0
+    elif (str_eq ap al "--format") != 0 && i + 1 < argc
+      bytes_clear fmt_b; bytes_push fmt_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--binary") != 0 && i + 1 < argc
+      bytes_clear bin_b; bytes_push bin_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--app") != 0 && i + 1 < argc
+      bytes_clear app_b; bytes_push app_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--id") != 0 && i + 1 < argc
+      bytes_clear id_b; bytes_push id_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--name") != 0 && i + 1 < argc
+      bytes_clear name_b; bytes_push name_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--exec") != 0 && i + 1 < argc
+      bytes_clear exec_b; bytes_push exec_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--version") != 0 && i + 1 < argc
+      bytes_clear ver_b; bytes_push ver_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--arch") != 0 && i + 1 < argc
+      bytes_clear arch_b; bytes_push arch_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--icon") != 0 && i + 1 < argc
+      bytes_clear ico_b; bytes_push ico_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--maintainer") != 0 && i + 1 < argc
+      bytes_clear mnt_b; bytes_push mnt_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif (str_eq ap al "--description") != 0 && i + 1 < argc
+      bytes_clear dsc_b; bytes_push dsc_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    elif ((str_eq ap al "-o") != 0 || (str_eq ap al "--output") != 0) && i + 1 < argc
+      bytes_clear out_b; bytes_push out_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+    else
+      io_write 2 "ultrac bundle: unknown option '"
+      io_write 2 ap al
+      io_write 2 "'\n"
+      return 1
+    end
+  end
+
+  if (bytes_len fmt_b) == 0 || (bytes_len out_b) == 0
+    io_write 2 "ultrac bundle: requires --format <deb|rpm|appimage|dmg|pkg|msi|msix|zip> and -o <out>\n"
+    return 1
+  end
+
+  spec:PkgSpec = pkg_spec_new (bytes_ptr id_b) (bytes_len id_b) (bytes_ptr name_b) (bytes_len name_b) (bytes_ptr exec_b) (bytes_len exec_b)
+  spec.version     = ver_b
+  spec.arch        = arch_b
+  spec.maintainer  = mnt_b
+  spec.description = dsc_b
+  spec.binary_path = bin_b
+  spec.app_path    = app_b
+  spec.icon_path   = ico_b
+
+  fp = bytes_ptr fmt_b
+  fl = bytes_len fmt_b
+  op = bytes_ptr out_b
+  ol = bytes_len out_b
+  err_b = bytes_new 256
+  rc = -99
+
+  if (str_eq fp fl "deb") != 0
+    rc = pkg_build_deb spec op ol
+    if rc != 0; bytes_push err_b "failed to build .deb (check --binary path)"; end
+  elif (str_eq fp fl "rpm") != 0
+    rc = pkg_build_rpm spec op ol
+    if rc != 0; bytes_push err_b "failed to build .rpm (check --binary path)"; end
+  elif (str_eq fp fl "appimage") != 0
+    is_a64 = if (bytes_len arch_b) == 5 && (mem_eq (bytes_ptr arch_b) "arm64" 5) != 0 then 1 else 0 end
+    rt:bytes = _cb_compile_appimage_runtime is_a64
+    if (bytes_len rt) <= 0
+      rc = -20
+      bytes_push err_b "failed to compile AppImage ELF64 runtime"
+    else
+      rc = pkg_build_appimage spec rt op ol
+      if rc != 0; bytes_push err_b "failed to assemble AppImage (check --binary path)"; end
+    end
+  elif (str_eq fp fl "dmg") != 0
+    rc = pkg_build_dmg spec op ol err_b
+  elif (str_eq fp fl "pkg") != 0
+    rc = pkg_build_pkg spec op ol err_b
+  elif (str_eq fp fl "zip") != 0
+    rc = pkg_build_zip spec op ol
+    if rc != 0; bytes_push err_b "failed to build .zip (check --binary path)"; end
+  elif (str_eq fp fl "msi") != 0
+    rc = pkg_build_msi spec op ol err_b
+  elif (str_eq fp fl "msix") != 0
+    rc = pkg_build_msix spec op ol err_b
+  else
+    io_write 2 "ultrac bundle: unsupported format '"
+    io_write 2 fp fl
+    io_write 2 "' (expected deb|rpm|appimage|dmg|pkg|msi|msix|zip)\n"
+    return 1
+  end
+
+  if rc != 0
+    io_write 2 "ultrac bundle ("
+    io_write 2 fp fl
+    io_write 2 "): "
+    if (bytes_len err_b) > 0
+      io_write 2 (bytes_ptr err_b) (bytes_len err_b)
+    else
+      io_write 2 "failed"
+    end
+    io_write 2 "\n"
+    return 1
+  end
+  return 0
+end
