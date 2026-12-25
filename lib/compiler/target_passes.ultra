@@ -302,12 +302,12 @@ fn target_pass_analyze_short_circuit (cv:vec, start_pc, n_insns, nl, ar, allow_n
           dead_sc[pi] = 1
         end
       end
-    elif (pop == 37 || pop == 35) && pi > 0 && dead_sc[pi - 1] == 0
+    elif pop == 37 && pi > 0 && dead_sc[pi - 1] == 0
       prev_p = start_pc + ((pi - 1) << 2)
-      if pop == 37 && cv[prev_p] == 38 && cv[prev_p + 1] == pa && cv[prev_p + 2] == pb && cv[prev_p + 3] == pdst
-        dead_sc[pi] = 1
-      elif pop == 35 && cv[prev_p] == 36 && cv[prev_p + 1] == pa && cv[prev_p + 2] == pb && cv[prev_p + 3] == pdst
-        dead_sc[pi] = 1
+      if cv[prev_p] == 38 && cv[prev_p + 1] == pa && cv[prev_p + 2] == pb && cv[prev_p + 3] == pdst
+        if (__tp_peep_is_nonnull_arr cv start_pc nl ar def_cnt first_def_idx pa pi) != 0
+          dead_sc[pi] = 1
+        end
       end
     end
   end
@@ -3179,10 +3179,49 @@ end
 // Next non-`OP_CONST` instruction index strictly inside the same basic block (`is_target == 0`).
 fn __tp_peep_next_nc (cv:vec, start_pc, n_insns, is_target:i64[], idx) -> i64 effects(read)
   j = idx + 1
-  while j < n_insns && is_target[j] == 0 && cv[start_pc + (j << 2)] == 1
-    j += 1
+  while j < n_insns && is_target[j] == 0
+    jp = start_pc + (j << 2)
+    jop = cv[jp]
+    if jop == 1 || (jop == 2 && cv[jp + 1] == cv[jp + 2])
+      j += 1
+    else
+      break
+    end
   end
   return j
+end
+
+// Return 1 iff slot `s` is proven non-null strictly before `idx` (local `array`/`alloc`/data addr).
+// Required for sound load-after-store forwarding because `ARR_SET` on NULL is a silent no-op in UltraLang.
+fn __tp_peep_is_nonnull_arr (cv:vec, start_pc, nl, ar, def_cnt:i64[], first_def_idx:i64[], s, idx) -> i64 effects(read)
+  if s >= ar && s < nl && def_cnt[s] == 1
+    di = first_def_idx[s]
+    if di >= 0 && di < idx
+      dp = start_pc + (di << 2)
+      dop = cv[dp]
+      if dop == 34 || dop == 46
+        return 1
+      end
+      if dop == 45 && (cv[dp + 2] == 44 || cv[dp + 2] == 45)
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+// Return 1 iff no instruction in `(i, j)` overwrites `slot`.
+fn __tp_peep_slot_undef_between (cv:vec, start_pc, i, j, slot) -> i64 effects(read)
+  k = i + 1
+  while k < j
+    kp = start_pc + (k << 2)
+    kop = cv[kp]
+    if kop == 1 && cv[kp + 1] == slot
+      return 0
+    end
+    k += 1
+  end
+  return 1
 end
 
 // Look up a single-def constant value for slot `s` defined strictly before `idx`.
@@ -3255,7 +3294,137 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
         end
       end
 
-      // Rule 2: Bitfield insert `(v << s) | d` with constant shift `0 < s < 64`
+      // Rule 2a-3insn: 3-insn bitfield insert `(d & ~(m << s)) | (x << s)` where `x` is proven masked to `m` (e.g. `x = v & m` or `ARR_GET_U8` for `w == 8`) -> ARM64 `BFI`!
+      if op == 14 && dst >= ar && dst < nl && def_cnt[dst] == 1 && op1 == 17 && d1 >= ar && d1 < nl && def_cnt[d1] == 1
+        j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+        if j2 < n_insns && is_target[j2] == 0
+          p2 = start_pc + (j2 << 2)
+          if cv[p2] == 15 && ((cv[p2 + 2] == dst && cv[p2 + 3] == d1) || (cv[p2 + 2] == d1 && cv[p2 + 3] == dst))
+            sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+            if cok[0] != 0 && sv >= 0 && sv < 64
+              cm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+              d_s = a
+              if cok[0] == 0
+                cm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
+                d_s = b
+              end
+              if cok[0] != 0
+                // Check if `~cm` is a shifted low-bit mask `((1 << w) - 1) << sv`
+                inv_cm = 0 - 1 - cm
+                w = __tp_peep_shifted_mask_w inv_cm sv
+                if w > 0 && (sv + w) <= 64 && a1 >= 0 && a1 < nl
+                  // Verify `a1` is already masked to `(1 << w) - 1` (single-def `v & m` or `ARR_GET_U8` when `w == 8`)
+                  v_ok = 0
+                  v_src = a1
+                  if a1 >= ar && def_cnt[a1] == 1
+                    xdi = first_def_idx[a1]
+                    if xdi >= 0 && xdi < j1
+                      xp = start_pc + (xdi << 2)
+                      xop = cv[xp]
+                      if xop == 39 && w == 8
+                        v_ok = 1
+                      elif xop == 14
+                        low_m = __tp_peep_ushr inv_cm sv
+                        xm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[xp + 3] xdi cok
+                        if cok[0] != 0 && xm == low_m
+                          v_ok = 1
+                        else
+                          xm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[xp + 2] xdi cok
+                          if cok[0] != 0 && xm == low_m; v_ok = 1; end
+                        end
+                      end
+                    end
+                  end
+                  if v_ok != 0 && (__tp_peep_slot_undef_between cv start_pc i j2 d_s) != 0 && (__tp_peep_slot_undef_between cv start_pc i j2 v_src) != 0
+                    pk[i] = 2; pa1[i] = sv | (w << 8) | (1 << 16); pa2[i] = (d_s & 0xFFFFFFFF) | (v_src << 32); pe[i] = j2
+                    hits += 1
+                    if stats != 0; stats[0] += 1; stats[2] += 1; end
+                    i = j2 + 1; continue
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      // Rule 2a: Full bitfield insert `((d & ~(m << s)) | ((v & m) << s))` (either order) -> ARM64 `BFI`!
+      if op == 14 && dst >= ar && dst < nl && def_cnt[dst] == 1 && op1 == 14 && d1 >= ar && d1 < nl && def_cnt[d1] == 1
+        j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+        j3 = if j2 < n_insns && is_target[j2] == 0 then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+        if j3 < n_insns && is_target[j2] == 0 && is_target[j3] == 0
+          p2 = start_pc + (j2 << 2); p3 = start_pc + (j3 << 2)
+          op2 = cv[p2]; d2 = cv[p2 + 1]; a2 = cv[p2 + 2]; b2 = cv[p2 + 3]
+          op3 = cv[p3]; a3 = cv[p3 + 2]; b3 = cv[p3 + 3]
+          if op2 == 17 && a2 == d1 && d2 >= ar && d2 < nl && def_cnt[d2] == 1 && op3 == 15 && ((a3 == dst && b3 == d2) || (a3 == d2 && b3 == dst))
+            sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b2 j2 cok
+            if cok[0] != 0 && sv >= 0 && sv < 64
+              mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+              v_s = a1
+              if cok[0] == 0
+                mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a1 j1 cok
+                v_s = b1
+              end
+              if cok[0] != 0
+                w = __tp_peep_low_mask_w mv
+                if w > 0 && (sv + w) <= 64
+                  cm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+                  d_s = a
+                  if cok[0] == 0
+                    cm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
+                    d_s = b
+                  end
+                  if cok[0] != 0 && cm == (0 - 1 - (mv << sv)) && (__tp_peep_slot_undef_between cv start_pc i j3 d_s) != 0 && (__tp_peep_slot_undef_between cv start_pc i j3 v_s) != 0
+                    pk[i] = 2; pa1[i] = sv | (w << 8) | (1 << 16); pa2[i] = (d_s & 0xFFFFFFFF) | (v_s << 32); pe[i] = j3
+                    hits += 1
+                    if stats != 0; stats[0] += 1; stats[2] += 1; end
+                    i = j3 + 1; continue
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      if op == 14 && dst >= ar && dst < nl && def_cnt[dst] == 1 && op1 == 17 && a1 == dst && d1 >= ar && d1 < nl && def_cnt[d1] == 1
+        j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+        j3 = if j2 < n_insns && is_target[j2] == 0 then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+        if j3 < n_insns && is_target[j2] == 0 && is_target[j3] == 0
+          p2 = start_pc + (j2 << 2); p3 = start_pc + (j3 << 2)
+          op2 = cv[p2]; d2 = cv[p2 + 1]; a2 = cv[p2 + 2]; b2 = cv[p2 + 3]
+          op3 = cv[p3]; a3 = cv[p3 + 2]; b3 = cv[p3 + 3]
+          if op2 == 14 && d2 >= ar && d2 < nl && def_cnt[d2] == 1 && op3 == 15 && ((a3 == d1 && b3 == d2) || (a3 == d2 && b3 == d1))
+            sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+            if cok[0] != 0 && sv >= 0 && sv < 64
+              mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+              v_s = a
+              if cok[0] == 0
+                mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
+                v_s = b
+              end
+              if cok[0] != 0
+                w = __tp_peep_low_mask_w mv
+                if w > 0 && (sv + w) <= 64
+                  cm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b2 j2 cok
+                  d_s = a2
+                  if cok[0] == 0
+                    cm = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a2 j2 cok
+                    d_s = b2
+                  end
+                  if cok[0] != 0 && cm == (0 - 1 - (mv << sv)) && (__tp_peep_slot_undef_between cv start_pc i j3 d_s) != 0 && (__tp_peep_slot_undef_between cv start_pc i j3 v_s) != 0
+                    pk[i] = 2; pa1[i] = sv | (w << 8) | (1 << 16); pa2[i] = (d_s & 0xFFFFFFFF) | (v_s << 32); pe[i] = j3
+                    hits += 1
+                    if stats != 0; stats[0] += 1; stats[2] += 1; end
+                    i = j3 + 1; continue
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      // Rule 2b: Bitfield insert `(v << s) | d` with constant shift `0 < s < 64`
       if op == 17 && op1 == 15 && (a1 == dst || b1 == dst)
         sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
         if cok[0] != 0 && sv > 0 && sv < 64
@@ -3304,16 +3473,23 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
         i = j1 + 1; continue
       end
 
-      // Rule 6: Unsigned add overflow check (`s = a + b; ult(s, a)` / `ult(s, b)` / `ugt(a, s)` / `ugt(b, s)`)
+      // Rule 6: Unsigned add overflow check (`s = a + b; ult(s, a)` / `ult(s, b)` / `ugt(a, s)` / `ugt(b, s)`, + optional `JZ`)
       if op == 3
         is_uadd = 0
         if op1 == 49 && a1 == dst && (b1 == a || b1 == b); is_uadd = 1; end
         if op1 == 51 && b1 == dst && (a1 == a || a1 == b); is_uadd = 1; end
         if is_uadd != 0
-          pk[i] = 6; pa1[i] = a; pa2[i] = b; pe[i] = j1
+          u_end = j1
+          u_jz = 0
+          j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+          if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 27 && cv[start_pc + (j2 << 2) + 1] == d1 && d1 >= ar && d1 < nl && def_cnt[d1] == 1
+            u_end = j2
+            u_jz = 1
+          end
+          pk[i] = 6; pa1[i] = d1; pa2[i] = u_jz; pe[i] = u_end
           hits += 1
           if stats != 0; stats[0] += 1; stats[6] += 1; end
-          i = j1 + 1; continue
+          i = u_end + 1; continue
         end
       end
 
@@ -3332,7 +3508,13 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
         end
       end
 
-      // Rule 8a: `(x & m) == 0` / `!= 0` feeding `JZ` (flag reuse)
+      // Rule 8a: `(x & m)` feeding `JZ` directly or via `(t == 0)` / `(t != 0)` (flag reuse)
+      if op == 14 && op1 == 27 && d1 == dst && dst >= ar && dst < nl && def_cnt[dst] == 1
+        pk[i] = 8; pa1[i] = 9; pa2[i] = dst; pe[i] = j1
+        hits += 1
+        if stats != 0; stats[0] += 1; stats[8] += 1; end
+        i = j1 + 1; continue
+      end
       if op == 14 && (op1 == 8 || op1 == 9) && (a1 == dst || b1 == dst)
         zslot = if a1 == dst then b1 else a1 end
         zv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx zslot j1 cok
@@ -3431,19 +3613,19 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
       end
     end
 
-    // Rule 9: Redundant load-after-store within 6 insns in same basic block
-    if op == 38 || op == 40 || op == 42 || op == 36
+    // Rule 9: Redundant load-after-store within 6 insns in same basic block (only on proven non-null array!)
+    if (op == 38 || op == 40 || op == 42) && (__tp_peep_is_nonnull_arr cv start_pc nl ar def_cnt first_def_idx dst i) != 0
       ld_op = op - 1
       khi = if i + 7 < n_insns then (i + 7) else n_insns end
       for j in (i + 1)..khi
         if is_target[j] != 0; break; end
         jpc = start_pc + (j << 2); jop = cv[jpc]; jdst = cv[jpc + 1]; ja = cv[jpc + 2]; jb = cv[jpc + 3]
-        if jop == 26 || jop == 27 || jop == 29 || jop == 30 || jop == 33 || jop == 36 || jop == 38 || jop == 40 || jop == 42 || jop == 45 || (jop >= 53 && jop <= 61)
+        if jop == 26 || jop == 27 || jop == 29 || jop == 30 || jop == 33 || jop == 38 || jop == 40 || jop == 42 || jop == 44 || jop == 45 || jop == 64 || (jop >= 53 && jop <= 61)
           break
         end
         if jop == ld_op && ja == dst
           idx_eq = if jb == a then 1 else 0 end
-          if idx_eq == 0 && op != 36
+          if idx_eq == 0
             ka = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
             ca = cok[0]
             kb = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx jb j cok
@@ -3678,12 +3860,12 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
                       is_lt = if op == 10 || op == 11 then 1 else 0 end
                       use_min = if (is_lt != 0 && ta == a) || (is_lt == 0 && ta == b) then 1 else 0 end
                       new_op = if use_min != 0 then 21 else 22 end
-                      // Emit single `OP_MIN`/`OP_MAX` at `i`, NOP out `j1`, `j2`, `j3`, `j4`!
+                      // Emit single `OP_MIN`/`OP_MAX` at `i`, NOP out `j1`, `j2`, `j3`, `j4` using dead `dst`!
                       cv[pc] = new_op; cv[pc + 1] = mdst; cv[pc + 2] = a; cv[pc + 3] = b
-                      __tp_peep_nop cv start_pc j1 mdst
-                      __tp_peep_nop cv start_pc j2 mdst
-                      __tp_peep_nop cv start_pc j3 mdst
-                      __tp_peep_nop cv start_pc j4 mdst
+                      __tp_peep_nop cv start_pc j1 dst
+                      __tp_peep_nop cv start_pc j2 dst
+                      __tp_peep_nop cv start_pc j3 dst
+                      __tp_peep_nop cv start_pc j4 dst
                       iter_hits += 1
                       rk = if use_min != 0 then 3 else 4 end
                       if stats != 0; stats[0] += 1; stats[rk] += 1; end
@@ -3724,7 +3906,7 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
               d2 = cv[p2 + 1]
               if d2 >= ar && d2 < nl && def_cnt[d2] == 1 && use_cnt[d2] == 1 && ((cv[p3 + 2] == d1 && cv[p3 + 3] == d2) || (cv[p3 + 2] == d2 && cv[p3 + 3] == d1))
                 d3 = cv[p3 + 1]
-                __tp_peep_nop cv start_pc j2 d1
+                __tp_peep_nop cv start_pc j2 d2
                 cv[p3] = 2; cv[p3 + 1] = d3; cv[p3 + 2] = d1; cv[p3 + 3] = 0
                 iter_hits += 1
                 if stats != 0; stats[0] += 1; stats[6] += 1; end
@@ -3745,8 +3927,8 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
                 d2 = cv[p2 + 1]
                 res_k = if cv[p2] == 9 then 0 else 1 end
                 cv[pc] = 1; cv[pc + 1] = d2; cv[pc + 2] = res_k; cv[pc + 3] = 0
-                __tp_peep_nop cv start_pc j1 d2
-                __tp_peep_nop cv start_pc j2 d2
+                __tp_peep_nop cv start_pc j1 dst
+                __tp_peep_nop cv start_pc j2 d1
                 iter_hits += 1
                 if stats != 0; stats[0] += 1; stats[7] += 1; end
                 i = j2 + 1; continue
@@ -3762,7 +3944,7 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
           if cok[0] != 0 && zv == 0
             j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
             if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 27 && cv[start_pc + (j2 << 2) + 1] == d1
-              __tp_peep_nop cv start_pc j1 dst
+              __tp_peep_nop cv start_pc j1 d1
               cv[start_pc + (j2 << 2) + 1] = dst
               iter_hits += 1
               if stats != 0; stats[0] += 1; stats[8] += 1; end
@@ -3789,7 +3971,7 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
               if invert != 0
                 cv[pc] = __tp_peep_invert_cmp op
               end
-              __tp_peep_nop cv start_pc j1 dst
+              __tp_peep_nop cv start_pc j1 d1
               cv[start_pc + (j2 << 2) + 1] = dst
               iter_hits += 1
               if stats != 0; stats[0] += 1; stats[8] += 1; end
@@ -3804,11 +3986,11 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
           c1 = cok[0]
           ms2 = if a1 == dst then b1 else a1 end
           m2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx ms2 j1 cok
-          if c1 != 0 && cok[0] != 0 && ms2 >= ar && def_cnt[ms2] == 1 && use_cnt[ms2] == 1 && a != ms2
+          if c1 != 0 && cok[0] != 0 && ms2 >= ar && def_cnt[ms2] == 1 && use_cnt[ms2] == 1 && a != ms2 && (__tp_peep_slot_undef_between cv start_pc i j1 a) != 0
             mdi2 = first_def_idx[ms2]
             cv[start_pc + (mdi2 << 2) + 2] = m1 & m2
             cv[p1] = 14; cv[p1 + 1] = d1; cv[p1 + 2] = a; cv[p1 + 3] = ms2
-            __tp_peep_nop cv start_pc i a
+            __tp_peep_nop cv start_pc i dst
             iter_hits += 1
             if stats != 0; stats[0] += 1; stats[10] += 1; end
             i = j1 + 1; continue
@@ -3826,7 +4008,7 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
                 sh2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[p2 + 3] j2 cok
                 if cok[0] != 0 && sh2 == 32
                   d2 = cv[p2 + 1]
-                  __tp_peep_nop cv start_pc j1 dst
+                  __tp_peep_nop cv start_pc j1 d1
                   cv[p2] = 2; cv[p2 + 1] = d2; cv[p2 + 2] = dst; cv[p2 + 3] = 0
                   iter_hits += 1
                   if stats != 0; stats[0] += 1; stats[10] += 1; end
@@ -3853,7 +4035,7 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
                 c3 = cok[0]
                 sh4 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[p3 + 3] j3 cok
                 if c3 != 0 && cok[0] != 0 && sh3 == sh1 && sh4 == sh1
-                  __tp_peep_nop cv start_pc j2 d1
+                  __tp_peep_nop cv start_pc j2 d2
                   cv[p3] = 2; cv[p3 + 1] = d3; cv[p3 + 2] = d1; cv[p3 + 3] = 0
                   iter_hits += 1
                   if stats != 0; stats[0] += 1; stats[10] += 1; end
@@ -3869,11 +4051,11 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
           s1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
           c1 = cok[0]
           s2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
-          if c1 != 0 && cok[0] != 0 && s1 >= 0 && s2 >= 0 && (s1 + s2) < 64 && b1 >= ar && def_cnt[b1] == 1 && use_cnt[b1] == 1 && a != b1
+          if c1 != 0 && cok[0] != 0 && s1 >= 0 && s2 >= 0 && (s1 + s2) < 64 && b1 >= ar && def_cnt[b1] == 1 && use_cnt[b1] == 1 && a != b1 && (__tp_peep_slot_undef_between cv start_pc i j1 a) != 0
             sdi2 = first_def_idx[b1]
             cv[start_pc + (sdi2 << 2) + 2] = s1 + s2
             cv[p1] = op; cv[p1 + 1] = d1; cv[p1 + 2] = a; cv[p1 + 3] = b1
-            __tp_peep_nop cv start_pc i a
+            __tp_peep_nop cv start_pc i dst
             iter_hits += 1
             if stats != 0; stats[0] += 1; stats[11] += 1; end
             i = j1 + 1; continue
@@ -3881,19 +4063,19 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
         end
       end
 
-      // Rule 9: Redundant load-after-store (`ARR_SET_I64 -> ARR_GET_I64` or `STORE -> LOAD`) -> `MOV dst, val`
-      if op == 38 || op == 36
+      // Rule 9: Redundant load-after-store (`ARR_SET_I64 -> ARR_GET_I64` on proven non-null array) -> `MOV dst, val`
+      if op == 38 && (__tp_peep_is_nonnull_arr cv start_pc nl ar def_cnt first_def_idx dst i) != 0
         ld_op = op - 1
         khi = if i + 7 < n_insns then (i + 7) else n_insns end
         for j in (i + 1)..khi
           if is_target[j] != 0; break; end
           jpc = start_pc + (j << 2); jop = cv[jpc]; jdst = cv[jpc + 1]; ja = cv[jpc + 2]; jb = cv[jpc + 3]
-          if jop == 26 || jop == 27 || jop == 29 || jop == 30 || jop == 33 || jop == 36 || jop == 38 || jop == 40 || jop == 42 || jop == 45 || (jop >= 53 && jop <= 61)
+          if jop == 26 || jop == 27 || jop == 29 || jop == 30 || jop == 33 || jop == 38 || jop == 40 || jop == 42 || jop == 44 || jop == 45 || jop == 64 || (jop >= 53 && jop <= 61)
             break
           end
           if jop == ld_op && ja == dst && jdst >= 0 && jdst < nl && b >= 0 && b < nl
             idx_eq = if jb == a then 1 else 0 end
-            if idx_eq == 0 && op != 36
+            if idx_eq == 0
               ka = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
               ca = cok[0]
               kb = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx jb j cok

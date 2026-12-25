@@ -6,8 +6,11 @@
 // differential VM + ARM64/x86_64 `--verify-opt` equivalence, Wasm emission, and negative guards.
 
 use compiler/ir
+use compiler/range
 use compiler/target_passes
 use compiler/verify
+use compiler/arm64
+use compiler/x86_64
 use compiler/wasm
 
 fn _ps_has_op (u:UltraEnv, fid, want_op) -> i64 effects(read)
@@ -311,4 +314,108 @@ test peephole_negative_safety_guards
   st3 = array i64 16
   _ps_rewrite_all u3 1 st3
   assert_eq st3[11] 0
+end
+
+// Helper functions compiled natively by the Wave-2 backend to exercise live ARM64/x86_64
+// hardware lowering of UBFX, BFI, ADDS+CSET/B.CC, TST+B.EQ/NE, and zero-imm CSEL/CMOV!
+fn _ps_live_bfi (d: i64, v: i64) -> i64 effects(pure)
+  r1 = (d & (-65281)) | ((v & 255) << 8)
+  r2 = (r1 & (-16711681)) | ((v & 255) << 16)
+  return r2
+end
+
+fn _ps_live_uadd_cset (a: i64, b: i64) -> i64 effects(pure)
+  s = a + b
+  return ult(s, a)
+end
+
+fn _ps_live_uadd_br (a: i64, b: i64) -> i64 effects(pure)
+  s = a + b
+  if ult(s, a)
+    return s + 100
+  end
+  return s
+end
+
+fn _ps_live_tst_br (x: i64) -> i64 effects(pure)
+  r = 0
+  if (x & 7) != 0; r = r + 1; end
+  if (x & 15) == 0; r = r + 2; end
+  if (x & 0xFF) != 0; r = r + 4; end
+  return r
+end
+
+fn _ps_live_clamp0 (x: i64) -> i64 effects(pure)
+  z:i64 = 0
+  t = if x > z then x else z end
+  hi:i64 = 255
+  return if t < hi then t else hi end
+end
+
+test peephole_wave2_pipeline_and_backend_lowering
+  // 1. Live native execution of UBFX, BFI, ADDS+CSET, ADDS+B.CC, TST+B.EQ/NE, CSEL XZR
+  assert_eq (_ps_live_bfi 0x123456789ABCDEF0 0xAB) 0x123456789AABABF0
+  assert_eq (_ps_live_bfi (-1) 0) (-16776961)
+  assert_eq (_ps_live_bfi 0x0000000000000055 0x1234) 0x0000000000343455
+  // Aliasing d == v
+  assert_eq (_ps_live_bfi 0x000000000000007F 0x000000000000007F) 0x00000000007F7F7F
+
+  // UADD overflow corner cases
+  assert_eq (_ps_live_uadd_cset 0 0) 0
+  assert_eq (_ps_live_uadd_cset 0x7FFFFFFFFFFFFFFF 1) 0
+  assert_eq (_ps_live_uadd_cset (-1) 1) 1
+  assert_eq (_ps_live_uadd_cset (1 << 63) (1 << 63)) 1
+  assert_eq (_ps_live_uadd_br 10 20) 30
+  assert_eq (_ps_live_uadd_br (-1) 5) 104
+  assert_eq (_ps_live_uadd_br (1 << 63) (1 << 63)) 100
+
+  // Multi-bit mask TST+B.EQ/NE corner cases
+  assert_eq (_ps_live_tst_br 0) 2
+  assert_eq (_ps_live_tst_br 16) 6
+  assert_eq (_ps_live_tst_br 8) 4
+  assert_eq (_ps_live_tst_br 3) 5
+  assert_eq (_ps_live_tst_br 256) 2
+
+  // Branchless clamp with 0 (CSEL XZR)
+  assert_eq (_ps_live_clamp0 (-99)) 0
+  assert_eq (_ps_live_clamp0 0) 0
+  assert_eq (_ps_live_clamp0 42) 42
+  assert_eq (_ps_live_clamp0 999) 255
+
+  // 2. Verify ultra_opt_range_env_live_ex pipeline wiring + off-switch (0 vs 1)
+  src = bytes_new 1024
+  bytes_push src "fn w2_all (d: i64, v: i64, a: i64, b: i64) -> i64 effects(pure)\n"
+  bytes_push src "  e = (d >> 8) & 255\n"
+  bytes_push src "  ins = (d & (-65281)) | ((v & 255) << 8)\n"
+  bytes_push src "  s = a + b\n"
+  bytes_push src "  ov = ult(s, a)\n"
+  bytes_push src "  m = if a < b then a else b end\n"
+  bytes_push src "  r = e + ins + ov + m\n"
+  bytes_push src "  if (d & 7) != 0; r = r + 1; end\n"
+  bytes_push src "  if (d & 15) == 0; r = r + 2; end\n"
+  bytes_push src "  return r\n"
+  bytes_push src "end\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n  return w2_all 0x12345678 0xAB 10 20\nend\n"
+  u_off:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_off (bytes_as_ptr src) (bytes_len src)) 1
+  ultra_opt_range_env_live_ex u_off 0 0
+  // Off-switch leaves original SHR (18) and diamond (no OP_MIN 21)
+  assert_eq (_ps_has_op u_off 0 18) 1
+  assert_eq (_ps_has_op u_off 0 21) 0
+
+  u_on:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_on (bytes_as_ptr src) (bytes_len src)) 1
+  ultra_opt_range_env_live_ex u_on 0 1
+  // Pipeline-wired ON rewrites SHR -> USHR (48) and diamond -> OP_MIN (21)
+  assert_eq (_ps_has_op u_on 0 48) 1
+  assert_eq (_ps_has_op u_on 0 21) 1
+
+  // Verify ARM64 + x86_64 `--verify-opt` + Wasm emit cleanly on the pipeline-optimized env
+  u_on.verify_opt = 1
+  a64_bin:bytes = ultra_emit_native_arm64 u_on
+  assert (a64_bin != 0 && (bytes_len a64_bin) > 0)
+  x64_bin:bytes = ultra_emit_native_x86_64 u_on
+  assert (x64_bin != 0 && (bytes_len x64_bin) > 0)
+  w_bin:bytes = ultra_emit_native_wasm u_on
+  assert (w_bin != 0 && (bytes_len w_bin) >= 8 && w_bin[0] == 0 && w_bin[1] == 97 && w_bin[2] == 115 && w_bin[3] == 109)
 end
