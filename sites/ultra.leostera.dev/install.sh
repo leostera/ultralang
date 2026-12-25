@@ -3,22 +3,30 @@
 # Usage:
 #   curl -fsSL https://ultra.leostera.dev/install.sh | sh
 #   curl -fsSL https://ultra.leostera.dev/install.sh | sh -s -- --version v0.89
+#   curl -fsSL https://ultra.leostera.dev/install.sh | sh -s -- --version v0.89 --prefix "$HOME/.local"
 #
-# Optional environment variables:
-#   ULTRA_INSTALL_DIR  Destination bin directory (default: $HOME/.local/bin)
-#   ULTRA_SHARE_DIR    Destination share directory (default: <prefix>/share/ultralang)
-#   ULTRA_VERSION      Release tag to install, e.g. v0.89 (default: latest)
-#   ULTRA_LIBC         Override Linux libc detection: glibc | musl
-#   ULTRA_REPO         GitHub repository (default: leostera/ultralang)
-#   ULTRA_ARCHIVE      Install from a local .tar.gz archive instead of downloading
-#   ULTRA_SHA256SUMS   Optional local SHA256SUMS file to verify ULTRA_ARCHIVE against
+# Flags (preferred; legacy ULTRA_* env vars remain supported as silent back-compat):
+#   --version <tag>       Release tag to install, e.g. v0.89 (default: latest)
+#   --prefix <dir>        Install prefix (<dir>/bin and <dir>/share/ultralang)
+#   --install-dir <dir>   Destination bin directory (default: $HOME/.local/bin)
+#   --share-dir <dir>     Destination share directory (default: <prefix>/share/ultralang)
+#   --lib-dir <dir>       Destination stdlib directory (default: <share-dir>/lib)
+#   --libc <glibc|musl>   Override Linux libc detection
+#   --repo <owner/name>   GitHub repository (default: leostera/ultralang)
+#   --archive <path>      Install from a local .tar.gz archive
+#   --sha256sums <path>   Local SHA256SUMS file to verify --archive against
 
 set -eu
 
 REPO="${ULTRA_REPO:-leostera/ultralang}"
 VERSION="${ULTRA_VERSION:-latest}"
+PREFIX=""
 INSTALL_DIR="${ULTRA_INSTALL_DIR:-${HOME}/.local/bin}"
+INSTALL_DIR_FLAG=0
 SHARE_DIR="${ULTRA_SHARE_DIR:-}"
+SHARE_DIR_FLAG=0
+LIB_DIR=""
+LIBC_OVERRIDE="${ULTRA_LIBC:-}"
 LOCAL_ARCHIVE="${ULTRA_ARCHIVE:-}"
 LOCAL_SUMS="${ULTRA_SHA256SUMS:-}"
 
@@ -96,14 +104,14 @@ detect_arch() {
 }
 
 detect_libc() {
-  if [ -n "${ULTRA_LIBC:-}" ]; then
-    case "$ULTRA_LIBC" in
+  if [ -n "${LIBC_OVERRIDE:-}" ]; then
+    case "$LIBC_OVERRIDE" in
       glibc | musl)
-        printf '%s' "$ULTRA_LIBC"
+        printf '%s' "$LIBC_OVERRIDE"
         return 0
         ;;
       *)
-        err "invalid ULTRA_LIBC='${ULTRA_LIBC}' (expected 'glibc' or 'musl')"
+        err "invalid --libc='${LIBC_OVERRIDE}' (expected 'glibc' or 'musl')"
         ;;
     esac
   fi
@@ -141,7 +149,7 @@ validate_version_tag() {
   tag="$1"
   # Accept two-part (v0.89) and legacy three-part (v0.88.2) version tags.
   if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
-    err "invalid ULTRA_VERSION='${VERSION}' (expected 'latest', 'vMAJOR.MINOR' such as v0.89, or legacy 'vMAJOR.MINOR.PATCH')"
+    err "invalid --version='${VERSION}' (expected 'latest', 'vMAJOR.MINOR' such as v0.89, or legacy 'vMAJOR.MINOR.PATCH')"
   fi
 }
 
@@ -316,14 +324,19 @@ EOF
 }
 
 usage() {
-  say "Usage: install.sh [--version <tag>] [--help]"
+  say "Usage: install.sh [options]"
   say ""
   say "Options:"
-  say "  --version <tag>   Release tag to install, e.g. v0.89 or 0.89 (default: latest)"
-  say "  -h, --help        Show this help message"
-  say ""
-  say "Environment variables:"
-  say "  ULTRA_VERSION, ULTRA_INSTALL_DIR, ULTRA_SHARE_DIR, ULTRA_LIBC, ULTRA_REPO"
+  say "  --version <tag>       Release tag to install, e.g. v0.89 or 0.89 (default: latest)"
+  say "  --prefix <dir>        Install prefix (<dir>/bin and <dir>/share/ultralang)"
+  say "  --install-dir <dir>   Destination bin directory (default: \$HOME/.local/bin)"
+  say "  --share-dir <dir>     Destination share directory (default: <prefix>/share/ultralang)"
+  say "  --lib-dir <dir>       Destination stdlib directory (default: <share-dir>/lib)"
+  say "  --libc <glibc|musl>   Override Linux libc detection"
+  say "  --repo <owner/name>   GitHub repository (default: leostera/ultralang)"
+  say "  --archive <path>      Install from a local .tar.gz archive"
+  say "  --sha256sums <path>   Local SHA256SUMS file to verify --archive against"
+  say "  -h, --help            Show this help message"
 }
 
 parse_args() {
@@ -341,6 +354,106 @@ parse_args() {
         VERSION="$val"
         shift
         ;;
+      --prefix)
+        [ "$#" -ge 2 ] || err "missing value for --prefix"
+        [ -n "$2" ] || err "empty value for --prefix"
+        PREFIX="${2%/}"
+        shift 2
+        ;;
+      --prefix=*)
+        val="${1#--prefix=}"
+        [ -n "$val" ] || err "empty value for --prefix"
+        PREFIX="${val%/}"
+        shift
+        ;;
+      --install-dir)
+        [ "$#" -ge 2 ] || err "missing value for --install-dir"
+        [ -n "$2" ] || err "empty value for --install-dir"
+        INSTALL_DIR="$2"
+        INSTALL_DIR_FLAG=1
+        shift 2
+        ;;
+      --install-dir=*)
+        val="${1#--install-dir=}"
+        [ -n "$val" ] || err "empty value for --install-dir"
+        INSTALL_DIR="$val"
+        INSTALL_DIR_FLAG=1
+        shift
+        ;;
+      --share-dir)
+        [ "$#" -ge 2 ] || err "missing value for --share-dir"
+        [ -n "$2" ] || err "empty value for --share-dir"
+        SHARE_DIR="$2"
+        SHARE_DIR_FLAG=1
+        shift 2
+        ;;
+      --share-dir=*)
+        val="${1#--share-dir=}"
+        [ -n "$val" ] || err "empty value for --share-dir"
+        SHARE_DIR="$val"
+        SHARE_DIR_FLAG=1
+        shift
+        ;;
+      --lib-dir)
+        [ "$#" -ge 2 ] || err "missing value for --lib-dir"
+        [ -n "$2" ] || err "empty value for --lib-dir"
+        LIB_DIR="$2"
+        shift 2
+        ;;
+      --lib-dir=*)
+        val="${1#--lib-dir=}"
+        [ -n "$val" ] || err "empty value for --lib-dir"
+        LIB_DIR="$val"
+        shift
+        ;;
+      --libc)
+        [ "$#" -ge 2 ] || err "missing value for --libc"
+        [ -n "$2" ] || err "empty value for --libc"
+        LIBC_OVERRIDE="$2"
+        shift 2
+        ;;
+      --libc=*)
+        val="${1#--libc=}"
+        [ -n "$val" ] || err "empty value for --libc"
+        LIBC_OVERRIDE="$val"
+        shift
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || err "missing value for --repo"
+        [ -n "$2" ] || err "empty value for --repo"
+        REPO="$2"
+        shift 2
+        ;;
+      --repo=*)
+        val="${1#--repo=}"
+        [ -n "$val" ] || err "empty value for --repo"
+        REPO="$val"
+        shift
+        ;;
+      --archive)
+        [ "$#" -ge 2 ] || err "missing value for --archive"
+        [ -n "$2" ] || err "empty value for --archive"
+        LOCAL_ARCHIVE="$2"
+        shift 2
+        ;;
+      --archive=*)
+        val="${1#--archive=}"
+        [ -n "$val" ] || err "empty value for --archive"
+        LOCAL_ARCHIVE="$val"
+        shift
+        ;;
+      --sha256sums)
+        [ "$#" -ge 2 ] || err "missing value for --sha256sums"
+        [ -n "$2" ] || err "empty value for --sha256sums"
+        LOCAL_SUMS="$2"
+        shift 2
+        ;;
+      --sha256sums=*)
+        val="${1#--sha256sums=}"
+        [ -n "$val" ] || err "empty value for --sha256sums"
+        LOCAL_SUMS="$val"
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -354,6 +467,29 @@ parse_args() {
         ;;
     esac
   done
+
+  if [ -n "$PREFIX" ]; then
+    if [ "$INSTALL_DIR_FLAG" -eq 0 ]; then
+      INSTALL_DIR="${PREFIX}/bin"
+    fi
+    if [ "$SHARE_DIR_FLAG" -eq 0 ]; then
+      SHARE_DIR="${PREFIX}/share/ultralang"
+    fi
+  fi
+
+  if [ -n "$LIBC_OVERRIDE" ]; then
+    case "$LIBC_OVERRIDE" in
+      glibc | musl) ;;
+      *) err "invalid --libc='${LIBC_OVERRIDE}' (expected 'glibc' or 'musl')" ;;
+    esac
+  fi
+
+  if [ "$VERSION" != "latest" ]; then
+    case "$VERSION" in
+      v*) validate_version_tag "$VERSION" ;;
+      *) validate_version_tag "v${VERSION}" ;;
+    esac
+  fi
 }
 
 main() {
@@ -452,12 +588,22 @@ main() {
   if [ -n "$FOUND_LIB" ] && [ -d "$FOUND_LIB" ]; then
     mkdir -p "$SHARE_DIR"
     SHARE_DIR="$(cd "$SHARE_DIR" && pwd)"
-    TMP_LIB="${SHARE_DIR}/.lib.tmp.$$"
+    if [ -n "$LIB_DIR" ]; then
+      LIB_DEST_PARENT="$(dirname "$LIB_DIR")"
+      mkdir -p "$LIB_DEST_PARENT"
+      LIB_DEST_PARENT="$(cd "$LIB_DEST_PARENT" && pwd)"
+      LIB_DEST_NAME="$(basename "$LIB_DIR")"
+      LIB_DEST="${LIB_DEST_PARENT}/${LIB_DEST_NAME}"
+      TMP_LIB="${LIB_DEST_PARENT}/.${LIB_DEST_NAME}.tmp.$$"
+    else
+      LIB_DEST="${SHARE_DIR}/lib"
+      TMP_LIB="${SHARE_DIR}/.lib.tmp.$$"
+    fi
     rm -rf "$TMP_LIB"
     cp -R "$FOUND_LIB" "$TMP_LIB"
-    rm -rf "${SHARE_DIR}/lib"
-    mv "$TMP_LIB" "${SHARE_DIR}/lib"
-    INSTALLED_LIB="${SHARE_DIR}/lib"
+    rm -rf "$LIB_DEST"
+    mv "$TMP_LIB" "$LIB_DEST"
+    INSTALLED_LIB="$LIB_DEST"
   fi
 
   INSTALLED=""

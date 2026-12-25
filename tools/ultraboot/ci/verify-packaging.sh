@@ -204,10 +204,10 @@ HOST_ARCHIVE="${PACKAGES_DIR}/ultralang-${HOST}.tar.gz"
 PREFIX_BIN="${TMP_WORK}/prefix/bin"
 PREFIX_LIB="${TMP_WORK}/prefix/share/ultralang/lib"
 
-ULTRA_ARCHIVE="$HOST_ARCHIVE" \
-ULTRA_SHA256SUMS="$SUMS_FILE" \
-ULTRA_INSTALL_DIR="$PREFIX_BIN" \
-  sh "$INSTALLER" > "${TMP_WORK}/install.log" 2>&1 || {
+sh "$INSTALLER" \
+  --archive "$HOST_ARCHIVE" \
+  --sha256sums "$SUMS_FILE" \
+  --prefix "${TMP_WORK}/prefix" > "${TMP_WORK}/install.log" 2>&1 || {
     cat "${TMP_WORK}/install.log" >&2
     exit 1
   }
@@ -253,51 +253,72 @@ EOF
   '
 )
 
-# Verify install.sh CLI flag handling (--version, --version=, --help, fail-closed errors)
-sh "$INSTALLER" --help | grep -F -- "--version" >/dev/null || {
-  printf 'error: install.sh --help missing --version\n' >&2
-  exit 1
-}
-if sh "$INSTALLER" --version >/dev/null 2>&1; then
-  printf 'error: install.sh accepted --version with missing argument\n' >&2
-  exit 1
-fi
-if sh "$INSTALLER" --unknown-flag >/dev/null 2>&1; then
-  printf 'error: install.sh accepted unknown flag\n' >&2
-  exit 1
-fi
-PREFIX_BIN2="${TMP_WORK}/prefix2/bin"
-ULTRA_ARCHIVE="$HOST_ARCHIVE" \
-ULTRA_SHA256SUMS="$SUMS_FILE" \
-ULTRA_INSTALL_DIR="$PREFIX_BIN2" \
-  sh "$INSTALLER" --version v0.89 > "${TMP_WORK}/install_ver.log" 2>&1 || {
+# Verify install.sh CLI flag handling (--version, --prefix, --install-dir, --share-dir, --lib-dir, --libc, --repo, --archive, --sha256sums, fail-closed errors)
+HELP_OUT="$(sh "$INSTALLER" --help)"
+for flag in --version --prefix --install-dir --share-dir --lib-dir --libc --repo --archive --sha256sums; do
+  printf '%s\n' "$HELP_OUT" | grep -F -- "$flag" >/dev/null || {
+    printf 'error: install.sh --help missing %s\n' "$flag" >&2
+    exit 1
+  }
+done
+for bad_args in "--version" "--prefix" "--lib-dir" "--unknown-flag" "--version v0.89.bad" "--libc invalid"; do
+  # shellcheck disable=SC2086
+  if sh "$INSTALLER" $bad_args >/dev/null 2>&1; then
+    printf 'error: install.sh failed to reject invalid args: %s\n' "$bad_args" >&2
+    exit 1
+  fi
+done
+CUSTOM_LIB="${TMP_WORK}/custom_stdlib"
+sh "$INSTALLER" \
+  --archive="$HOST_ARCHIVE" \
+  --sha256sums="$SUMS_FILE" \
+  --install-dir="${TMP_WORK}/prefix2/bin" \
+  --lib-dir="$CUSTOM_LIB" \
+  --version v0.89 > "${TMP_WORK}/install_ver.log" 2>&1 || {
     cat "${TMP_WORK}/install_ver.log" >&2
     exit 1
   }
-PREFIX_BIN3="${TMP_WORK}/prefix3/bin"
-ULTRA_ARCHIVE="$HOST_ARCHIVE" \
-ULTRA_SHA256SUMS="$SUMS_FILE" \
-ULTRA_INSTALL_DIR="$PREFIX_BIN3" \
-  sh "$INSTALLER" --version=0.89 > "${TMP_WORK}/install_ver_eq.log" 2>&1 || {
+[ -f "${CUSTOM_LIB}/std/math.ultra" ] || {
+  printf 'error: install.sh --lib-dir did not install stdlib to %s\n' "$CUSTOM_LIB" >&2
+  exit 1
+}
+sh "$INSTALLER" \
+  --archive "$HOST_ARCHIVE" \
+  --sha256sums "$SUMS_FILE" \
+  --prefix "${TMP_WORK}/prefix3" \
+  --version=0.89 > "${TMP_WORK}/install_ver_eq.log" 2>&1 || {
     cat "${TMP_WORK}/install_ver_eq.log" >&2
     exit 1
   }
-# Verify --version / --version= / ULTRA_VERSION resolve releases/download/<tag> (never latest)
+# Verify --version / --version= / --repo / silent ULTRA_VERSION back-compat + flag precedence
 sed 's/^main "\$@"$/parse_args "$@"; release_base_url/' "$INSTALLER" > "${TMP_WORK}/install_probe.sh"
 BASE_V="$(sh "${TMP_WORK}/install_probe.sh" --version v0.89)"
 [ "$BASE_V" = "https://github.com/leostera/ultralang/releases/download/v0.89" ] || {
   printf 'error: install.sh --version v0.89 resolved unexpected URL: %s\n' "$BASE_V" >&2
   exit 1
 }
-BASE_V2="$(sh "${TMP_WORK}/install_probe.sh" --version=0.89)"
-[ "$BASE_V2" = "https://github.com/leostera/ultralang/releases/download/v0.89" ] || {
-  printf 'error: install.sh --version=0.89 resolved unexpected URL: %s\n' "$BASE_V2" >&2
+BASE_V2="$(sh "${TMP_WORK}/install_probe.sh" --version=0.89 --repo=acme/ultra)"
+[ "$BASE_V2" = "https://github.com/acme/ultra/releases/download/v0.89" ] || {
+  printf 'error: install.sh --version=0.89 --repo=acme/ultra resolved unexpected URL: %s\n' "$BASE_V2" >&2
+  exit 1
+}
+BASE_PREC="$(ULTRA_VERSION=v0.88.0 sh "${TMP_WORK}/install_probe.sh" --version v0.89)"
+[ "$BASE_PREC" = "https://github.com/leostera/ultralang/releases/download/v0.89" ] || {
+  printf 'error: --version did not override ULTRA_VERSION: %s\n' "$BASE_PREC" >&2
   exit 1
 }
 BASE_ENV="$(ULTRA_VERSION=v0.89 sh "${TMP_WORK}/install_probe.sh")"
 [ "$BASE_ENV" = "https://github.com/leostera/ultralang/releases/download/v0.89" ] || {
-  printf 'error: ULTRA_VERSION=v0.89 resolved unexpected URL: %s\n' "$BASE_ENV" >&2
+  printf 'error: ULTRA_VERSION=v0.89 back-compat resolved unexpected URL: %s\n' "$BASE_ENV" >&2
   exit 1
 }
+# Verify install.ps1 exposes PowerShell parameter flags with CmdletBinding fail-closed parsing
+PS1_INSTALLER="${ROOT}/sites/ultra.leostera.dev/install.ps1"
+for tok in '[CmdletBinding()]' '[string]$Version' '[string]$Prefix' '[string]$InstallDir' '[string]$ShareDir' '[string]$LibDir' '[string]$Repo' '[string]$Archive' '[switch]$NoModifyPath'; do
+  grep -F -- "$tok" "$PS1_INSTALLER" >/dev/null || {
+    printf 'error: install.ps1 missing required parameter token: %s\n' "$tok" >&2
+    exit 1
+  }
+done
 
 printf 'packaging: clean-prefix install.sh smoke test PASS (%s: ultrac + ultra + stdlib auto-discovery + --version)\n' "$HOST"

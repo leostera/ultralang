@@ -4,32 +4,70 @@
   UltraLang installer for Windows (x86_64 / arm64) — installs `ultra.exe`, `ultrac.exe`, and stdlib.
 .EXAMPLE
   irm https://ultra.leostera.dev/install.ps1 | iex
-.NOTES
-  Optional environment variables:
-    ULTRA_INSTALL_DIR     Destination bin directory (default: $HOME\.local\bin)
-    ULTRA_SHARE_DIR       Destination share directory (default: <prefix>\share\ultralang)
-    ULTRA_VERSION         Release tag, e.g. v0.89 (default: latest)
-    ULTRA_REPO            GitHub repository (default: leostera/ultralang)
-    ULTRA_ARCHIVE         Install from a local .tar.gz or .zip archive
-    ULTRA_NO_MODIFY_PATH  Set to "1" to skip adding ULTRA_INSTALL_DIR to User PATH
+.EXAMPLE
+  & ([scriptblock]::Create((irm https://ultra.leostera.dev/install.ps1))) -Version v0.89
+.EXAMPLE
+  .\install.ps1 -Version v0.89 -Prefix "$HOME\.local"
+.PARAMETER Version
+  Release tag, e.g. v0.89 or 0.89 (default: latest).
+.PARAMETER Prefix
+  Install prefix (<Prefix>\bin and <Prefix>\share\ultralang).
+.PARAMETER InstallDir
+  Destination bin directory (default: $HOME\.local\bin).
+.PARAMETER ShareDir
+  Destination share directory (default: <prefix>\share\ultralang).
+.PARAMETER LibDir
+  Destination stdlib directory (default: <ShareDir>\lib).
+.PARAMETER Repo
+  GitHub repository (default: leostera/ultralang).
+.PARAMETER Archive
+  Install from a local .tar.gz or .zip archive instead of downloading.
+.PARAMETER NoModifyPath
+  Skip adding InstallDir to User PATH and stdlib to User ULTRA_LIB_PATH.
 #>
+[CmdletBinding()]
+param(
+  [string]$Version = "",
+  [string]$Prefix = "",
+  [string]$InstallDir = "",
+  [string]$ShareDir = "",
+  [string]$LibDir = "",
+  [string]$Repo = "",
+  [string]$Archive = "",
+  [switch]$NoModifyPath
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo = if ($env:ULTRA_REPO) { $env:ULTRA_REPO } else { "leostera/ultralang" }
-$Version = if ($env:ULTRA_VERSION) { $env:ULTRA_VERSION } else { "latest" }
-$InstallDir = if ($env:ULTRA_INSTALL_DIR) { $env:ULTRA_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
-$ShareDir = if ($env:ULTRA_SHARE_DIR) {
+# Flags win over legacy ULTRA_* env vars (kept only as silent back-compat).
+$Repo = if ($PSBoundParameters.ContainsKey("Repo") -and $Repo) { $Repo } elseif ($env:ULTRA_REPO) { $env:ULTRA_REPO } else { "leostera/ultralang" }
+$Version = if ($PSBoundParameters.ContainsKey("Version") -and $Version) { $Version } elseif ($env:ULTRA_VERSION) { $env:ULTRA_VERSION } else { "latest" }
+$HasPrefix = $PSBoundParameters.ContainsKey("Prefix") -and $Prefix
+$InstallDir = if ($PSBoundParameters.ContainsKey("InstallDir") -and $InstallDir) {
+  $InstallDir
+} elseif ($HasPrefix) {
+  Join-Path ($Prefix.TrimEnd('\', '/')) "bin"
+} elseif ($env:ULTRA_INSTALL_DIR) {
+  $env:ULTRA_INSTALL_DIR
+} else {
+  Join-Path $HOME ".local\bin"
+}
+$ShareDir = if ($PSBoundParameters.ContainsKey("ShareDir") -and $ShareDir) {
+  $ShareDir
+} elseif ($HasPrefix) {
+  Join-Path ($Prefix.TrimEnd('\', '/')) "share\ultralang"
+} elseif ($env:ULTRA_SHARE_DIR) {
   $env:ULTRA_SHARE_DIR
 } elseif ($InstallDir.TrimEnd('\', '/') -like "*\bin" -or $InstallDir.TrimEnd('\', '/') -like "*/bin") {
   Join-Path (Split-Path -Parent $InstallDir.TrimEnd('\', '/')) "share\ultralang"
 } else {
   Join-Path $InstallDir "share\ultralang"
 }
-$LocalArchive = $env:ULTRA_ARCHIVE
+$LocalArchive = if ($PSBoundParameters.ContainsKey("Archive") -and $Archive) { $Archive } else { $env:ULTRA_ARCHIVE }
+$SkipModifyPath = $NoModifyPath.IsPresent -or ($env:ULTRA_NO_MODIFY_PATH -eq "1")
 
 function Write-Info([string]$Message) {
   Write-Host $Message
@@ -59,7 +97,7 @@ function Get-ReleaseBaseUrl {
   $tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
   # Accept two-part (v0.89) and legacy three-part (v0.88.2) version tags.
   if ($tag -notmatch '^v[0-9]+\.[0-9]+(\.[0-9]+)?$') {
-    Fail "Invalid ULTRA_VERSION='$Version' (expected 'latest', 'vMAJOR.MINOR' such as v0.89, or legacy 'vMAJOR.MINOR.PATCH')."
+    Fail "Invalid -Version='$Version' (expected 'latest', 'vMAJOR.MINOR' such as v0.89, or legacy 'vMAJOR.MINOR.PATCH')."
   }
   return "https://github.com/$Repo/releases/download/$tag"
 }
@@ -158,8 +196,14 @@ try {
     $_.FullName -match '[/\\]share[/\\]ultralang[/\\]lib$'
   } | Select-Object -First 1
   if ($null -ne $foundLib) {
-    New-Item -ItemType Directory -Path $ShareDir -Force | Out-Null
-    $LibDest = Join-Path $ShareDir "lib"
+    $LibDest = if ($PSBoundParameters.ContainsKey("LibDir") -and $LibDir) {
+      $parent = Split-Path -Parent $LibDir
+      if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+      $LibDir
+    } else {
+      New-Item -ItemType Directory -Path $ShareDir -Force | Out-Null
+      Join-Path $ShareDir "lib"
+    }
     if (Test-Path $LibDest) { Remove-Item -Path $LibDest -Recurse -Force }
     Copy-Item -Path $foundLib.FullName -Destination $LibDest -Recurse -Force
     $InstalledLib = $LibDest
@@ -183,7 +227,7 @@ try {
   Write-Info ("Installed: " + ($Installed -join ", ") + " -> $InstallDir")
   if ($InstalledLib) {
     Write-Info "Stdlib:    $InstalledLib"
-    if ($env:ULTRA_NO_MODIFY_PATH -ne "1") {
+    if (-not $SkipModifyPath) {
       $userLib = [Environment]::GetEnvironmentVariable("ULTRA_LIB_PATH", "User")
       $libSegs = @()
       if ($userLib) {
@@ -209,7 +253,7 @@ try {
     }
   }
 
-  if ($env:ULTRA_NO_MODIFY_PATH -ne "1") {
+  if (-not $SkipModifyPath) {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $segments = @()
     if ($userPath) {
