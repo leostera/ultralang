@@ -14,6 +14,7 @@
 use ui/framebuffer
 use ui/inspect/png
 use binfmt/pe_rsrc
+use binfmt/fat_macho
 
 struct UiAppBundleSpec
   bundle_id:        bytes // e.g. "dev.ultralang.MetalHello"
@@ -28,7 +29,8 @@ struct UiAppBundleSpec
   comment:          bytes // Linux .desktop Comment= / Windows FileDescription
   company:          bytes // Windows RT_VERSION CompanyName (default "UltraLang")
   linux_categories: bytes // Linux .desktop Categories=
-  binary_path:      bytes // Built executable path to copy into bundle
+  binary_path:      bytes // Built executable path to copy into bundle (or arm64 slice when universal)
+  binary_path_x64:  bytes // Optional x86_64 Mach-O slice path for pure-Ultra Universal Fat Mach-O
   icon_src_path:    bytes // Optional existing .icns or .png path
   icon_fb:          UiFramebuffer // Optional RGBA framebuffer for pure .icns/PNG encoding
   doc_ext:          bytes // Optional macOS document extension (without dot, e.g. "ultrasweep")
@@ -36,6 +38,7 @@ struct UiAppBundleSpec
   high_dpi:         i64   // NSHighResolutionCapable (default 1)
   auto_gpu_switch:  i64   // NSSupportsAutomaticGraphicsSwitching (default 1)
   ad_hoc_sign:      i64   // Run `codesign --force --sign -` (default 1)
+  hardened_runtime: i64   // Append `--options runtime` when ad-hoc signing (default 0)
 end
 
 fn __ubnd_bytes (p:i64, n:i64) -> bytes effects(read,write,alloc)
@@ -59,6 +62,7 @@ fn ui_app_bundle_spec_new (id_p:i64, id_l:i64, name_p:i64, name_l:i64, exec_p:i6
   s.company          = __ubnd_bytes "UltraLang" 9
   s.linux_categories = __ubnd_bytes "Development;Utility;" 20
   s.binary_path      = bytes_new 0
+  s.binary_path_x64  = bytes_new 0
   s.icon_src_path    = bytes_new 0
   s.icon_fb          = 0
   s.doc_ext          = bytes_new 0
@@ -66,6 +70,7 @@ fn ui_app_bundle_spec_new (id_p:i64, id_l:i64, name_p:i64, name_l:i64, exec_p:i6
   s.high_dpi         = 1
   s.auto_gpu_switch  = 1
   s.ad_hoc_sign      = 1
+  s.hardened_runtime = 0
   return s
 end
 
@@ -320,12 +325,12 @@ fn __ubnd_mkdir_p (p:bytes) -> i64 effects(read,write,alloc,io)
   return 0
 end
 
-// Verify a macOS `.app` bundle's code signature via `codesign --verify --verbose=4`.
+// Verify a macOS `.app` bundle's code signature via `codesign --verify --deep --strict --verbose=4`.
 // Returns 0 when signature is valid, non-zero otherwise.
 fn ui_app_bundle_verify_codesign (app_dir_p:ptr? u8, app_dir_l:i64, out_log:bytes) -> i64 effects(read,write,alloc,io)
   if app_dir_p == 0 || app_dir_l <= 0; return -1; end
-  cmd = bytes_new (app_dir_l + 64)
-  bytes_push cmd "codesign --verify --verbose=4 " 30
+  cmd = bytes_new (app_dir_l + 80)
+  bytes_push cmd "codesign --verify --deep --strict --verbose=4 "
   __ubnd_push_sh_quoted cmd app_dir_p app_dir_l
   bytes_push cmd " 2>&1" 5
   log = if out_log != 0 then out_log else (bytes_new 128) end
@@ -363,12 +368,20 @@ fn ui_app_bundle_write (app_dir_p:ptr? u8, app_dir_l:i64, spec:UiAppBundleSpec, 
     return -3
   end
 
-  // 3. Contents/MacOS/<exec_name> (copy binary + chmod +x)
+  // 3. Contents/MacOS/<exec_name> (single-arch copy OR pure-Ultra Universal Fat Mach-O + chmod +x)
   if spec.binary_path != 0 && (bytes_len spec.binary_path) > 0
     bin_bytes:bytes = file_read (bytes_as_ptr spec.binary_path) (bytes_len spec.binary_path)
     if bin_bytes == 0 || (bytes_len bin_bytes) <= 0; return -4; end
+    out_bin:bytes = bin_bytes
+    if spec.binary_path_x64 != 0 && (bytes_len spec.binary_path_x64) > 0
+      x64_bytes:bytes = file_read (bytes_as_ptr spec.binary_path_x64) (bytes_len spec.binary_path_x64)
+      if x64_bytes == 0 || (bytes_len x64_bytes) <= 0; return -4; end
+      fat_bin:bytes = fat_macho_build bin_bytes x64_bytes
+      if (bytes_len fat_bin) <= 0 || (fat_macho_validate fat_bin) != 1; return -4; end
+      out_bin = fat_bin
+    end
     dst_bin = __ubnd_join2 (bytes_as_ptr macos_dir) (bytes_len macos_dir) (bytes_as_ptr spec.exec_name) (bytes_len spec.exec_name)
-    if (file_write (bytes_as_ptr dst_bin) (bytes_len dst_bin) (bytes_as_ptr bin_bytes) (bytes_len bin_bytes)) != 0
+    if (file_write (bytes_as_ptr dst_bin) (bytes_len dst_bin) (bytes_as_ptr out_bin) (bytes_len out_bin)) != 0
       return -5
     end
     ch_cmd = bytes_new ((bytes_len dst_bin) + 32)
@@ -410,10 +423,14 @@ fn ui_app_bundle_write (app_dir_p:ptr? u8, app_dir_l:i64, spec:UiAppBundleSpec, 
     end
   end
 
-  // 5. Ad-hoc code signing (`codesign --force --sign - <Foo.app>`)
+  // 5. Ad-hoc code signing (`codesign --force --sign - [--options runtime] <Foo.app>`)
   if spec.ad_hoc_sign != 0
-    cs_cmd = bytes_new (app_dir_l + 64)
-    bytes_push cs_cmd "codesign --force --sign - " 26
+    cs_cmd = bytes_new (app_dir_l + 80)
+    if spec.hardened_runtime != 0
+      bytes_push cs_cmd "codesign --force --sign - --options runtime "
+    else
+      bytes_push cs_cmd "codesign --force --sign - " 26
+    end
     __ubnd_push_sh_quoted cs_cmd app_dir_p app_dir_l
     bytes_push cs_cmd " 2>&1" 5
     log = if out_log != 0 then out_log else (bytes_new 128) end
