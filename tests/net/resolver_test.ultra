@@ -1,0 +1,498 @@
+// Self-contained test suite for `lib/net/resolver.ultra` and `lib/net/win_tcp.ultra` (RFD0039 Phase 1a).
+// Includes an in-process pure-UltraLang mock DNS-over-TCP server on loopback (`thread_spawn` +
+// `tcp_listen`/`tcp_accept`) covering `/etc/hosts`, `/etc/resolv.conf`, IPv4 literals,
+// direct A, multi-A, in-packet CNAME, multi-query CNAME, CNAME cycle detection, NXDOMAIN,
+// empty NOERROR, timeout, retry recovery, and the unified `net_tcp_*` transport interface.
+
+use net/dns
+use net/resolver
+use net/win_tcp
+
+// =============================================================================
+// 1. Mock Loopback DNS-over-TCP Server Helpers (RFC 1035 §4.2.2)
+// =============================================================================
+
+struct MockDnsServer
+  lfd: i64
+  port: i64
+  stop: i64
+  flaky_hits: i64
+  handled: i64
+end
+
+fn _t_bytes (s: ptr u8, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new n
+  bytes_push b s n
+  return b
+end
+
+fn _t_push_u16_be (b:bytes, v:i64) effects(read,write,alloc)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b (v & 255)
+end
+
+fn _t_push_u32_be (b:bytes, v:i64) effects(read,write,alloc)
+  bytes_push_u8 b ((v >> 24) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b (v & 255)
+end
+
+fn _t_push_a_rr (pkt:bytes, name:bytes, a:i64, b:i64, c:i64, d:i64) effects(read,write,alloc)
+  _ = dns_encode_name name pkt
+  _t_push_u16_be pkt DNS_TYPE_A
+  _t_push_u16_be pkt DNS_CLASS_IN
+  _t_push_u32_be pkt 60
+  _t_push_u16_be pkt 4
+  bytes_push_u8 pkt a
+  bytes_push_u8 pkt b
+  bytes_push_u8 pkt c
+  bytes_push_u8 pkt d
+end
+
+fn _t_push_cname_rr (pkt:bytes, name:bytes, target:bytes) effects(read,write,alloc)
+  _ = dns_encode_name name pkt
+  _t_push_u16_be pkt DNS_TYPE_CNAME
+  _t_push_u16_be pkt DNS_CLASS_IN
+  _t_push_u32_be pkt 60
+  rdata = bytes_new 64
+  _ = dns_encode_name target rdata
+  _t_push_u16_be pkt (bytes_len rdata)
+  bytes_push pkt (bytes_as_ptr rdata) (bytes_len rdata)
+end
+
+fn _t_build_dns_hdr (pkt:bytes, txid:i64, rcode:i64, qdcount:i64, ancount:i64) effects(read,write,alloc)
+  _t_push_u16_be pkt txid
+  // QR=1, RD=1, RA=1, RCODE=rcode
+  flags = 0x8180 | (rcode & 15)
+  _t_push_u16_be pkt flags
+  _t_push_u16_be pkt qdcount
+  _t_push_u16_be pkt ancount
+  _t_push_u16_be pkt 0
+  _t_push_u16_be pkt 0
+end
+
+fn _t_send_framed (cfd:i64, pkt:bytes) effects(read,write,alloc,io)
+  n = bytes_len pkt
+  out = bytes_new (2 + n)
+  _t_push_u16_be out n
+  bytes_push out (bytes_as_ptr pkt) n
+  _ = tcp_write cfd out
+end
+
+fn _t_read_exact_srv (cfd:i64, buf:bytes, target:i64) -> i64 effects(read,write,alloc,io)
+  pfd = net_poll_new
+  if pfd < 0; return 0; end
+  _ = net_poll_add pfd cfd 1
+  rfds = vec_new 2
+  revs = vec_new 2
+  ok = 1
+  while (bytes_len buf) < target
+    n = tcp_read cfd buf (target - (bytes_len buf))
+    if n > 0
+      continue
+    elif n == (-2)
+      w = net_poll_wait pfd rfds revs 1000
+      if w <= 0
+        ok = 0
+        break
+      end
+    else
+      ok = 0
+      break
+    end
+  end
+  _ = net_poll_close pfd
+  return ok
+end
+
+fn _t_handle_dns_client (srv:MockDnsServer, cfd:i64) effects(read,write,alloc,io)
+  hdr2 = bytes_new 2
+  if (_t_read_exact_srv cfd hdr2 2) == 0
+    return
+  end
+  qlen = (hdr2[0] << 8) | hdr2[1]
+  if qlen < DNS_HEADER_LEN || qlen > 4096
+    return
+  end
+  qpkt = bytes_new qlen
+  if (_t_read_exact_srv cfd qpkt qlen) == 0
+    return
+  end
+
+  hdr:DnsHeader = dns_header_new
+  if (dns_parse_header qpkt hdr) < 0
+    return
+  end
+  qname = bytes_new 64
+  next_off = dns_decode_name qpkt DNS_HEADER_LEN qname
+  if next_off < 0
+    return
+  end
+
+  qp = bytes_as_ptr qname
+  ql = bytes_len qname
+
+  // Echo request for unified `net_tcp_*` loopback check is not sent here; all queries are DNS.
+  if (str_eq qp ql "slow.example.test") != 0
+    // Hold open past client timeout (100ms) via kernel poll sleep, then close without writing
+    spfd = net_poll_new
+    if spfd >= 0
+      sfds = vec_new 2
+      sevs = vec_new 2
+      _ = net_poll_wait spfd sfds sevs 250
+      _ = net_poll_close spfd
+    end
+    return
+  end
+
+  if (str_eq qp ql "flaky.example.test") != 0
+    srv.flaky_hits += 1
+    if srv.flaky_hits == 1
+      // Drop connection immediately with EOF -> triggers client retry
+      return
+    end
+    resp = bytes_new 128
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 1
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_a_rr resp qname 192 0 2 99
+    _t_send_framed cfd resp
+    return
+  end
+
+  resp = bytes_new 256
+  if (str_eq qp ql "a.example.test") != 0
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 1
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_a_rr resp qname 203 0 113 10
+  elif (str_eq qp ql "multi.example.test") != 0
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 2
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_a_rr resp qname 203 0 113 11
+    _t_push_a_rr resp qname 203 0 113 12
+  elif (str_eq qp ql "alias.example.test") != 0
+    tgt = _t_bytes "target.example.test" 19
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 2
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_cname_rr resp qname tgt
+    _t_push_a_rr resp tgt 198 51 100 7
+  elif (str_eq qp ql "hop1.example.test") != 0
+    tgt = _t_bytes "hop2.example.test" 17
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 1
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_cname_rr resp qname tgt
+  elif (str_eq qp ql "hop2.example.test") != 0
+    tgt = _t_bytes "hop3.example.test" 17
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 1
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_cname_rr resp qname tgt
+  elif (str_eq qp ql "hop3.example.test") != 0
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 1
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_a_rr resp qname 198 51 100 42
+  elif (str_eq qp ql "loop1.example.test") != 0
+    tgt = _t_bytes "loop2.example.test" 18
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 1
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_cname_rr resp qname tgt
+  elif (str_eq qp ql "loop2.example.test") != 0
+    tgt = _t_bytes "loop1.example.test" 18
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 1
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+    _t_push_cname_rr resp qname tgt
+  elif (str_eq qp ql "empty.example.test") != 0
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_OK 1 0
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+  else
+    _t_build_dns_hdr resp hdr.id DNS_RCODE_NXDOMAIN 1 0
+    _ = dns_encode_name qname resp
+    _t_push_u16_be resp DNS_TYPE_A
+    _t_push_u16_be resp DNS_CLASS_IN
+  end
+  _t_send_framed cfd resp
+end
+
+fn _t_mock_dns_thread (arg:i64) -> i64 effects(read,write,alloc,io)
+  srv:MockDnsServer = arg
+  pfd = net_poll_new
+  if pfd < 0; return -1; end
+  _ = net_set_nonblock srv.lfd
+  _ = net_poll_add pfd srv.lfd 1
+  rfds = vec_new 4
+  revs = vec_new 4
+  while srv.stop == 0
+    n = net_poll_wait pfd rfds revs 20
+    if n > 0
+      cfd = tcp_accept srv.lfd
+      if cfd >= 0
+        srv.handled += 1
+        _t_handle_dns_client srv cfd
+        _ = tcp_close cfd
+      end
+    end
+  end
+  _ = net_poll_close pfd
+  return srv.handled
+end
+
+fn _t_start_mock_dns () -> MockDnsServer effects(read,write,alloc,io)
+  srv = alloc MockDnsServer
+  srv.lfd = -1
+  srv.port = 0
+  srv.stop = 0
+  srv.flaky_hits = 0
+  srv.handled = 0
+  for p in 43210..43310
+    fd = tcp_listen p
+    if fd >= 0
+      srv.lfd = fd
+      srv.port = p
+      break
+    end
+  end
+  return srv
+end
+
+// =============================================================================
+// 2. Unit Tests: IPv4 Literal, `/etc/hosts`, `/etc/resolv.conf`
+// =============================================================================
+
+test ipv4_parse_and_format
+  ip = array i64 1
+  assert_eq (ipv4_parse (_t_bytes "127.0.0.1" 9) ip) 1
+  assert_eq ip[0] (ipv4_pack 127 0 0 1)
+  assert_eq ip[0] 0x7F000001
+
+  assert_eq (ipv4_parse (_t_bytes "0.0.0.0" 7) ip) 1
+  assert_eq ip[0] 0
+
+  assert_eq (ipv4_parse (_t_bytes "255.255.255.255" 15) ip) 1
+  assert_eq ip[0] 0xFFFFFFFF
+
+  out = bytes_new 16
+  assert_eq (ipv4_format (ipv4_pack 203 0 113 42) out) 1
+  assert (str_eq (bytes_as_ptr out) (bytes_len out) "203.0.113.42")
+
+  // Strict rejections
+  assert_eq (ipv4_parse (_t_bytes "01.2.3.4" 8) ip) 0
+  assert_eq (ipv4_parse (_t_bytes "256.0.0.1" 9) ip) 0
+  assert_eq (ipv4_parse (_t_bytes "1.2.3" 5) ip) 0
+  assert_eq (ipv4_parse (_t_bytes "1.2.3.4.5" 9) ip) 0
+  assert_eq (ipv4_parse (_t_bytes "::1" 3) ip) 0
+  assert_eq (ipv4_parse (_t_bytes "localhost" 9) ip) 0
+end
+
+test parse_hosts_table
+  hosts = bytes_new 256
+  bytes_push hosts "# comment line\n"
+  bytes_push hosts "::1 localhost ip6-localhost\n"
+  bytes_push hosts "127.0.0.1\tlocalhost local.dev # inline comment\n"
+  bytes_push hosts "10.0.0.5  API.Internal api-alias\n"
+  bytes_push hosts "10.0.0.6  api.internal\n"
+  bytes_push hosts "10.0.0.5  api.internal\n" // duplicate should be deduped
+
+  ips = array i64 4
+  assert_eq (resolve_parse_hosts hosts (_t_bytes "localhost" 9) ips 4) 1
+  assert_eq ips[0] (ipv4_pack 127 0 0 1)
+
+  assert_eq (resolve_parse_hosts hosts (_t_bytes "LOCAL.DEV." 10) ips 4) 1
+  assert_eq ips[0] (ipv4_pack 127 0 0 1)
+
+  assert_eq (resolve_parse_hosts hosts (_t_bytes "api.internal" 12) ips 4) 2
+  assert_eq ips[0] (ipv4_pack 10 0 0 5)
+  assert_eq ips[1] (ipv4_pack 10 0 0 6)
+
+  assert_eq (resolve_parse_hosts hosts (_t_bytes "api-alias" 9) ips 4) 1
+  assert_eq ips[0] (ipv4_pack 10 0 0 5)
+
+  assert_eq (resolve_parse_hosts hosts (_t_bytes "comment" 7) ips 4) 0
+  assert_eq (resolve_parse_hosts hosts (_t_bytes "ip6-localhost" 13) ips 4) 0
+end
+
+test parse_resolv_conf_table
+  rc = bytes_new 256
+  bytes_push rc "# generated by system\n"
+  bytes_push rc "; semicolon comment\n"
+  bytes_push rc "search example.local\n"
+  bytes_push rc "nameserver 2001:4860:4860::8888\n"
+  bytes_push rc "nameserver 1.1.1.1 # cloudflare\n"
+  bytes_push rc "  nameserver\t8.8.8.8; google\n"
+  bytes_push rc "nameserver 1.1.1.1\n" // duplicate
+  bytes_push rc "options edns0\n"
+
+  ns = array i64 4
+  assert_eq (resolve_parse_resolv_conf rc ns 4) 2
+  assert_eq ns[0] (ipv4_pack 1 1 1 1)
+  assert_eq ns[1] (ipv4_pack 8 8 8 8)
+end
+
+test system_etc_hosts_localhost_and_literal
+  ip = array i64 1
+  assert_eq (resolve_ipv4 (_t_bytes "192.0.2.7" 9) ip) RESOLVE_OK
+  assert_eq ip[0] (ipv4_pack 192 0 2 7)
+
+  assert_eq (resolve_ipv4 (_t_bytes "localhost" 9) ip) RESOLVE_OK
+  assert_eq ip[0] (ipv4_pack 127 0 0 1)
+
+  assert_eq (resolve_ipv4 (_t_bytes "" 0) ip) RESOLVE_ERR_INVALID
+end
+
+// =============================================================================
+// 3. End-to-End Loopback Mock DNS-over-TCP Tests
+// =============================================================================
+
+test mock_dns_over_tcp_full_matrix
+  srv = _t_start_mock_dns
+  assert srv.lfd >= 0
+  tid = thread_spawn _t_mock_dns_thread srv
+  assert tid > 0
+
+  ns = array i64 1
+  ns[0] = ipv4_pack 127 0 0 1
+  ips = array i64 4
+
+  // 1. Direct A record
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "a.example.test" 14) ns 1 srv.port 1000 1 ips 4) 1
+  assert_eq ips[0] (ipv4_pack 203 0 113 10)
+
+  // 2. Multi-A record via resolve_dns_tcp_ipv4_all
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "multi.example.test" 18) ns 1 srv.port 1000 1 ips 4) 2
+  assert_eq ips[0] (ipv4_pack 203 0 113 11)
+  assert_eq ips[1] (ipv4_pack 203 0 113 12)
+
+  // 3. In-packet CNAME -> A
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "alias.example.test" 18) ns 1 srv.port 1000 1 ips 4) 1
+  assert_eq ips[0] (ipv4_pack 198 51 100 7)
+
+  // 4. Multi-query CNAME chain (hop1 -> hop2 -> hop3 -> A)
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "hop1.example.test" 17) ns 1 srv.port 1000 1 ips 4) 1
+  assert_eq ips[0] (ipv4_pack 198 51 100 42)
+
+  // 5. CNAME loop protection (loop1 <-> loop2)
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "loop1.example.test" 18) ns 1 srv.port 1000 1 ips 4) RESOLVE_ERR_CNAME_LOOP
+
+  // 6. NXDOMAIN
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "missing.example.test" 20) ns 1 srv.port 1000 2 ips 4) RESOLVE_ERR_NXDOMAIN
+
+  // 7. Valid NOERROR with 0 A records
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "empty.example.test" 18) ns 1 srv.port 1000 1 ips 4) RESOLVE_ERR_NOT_FOUND
+
+  // 8. Timeout enforcement (server sleeps 250ms, client timeout 100ms)
+  t0 = clock_ns
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "slow.example.test" 17) ns 1 srv.port 100 1 ips 4) RESOLVE_ERR_TIMEOUT
+  elapsed_ms = ((clock_ns) - t0) / 1000000
+  assert elapsed_ms >= 80
+  assert elapsed_ms < 2000
+
+  // 9. Retry recovery (first attempt drops EOF, second succeeds)
+  assert_eq (resolve_dns_tcp_ipv4_all (_t_bytes "flaky.example.test" 18) ns 1 srv.port 1000 2 ips 4) 1
+  assert_eq ips[0] (ipv4_pack 192 0 2 99)
+
+  // 10. Full `resolve_ipv4_with_config` with custom temp hosts + resolv.conf files
+  hosts_p = _t_bytes "/tmp/ultra_t8_hosts.tmp" 23
+  resolv_p = _t_bytes "/tmp/ultra_t8_resolv.tmp" 24
+  hosts_body = _t_bytes "10.9.8.7 custom.hosts.test\n" 27
+  resolv_body = _t_bytes "nameserver 127.0.0.1\n" 21
+  _ = file_write (bytes_as_ptr hosts_p) (bytes_len hosts_p) (bytes_as_ptr hosts_body) (bytes_len hosts_body)
+  _ = file_write (bytes_as_ptr resolv_p) (bytes_len resolv_p) (bytes_as_ptr resolv_body) (bytes_len resolv_body)
+
+  // Hit in custom hosts file (does not even need DNS)
+  assert_eq (resolve_ipv4_with_config (_t_bytes "custom.hosts.test" 17) hosts_p resolv_p srv.port 1000 1 ips 4) 1
+  assert_eq ips[0] (ipv4_pack 10 9 8 7)
+
+  // Miss in hosts -> falls through to resolv.conf -> loopback mock DNS-over-TCP
+  assert_eq (resolve_ipv4_with_config (_t_bytes "a.example.test" 14) hosts_p resolv_p srv.port 1000 1 ips 4) 1
+  assert_eq ips[0] (ipv4_pack 203 0 113 10)
+
+  _ = path_remove (bytes_as_ptr hosts_p) (bytes_len hosts_p)
+  _ = path_remove (bytes_as_ptr resolv_p) (bytes_len resolv_p)
+
+  srv.stop = 1
+  _ = thread_join tid
+  _ = tcp_close srv.lfd
+end
+
+// =============================================================================
+// 4. Unified Cross-OS Transport (`lib/net/win_tcp`) & Non-Windows Fail-Closed
+// =============================================================================
+
+fn _t_echo_thread (arg:i64) -> i64 effects(read,write,alloc,io)
+  lfd = arg
+  cfd = tcp_accept lfd
+  if cfd < 0; return -1; end
+  buf = bytes_new 64
+  n = tcp_read cfd buf 64
+  if n > 0
+    _ = tcp_write cfd buf
+  end
+  _ = tcp_close cfd
+  return n
+end
+
+test unified_transport_and_win_tcp_fail_closed
+  ip = array i64 1
+
+  // On macOS/Linux, WinSock FFI fails closed cleanly
+  if (net_is_windows) == 0
+    assert_eq (win_tcp_available) 0
+    assert_eq (win_tcp_connect (ipv4_pack 127 0 0 1) 80) (-1)
+    assert_eq (win_tcp_resolve_ipv4 (_t_bytes "example.com" 11) ip) RESOLVE_ERR_UNSUPPORTED
+    // IPv4 literal fast path still succeeds
+    assert_eq (win_tcp_resolve_ipv4 (_t_bytes "127.0.0.1" 9) ip) RESOLVE_OK
+    assert_eq ip[0] (ipv4_pack 127 0 0 1)
+  end
+
+  // Unified cross-OS `net_resolve_ipv4` + `net_tcp_*` round-trip on loopback
+  assert_eq (net_resolve_ipv4 (_t_bytes "localhost" 9) ip) RESOLVE_OK
+  assert_eq ip[0] (ipv4_pack 127 0 0 1)
+
+  lfd = -1
+  port = 0
+  for p in 43320..43420
+    fd = tcp_listen p
+    if fd >= 0
+      lfd = fd
+      port = p
+      break
+    end
+  end
+  assert lfd >= 0
+  tid = thread_spawn _t_echo_thread lfd
+  assert tid > 0
+
+  cfd = net_tcp_connect_timeout ip[0] port 2000
+  assert cfd >= 0
+  assert_eq (net_tcp_set_timeout cfd 2000) 0
+
+  msg = _t_bytes "hello-rfd0039" 13
+  assert_eq (net_tcp_write cfd msg) 13
+
+  got = bytes_new 32
+  n = net_tcp_read cfd got 32
+  assert_eq n 13
+  assert (str_eq (bytes_as_ptr got) 13 "hello-rfd0039")
+  assert_eq (net_tcp_close cfd) 0
+
+  _ = thread_join tid
+  _ = tcp_close lfd
+end
