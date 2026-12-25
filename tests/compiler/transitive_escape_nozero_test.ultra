@@ -1,0 +1,263 @@
+// Transitive Multi-Level Escape Analysis (`lib/compiler/reclaim.ultra`) &
+// Straight-Line Full-Overwrite Zeroing Elision (`lib/compiler/lifetime.ultra`) Test Suite.
+// Stolen from buildlang/slice_escape.rs + sweat/SCOPED_SCRATCH.md.
+
+use compiler/ir
+use compiler/lifetime
+use ../cli_harness
+
+fn _cstr_len (p: ptr u8) -> i64 effects(read,trap)
+  i = 0
+  while p[i] != 0
+    i += 1
+  end
+  return i
+end
+
+fn _compile_src (src: ptr u8) -> UltraEnv effects(io,read,write,alloc,trap)
+  u = ultra_new
+  ok = ultra_compile u src (_cstr_len src)
+  assert_eq ok 1
+  return u
+end
+
+fn _find_fn (u:UltraEnv, name: ptr u8) -> i64 effects(read,write,alloc,trap)
+  nl = _cstr_len name
+  return map_get_i64 u.fn_map name nl (-1)
+end
+
+// --- 1. Direct runtime tests for 4-level transitive @noalloc stack promotion ---
+
+fn _leaf_sum (a:i64[], n:i64) -> i64 effects(read)
+  s = 0
+  for i in 0..n
+    s += a[i]
+  end
+  return s
+end
+
+fn _leaf_sum_u8 (a:u8[], n:i64) -> i64 effects(read)
+  s = 0
+  for i in 0..n
+    s += a[i]
+  end
+  return s
+end
+
+fn _lvl3_read (a:u8[], n:i64) -> i64 effects(read)
+  return (_leaf_sum_u8 a n) + a[0]
+end
+
+fn _lvl2_read (a:u8[], n:i64) -> i64 effects(read)
+  return (_lvl3_read a n) * 2
+end
+
+fn _lvl1_read (a:u8[], n:i64) -> i64 effects(read)
+  return (_lvl2_read a n) + a[n - 1]
+end
+
+fn _lvl3_mix (a:i64[], n:i64) -> i64 effects(read,write)
+  for i in 0..n
+    a[i] = a[i] + i
+  end
+  return _leaf_sum a n
+end
+
+fn _lvl2_scale (a:i64[], n:i64) -> i64 effects(read,write)
+  for i in 0..n
+    a[i] = a[i] * 3
+  end
+  return _lvl3_mix a n
+end
+
+fn _lvl1_entry (a:i64[], n:i64) -> i64 effects(read,write)
+  return _lvl2_scale a n
+end
+
+@noalloc
+fn _four_level_noalloc_kernel (seed:i64) -> i64 effects(read,write,alloc)
+  buf = array u8 4
+  buf[0] = seed
+  buf[1] = seed + 1
+  buf[2] = seed + 2
+  buf[3] = seed + 3
+  return _lvl1_read buf 4
+end
+
+fn _four_level_mut_kernel (seed:i64) -> i64 effects(read,write,alloc)
+  buf = array i64 4
+  buf[0] = seed
+  buf[1] = seed + 1
+  buf[2] = seed + 2
+  buf[3] = seed + 3
+  return _lvl1_entry buf 4
+end
+
+test transitive_four_level_noalloc_runtime_and_straightline_correctness
+  // 4-level @noalloc read chain: sum([10,11,12,13])=46, +10=56, *2=112, +13=125
+  assert_eq (_four_level_noalloc_kernel 10) 125
+  // 4-level mutating stack-promoted chain: [10,11,12,13] -> *3 -> +i -> sum=144
+  assert_eq (_four_level_mut_kernel 10) 144
+  // Partial overwrite MUST preserve zero-initialized untouched elements
+  p = stack_array i64 4
+  p[0] = 7
+  p[1] = 8
+  p[2] = 9
+  assert_eq p[0] 7
+  assert_eq p[1] 8
+  assert_eq p[2] 9
+  assert_eq p[3] 0
+end
+
+// --- 2. Compiler-pass proofs: positive multi-level promotion & fail-closed negative soundness ---
+
+test compiler_transitive_escape_positive_and_negative_soundness
+  // Positive 1: 4-level mutating non-escaping chain promotes to stack!
+  s_ok = "fn f4 (a:i64[]) -> i64 effects(read)\n  return a[0] + a[3]\nend\nfn f3 (a:i64[]) -> i64 effects(read,write)\n  a[1] = 5\n  return f4 a\nend\nfn f2 (a:i64[]) -> i64 effects(read,write)\n  a[2] = 6\n  return f3 a\nend\nfn f1 (a:i64[]) -> i64 effects(read,write)\n  return f2 a\nend\nfn top () -> i64 effects(read,write,alloc)\n  b = array i64 4\n  b[0] = 1\n  b[3] = 2\n  return f1 b\nend\n"
+  u_ok = _compile_src s_ok
+  fid_ok = _find_fn u_ok "top"
+  assert (fid_ok >= 0)
+  sa_ok = array i64 256
+  assert_eq (ultra_fn_stack_arrays u_ok fid_ok 16384 sa_ok) 1
+
+  // Positive 2: 4-level read-only non-escaping u8[] chain promotes to stack AND passes @noalloc!
+  s_na = "fn g4 (a:u8[]) -> i64 effects(read)\n  return a[0] + a[3]\nend\nfn g3 (a:u8[]) -> i64 effects(read)\n  return (g4 a) + a[1]\nend\nfn g2 (a:u8[]) -> i64 effects(read)\n  return (g3 a) + a[2]\nend\nfn g1 (a:u8[]) -> i64 effects(read)\n  return g2 a\nend\nfn top () -> i64 effects(read,write,alloc)\n  b = array u8 8\n  b[0] = 1; b[1] = 2; b[2] = 3; b[3] = 4\n  return g1 b\nend\n"
+  u_na = _compile_src s_na
+  fid_na = _find_fn u_na "top"
+  sa_na = array i64 256
+  assert_eq (ultra_fn_stack_arrays u_na fid_na 16384 sa_na) 1
+  expl = bytes_new 128
+  assert_eq (ultra_fn_noalloc_explain u_na fid_na expl) 1
+
+  // Negative 1: depth-3 callee RETURNS tainted pointer -> MUST NOT promote, MUST fail @noalloc
+  s_ret = "fn leak (a:i64[]) -> i64 effects(pure)\n  return a\nend\nfn mid (a:i64[]) -> i64 effects(pure)\n  return leak a\nend\nfn top () -> i64 effects(read,write,alloc)\n  b = array i64 4\n  b[0] = 1\n  return mid b\nend\n"
+  u_ret = _compile_src s_ret
+  fid_ret = _find_fn u_ret "top"
+  sa_ret = array i64 256
+  assert_eq (ultra_fn_stack_arrays u_ret fid_ret 16384 sa_ret) 0
+  assert_eq (ultra_fn_noalloc_explain u_ret fid_ret expl) 0
+
+  // Negative 2: depth-2 callee stores tainted pointer into caller-supplied sink array -> MUST NOT promote
+  s_store = "fn stash (a:i64[], sink:i64[]) -> i64 effects(write)\n  sink[0] = a\n  return 0\nend\nfn mid (a:i64[], sink:i64[]) -> i64 effects(write)\n  return stash a sink\nend\nfn top (sink:i64[]) -> i64 effects(read,write,alloc)\n  b = array i64 4\n  b[0] = 1\n  return mid b sink\nend\n"
+  u_store = _compile_src s_store
+  fid_store = _find_fn u_store "top"
+  sa_store = array i64 256
+  assert_eq (ultra_fn_stack_arrays u_store fid_store 16384 sa_store) 0
+
+  // Negative 3: mutual recursion cycle carrying tainted ptr (`h1 -> h2 -> h1`) -> MUST fail closed
+  s_cyc = "fn h2 (a:i64[], n:i64) -> i64 effects(read)\n  if n <= 0; return a[0]; end\n  return h1 a (n - 1)\nend\nfn h1 (a:i64[], n:i64) -> i64 effects(read)\n  if n <= 0; return a[0]; end\n  return h2 a (n - 1)\nend\nfn top (n:i64) -> i64 effects(read,write,alloc)\n  b = array i64 4\n  b[0] = n\n  return h1 b n\nend\n"
+  u_cyc = _compile_src s_cyc
+  fid_cyc = _find_fn u_cyc "top"
+  sa_cyc = array i64 256
+  assert_eq (ultra_fn_stack_arrays u_cyc fid_cyc 16384 sa_cyc) 0
+
+  // Negative 4: indirect call at depth-2 with tainted pointer -> MUST fail closed
+  s_ind = "fn leaf (a:i64[]) -> i64 effects(read)\n  return a[0]\nend\nfn mid (a:i64[], fp:i64) -> i64 effects(read,write,alloc)\n  return call_ind fp a\nend\nfn top () -> i64 effects(read,write,alloc)\n  b = array i64 4\n  b[0] = 7\n  return mid b (fn_ref leaf)\nend\n"
+  u_ind = _compile_src s_ind
+  fid_ind = _find_fn u_ind "top"
+  sa_ind = array i64 256
+  assert_eq (ultra_fn_stack_arrays u_ind fid_ind 16384 sa_ind) 0
+
+  // Negative 5: depth > 8 call chain (10 non-inlined helpers deep) -> hits depth cap, MUST fail closed
+  s_deep = "fn h10 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s\nend\nfn h9 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h10 a k)\nend\nfn h8 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h9 a k)\nend\nfn h7 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h8 a k)\nend\nfn h6 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h7 a k)\nend\nfn h5 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h6 a k)\nend\nfn h4 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h5 a k)\nend\nfn h3 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h4 a k)\nend\nfn h2 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h3 a k)\nend\nfn h1 (a:i64[], k:i64) -> i64 effects(read)\n  s = 0; for i in 0..k; s += a[0]; end; return s + (h2 a k)\nend\nfn top (k:i64) -> i64 effects(read,write,alloc)\n  b = array i64 4\n  b[0] = 1\n  return h1 b k\nend\n"
+  u_deep = _compile_src s_deep
+  fid_deep = _find_fn u_deep "top"
+  sa_deep = array i64 256
+  assert_eq (ultra_fn_stack_arrays u_deep fid_deep 16384 sa_deep) 0
+end
+
+// --- 3. Straight-line full-element overwrite zeroing elision proofs ---
+
+test compiler_straightline_stack_arr_nozero_positive_and_negative
+  // Positive 1: array i64 4 fully overwritten out-of-order (3, 1, 0, 2) -> elides zeroing!
+  s_i64 = "fn f (x:i64) -> i64 effects(read,write,alloc)\n  a = array i64 4\n  a[3] = x + 3\n  a[1] = x + 1\n  a[0] = x\n  a[2] = x + 2\n  return a[0] + a[1] + a[2] + a[3]\nend\n"
+  u1 = _compile_src s_i64
+  sa1 = array i64 256; nz1 = array i64 256
+  assert_eq (ultra_fn_stack_arrays u1 0 16384 sa1) 1
+  assert_eq (ultra_fn_stack_arr_nozero u1 0 sa1 nz1) 1
+
+  // Positive 2: array u8 8 fully overwritten straight-line -> elides zeroing!
+  s_u8 = "fn f (x:i64) -> i64 effects(read,write,alloc)\n  b = array u8 8\n  b[0] = x; b[1] = 1; b[2] = 2; b[3] = 3\n  b[4] = 4; b[5] = 5; b[6] = 6; b[7] = 7\n  return b[0] + b[7]\nend\n"
+  u2 = _compile_src s_u8
+  sa2 = array i64 256; nz2 = array i64 256
+  assert_eq (ultra_fn_stack_arrays u2 0 16384 sa2) 1
+  assert_eq (ultra_fn_stack_arr_nozero u2 0 sa2 nz2) 1
+
+  // Negative 1: partial overwrite (misses a[2]) -> MUST keep zeroing (0)
+  s_part = "fn f (x:i64) -> i64 effects(read,write,alloc)\n  a = array i64 4\n  a[0] = x; a[1] = 1; a[3] = 3\n  return a[2]\nend\n"
+  u3 = _compile_src s_part
+  sa3 = array i64 256; nz3 = array i64 256
+  assert_eq (ultra_fn_stack_arrays u3 0 16384 sa3) 1
+  assert_eq (ultra_fn_stack_arr_nozero u3 0 sa3 nz3) 0
+
+  // Negative 2: read of a[2] before full overwrite -> MUST keep zeroing (0)
+  s_read = "fn f (x:i64) -> i64 effects(read,write,alloc)\n  a = array i64 4\n  a[0] = x; a[1] = 1\n  v = a[2]\n  a[2] = 2; a[3] = 3\n  return v + a[3]\nend\n"
+  u4 = _compile_src s_read
+  sa4 = array i64 256; nz4 = array i64 256
+  assert_eq (ultra_fn_stack_arrays u4 0 16384 sa4) 1
+  assert_eq (ultra_fn_stack_arr_nozero u4 0 sa4 nz4) 0
+
+  // Negative 3: conditional branch before full overwrite -> MUST keep zeroing (0)
+  s_br = "fn f (x:i64) -> i64 effects(read,write,alloc)\n  a = array i64 4\n  a[0] = x; a[1] = 1\n  if x > 0; a[2] = 2; else; a[2] = 9; end\n  a[3] = 3\n  return a[2]\nend\n"
+  u5 = _compile_src s_br
+  sa5 = array i64 256; nz5 = array i64 256
+  assert_eq (ultra_fn_stack_arrays u5 0 16384 sa5) 1
+  assert_eq (ultra_fn_stack_arr_nozero u5 0 sa5 nz5) 0
+end
+
+// --- 4. Model-check spec + perturbation proofs for `escape_nozero_spec.ultra` ---
+
+test modelcheck_escape_nozero_exhaustive_and_perturbation
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "mc_esc_nz" 9 wd
+  out = bytes_new 1024
+
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_as_ptr uc) (bytes_len uc)
+  bytes_push cmd " check --lib-dir "
+  th_sh_quote cmd (bytes_as_ptr ld) (bytes_len ld)
+  bytes_push cmd " tests/modelcheck/escape_nozero_spec.ultra 2>&1"
+  assert_eq (th_run_sh cmd out) 0
+  assert_eq (th_expect_contains out "exhaustive:true" 15 "esc_nz_spec" 11) 1
+
+  // Perturbation 1: promoting despite cycle detected -> caught by `no_promote_on_cycle`
+  base = file_read "tests/modelcheck/escape_nozero_spec.ultra" 41
+  assert (base != 0)
+  p1 = bytes_new 4096
+  bytes_push p1 (bytes_as_ptr base) (bytes_len base)
+  bytes_push p1 "\ntx BUG_PROMOTE_ON_CYCLE () effects(state)\n  guard phase == 1 && saw_cycle == 1\n  promoted = 1\n"
+  sp1 = bytes_new 192
+  bytes_push sp1 (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push sp1 "/p1.ultra"
+  _ = file_write (bytes_as_ptr sp1) (bytes_len sp1) (bytes_as_ptr p1) (bytes_len p1)
+  c1 = bytes_new 512
+  th_sh_quote c1 (bytes_as_ptr uc) (bytes_len uc)
+  bytes_push c1 " check --lib-dir "
+  th_sh_quote c1 (bytes_as_ptr ld) (bytes_len ld)
+  bytes_push_u8 c1 ' '
+  th_sh_quote c1 (bytes_as_ptr sp1) (bytes_len sp1)
+  bytes_push c1 " 2>&1"
+  assert_ne (th_run_sh c1 out) 0
+  assert_eq (th_expect_contains out "no_promote_on_cycle" 19 "p_cyc" 5) 1
+
+  // Perturbation 2: eliding zeroing when only w0,w1 written (w2 missing!) -> caught by `nozero_requires_all_written`
+  p2 = bytes_new 4096
+  bytes_push p2 (bytes_as_ptr base) (bytes_len base)
+  bytes_push p2 "\ntx BUG_ELIDE_PARTIAL () effects(state)\n  guard phase == 1 && promoted == 1 && w0 == 1 && w1 == 1 && w2 == 0\n  nozero = 1\n  phase = 2\n"
+  sp2 = bytes_new 192
+  bytes_push sp2 (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push sp2 "/p2.ultra"
+  _ = file_write (bytes_as_ptr sp2) (bytes_len sp2) (bytes_as_ptr p2) (bytes_len p2)
+  c2 = bytes_new 512
+  th_sh_quote c2 (bytes_as_ptr uc) (bytes_len uc)
+  bytes_push c2 " check --lib-dir "
+  th_sh_quote c2 (bytes_as_ptr ld) (bytes_len ld)
+  bytes_push_u8 c2 ' '
+  th_sh_quote c2 (bytes_as_ptr sp2) (bytes_len sp2)
+  bytes_push c2 " 2>&1"
+  assert_ne (th_run_sh c2 out) 0
+  assert_eq (th_expect_contains out "nozero_requires_all_written" 27 "p_part" 6) 1
+
+  th_rm_rf wd
+end

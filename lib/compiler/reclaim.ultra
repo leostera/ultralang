@@ -34,11 +34,17 @@ fn __ul_op_defines_dst (op) -> i64 effects(pure)
   return 0
 end
 
-// Conservative 1-level callee check: returns 0 ONLY if `callee_fid` provably
-// never returns, stores, computes non-pointer values from, or forwards
-// `param_idx` to any user/indirect call, register, or unknown builtin.
-fn __ul_callee_param_escapes_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, callee_fid, param_idx) -> i64 effects(read,write,alloc)
-  if callee_fid < 0 || callee_fid >= nf
+// Conservative depth-bounded transitive callee check (stolen from buildlang/slice_escape
+// & sweat/SCOPED_SCRATCH): returns 0 ONLY if `callee_fid` (and any non-cyclic chain of
+// callees up to `depth` levels deep) provably never returns, stores, computes non-pointer
+// values from, or forwards `param_idx` to any indirect call, global/register, cycle, or
+// unknown builtin. Fail-closed (returns 1) on cycles (`visited`), depth exhaustion, or
+// any unknown opcode.
+fn __ul_callee_param_escapes_depth (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, callee_fid, param_idx, depth, visited:i64[]) -> i64 effects(read,write,alloc)
+  if callee_fid < 0 || callee_fid >= nf || depth < 0
+    return 1
+  end
+  if visited[callee_fid] != 0
     return 1
   end
   ar = fa[callee_fid]
@@ -51,6 +57,9 @@ fn __ul_callee_param_escapes_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, ca
   if nl < ar; nl = ar; end
   n_insns = (hi - lo) >> 2
   if n_insns <= 0; return 0; end
+
+  visited[callee_fid] = 1
+  defer visited[callee_fid] = 0
 
   is_tgt = array i64 (n_insns + 1)
   pc = lo
@@ -113,7 +122,15 @@ fn __ul_callee_param_escapes_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, ca
       if argc < 0 || argc > 16; return 1; end
       for ai in 0..argc
         s = args[ai]
-        if s < 0 || s >= nl || taint[s] != 0; return 1; end
+        if s < 0 || s >= nl; return 1; end
+        if taint[s] != 0
+          if depth <= 0 || a < 0 || a >= nf || visited[a] != 0
+            return 1
+          end
+          if (__ul_callee_param_escapes_depth cv fp fe fl fa nf a ai (depth - 1) visited) != 0
+            return 1
+          end
+        end
       end
       for ai in 0..16; args[ai] = -1; end
     elif op == 30 || op == 33 || op == 61
@@ -171,6 +188,23 @@ fn __ul_callee_param_escapes_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, ca
     ii += 1
   end
   return 0
+end
+
+// Entry wrapper seeding `caller_fid` as visited so mutual recursion back into the
+// stack-allocating frame always fails closed (returns 1). Max transitive depth = 8.
+fn __ul_callee_param_escapes_from_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, caller_fid, callee_fid, param_idx) -> i64 effects(read,write,alloc)
+  if callee_fid < 0 || callee_fid >= nf || callee_fid == caller_fid
+    return 1
+  end
+  visited = array i64 nf
+  if caller_fid >= 0 && caller_fid < nf
+    visited[caller_fid] = 1
+  end
+  return __ul_callee_param_escapes_depth cv fp fe fl fa nf callee_fid param_idx 8 visited
+end
+
+fn __ul_callee_param_escapes_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, callee_fid, param_idx) -> i64 effects(read,write,alloc)
+  return __ul_callee_param_escapes_from_raw cv fp fe fl fa nf (-1) callee_fid param_idx
 end
 
 // Identifies provably non-escaping, compile-time-constant-size `array T N`
@@ -463,8 +497,8 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
           else
             m = mask[s]
             if m != 0
-              // Self-calls (including TCO) or escaping callees force heap allocation.
-              if a == fid || (__ul_callee_param_escapes_raw cv fp fe fl fa nf a ai) != 0
+              // Self-calls, mutual recursion, or escaping callees force heap allocation.
+              if a == fid || (__ul_callee_param_escapes_from_raw cv fp fe fl fa nf fid a ai) != 0
                 escaped = escaped | m
               end
             end
