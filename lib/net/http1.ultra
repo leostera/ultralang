@@ -5,14 +5,17 @@
 // Features (RFD0039 Track T3):
 //   - `http_get(url, out: HttpResp, opts: HttpOpts)`
 //   - Strict URL parser (`https://` and `http://`, Host + non-default port, CRLF guard)
-//   - Pure-Ultra TCP DNS A-record resolver over `lib/net/dns` (`/etc/resolv.conf`, `1.1.1.1`, `8.8.8.8`)
+//   - Reuses `lib/web/http/{parser,errors}` (`http_write_req`, `http_write_header`, `http_eq_ci`, `http_scan_crlf`)
+//   - Reuses `lib/net/{resolver,win_tcp}` (`net_tcp_connect_any`, `net_tcp_read/write/close`) for
+//     dual-stack IPv4/IPv6 + `/etc/hosts` + DNS-over-TCP + Windows WinSock2 support
 //   - Bounded redirects (301/302/303/307/308, max 5, same-host by default, never downgrades HTTPS -> HTTP)
 //   - Streaming `Content-Length`, incremental `Transfer-Encoding: chunked`, and EOF-delimited bodies
 //   - Streaming `fn_ref` callback (`call_ind`) + built-in hardware-accelerated streaming SHA-256
 //   - Non-blocking read/write timeouts (`net_poll_wait`), hard `max_body_bytes` cap, `User-Agent: ultra/0.90`
 
-use ./dns
 use ./tls13
+use ./win_tcp
+use web/http/parser
 use fmt
 
 // =============================================================================
@@ -394,36 +397,11 @@ fn _http_resolve_location (cur:HttpUrl, loc:bytes, out_url:bytes) -> i64 effects
   return HTTP1_OK
 
 // =============================================================================
-// 4. Pure-Ultra TCP DNS A-Record Resolver (`lib/net/dns` + `tcp_connect`)
+// 4. Cross-Platform TCP & DNS Helpers (delegated to `lib/net/win_tcp` & `resolver`)
 // =============================================================================
 
-fn _parse_ipv4_host (host:bytes) -> i64 effects(read)
-  if host == 0; return 0; end
-  hl = bytes_len host
-  hp = bytes_as_ptr host
-  if (mem_cmp_ci hp hl "localhost" 9) == 0
-    return 0x7F000001
-  end
-  if hl < 7 || hl > 15; return 0; end
-  ip = 0; oct = 0; digits = 0; parts = 0
-  for i in 0..hl
-    c = host[i]
-    if c == '.'
-      if digits == 0 || oct > 255 || parts >= 3; return 0; end
-      ip = (ip << 8) | oct
-      oct = 0; digits = 0; parts += 1
-    elif c >= '0' && c <= '9'
-      oct = oct * 10 + (c - '0')
-      digits += 1
-      if digits > 3 || oct > 255; return 0; end
-    else
-      return 0
-    end
-  end
-  if parts != 3 || digits == 0 || oct > 255; return 0; end
-  return (ip << 8) | oct
-
-fn _http_wait_fd (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc,io,net)
+fn _http_wait_fd (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc,io,net,state)
+  if (net_is_windows) != 0; return 1; end
   pfd = net_poll_new
   if pfd < 0; return 1; end
   if (net_poll_add pfd fd mask) < 0
@@ -438,7 +416,7 @@ fn _http_wait_fd (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc
   if n == 0; return 0; end
   return -1
 
-fn _tcp_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _tcp_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   total = bytes_len buf
   if total <= 0; return 0; end
   off = 0
@@ -448,7 +426,7 @@ fn _tcp_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,
     take = if rem < 16384 then rem else 16384 end
     bytes_clear tmp
     bytes_push tmp ((bytes_as_ptr buf) + off) take
-    w = tcp_write fd tmp
+    w = net_tcp_write fd tmp
     if w > 0
       off += w
       continue
@@ -467,9 +445,9 @@ fn _tcp_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,
   end
   return HTTP1_OK
 
-fn _tcp_read_chunk (fd:i64, out:bytes, max_n:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _tcp_read_chunk (fd:i64, out:bytes, max_n:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   while 1
-    n = tcp_read fd out max_n
+    n = net_tcp_read fd out max_n
     if n > 0; return n; end
     if n == 0; return 0; end
     if n == -2
@@ -486,89 +464,23 @@ fn _tcp_read_chunk (fd:i64, out:bytes, max_n:i64, deadline_ns:i64) -> i64 effect
   end
   return HTTP1_ERR_IO
 
-fn _dns_query_server_tcp (ns_ip:i64, host:bytes, timeout_ms:i64) -> i64 effects(read,write,alloc,io,net,trap)
-  qpkt = dns_build_query 0x42A1 host DNS_TYPE_A
-  if qpkt == 0; return 0; end
-  fd = tcp_connect ns_ip 53
-  if fd < 0; return 0; end
-  _ = net_set_nonblock fd
-  deadline = (clock_ns) + timeout_ms * 1000000
-
-  // RFC 1035 §4.2.2 TCP framing: 2-byte big-endian length prefix
-  qlen = bytes_len qpkt
-  frame = bytes_new (2 + qlen)
-  bytes_push_u8 frame ((qlen >> 8) & 255)
-  bytes_push_u8 frame (qlen & 255)
-  bytes_push frame (bytes_as_ptr qpkt) qlen
-  if (_tcp_send_all fd frame deadline) != HTTP1_OK
-    _ = tcp_close fd
-    return 0
+// Resolves `host` to an IPv4 address (`(a<<24)|(b<<16)|(c<<8)|d`) via `lib/net/win_tcp`
+// (`net_resolve_ipv4`: IPv4 literal -> `/etc/hosts` -> `/etc/resolv.conf` / WinSock2,
+// falling back to 1.1.1.1 / 8.8.8.8 TCP DNS when `/etc/resolv.conf` has no nameserver).
+fn http_resolve_ipv4 (host:bytes, timeout_ms:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if host == 0; return 0; end
+  ip_out = array i64 2
+  if (net_resolve_ipv4 host ip_out) == 0 && ip_out[0] != 0
+    return ip_out[0]
   end
-
-  rx = bytes_new 1024
-  while (bytes_len rx) < 2
-    n = _tcp_read_chunk fd rx 512 deadline
-    if n <= 0; _ = tcp_close fd; return 0; end
-  end
-  resp_len = (rx[0] << 8) | rx[1]
-  if resp_len < DNS_HEADER_LEN || resp_len > 4096
-    _ = tcp_close fd
-    return 0
-  end
-  while (bytes_len rx) < 2 + resp_len
-    n = _tcp_read_chunk fd rx 1024 deadline
-    if n <= 0; _ = tcp_close fd; return 0; end
-  end
-  _ = tcp_close fd
-
-  resp_pkt = bytes_new resp_len
-  bytes_push resp_pkt ((bytes_as_ptr rx) + 2) resp_len
-  recs = vec_new 8
-  cnt = dns_parse_answers resp_pkt recs
-  if cnt <= 0; return 0; end
-  for i in 0..cnt
-    rec:DnsRecord = vec_get recs i
-    if rec != 0 && rec.rtype == DNS_TYPE_A
-      rd:bytes = dns_record_rdata rec
-      if rd != 0 && (bytes_len rd) == 4
-        return (rd[0] << 24) | (rd[1] << 16) | (rd[2] << 8) | rd[3]
-      end
-    end
-  end
-  return 0
-
-// Resolves `host` to an IPv4 address (`(a<<24)|(b<<16)|(c<<8)|d`), or 0 on failure.
-fn http_resolve_ipv4 (host:bytes, timeout_ms:i64) -> i64 effects(read,write,alloc,io,net,trap)
-  direct = _parse_ipv4_host host
-  if direct != 0; return direct; end
-
-  ns_list = vec_new 4
-  rc = file_read "/etc/resolv.conf" 16
-  if rc != 0
-    for_lines lp ll in rc
-      if ll >= 12 && (mem_eq lp "nameserver " 11) != 0
-        s = 11
-        while s < ll && (lp[s] == ' ' || lp[s] == '\t'); s += 1; end
-        e = s
-        while e < ll && lp[e] != ' ' && lp[e] != '\t' && lp[e] != '\r' && lp[e] != '#'; e += 1; end
-        if e > s
-          nsb = bytes_new (e - s)
-          bytes_push nsb (lp + s) (e - s)
-          nip = _parse_ipv4_host nsb
-          if nip != 0; vec_push ns_list nip; end
-        end
-      end
-    end
-  end
-  // Fallback well-known public DNS servers
-  vec_push ns_list 0x01010101
-  vec_push ns_list 0x08080808
-
+  // Fallback public resolvers via `lib/net/resolver` TCP DNS
+  ns = array i64 2
+  ns[0] = 0x01010101
+  ns[1] = 0x08080808
   dns_to = if timeout_ms > 0 && timeout_ms < 5000 then timeout_ms else 5000 end
-  n = vec_len ns_list
-  for i in 0..n
-    ip = _dns_query_server_tcp (vec_get ns_list i) host dns_to
-    if ip != 0; return ip; end
+  cnt = resolve_dns_tcp_ipv4_all host ns 2 53 dns_to 1 ip_out 2
+  if cnt > 0 && ip_out[0] != 0
+    return ip_out[0]
   end
   return 0
 
@@ -576,7 +488,7 @@ fn http_resolve_ipv4 (host:bytes, timeout_ms:i64) -> i64 effects(read,write,allo
 // 5. Response Header Inspection & Streaming Body Decoder
 // =============================================================================
 
-// Case-insensitive lookup of response header `name` in `resp.headers`.
+// Case-insensitive lookup of response header `name` in `resp.headers` (reusing `http_scan_crlf` & `http_eq_ci`).
 // Writes value into `out_val` and returns 1 if found, 0 otherwise.
 fn http_resp_header (resp:HttpResp, name:bytes, out_val:bytes) -> i64 effects(read,write,alloc)
   if resp == 0 || name == 0 || out_val == 0; return 0; end
@@ -584,31 +496,31 @@ fn http_resp_header (resp:HttpResp, name:bytes, out_val:bytes) -> i64 effects(re
   hb:bytes = resp.headers
   hlen = bytes_len hb
   if hlen <= 0; return 0; end
+  hp = bytes_as_ptr hb
   nlen = bytes_len name
   nptr = bytes_as_ptr name
-  // Skip status line
-  pos = 0
-  while pos + 1 < hlen && !(hb[pos] == '\r' && hb[pos + 1] == '\n'); pos += 1; end
-  if pos + 1 >= hlen; return 0; end
+  // Skip status line using `lib/web/http/errors` `http_scan_crlf`
+  pos = http_scan_crlf hp hlen 0
+  if pos < 0 || pos + 2 > hlen; return 0; end
   pos += 2
   while pos < hlen
+    lend = http_scan_crlf hp hlen pos
+    if lend < 0; break; end
     lstart = pos
-    while pos + 1 < hlen && !(hb[pos] == '\r' && hb[pos + 1] == '\n'); pos += 1; end
-    lend = pos
-    if pos + 1 < hlen; pos += 2; else break; end
+    pos = lend + 2
     if lend <= lstart; break; end
     colon = -1
     for i in lstart..lend
       if hb[i] == ':'; colon = i; break; end
     end
     if colon > lstart
-      if (colon - lstart) == nlen && (mem_cmp_ci ((bytes_as_ptr hb) + lstart) nlen nptr nlen) == 0
+      if (http_eq_ci (hp + lstart) (colon - lstart) nptr nlen) != 0
         vs = colon + 1
-        while vs < lend && (hb[vs] == ' ' || hb[vs] == '\t'); vs += 1; end
+        while vs < lend && (http_is_ows hb[vs]) != 0; vs += 1; end
         ve = lend
-        while ve > vs && (hb[ve - 1] == ' ' || hb[ve - 1] == '\t'); ve -= 1; end
+        while ve > vs && (http_is_ows hb[ve - 1]) != 0; ve -= 1; end
         if ve > vs
-          bytes_push out_val ((bytes_as_ptr hb) + vs) (ve - vs)
+          bytes_push out_val (hp + vs) (ve - vs)
         end
         return 1
       end
@@ -623,7 +535,7 @@ struct _HttpStream
   deadline_ns:i64
 end
 
-fn _stream_read (st:_HttpStream, out:bytes, max_n:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _stream_read (st:_HttpStream, out:bytes, max_n:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   if st.is_tls != 0
     tc:Tls13Conn = st.tls
     n = tls13_read tc out max_n
@@ -635,7 +547,7 @@ fn _stream_read (st:_HttpStream, out:bytes, max_n:i64) -> i64 effects(read,write
   end
   return _tcp_read_chunk st.fd out max_n st.deadline_ns
 
-fn _stream_write (st:_HttpStream, buf:bytes) -> i64 effects(read,write,alloc,io,net,trap)
+fn _stream_write (st:_HttpStream, buf:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
   if st.is_tls != 0
     tc:Tls13Conn = st.tls
     rc = tls13_write tc (bytes_as_ptr buf) (bytes_len buf)
@@ -669,7 +581,7 @@ fn _hex_digit (c:i64) -> i64 effects(pure)
   if c >= 'A' && c <= 'F'; return (c - 'A') + 10; end
   return -1
 
-fn _ensure_buf (st:_HttpStream, buf:bytes, off_box:i64[], need:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _ensure_buf (st:_HttpStream, buf:bytes, off_box:i64[], need:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   off = off_box[0]
   avail = (bytes_len buf) - off
   if avail >= need; return 1; end
@@ -691,7 +603,7 @@ fn _ensure_buf (st:_HttpStream, buf:bytes, off_box:i64[], need:i64) -> i64 effec
   end
   return 1
 
-fn _read_chunked_body (st:_HttpStream, buf:bytes, start_off:i64, out:HttpResp, opts:HttpOpts) -> i64 effects(read,write,alloc,io,net,trap)
+fn _read_chunked_body (st:_HttpStream, buf:bytes, start_off:i64, out:HttpResp, opts:HttpOpts) -> i64 effects(read,write,alloc,io,net,state,trap)
   off_box = array i64 1
   off_box[0] = start_off
   while 1
@@ -769,21 +681,29 @@ fn _read_chunked_body (st:_HttpStream, buf:bytes, start_off:i64, out:HttpResp, o
 // 6. Single-Hop HTTP/1.1 GET & Redirect Loop (`http_get`)
 // =============================================================================
 
-fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64 effects(read,write,alloc,io,net,trap)
+fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
   bytes_clear loc_out
   host:bytes = u.host
-  ip_be = http_resolve_ipv4 host opts.timeout_ms
-  if ip_be == 0
-    out.err = HTTP1_ERR_DNS
-    return HTTP1_ERR_DNS
-  end
-
-  fd = tcp_connect ip_be u.port
+  conn_to = if opts.timeout_ms > 0 then opts.timeout_ms else HTTP1_DEFAULT_TIMEOUT_MS end
+  fd = net_tcp_connect_any host u.port conn_to
   if fd < 0
-    out.err = HTTP1_ERR_CONNECT
-    return HTTP1_ERR_CONNECT
+    // Fallback to public TCP DNS + IPv4 connect when `/etc/resolv.conf` has no nameserver
+    ip_be = http_resolve_ipv4 host conn_to
+    if ip_be == 0
+      out.err = HTTP1_ERR_DNS
+      return HTTP1_ERR_DNS
+    end
+    fd = net_tcp_connect_timeout ip_be u.port conn_to
+    if fd < 0
+      out.err = HTTP1_ERR_CONNECT
+      return HTTP1_ERR_CONNECT
+    end
   end
-  _ = net_set_nonblock fd
+  if (net_is_windows) != 0
+    _ = net_tcp_set_timeout fd conn_to
+  else
+    _ = net_set_nonblock fd
+  end
 
   st = alloc _HttpStream
   st.is_tls = u.is_tls
@@ -806,42 +726,46 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
     out.hs_bytes_tx = tconn.hs_bytes_tx
     out.hs_bytes_rx = tconn.hs_bytes_rx
     if trc != TLS13_OK
-      _ = tcp_close fd
+      _ = net_tcp_close fd
       out.err = if trc == TLS13_ERR_TIMEOUT then HTTP1_ERR_TIMEOUT else HTTP1_ERR_TLS end
       return out.err
     end
     st.tls = tconn
   end
 
-  // Build HTTP/1.1 GET request
-  req = bytes_new 512
-  bytes_push req "GET "
-  targ:bytes = u.target
-  bytes_push req (bytes_as_ptr targ) (bytes_len targ)
-  bytes_push req " HTTP/1.1\r\nHost: "
-  bytes_push req (bytes_as_ptr host) (bytes_len host)
+  // Build HTTP/1.1 GET request reusing `lib/web/http/parser` (`http_write_req` + `http_write_header`)
+  host_hdr = bytes_new ((bytes_len host) + 8)
+  bytes_push host_hdr (bytes_as_ptr host) (bytes_len host)
   def_port = if u.is_tls != 0 then 443 else 80 end
   if u.port != def_port
-    bytes_push_u8 req ':'
-    bytes_push_i64 req u.port
+    bytes_push_u8 host_hdr ':'
+    bytes_push_i64 host_hdr u.port
   end
-  bytes_push req "\r\nUser-Agent: "
+  extra = bytes_new 256
   ua:bytes = opts.user_agent
   if ua != 0 && (bytes_len ua) > 0
-    bytes_push req (bytes_as_ptr ua) (bytes_len ua)
+    _ = http_write_header extra "User-Agent" 10 (bytes_as_ptr ua) (bytes_len ua)
   else
-    bytes_push req "ultra/0.90"
+    _ = http_write_header extra "User-Agent" 10 "ultra/0.90" 10
   end
-  bytes_push req "\r\nAccept: */*\r\nConnection: close\r\n"
+  _ = http_write_header extra "Accept" 6 "*/*" 3
+  _ = http_write_header extra "Connection" 10 "close" 5
   eh:bytes = opts.extra_headers
   if eh != 0 && (bytes_len eh) > 0
-    bytes_push req (bytes_as_ptr eh) (bytes_len eh)
+    bytes_push extra (bytes_as_ptr eh) (bytes_len eh)
   end
-  bytes_push req "\r\n"
+
+  req = bytes_new 512
+  targ:bytes = u.target
+  if (http_write_req req "GET" 3 (bytes_as_ptr targ) (bytes_len targ) (bytes_as_ptr host_hdr) (bytes_len host_hdr) (bytes_as_ptr extra) (bytes_len extra) 0 0) == 0
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
+    out.err = HTTP1_ERR_BAD_URL
+    return HTTP1_ERR_BAD_URL
+  end
 
   wrc = _stream_write st req
   if wrc != HTTP1_OK
-    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
     out.err = wrc
     return wrc
   end
@@ -852,12 +776,12 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
   while hdr_end < 0
     n = _stream_read st buf 8192
     if n < 0
-      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
       out.err = n
       return n
     end
     if n == 0
-      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
       out.err = HTTP1_ERR_BAD_RESP
       return HTTP1_ERR_BAD_RESP
     end
@@ -868,7 +792,7 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
       break
     end
     if blen > HTTP1_MAX_HEADER_BYTES
-      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
       out.err = HTTP1_ERR_BAD_RESP
       return HTTP1_ERR_BAD_RESP
     end
@@ -878,19 +802,19 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
   // (avoids `http_parse_resp` resetting `status_code` on incomplete streaming bodies).
   bp = bytes_as_ptr buf
   if hdr_end < 15 || (mem_eq bp "HTTP/1." 7) == 0 || (bp[7] != '1' && bp[7] != '0') || bp[8] != ' '
-    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
     out.err = HTTP1_ERR_BAD_RESP
     return HTTP1_ERR_BAD_RESP
   end
   d0 = buf[9]; d1 = buf[10]; d2 = buf[11]
   if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9'
-    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
     out.err = HTTP1_ERR_BAD_RESP
     return HTTP1_ERR_BAD_RESP
   end
   sc = (d0 - '0') * 100 + (d1 - '0') * 10 + (d2 - '0')
   if sc < 100 || sc > 599
-    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
     out.err = HTTP1_ERR_BAD_RESP
     return HTTP1_ERR_BAD_RESP
   end
@@ -906,7 +830,7 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
   te_name = bytes_new 18; bytes_push te_name "Transfer-Encoding"
   te_val = bytes_new 64
   if (http_resp_header out te_name te_val) != 0
-    if (mem_cmp_ci (bytes_as_ptr te_val) (bytes_len te_val) "chunked" 7) == 0 || (mem_find (bytes_as_ptr te_val) (bytes_len te_val) "chunked" 7) >= 0
+    if (http_eq_ci (bytes_as_ptr te_val) (bytes_len te_val) "chunked" 7) != 0 || (mem_find (bytes_as_ptr te_val) (bytes_len te_val) "chunked" 7) >= 0
       is_chunked = 1
     end
   end
@@ -922,7 +846,7 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
         v = v * 10 + (c - '0')
       end
       if cl_ok == 0
-        if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+        if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
         out.err = HTTP1_ERR_BAD_RESP
         return HTTP1_ERR_BAD_RESP
       end
@@ -935,14 +859,14 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
     loc_name = bytes_new 8
     bytes_push loc_name "Location"
     if (http_resp_header out loc_name loc_out) != 0 && (bytes_len loc_out) > 0
-      if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+      if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
       return HTTP1_OK
     end
   end
 
   // 204 / 304 have no body
   if sc == 204 || sc == 304
-    if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+    if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
     return HTTP1_OK
   end
 
@@ -989,14 +913,14 @@ fn _http_get_once (u:HttpUrl, out:HttpResp, opts:HttpOpts, loc_out:bytes) -> i64
     end
   end
 
-  if u.is_tls != 0; _ = tls13_close tconn; else _ = tcp_close fd; end
+  if u.is_tls != 0; _ = tls13_close tconn; else _ = net_tcp_close fd; end
   out.err = brc
   return brc
 
 // Performs an HTTP/1.1 GET (over TLS 1.3 for `https://` or plain TCP for `http://`).
 // Follows bounded redirects (301/302/303/307/308, max `opts.max_redirects`), enforcing
 // same-host (by default) and strict no-HTTPS-downgrade security policy.
-fn http_get (url:bytes, out:HttpResp, opts:HttpOpts) -> i64 effects(read,write,alloc,io,net,trap)
+fn http_get (url:bytes, out:HttpResp, opts:HttpOpts) -> i64 effects(read,write,alloc,io,net,state,trap)
   if url == 0 || out == 0; return HTTP1_ERR_BAD_URL; end
   eff_opts = if opts == 0 then (http_opts_default) else opts end
   _http_resp_reset out

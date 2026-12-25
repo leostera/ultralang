@@ -20,6 +20,8 @@ use crypto/sha512
 use crypto/hmac
 use encoding/base64
 use crypto/provider
+use crypto/trust_store
+use ./win_tcp
 
 effect net
 
@@ -140,8 +142,21 @@ fn tls13_config_default () -> Tls13Config effects(read,write,alloc)
   cfg.insecure_skip_verify = 0
   return cfg
 
+const TLS13_TRANSPORT_TCP = 0
+const TLS13_TRANSPORT_CUSTOM = 1
+
+struct Tls13Transport
+  kind:i64
+  ctx:i64
+  read_fn:i64
+  write_fn:i64
+  close_fn:i64
+  wait_fn:i64
+end
+
 struct Tls13Conn
   fd:i64
+  transport:i64
   timeout_ms:i64
   cipher:i64
   established:i64
@@ -173,6 +188,7 @@ end
 fn tls13_conn_new () -> Tls13Conn effects(read,write,alloc)
   c = alloc Tls13Conn
   c.fd = -1
+  c.transport = 0
   c.timeout_ms = 15000
   c.cipher = 0
   c.established = 0
@@ -1602,9 +1618,8 @@ fn _tls13_aead_decrypt (cipher:i64, key:bytes, iv12:bytes, seq:i64, aad:bytes, c
   end
   return -1
 
-// Waits for fd readability (mask=1) or writability (mask=2) up to `wait_ms`.
-// Returns 1 if ready, 0 on timeout, -1 on error.
-fn _tls13_wait_fd (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc,io,net)
+fn _tls13_tcp_wait (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  if (net_is_windows) != 0; return 1; end
   pfd = net_poll_new
   if pfd < 0
     return 1
@@ -1621,8 +1636,33 @@ fn _tls13_wait_fd (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,allo
   if n == 0; return 0; end
   return -1
 
-// Writes all bytes in `buf` to non-blocking `fd` respecting `deadline_ns`.
-fn _tls13_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+// Constructs a `Tls13Transport` backed by a connected socket `fd` (POSIX or Windows WinSock2).
+fn tls13_transport_tcp (fd:i64) -> Tls13Transport effects(read,write,alloc)
+  tr = alloc Tls13Transport
+  tr.kind = TLS13_TRANSPORT_TCP
+  tr.ctx = fd
+  tr.read_fn = 0
+  tr.write_fn = 0
+  tr.close_fn = 0
+  tr.wait_fn = 0
+  return tr
+
+// Constructs a custom `Tls13Transport` backed by `fn_ref` callbacks (`effects(read,write,alloc)`).
+fn tls13_transport_custom (ctx:i64, read_fn:i64, write_fn:i64, close_fn:i64, wait_fn:i64) -> Tls13Transport effects(read,write,alloc)
+  tr = alloc Tls13Transport
+  tr.kind = TLS13_TRANSPORT_CUSTOM
+  tr.ctx = ctx
+  tr.read_fn = read_fn
+  tr.write_fn = write_fn
+  tr.close_fn = close_fn
+  tr.wait_fn = wait_fn
+  return tr
+
+// Writes all bytes in `buf` through `conn.transport` respecting `deadline_ns`.
+fn _tls13_send_all (conn:Tls13Conn, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  tr:Tls13Transport = conn.transport
+  if tr == 0; return TLS13_ERR_IO; end
+  if tr.kind == TLS13_TRANSPORT_CUSTOM && tr.write_fn == 0; return TLS13_ERR_IO; end
   total = bytes_len buf
   if total <= 0; return 0; end
   off = 0
@@ -1631,7 +1671,7 @@ fn _tls13_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,writ
     rem = total - off
     bytes_clear tmp
     bytes_push tmp ((bytes_as_ptr buf) + off) rem
-    w = tcp_write fd tmp
+    w = if tr.kind == TLS13_TRANSPORT_TCP then (net_tcp_write tr.ctx tmp) else (call_ind tr.write_fn tr.ctx tmp) end
     if w > 0
       off += w
       continue
@@ -1643,7 +1683,7 @@ fn _tls13_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,writ
       end
       wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
       if wait_ms > 500; wait_ms = 500; end
-      r = _tls13_wait_fd fd 2 wait_ms
+      r = if tr.kind == TLS13_TRANSPORT_TCP then (_tls13_tcp_wait tr.ctx 2 wait_ms) elif tr.wait_fn != 0 then (call_ind tr.wait_fn tr.ctx 2 wait_ms) else 1 end
       if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns
         return TLS13_ERR_TIMEOUT
       end
@@ -1655,7 +1695,10 @@ fn _tls13_send_all (fd:i64, buf:bytes, deadline_ns:i64) -> i64 effects(read,writ
   return TLS13_OK
 
 // Ensures at least `need` unread bytes exist in `conn.rx_raw[rx_raw_off..]`.
-fn _tls13_fill_raw (conn:Tls13Conn, need:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _tls13_fill_raw (conn:Tls13Conn, need:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  tr:Tls13Transport = conn.transport
+  if tr == 0; return TLS13_ERR_IO; end
+  if tr.kind == TLS13_TRANSPORT_CUSTOM && tr.read_fn == 0; return TLS13_ERR_IO; end
   raw:bytes = conn.rx_raw
   // Compact buffer if prefix is consumed
   avail = (bytes_len raw) - conn.rx_raw_off
@@ -1673,7 +1716,7 @@ fn _tls13_fill_raw (conn:Tls13Conn, need:i64, deadline_ns:i64) -> i64 effects(re
   while (bytes_len raw) < need
     want = need - (bytes_len raw)
     if want < 4096; want = 4096; end
-    n = tcp_read conn.fd raw want
+    n = if tr.kind == TLS13_TRANSPORT_TCP then (net_tcp_read tr.ctx raw want) else (call_ind tr.read_fn tr.ctx raw want) end
     if n > 0
       conn.hs_bytes_rx += n
       continue
@@ -1688,7 +1731,7 @@ fn _tls13_fill_raw (conn:Tls13Conn, need:i64, deadline_ns:i64) -> i64 effects(re
       end
       wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
       if wait_ms > 500; wait_ms = 500; end
-      r = _tls13_wait_fd conn.fd 1 wait_ms
+      r = if tr.kind == TLS13_TRANSPORT_TCP then (_tls13_tcp_wait tr.ctx 1 wait_ms) elif tr.wait_fn != 0 then (call_ind tr.wait_fn tr.ctx 1 wait_ms) else 1 end
       if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns
         return TLS13_ERR_TIMEOUT
       end
@@ -1699,7 +1742,7 @@ fn _tls13_fill_raw (conn:Tls13Conn, need:i64, deadline_ns:i64) -> i64 effects(re
   end
   return TLS13_OK
 
-fn _tls13_send_record (conn:Tls13Conn, ctype:i64, payload:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _tls13_send_record (conn:Tls13Conn, ctype:i64, payload:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   plen = bytes_len payload
   off = 0
   rec = bytes_new 16650
@@ -1739,7 +1782,7 @@ fn _tls13_send_record (conn:Tls13Conn, ctype:i64, payload:bytes, deadline_ns:i64
       bytes_push rec (bytes_as_ptr ct) (bytes_len ct)
     end
     conn.hs_bytes_tx += bytes_len rec
-    rc = _tls13_send_all conn.fd rec deadline_ns
+    rc = _tls13_send_all conn rec deadline_ns
     if rc != TLS13_OK
       conn.last_err = rc
       return rc
@@ -1751,7 +1794,7 @@ fn _tls13_send_record (conn:Tls13Conn, ctype:i64, payload:bytes, deadline_ns:i64
 
 // Reads and decrypts one TLS record into `out_payload`, returning inner content type (>0)
 // or negative `TLS13_ERR_*`. Transparently skips RFC 8446 middlebox ChangeCipherSpec.
-fn _tls13_recv_record (conn:Tls13Conn, out_payload:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _tls13_recv_record (conn:Tls13Conn, out_payload:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   bytes_clear out_payload
   raw:bytes = conn.rx_raw
   while 1
@@ -1838,7 +1881,7 @@ fn _tls13_recv_record (conn:Tls13Conn, out_payload:bytes, deadline_ns:i64) -> i6
 
 // Reads one complete reassembled TLS handshake message (4B header + body) into `out_msg`.
 // Returns handshake msg type (>=0) or negative `TLS13_ERR_*`.
-fn _tls13_recv_handshake (conn:Tls13Conn, out_msg:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn _tls13_recv_handshake (conn:Tls13Conn, out_msg:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   bytes_clear out_msg
   hb:bytes = conn.hs_buf
   rec_buf = bytes_new 16384
@@ -2170,12 +2213,12 @@ fn _tls13_verify_cert_verify (msg:bytes, transcript_hash:bytes, leaf:_TlsX509Cer
   if ok == 0; return TLS13_ERR_CERT; end
   return TLS13_OK
 
-fn _tls13_load_default_roots (cfg:Tls13Config, out_roots:vec) -> i64 effects(read,write,alloc,io,trap)
-  if cfg.ca_pem != 0
+fn _tls13_load_default_roots (cfg:Tls13Config, out_roots:vec) -> i64 effects(read,write,alloc,io,state,trap)
+  if cfg != 0 && cfg.ca_pem != 0
     pem:bytes = cfg.ca_pem
     return _x509_load_pem_roots pem out_roots
   end
-  if cfg.ca_path != 0
+  if cfg != 0 && cfg.ca_path != 0
     cp:bytes = cfg.ca_path
     fb = file_read (bytes_as_ptr cp) (bytes_len cp)
     if fb != 0
@@ -2183,13 +2226,30 @@ fn _tls13_load_default_roots (cfg:Tls13Config, out_roots:vec) -> i64 effects(rea
     end
     return 0
   end
-  // Standard OS trust-store bundle fallback until `lib/crypto/trust_store.ultra` lands
+  // Try standard OS trust-store PEM files first, then fall back to Track T2's
+  // 111-root embedded WebPKI `trust_store_default` (zero-config on Windows/containers).
   fb1 = file_read "/etc/ssl/cert.pem" 17
   if fb1 != 0; return _x509_load_pem_roots fb1 out_roots; end
   fb2 = file_read "/etc/ssl/certs/ca-certificates.crt" 34
   if fb2 != 0; return _x509_load_pem_roots fb2 out_roots; end
   fb3 = file_read "/etc/pki/tls/certs/ca-bundle.crt" 32
   if fb3 != 0; return _x509_load_pem_roots fb3 out_roots; end
+  st = trust_store_default
+  if st != 0
+    cnt = trust_store_count st
+    loaded = 0
+    for i in 0..cnt
+      r:X509Cert = st.roots[i]
+      if r != 0 && r.der != 0
+        parsed:_TlsX509Cert = _x509_parse_der r.der
+        if parsed != 0
+          vec_push out_roots parsed
+          loaded += 1
+        end
+      end
+    end
+    return loaded
+  end
   return 0
 
 fn _tls13_transcript_hash (conn:Tls13Conn) -> bytes effects(read,write,alloc)
@@ -2198,14 +2258,15 @@ fn _tls13_transcript_hash (conn:Tls13Conn) -> bytes effects(read,write,alloc)
   crypto_sha256_raw (bytes_as_ptr tr) (bytes_len tr) h
   return h
 
-// Performs a complete RFC 8446 TLS 1.3 client handshake over an already-connected TCP `fd`.
-fn tls13_connect_fd (fd:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,trap)
-  if fd < 0 || conn == 0; return TLS13_ERR_IO; end
+// Performs a complete RFC 8446 TLS 1.3 client handshake over any pluggable `Tls13Transport`.
+fn tls13_connect_transport (tr_in:Tls13Transport, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if tr_in == 0 || conn == 0; return TLS13_ERR_IO; end
+  if tr_in.kind == TLS13_TRANSPORT_CUSTOM && (tr_in.read_fn == 0 || tr_in.write_fn == 0); return TLS13_ERR_IO; end
+  if tr_in.kind == TLS13_TRANSPORT_TCP && tr_in.ctx < 0; return TLS13_ERR_IO; end
   eff_cfg = if cfg == 0 then (tls13_config_default) else cfg end
   t0 = clock_ns
-  conn.fd = fd
+  conn.transport = tr_in
   conn.timeout_ms = if eff_cfg.timeout_ms > 0 then eff_cfg.timeout_ms else 15000 end
-  _ = net_set_nonblock fd
   deadline = if conn.timeout_ms > 0 then (t0 + conn.timeout_ms * 1000000) else 0 end
 
   // Generate ephemeral X25519 keypair + client_random + legacy_session_id
@@ -2389,23 +2450,37 @@ fn tls13_connect_fd (fd:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64
   conn.handshake_ns = (clock_ns) - t0
   return TLS13_OK
 
+// Performs a complete RFC 8446 TLS 1.3 client handshake over an already-connected TCP `fd`.
+fn tls13_connect_fd (fd:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if fd < 0 || conn == 0; return TLS13_ERR_IO; end
+  conn.fd = fd
+  if (net_is_windows) != 0
+    to_ms = if cfg != 0 && cfg.timeout_ms > 0 then cfg.timeout_ms else 15000 end
+    _ = net_tcp_set_timeout fd to_ms
+  else
+    _ = net_set_nonblock fd
+  end
+  tr = tls13_transport_tcp fd
+  return tls13_connect_transport tr host cfg conn
+
 // Opens a TCP connection to `ip_be:port` and completes a TLS 1.3 handshake for `host`.
-fn tls13_connect (ip_be:i64, port:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,trap)
-  fd = tcp_connect ip_be port
+fn tls13_connect (ip_be:i64, port:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  to_ms = if cfg != 0 && cfg.timeout_ms > 0 then cfg.timeout_ms else 15000 end
+  fd = net_tcp_connect_timeout ip_be port to_ms
   if fd < 0
     if conn != 0; conn.last_err = TLS13_ERR_IO; end
     return TLS13_ERR_IO
   end
   rc = tls13_connect_fd fd host cfg conn
   if rc != TLS13_OK
-    _ = tcp_close fd
+    _ = net_tcp_close fd
     conn.fd = -1
     conn.closed = 1
   end
   return rc
 
 // Encrypts and sends `data_p[0..data_len]` over an established TLS 1.3 connection.
-fn tls13_write (conn:Tls13Conn, data_p: ptr? u8, data_len:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn tls13_write (conn:Tls13Conn, data_p: ptr? u8, data_len:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   if conn == 0 || conn.established == 0 || conn.closed != 0; return TLS13_ERR_IO; end
   if data_len <= 0; return 0; end
   if data_p == 0; return TLS13_ERR_IO; end
@@ -2418,7 +2493,7 @@ fn tls13_write (conn:Tls13Conn, data_p: ptr? u8, data_len:i64) -> i64 effects(re
 
 // Reads up to `max_len` decrypted application bytes, appending to `out_buf`.
 // Returns bytes appended (>0), 0 on clean EOF / close_notify, or negative `TLS13_ERR_*`.
-fn tls13_read (conn:Tls13Conn, out_buf:bytes, max_len:i64) -> i64 effects(read,write,alloc,io,net,trap)
+fn tls13_read (conn:Tls13Conn, out_buf:bytes, max_len:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
   if conn == 0 || out_buf == 0 || max_len <= 0; return TLS13_ERR_IO; end
   ab:bytes = conn.app_buf
   avail = (bytes_len ab) - conn.app_off
@@ -2482,20 +2557,25 @@ fn tls13_read (conn:Tls13Conn, out_buf:bytes, max_len:i64) -> i64 effects(read,w
   end
   return 0
 
-// Sends encrypted `close_notify` alert and closes the underlying TCP socket.
-fn tls13_close (conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,trap)
+// Sends encrypted `close_notify` alert and closes the underlying transport.
+fn tls13_close (conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
   if conn == 0 || conn.closed != 0; return 0; end
-  if conn.established != 0 && conn.fd >= 0
+  tr:Tls13Transport = conn.transport
+  if conn.established != 0 && tr != 0 && (tr.kind == TLS13_TRANSPORT_TCP || tr.write_fn != 0)
     alert = bytes_new 2
     bytes_push_u8 alert 1
     bytes_push_u8 alert TLS13_ALERT_CLOSE_NOTIFY
     deadline = (clock_ns) + 1000000000
     _ = _tls13_send_record conn TLS13_REC_ALERT alert deadline
   end
-  if conn.fd >= 0
-    _ = tcp_close conn.fd
-    conn.fd = -1
+  if tr != 0 && tr.kind == TLS13_TRANSPORT_CUSTOM
+    if tr.close_fn != 0; _ = call_ind tr.close_fn tr.ctx; end
+  elif tr != 0 && tr.kind == TLS13_TRANSPORT_TCP && tr.ctx >= 0
+    _ = net_tcp_close tr.ctx
+  elif conn.fd >= 0
+    _ = net_tcp_close conn.fd
   end
+  conn.fd = -1
   conn.closed = 1
   return 0
 
