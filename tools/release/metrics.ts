@@ -15,7 +15,8 @@
  *
  * Subcommands:
  *   bun tools/release/metrics.ts collect --ultrac <bin> --out <file.json> [options]
- *   bun tools/release/metrics.ts diff --current <cur.json> --previous <prev.json> [--current-label <tag>] [--out <md>]
+ *   bun tools/release/metrics.ts collect-anchor --tag v0.83.0 --out <file.json> [options]
+ *   bun tools/release/metrics.ts diff --current <cur.json> [--anchor <v0.83.0.json>] [--previous <prev.json>] [--current-label <tag>] [--out <md>]
  */
 
 import crypto from "node:crypto";
@@ -26,6 +27,7 @@ import { spawnSync } from "node:child_process";
 
 export interface ReleaseMetrics {
   schema_version: 1;
+  historical_anchor?: boolean;
   tag: string;
   git_commit: string;
   collected_at: string;
@@ -35,28 +37,28 @@ export interface ReleaseMetrics {
     target: string;
   };
   bench_index: {
-    score: number;
-    time_score: number;
-    memory_score: number;
-    source_score: number;
-    passed: number;
-    total_tasks: number;
-    wall_ms: number;
-    compile_ms: number;
-    rss_geo_kib: number;
-    array_max_rss_kib: number;
+    score: number | null;
+    time_score: number | null;
+    memory_score: number | null;
+    source_score: number | null;
+    passed: number | null;
+    total_tasks: number | null;
+    wall_ms: number | null;
+    compile_ms: number | null;
+    rss_geo_kib: number | null;
+    array_max_rss_kib: number | null;
     empty_elf_bytes: number;
-    suite_elf_bytes: number;
-    tokens_o200k: number;
-    extern_count: number;
+    suite_elf_bytes: number | null;
+    tokens_o200k: number | null;
+    extern_count: number | null;
   };
   token_eval: {
-    baseline: string;
-    canonical_tasks_tokens: number;
-    canonical_tasks_delta_pct: number;
-    program_same_files_count: number;
-    program_same_files_tokens: number;
-    program_same_files_delta_pct: number;
+    baseline: string | null;
+    canonical_tasks_tokens: number | null;
+    canonical_tasks_delta_pct: number | null;
+    program_same_files_count: number | null;
+    program_same_files_tokens: number | null;
+    program_same_files_delta_pct: number | null;
     program_total_tokens: number;
     lib_total_tokens: number;
     total_corpus_files: number;
@@ -74,7 +76,7 @@ export interface ReleaseMetrics {
   self_host: {
     s2_eq_s3: boolean;
     ultrac_size_bytes: number;
-    ultra_size_bytes: number;
+    ultra_size_bytes: number | null;
     self_compile_ms: number;
     self_compile_peak_rss_kib: number;
   };
@@ -89,19 +91,19 @@ export interface ReleaseMetrics {
     windows_arm64_bytes: number;
     wasm_bytes: number;
     wasi_bytes: number;
-    wasm_simd_suite_bytes: number;
-    wasm_mvp_suite_bytes: number;
-    wasi_suite_bytes: number;
+    wasm_simd_suite_bytes: number | null;
+    wasm_mvp_suite_bytes: number | null;
+    wasi_suite_bytes: number | null;
   };
   ui: {
-    goldens_passed: number;
-    goldens_total: number;
-    bench_sw_alloc_bytes_per_frame: number;
-    bench_sw_kit8_us: number;
-    bench_sw_gallery_dark_us: number;
-    bench_sw_gallery_light_us: number;
-    bench_sw_todo_us: number;
-    bench_sw_runner_2win_us: number;
+    goldens_passed: number | null;
+    goldens_total: number | null;
+    bench_sw_alloc_bytes_per_frame: number | null;
+    bench_sw_kit8_us: number | null;
+    bench_sw_gallery_dark_us: number | null;
+    bench_sw_gallery_light_us: number | null;
+    bench_sw_todo_us: number | null;
+    bench_sw_runner_2win_us: number | null;
   };
   mcu: {
     riscv32_virt_hello_bytes: number | null;
@@ -578,8 +580,46 @@ function collectMcu(ultrac: string, repo: string, tmp: string, allowMissing: boo
   };
 }
 
-function validateStrictMetrics(m: ReleaseMetrics, allowNullMcu: boolean): void {
+type ValidationMode = "strict" | "legacy_no_mcu" | "historical_anchor";
+
+function validateStrictMetrics(m: ReleaseMetrics, mode: ValidationMode): void {
   if (m.schema_version !== 1) fail(`invalid schema_version: ${m.schema_version}`);
+
+  // Always required across every release including historical v0.83.0 anchor
+  requirePos(m.bench_index.empty_elf_bytes, "bench_index.empty_elf_bytes");
+  requirePos(m.token_eval.program_total_tokens, "token_eval.program_total_tokens");
+  requirePos(m.token_eval.lib_total_tokens, "token_eval.lib_total_tokens");
+  requirePos(m.token_eval.total_corpus_files, "token_eval.total_corpus_files");
+  requirePos(m.token_eval.total_corpus_tokens, "token_eval.total_corpus_tokens");
+
+  requirePos(m.tests.lib_passed, "tests.lib_passed");
+  requirePos(m.tests.total_passed, "tests.total_passed");
+
+  if (!m.self_host.s2_eq_s3) fail("self_host.s2_eq_s3 must be true");
+  requirePos(m.self_host.ultrac_size_bytes, "self_host.ultrac_size_bytes");
+  requirePos(m.self_host.self_compile_ms, "self_host.self_compile_ms");
+  requirePos(m.self_host.self_compile_peak_rss_kib, "self_host.self_compile_peak_rss_kib");
+
+  const coreTargetKeys: Array<keyof ReleaseMetrics["targets_all"]> = [
+    "macos_arm64_bytes",
+    "macos_x86_64_bytes",
+    "macos_universal_bytes",
+    "linux_arm64_bytes",
+    "linux_x86_64_bytes",
+    "linux_riscv64_bytes",
+    "windows_x86_64_bytes",
+    "windows_arm64_bytes",
+    "wasm_bytes",
+    "wasi_bytes",
+  ];
+  for (const k of coreTargetKeys) {
+    requirePos(m.targets_all[k], `targets_all.${k}`);
+  }
+
+  if (mode === "historical_anchor") {
+    return;
+  }
+
   requireNum(m.bench_index.score, "bench_index.score");
   requireNum(m.bench_index.time_score, "bench_index.time_score");
   requireNum(m.bench_index.memory_score, "bench_index.memory_score");
@@ -590,7 +630,6 @@ function validateStrictMetrics(m: ReleaseMetrics, allowNullMcu: boolean): void {
   requirePos(m.bench_index.compile_ms, "bench_index.compile_ms");
   requirePos(m.bench_index.rss_geo_kib, "bench_index.rss_geo_kib");
   requirePos(m.bench_index.array_max_rss_kib, "bench_index.array_max_rss_kib");
-  requirePos(m.bench_index.empty_elf_bytes, "bench_index.empty_elf_bytes");
   requirePos(m.bench_index.suite_elf_bytes, "bench_index.suite_elf_bytes");
   requirePos(m.bench_index.tokens_o200k, "bench_index.tokens_o200k");
   requireNum(m.bench_index.extern_count, "bench_index.extern_count");
@@ -600,23 +639,14 @@ function validateStrictMetrics(m: ReleaseMetrics, allowNullMcu: boolean): void {
   requirePos(m.token_eval.program_same_files_count, "token_eval.program_same_files_count");
   requirePos(m.token_eval.program_same_files_tokens, "token_eval.program_same_files_tokens");
   requireNum(m.token_eval.program_same_files_delta_pct, "token_eval.program_same_files_delta_pct");
-  requirePos(m.token_eval.program_total_tokens, "token_eval.program_total_tokens");
-  requirePos(m.token_eval.lib_total_tokens, "token_eval.lib_total_tokens");
 
   requirePos(m.tests.tests_lang_passed, "tests.tests_lang_passed");
-  requirePos(m.tests.lib_passed, "tests.lib_passed");
   requirePos(m.tests.tests_compiler_passed, "tests.tests_compiler_passed");
-  requirePos(m.tests.total_passed, "tests.total_passed");
-
-  if (!m.self_host.s2_eq_s3) fail("self_host.s2_eq_s3 must be true");
-  requirePos(m.self_host.ultrac_size_bytes, "self_host.ultrac_size_bytes");
   requirePos(m.self_host.ultra_size_bytes, "self_host.ultra_size_bytes");
-  requirePos(m.self_host.self_compile_ms, "self_host.self_compile_ms");
-  requirePos(m.self_host.self_compile_peak_rss_kib, "self_host.self_compile_peak_rss_kib");
 
-  for (const [k, v] of Object.entries(m.targets_all)) {
-    requirePos(v, `targets_all.${k}`);
-  }
+  requirePos(m.targets_all.wasm_simd_suite_bytes, "targets_all.wasm_simd_suite_bytes");
+  requirePos(m.targets_all.wasm_mvp_suite_bytes, "targets_all.wasm_mvp_suite_bytes");
+  requirePos(m.targets_all.wasi_suite_bytes, "targets_all.wasi_suite_bytes");
 
   requirePos(m.ui.goldens_passed, "ui.goldens_passed");
   requirePos(m.ui.goldens_total, "ui.goldens_total");
@@ -625,11 +655,248 @@ function validateStrictMetrics(m: ReleaseMetrics, allowNullMcu: boolean): void {
   requirePos(m.ui.bench_sw_gallery_dark_us, "ui.bench_sw_gallery_dark_us");
   requirePos(m.ui.bench_sw_gallery_light_us, "ui.bench_sw_gallery_light_us");
 
-  if (!allowNullMcu) {
+  if (mode === "strict") {
     requirePos(m.mcu.riscv32_virt_hello_bytes, "mcu.riscv32_virt_hello_bytes");
     requirePos(m.mcu.riscv32_virt_bench_bytes, "mcu.riscv32_virt_bench_bytes");
     requirePos(m.mcu.cortex_m4_mps2_hello_bytes, "mcu.cortex_m4_mps2_hello_bytes");
     requirePos(m.mcu.cortex_m4_mps2_bench_bytes, "mcu.cortex_m4_mps2_bench_bytes");
+  }
+}
+
+function collectHistoricalAnchor(
+  repo: string,
+  tag: string,
+  seedOpt: string | null,
+  tokenScript: string,
+  tmp: string
+): ReleaseMetrics {
+  const gitCommit = runChecked("git", ["rev-parse", `${tag}^{commit}`], {
+    cwd: repo,
+    label: `git rev-parse ${tag}^{commit}`,
+  }).stdout.trim();
+
+  let seedBin = seedOpt;
+  if (!seedBin) {
+    const seedOutDir = path.join(tmp, "v0830-seed");
+    runChecked("sh", [path.join(repo, "tools/ultraboot/ci/fetch-seed.sh"), "--source-root", repo, "--out", seedOutDir], {
+      cwd: repo,
+      label: `fetch authenticated ${tag} seed`,
+    });
+    seedBin = path.join(seedOutDir, "S0");
+  }
+  if (!fs.existsSync(seedBin)) fail(`seed binary not found: ${seedBin}`);
+
+  const wtDir = path.join(tmp, "anchor-wt");
+  runChecked("git", ["worktree", "add", "--detach", wtDir, tag], {
+    cwd: repo,
+    label: `git worktree add --detach ${tag}`,
+  });
+
+  try {
+    const outDir = path.join(tmp, "anchor-out");
+    fs.mkdirSync(outDir, { recursive: true });
+    const ultracEntry = fs.existsSync(path.join(wtDir, "examples/ultrac/schema.ultra"))
+      ? "examples/ultrac"
+      : "examples/ultrac/main.ultra";
+
+    const s1 = path.join(outDir, "s1");
+    const s2 = path.join(outDir, "s2");
+    const s3 = path.join(outDir, "s3");
+
+    runChecked(seedBin, ["build", "--native", ultracEntry, "-o", s1, "--lib-dir", "lib"], {
+      cwd: wtDir,
+      label: `${tag} S0 -> S1`,
+    });
+    const perf = measureCompileWithPeakRss(
+      s1,
+      ["build", "--native", ultracEntry, "-o", s2, "--lib-dir", "lib"],
+      wtDir,
+      `${tag} S1 -> S2 (self-compile)`
+    );
+    runChecked(s2, ["build", "--native", ultracEntry, "-o", s3, "--lib-dir", "lib"], {
+      cwd: wtDir,
+      label: `${tag} S2 -> S3`,
+    });
+    const s2EqS3 = sha256File(s2) === sha256File(s3);
+    if (!s2EqS3) fail(`${tag} self-host failed: sha256(S2) != sha256(S3)`);
+
+    // All 10 --target all binary sizes at anchor tag
+    const allPrefix = path.join(outDir, "uc_all");
+    runChecked(s2, ["build", "--target", "all", ultracEntry, "-o", allPrefix, "--lib-dir", "lib"], {
+      cwd: wtDir,
+      label: `${tag} --target all`,
+    });
+    const sz = (suffix: string, label: string) => {
+      const p = `${allPrefix}${suffix}`;
+      if (!fs.existsSync(p)) fail(`${tag} --target all missing ${p}`);
+      return requirePos(fs.statSync(p).size, `${tag}.targets_all.${label}`);
+    };
+
+    // Empty ELF size (linux-x86_64) using bench/index/empty.ultra from current repo
+    const emptyOut = path.join(outDir, "empty-linux-x86_64");
+    runChecked(s2, ["build", "--target", "linux-x86_64", path.join(repo, "bench/index/empty.ultra"), "-o", emptyOut], {
+      cwd: wtDir,
+      label: `${tag} empty.ultra linux-x86_64`,
+    });
+    const emptyElfBytes = requirePos(fs.statSync(emptyOut).size, `${tag}.bench_index.empty_elf_bytes`);
+
+    // Pure-Ultra lib/ tests at anchor tag
+    const libFiles = walkUltra(path.join(wtDir, "lib")).length;
+    const testRes = runChecked(s2, ["test", "--native", "lib", "--lib-dir", "lib"], {
+      cwd: wtDir,
+      label: `${tag} test --native lib`,
+    });
+    const mPass = `${testRes.stdout}\n${testRes.stderr}`.match(/(\d+)\s*\/\s*(\d+)\s+tests?\s+passed/i);
+    if (!mPass) {
+      fail(`${tag}: could not parse test summary from lib/ run:\n${testRes.stdout.slice(-400)}`);
+    }
+    const libPassed = requirePos(Number(mPass[1]), `${tag}.tests.lib_passed`);
+    const libTotal = requirePos(Number(mPass[2]), `${tag}.tests.lib_total`);
+    if (libPassed !== libTotal) fail(`${tag} lib tests had failures: ${libPassed}/${libTotal}`);
+
+    // Token eval on anchor source tree (corpus only; canonical tasks didn't exist at v0.83.0)
+    const tokJsonPath = path.join(outDir, "tokens-anchor.json");
+    runChecked("bun", [tokenScript, "--root", wtDir, "--out", tokJsonPath, "--quiet"], {
+      cwd: repo,
+      label: `${tag} token-eval`,
+    });
+    const tokDoc = JSON.parse(fs.readFileSync(tokJsonPath, "utf8"));
+    let progTotal = 0;
+    let libTotalTok = 0;
+    for (const f of tokDoc?.corpus?.files ?? []) {
+      if (isLibOrCompilerSource(f.path)) {
+        if (f.path.startsWith("lib/")) libTotalTok += f.tokens_o200k;
+      } else {
+        progTotal += f.tokens_o200k;
+      }
+    }
+
+    const metrics: ReleaseMetrics = {
+      schema_version: 1,
+      historical_anchor: true,
+      tag,
+      git_commit: gitCommit,
+      collected_at: new Date().toISOString(),
+      host: {
+        platform: process.platform,
+        arch: process.arch,
+        target: hostTarget(),
+      },
+      bench_index: {
+        score: null,
+        time_score: null,
+        memory_score: null,
+        source_score: null,
+        passed: null,
+        total_tasks: null,
+        wall_ms: null,
+        compile_ms: null,
+        rss_geo_kib: null,
+        array_max_rss_kib: null,
+        empty_elf_bytes: emptyElfBytes,
+        suite_elf_bytes: null,
+        tokens_o200k: null,
+        extern_count: null,
+      },
+      token_eval: {
+        baseline: null,
+        canonical_tasks_tokens: null,
+        canonical_tasks_delta_pct: null,
+        program_same_files_count: null,
+        program_same_files_tokens: null,
+        program_same_files_delta_pct: null,
+        program_total_tokens: requirePos(progTotal, `${tag}.token_eval.program_total_tokens`),
+        lib_total_tokens: requirePos(libTotalTok, `${tag}.token_eval.lib_total_tokens`),
+        total_corpus_files: requirePos(tokDoc?.corpus?.totals?.files, `${tag}.token_eval.total_corpus_files`),
+        total_corpus_tokens: requirePos(tokDoc?.corpus?.totals?.tokens_o200k, `${tag}.token_eval.total_corpus_tokens`),
+      },
+      tests: {
+        tests_lang_files: 0,
+        tests_lang_passed: 0,
+        lib_files: libFiles,
+        lib_passed: libPassed,
+        tests_compiler_files: 0,
+        tests_compiler_passed: 0,
+        total_passed: libPassed,
+      },
+      self_host: {
+        s2_eq_s3: s2EqS3,
+        ultrac_size_bytes: requirePos(fs.statSync(s2).size, `${tag}.self_host.ultrac_size_bytes`),
+        ultra_size_bytes: null,
+        self_compile_ms: perf.elapsedMs,
+        self_compile_peak_rss_kib: perf.peakRssKib,
+      },
+      targets_all: {
+        macos_arm64_bytes: sz("-macos-arm64", "macos_arm64_bytes"),
+        macos_x86_64_bytes: sz("-macos-x86_64", "macos_x86_64_bytes"),
+        macos_universal_bytes: sz("-macos-universal", "macos_universal_bytes"),
+        linux_arm64_bytes: sz("-linux-arm64", "linux_arm64_bytes"),
+        linux_x86_64_bytes: sz("-linux-x86_64", "linux_x86_64_bytes"),
+        linux_riscv64_bytes: sz("-linux-riscv64", "linux_riscv64_bytes"),
+        windows_x86_64_bytes: sz("-windows-x86_64.exe", "windows_x86_64_bytes"),
+        windows_arm64_bytes: sz("-windows-arm64.exe", "windows_arm64_bytes"),
+        wasm_bytes: sz(".wasm", "wasm_bytes"),
+        wasi_bytes: sz(".wasi.wasm", "wasi_bytes"),
+        wasm_simd_suite_bytes: null,
+        wasm_mvp_suite_bytes: null,
+        wasi_suite_bytes: null,
+      },
+      ui: {
+        goldens_passed: null,
+        goldens_total: null,
+        bench_sw_alloc_bytes_per_frame: null,
+        bench_sw_kit8_us: null,
+        bench_sw_gallery_dark_us: null,
+        bench_sw_gallery_light_us: null,
+        bench_sw_todo_us: null,
+        bench_sw_runner_2win_us: null,
+      },
+      mcu: {
+        riscv32_virt_hello_bytes: null,
+        riscv32_virt_bench_bytes: null,
+        cortex_m4_mps2_hello_bytes: null,
+        cortex_m4_mps2_bench_bytes: null,
+      },
+    };
+    validateStrictMetrics(metrics, "historical_anchor");
+    return metrics;
+  } finally {
+    runChecked("git", ["worktree", "remove", "--force", wtDir], {
+      cwd: repo,
+      label: `git worktree remove ${wtDir}`,
+      allowFail: true,
+    });
+  }
+}
+
+function verifyAnchorDeterministic(live: ReleaseMetrics, ref: ReleaseMetrics): void {
+  const eq = (label: string, a: unknown, b: unknown) => {
+    if (a !== b) fail(`historical anchor deterministic mismatch on ${label}: live=${JSON.stringify(a)} vs committed=${JSON.stringify(b)}`);
+  };
+  eq("tag", live.tag, ref.tag);
+  eq("git_commit", live.git_commit, ref.git_commit);
+  eq("bench_index.empty_elf_bytes", live.bench_index.empty_elf_bytes, ref.bench_index.empty_elf_bytes);
+  eq("token_eval.program_total_tokens", live.token_eval.program_total_tokens, ref.token_eval.program_total_tokens);
+  eq("token_eval.lib_total_tokens", live.token_eval.lib_total_tokens, ref.token_eval.lib_total_tokens);
+  eq("token_eval.total_corpus_files", live.token_eval.total_corpus_files, ref.token_eval.total_corpus_files);
+  eq("token_eval.total_corpus_tokens", live.token_eval.total_corpus_tokens, ref.token_eval.total_corpus_tokens);
+  eq("tests.lib_files", live.tests.lib_files, ref.tests.lib_files);
+  eq("tests.lib_passed", live.tests.lib_passed, ref.tests.lib_passed);
+  eq("tests.total_passed", live.tests.total_passed, ref.tests.total_passed);
+  eq("self_host.s2_eq_s3", live.self_host.s2_eq_s3, ref.self_host.s2_eq_s3);
+  for (const k of [
+    "macos_arm64_bytes",
+    "macos_x86_64_bytes",
+    "macos_universal_bytes",
+    "linux_arm64_bytes",
+    "linux_x86_64_bytes",
+    "linux_riscv64_bytes",
+    "windows_x86_64_bytes",
+    "windows_arm64_bytes",
+    "wasm_bytes",
+    "wasi_bytes",
+  ] as const) {
+    eq(`targets_all.${k}`, live.targets_all[k], ref.targets_all[k]);
   }
 }
 
@@ -670,12 +937,26 @@ function fmtDelta(d: number, unit: "int" | "dec2" | "ms" | "us" | "kib" | "bytes
   }
 }
 
-function renderDeltaTable(cur: ReleaseMetrics, prev: ReleaseMetrics, curLabel: string): string {
-  validateStrictMetrics(cur, false);
-  validateStrictMetrics(prev, true);
+function renderDeltaTable(
+  cur: ReleaseMetrics,
+  prev: ReleaseMetrics,
+  curLabel: string,
+  opts?: { order?: "cur-first" | "base-first" }
+): string {
+  validateStrictMetrics(cur, "strict");
+  validateStrictMetrics(prev, prev.historical_anchor ? "historical_anchor" : "legacy_no_mcu");
 
+  const order = opts?.order ?? "cur-first";
   const prevLabel = prev.tag || "previous";
   const rows: Array<[string, string, string, string, string]> = [];
+
+  const pushRow = (name: string, curCell: string, prevCell: string, deltaCell: string, pctCell: string) => {
+    if (order === "base-first") {
+      rows.push([name, prevCell, curCell, deltaCell, pctCell]);
+    } else {
+      rows.push([name, curCell, prevCell, deltaCell, pctCell]);
+    }
+  };
 
   const addNum = (
     name: string,
@@ -687,7 +968,7 @@ function renderDeltaTable(cur: ReleaseMetrics, prev: ReleaseMetrics, curLabel: s
   ) => {
     if (c === null) fail(`current metric '${name}' is null`);
     if (p === null) {
-      rows.push([name, fmt(c), "—", "NEW", "—"]);
+      pushRow(name, fmt(c), "—", "NEW", "—");
       return;
     }
     const d = c - p;
@@ -699,7 +980,7 @@ function renderDeltaTable(cur: ReleaseMetrics, prev: ReleaseMetrics, curLabel: s
         pctStr = `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
       }
     }
-    rows.push([name, fmt(c), fmt(p), fmtDelta(d, deltaUnit), pctStr]);
+    pushRow(name, fmt(c), fmt(p), fmtDelta(d, deltaUnit), pctStr);
   };
 
   // Bench / Index
@@ -707,13 +988,24 @@ function renderDeltaTable(cur: ReleaseMetrics, prev: ReleaseMetrics, curLabel: s
   addNum("Bench Time score (T)", cur.bench_index.time_score, prev.bench_index.time_score, fmtDec2, "dec2");
   addNum("Bench Memory score (M)", cur.bench_index.memory_score, prev.bench_index.memory_score, fmtDec2, "dec2");
   addNum("Bench Source score (S)", cur.bench_index.source_score, prev.bench_index.source_score, fmtDec2, "dec2");
-  rows.push([
-    "Bench exactness / extern",
-    `${cur.bench_index.passed}/${cur.bench_index.total_tasks} (ext=${cur.bench_index.extern_count})`,
-    `${prev.bench_index.passed}/${prev.bench_index.total_tasks} (ext=${prev.bench_index.extern_count})`,
-    `${cur.bench_index.passed - prev.bench_index.passed > 0 ? "+" : ""}${cur.bench_index.passed - prev.bench_index.passed}`,
-    "0.0%",
-  ]);
+  if (prev.bench_index.passed === null || prev.bench_index.total_tasks === null || prev.bench_index.extern_count === null) {
+    pushRow(
+      "Bench exactness / extern",
+      `${cur.bench_index.passed}/${cur.bench_index.total_tasks} (ext=${cur.bench_index.extern_count})`,
+      "—",
+      "NEW",
+      "—"
+    );
+  } else {
+    const dp = (cur.bench_index.passed ?? 0) - prev.bench_index.passed;
+    pushRow(
+      "Bench exactness / extern",
+      `${cur.bench_index.passed}/${cur.bench_index.total_tasks} (ext=${cur.bench_index.extern_count})`,
+      `${prev.bench_index.passed}/${prev.bench_index.total_tasks} (ext=${prev.bench_index.extern_count})`,
+      `${dp > 0 ? "+" : ""}${dp}`,
+      "0.0%"
+    );
+  }
   addNum("Bench wall (96 tasks)", cur.bench_index.wall_ms, prev.bench_index.wall_ms, fmtMs, "ms");
   addNum("Bench compile (suite)", cur.bench_index.compile_ms, prev.bench_index.compile_ms, fmtMs, "ms");
   addNum("Bench RSS geomean", cur.bench_index.rss_geo_kib, prev.bench_index.rss_geo_kib, fmtKib, "kib");
@@ -735,13 +1027,13 @@ function renderDeltaTable(cur: ReleaseMetrics, prev: ReleaseMetrics, curLabel: s
   addNum("Tests passed (total)", cur.tests.total_passed, prev.tests.total_passed, fmtInt, "int");
 
   // Self-host & compiler performance
-  rows.push([
+  pushRow(
     "Self-host S2 == S3",
     cur.self_host.s2_eq_s3 ? "PASS" : "FAIL",
     prev.self_host.s2_eq_s3 ? "PASS" : "FAIL",
     "—",
-    "—",
-  ]);
+    "—"
+  );
   addNum("Self-compile time (S2->S3)", cur.self_host.self_compile_ms, prev.self_host.self_compile_ms, fmtMs, "ms");
   addNum("Self-compile peak RSS", cur.self_host.self_compile_peak_rss_kib, prev.self_host.self_compile_peak_rss_kib, fmtKib, "kib");
   addNum("ultrac native binary", cur.self_host.ultrac_size_bytes, prev.self_host.ultrac_size_bytes, fmtMiB, "mib");
@@ -763,13 +1055,18 @@ function renderDeltaTable(cur: ReleaseMetrics, prev: ReleaseMetrics, curLabel: s
   addNum("WASI (suite)", cur.targets_all.wasi_suite_bytes, prev.targets_all.wasi_suite_bytes, fmtBytes, "bytes");
 
   // UI
-  rows.push([
-    "UI SW visual goldens",
-    `${cur.ui.goldens_passed}/${cur.ui.goldens_total}`,
-    `${prev.ui.goldens_passed}/${prev.ui.goldens_total}`,
-    `${cur.ui.goldens_passed - prev.ui.goldens_passed > 0 ? "+" : ""}${cur.ui.goldens_passed - prev.ui.goldens_passed}`,
-    "0.0%",
-  ]);
+  if (prev.ui.goldens_passed === null || prev.ui.goldens_total === null) {
+    pushRow("UI SW visual goldens", `${cur.ui.goldens_passed}/${cur.ui.goldens_total}`, "—", "NEW", "—");
+  } else {
+    const dg = (cur.ui.goldens_passed ?? 0) - prev.ui.goldens_passed;
+    pushRow(
+      "UI SW visual goldens",
+      `${cur.ui.goldens_passed}/${cur.ui.goldens_total}`,
+      `${prev.ui.goldens_passed}/${prev.ui.goldens_total}`,
+      `${dg > 0 ? "+" : ""}${dg}`,
+      "0.0%"
+    );
+  }
   addNum("ui_bench SW warm alloc", cur.ui.bench_sw_alloc_bytes_per_frame, prev.ui.bench_sw_alloc_bytes_per_frame, fmtBytes, "bytes");
   addNum("ui_bench SW kit8 median", cur.ui.bench_sw_kit8_us, prev.ui.bench_sw_kit8_us, fmtUs, "us");
   addNum("ui_bench SW gallery_dark", cur.ui.bench_sw_gallery_dark_us, prev.ui.bench_sw_gallery_dark_us, fmtUs, "us");
@@ -781,14 +1078,24 @@ function renderDeltaTable(cur: ReleaseMetrics, prev: ReleaseMetrics, curLabel: s
   addNum("MCU cortex-m4-mps2 hello ELF", cur.mcu.cortex_m4_mps2_hello_bytes, prev.mcu.cortex_m4_mps2_hello_bytes, fmtBytes, "bytes");
   addNum("MCU cortex-m4-mps2 bench ELF", cur.mcu.cortex_m4_mps2_bench_bytes, prev.mcu.cortex_m4_mps2_bench_bytes, fmtBytes, "bytes");
 
+  const heading = order === "base-first" ? `## Metrics (${prevLabel} → ${curLabel})` : `## Metrics (vs ${prevLabel})`;
+  const subtitle =
+    order === "base-first"
+      ? `_Collected on \`${cur.host.target}\`: \`${prevLabel}\` (\`${prev.host.target}\`, \`${prev.git_commit.slice(0, 7)}\`) → \`${curLabel}\` (\`${cur.git_commit.slice(0, 7)}\`)._`
+      : `_Collected on \`${cur.host.target}\` (\`${cur.git_commit.slice(0, 7)}\`) vs \`${prevLabel}\` (\`${prev.host.target}\`, \`${prev.git_commit.slice(0, 7)}\`)._`;
+  const headerRow =
+    order === "base-first"
+      ? `| Metric | ${prevLabel} | ${curLabel} | Δ | % |`
+      : `| Metric | ${curLabel} | ${prevLabel} | Δ | % |`;
+
   const lines = [
-    `## Metrics (vs ${prevLabel})`,
+    heading,
     "",
-    `_Collected on \`${cur.host.target}\` (\`${cur.git_commit.slice(0, 7)}\`) vs \`${prevLabel}\` (\`${prev.host.target}\`, \`${prev.git_commit.slice(0, 7)}\`)._`,
+    subtitle,
     "",
-    `| Metric | ${curLabel} | ${prevLabel} | Δ | % |`,
+    headerRow,
     "|---|---:|---:|---:|---:|",
-    ...rows.map(([m, c, p, d, pct]) => `| ${m} | ${c} | ${p} | ${d} | ${pct} |`),
+    ...rows.map(([m, c1, c2, d, pct]) => `| ${m} | ${c1} | ${c2} | ${d} | ${pct} |`),
     "",
   ];
   return lines.join("\n");
@@ -826,8 +1133,8 @@ function findPreviousBaseline(dir: string, currentTag?: string): string {
 function main() {
   const args = process.argv.slice(2);
   const sub = args[0];
-  if (!sub || (sub !== "collect" && sub !== "diff")) {
-    fail("usage: bun tools/release/metrics.ts <collect|diff> [options]");
+  if (!sub || (sub !== "collect" && sub !== "collect-anchor" && sub !== "diff")) {
+    fail("usage: bun tools/release/metrics.ts <collect|collect-anchor|diff> [options]");
   }
 
   const getArg = (flag: string): string | null => {
@@ -835,6 +1142,34 @@ function main() {
     return ix >= 0 && ix + 1 < args.length ? args[ix + 1] : null;
   };
   const hasFlag = (flag: string): boolean => args.includes(flag);
+
+  if (sub === "collect-anchor") {
+    const outPath = getArg("--out");
+    if (!outPath) fail("collect-anchor requires --out <file.json>");
+    const tag = getArg("--tag") ?? "v0.83.0";
+    const repo = path.resolve(getArg("--repo") ?? process.cwd());
+    const seedOpt = getArg("--seed") ? path.resolve(getArg("--seed")!) : null;
+    const tokenScript = path.resolve(getArg("--token-eval-script") ?? path.join(repo, "evals/token-eval.ts"));
+    const verifyRef = getArg("--verify-deterministic") ? path.resolve(getArg("--verify-deterministic")!) : null;
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ultra-anchor-metrics-"));
+    try {
+      const metrics = collectHistoricalAnchor(repo, tag, seedOpt, tokenScript, tmp);
+      if (verifyRef) {
+        if (!fs.existsSync(verifyRef)) fail(`--verify-deterministic file not found: ${verifyRef}`);
+        const ref = JSON.parse(fs.readFileSync(verifyRef, "utf8")) as ReleaseMetrics;
+        verifyAnchorDeterministic(metrics, ref);
+      }
+      fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+      fs.writeFileSync(path.resolve(outPath), JSON.stringify(metrics, null, 2) + "\n", "utf8");
+      console.log(
+        `metrics.ts: wrote anchor ${tag} to ${outPath} (empty_elf=${metrics.bench_index.empty_elf_bytes}B, lib_tests=${metrics.tests.lib_passed}, S2==S3=true)`
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    return;
+  }
 
   if (sub === "collect") {
     const ultrac = getArg("--ultrac");
@@ -898,7 +1233,7 @@ function main() {
         ui,
         mcu,
       };
-      validateStrictMetrics(metrics, allowMissingMcu);
+      validateStrictMetrics(metrics, allowMissingMcu ? "legacy_no_mcu" : "strict");
       fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
       fs.writeFileSync(path.resolve(outPath), JSON.stringify(metrics, null, 2) + "\n", "utf8");
       console.log(`metrics.ts: wrote ${outPath} (score=${bench_index.score}, tests=${tests.total_passed}, S2==S3=true)`);
@@ -908,27 +1243,48 @@ function main() {
     return;
   }
 
-  // diff subcommand
+  // diff subcommand (supports dual-baseline: historical anchor v0.83.0 + previous release)
   const curPath = getArg("--current");
   if (!curPath) fail("diff requires --current <cur.json>");
   if (!fs.existsSync(curPath)) fail(`current metrics file not found: ${curPath}`);
   const cur = JSON.parse(fs.readFileSync(curPath, "utf8")) as ReleaseMetrics;
-  const curLabel = getArg("--current-label") ?? (cur.tag && cur.tag !== "unreleased" ? cur.tag : "This Release");
+  const curLabel = getArg("--current-label") ?? (cur.tag && cur.tag !== "unreleased" ? cur.tag : "candidate");
 
+  const baselinesDir = path.resolve(getArg("--baselines-dir") ?? path.join(process.cwd(), "evals/release-metrics"));
   let prevPath = getArg("--previous");
   if (!prevPath) {
-    const dir = path.resolve(getArg("--baselines-dir") ?? path.join(process.cwd(), "evals/release-metrics"));
-    prevPath = findPreviousBaseline(dir, /^v\d+\.\d+(\.\d+)?$/.test(curLabel) ? curLabel : undefined);
+    prevPath = findPreviousBaseline(baselinesDir, /^v\d+\.\d+(\.\d+)?$/.test(curLabel) ? curLabel : undefined);
   }
   if (!fs.existsSync(prevPath)) fail(`previous release baseline not found: ${prevPath}`);
   const prev = JSON.parse(fs.readFileSync(prevPath, "utf8")) as ReleaseMetrics;
 
-  const md = renderDeltaTable(cur, prev, curLabel);
+  const noAnchor = hasFlag("--no-anchor");
+  let anchorPath = getArg("--anchor");
+  if (!anchorPath && !noAnchor) {
+    const defaultAnchor = path.join(baselinesDir, "v0.83.0.json");
+    if (fs.existsSync(defaultAnchor)) anchorPath = defaultAnchor;
+  }
+  if (anchorPath && !fs.existsSync(anchorPath)) fail(`anchor release baseline not found: ${anchorPath}`);
+
+  const sections: string[] = [];
+  if (anchorPath) {
+    const anchor = JSON.parse(fs.readFileSync(anchorPath, "utf8")) as ReleaseMetrics;
+    sections.push(renderDeltaTable(cur, anchor, curLabel, { order: "base-first" }));
+    if (anchor.tag !== prev.tag) {
+      sections.push(renderDeltaTable(cur, prev, curLabel, { order: "cur-first" }));
+    }
+  } else {
+    sections.push(renderDeltaTable(cur, prev, curLabel, { order: "cur-first" }));
+  }
+
+  const md = sections.join("\n");
   const outMd = getArg("--out");
   if (outMd) {
     fs.mkdirSync(path.dirname(path.resolve(outMd)), { recursive: true });
     fs.writeFileSync(path.resolve(outMd), md, "utf8");
-    console.log(`metrics.ts: wrote delta table vs ${prev.tag} to ${outMd}`);
+    console.log(
+      `metrics.ts: wrote delta table(s)${anchorPath ? " (anchor + previous)" : ` vs ${prev.tag}`} to ${outMd}`
+    );
   } else {
     process.stdout.write(md);
   }
