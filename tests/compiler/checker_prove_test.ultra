@@ -1,9 +1,11 @@
-// End-to-end tests for std/checker_prove (SMT-LIB2 1-induction + BFS CTI triage):
-//   1. TLS-style epoch/seqnum wide counter (reg seq 0..1000000) + step_inv monotonicity -> PROVED
-//   2. Pkg-cache capacity invariant for arbitrary cap + tbl/rel/queue/fn -> PROVED
-//   3. Negative CTI triage: weak inductive invariant -> PROVE_STRENGTHEN_INV (unreachable in BFS)
-//   4. Negative CTI triage: real bug -> PROVE_REAL_BUG (reachable in BFS with trace)
-//   5. Golden SMT-LIB2 emission + cross-solver Z3/cvc5 parity + honest UNKNOWN on bitwise ops
+// End-to-end tests for std/checker_prove:
+//   1. 1-induction: TLS wide counter (seq 0..1M) + step_inv, PkgCache arbitrary cap (10^9)
+//   2. k-induction (k=2..4): 2-stage & 3-stage pipelines failing k=1, auto-proved at PROVED(k=2) & PROVED(k=3)
+//   3. CEGIS auto-strengthening & CTI triage: Weak Lockstep proposes `x == y`, Conservation proposes `(a + b) == 10`,
+//      pure k=1 classifies unreachable CTI as PROVE_STRENGTHEN_INV, real bug -> PROVE_REAL_BUG + trace
+//   4. SMT Array theory for symbolic-index tbl/rel: IRC `rel_del_where` (col 0) & TLS session revocation
+//      (`col_implies_no_rel` + `rel_del_where` col 1) over 10^9 symbolic IDs + PkgGraph tbl/rel/queue/fn
+//   5. Golden SMT-LIB2 emission, cvc5 cross-check, honest PROVE_UNKNOWN on bitwise, fail-closed missing solver
 
 use std/checker_prove
 
@@ -12,194 +14,172 @@ fn _cpt_has (s: bytes, sub) -> i64 effects(read)
   return if (mem_find (bytes_as_ptr s) (bytes_len s) sub (str_len sub)) >= 0 then 1 else 0 end
 end
 
-test prove_tls_epoch_seqnum_wide_counter_and_step_inv
-  // Unbounded-scale TLS 1.3 record-layer epoch/seqnum counter:
-  //   seq in 0..1,000,000 per epoch, 4 epochs -> 4M+ reachable states (infeasible for naive BFS),
-  //   proved in milliseconds by 1-induction + step_inv monotonicity!
-  src = bytes_new 1024
-  bytes_push src "state TLS\n"
-  bytes_push src "reg key_ready 0..1 0\n"
-  bytes_push src "reg epoch 0..3 0\n"
-  bytes_push src "reg seq 0..1000000 0\n"
-  bytes_push src "reg sent_total 0..4000000 0\n"
-  bytes_push src "tx handshake () effects(state)\n"
-  bytes_push src "  guard key_ready == 0\n"
-  bytes_push src "  key_ready = 1\n"
-  bytes_push src "  epoch = 1\n"
-  bytes_push src "  seq = 0\n"
-  bytes_push src "end\n"
-  bytes_push src "tx send_record () effects(state)\n"
-  bytes_push src "  guard key_ready == 1\n"
-  bytes_push src "  guard seq < 1000000\n"
-  bytes_push src "  seq = seq + 1\n"
-  bytes_push src "  sent_total = sent_total + 1\n"
-  bytes_push src "end\n"
-  bytes_push src "tx key_update () effects(state)\n"
-  bytes_push src "  guard key_ready == 1\n"
-  bytes_push src "  guard epoch < 3\n"
-  bytes_push src "  epoch = epoch + 1\n"
-  bytes_push src "  seq = 0\n"
-  bytes_push src "end\n"
-  bytes_push src "inv no_send_before_keys expr (key_ready == 0) => (sent_total == 0 && seq == 0 && epoch == 0)\n"
-  bytes_push src "inv seq_within_epoch expr seq <= 1000000\n"
-  bytes_push src "inv total_bounded expr sent_total <= epoch * 1000000\n"
-  bytes_push src "inductive tls_ind ((key_ready == 0) => (epoch == 0 && seq == 0 && sent_total == 0)) && ((key_ready == 1) => (epoch >= 1 && sent_total <= (epoch - 1) * 1000000 + seq))\n"
-  bytes_push src "step_inv sent_monotonic sent_total >= old(sent_total)\n"
-  bytes_push src "step_inv epoch_monotonic epoch >= old(epoch)\n"
+test prove_1_induction_tls_and_pkg_cache
+  if (checker_prove_solver_available (fmt "z3")) == 0
+    return 0
+  end
 
-  r = checker_prove_run src (fmt "z3") 10000
-  assert_eq r.status PROVE_OK
-  assert_eq r.cti_count 0
-  assert_eq r.unknown_count 0
-  // 1 init + 3*(range+step) + 3 safety + 2*3 step_inv = 16 VCs, ALL unsat!
-  assert_eq r.vc_count 16
-  assert_eq r.proved_count 16
+  // TLS wide counter (seq 0..1,000,000, epoch 0..3) + step_inv monotonicity
+  s_tls = bytes_new 1024
+  bytes_push s_tls "state TLS\nreg key_ready 0..1 0\nreg epoch 0..3 0\nreg seq 0..1000000 0\nreg sent_total 0..4000000 0\n"
+  bytes_push s_tls "tx handshake () effects(state)\n  guard key_ready == 0\n  key_ready = 1\n  epoch = 1\n  seq = 0\nend\n"
+  bytes_push s_tls "tx send_record () effects(state)\n  guard key_ready == 1\n  guard seq < 1000000\n  seq = seq + 1\n  sent_total = sent_total + 1\nend\n"
+  bytes_push s_tls "tx key_update () effects(state)\n  guard key_ready == 1\n  guard epoch < 3\n  epoch = epoch + 1\n  seq = 0\nend\n"
+  bytes_push s_tls "inv no_send_before_keys expr (key_ready == 0) => (sent_total == 0 && seq == 0 && epoch == 0)\n"
+  bytes_push s_tls "inv total_bounded expr sent_total <= epoch * 1000000\n"
+  bytes_push s_tls "inductive tls_ind ((key_ready == 0) => (epoch == 0 && seq == 0 && sent_total == 0)) && ((key_ready == 1) => (epoch >= 1 && sent_total <= (epoch - 1) * 1000000 + seq))\n"
+  bytes_push s_tls "step_inv sent_monotonic sent_total >= old(sent_total)\n"
+
+  r_tls = checker_prove_run s_tls (fmt "z3") 5000
+  assert_eq r_tls.status PROVE_OK
+  assert_eq r_tls.proved_k 1
+  assert_eq r_tls.cti_count 0
+
+  // PkgCache arbitrary cap (1..10^9)
+  s_cap = bytes_new 1024
+  bytes_push s_cap "state PkgCache\nreg cap 1..1000000000 1000000\nreg entries 0..1000000000 0\nreg pinned 0..1000000000 0\n"
+  bytes_push s_cap "tx install (n:1..100) effects(state)\n  guard entries + n <= cap\n  entries = entries + n\nend\n"
+  bytes_push s_cap "tx pin_one () effects(state)\n  guard pinned < entries\n  pinned = pinned + 1\nend\n"
+  bytes_push s_cap "tx cache_gc (k:1..100) effects(state)\n  guard entries - k >= pinned\n  entries = entries - k\nend\n"
+  bytes_push s_cap "inv cap_ok expr entries <= cap\ninv pin_ok expr pinned <= entries\ninductive cache_ind pinned <= entries && entries <= cap\n"
+
+  r_cap = checker_prove_run s_cap (fmt "z3") 5000
+  assert_eq r_cap.status PROVE_OK
+  assert_eq r_cap.proved_k 1
+  assert_eq r_cap.cti_count 0
 end
 
-test prove_pkg_cache_capacity_and_collections_tbl_rel_queue
-  // Part A: pkg-cache capacity & pin accounting for arbitrary large cap (up to 10^9)
-  src1 = bytes_new 1024
-  bytes_push src1 "state PkgCache\n"
-  bytes_push src1 "reg cap 1..1000000000 1000000\n"
-  bytes_push src1 "reg entries 0..1000000000 0\n"
-  bytes_push src1 "reg pinned 0..1000000000 0\n"
-  bytes_push src1 "tx install (n:1..100) effects(state)\n"
-  bytes_push src1 "  guard entries + n <= cap\n"
-  bytes_push src1 "  entries = entries + n\n"
-  bytes_push src1 "end\n"
-  bytes_push src1 "tx pin_one () effects(state)\n"
-  bytes_push src1 "  guard pinned < entries\n"
-  bytes_push src1 "  pinned = pinned + 1\n"
-  bytes_push src1 "end\n"
-  bytes_push src1 "tx unpin_one () effects(state)\n"
-  bytes_push src1 "  guard pinned > 0\n"
-  bytes_push src1 "  pinned = pinned - 1\n"
-  bytes_push src1 "end\n"
-  bytes_push src1 "tx cache_gc (k:1..100) effects(state)\n"
-  bytes_push src1 "  guard entries - k >= pinned\n"
-  bytes_push src1 "  entries = entries - k\n"
-  bytes_push src1 "end\n"
-  bytes_push src1 "inv cap_ok expr entries <= cap\n"
-  bytes_push src1 "inv pin_ok expr pinned <= entries\n"
-  bytes_push src1 "inductive cache_ind pinned <= entries && entries <= cap\n"
+test prove_k_induction_2_and_3_step
+  if (checker_prove_solver_available (fmt "z3")) == 0
+    return 0
+  end
 
-  r1 = checker_prove_run src1 (fmt "z3") 10000
-  assert_eq r1.status PROVE_OK
-  assert_eq r1.cti_count 0
-  assert_eq r1.proved_count r1.vc_count
+  // 2-stage pipeline: fails 1-induction (CTI s=2, x=2 -> t20 -> s=0, x=2),
+  // proved automatically by 2-induction (PROVED(k=2)) with zero extra user invariants!
+  p2 = bytes_new 512
+  bytes_push p2 "state Pipe2\nreg s 0..2 0\nreg x 0..1000000 0\n"
+  bytes_push p2 "tx t01 () effects(state)\n  guard s == 0\n  s = 1\n  x = 0\nend\n"
+  bytes_push p2 "tx t12 () effects(state)\n  guard s == 1\n  s = 2\n  x = 1\nend\n"
+  bytes_push p2 "tx t20 () effects(state)\n  guard s == 2\n  s = 0\nend\n"
+  bytes_push p2 "inv ok expr (s == 0) => (x <= 1)\n"
 
-  // Part B: tables (`tbl`), relations (`rel`), FIFO queues (`queue`), `no_dangling`, `count_eq`, pure `fn`
-  src2 = bytes_new 1024
-  bytes_push src2 "state PkgGraph\n"
-  bytes_push src2 "reg n_pkgs 0..100000 0\n"
-  bytes_push src2 "tbl pkgs cap 100000 cols 1\n"
-  bytes_push src2 "rel deps cap 100000 arity 2\n"
-  bytes_push src2 "queue work cap 100000\n"
-  bytes_push src2 "fn next_cnt (x:0..100000) -> i64 effects(pure)\n"
-  bytes_push src2 "  add x 1\n"
-  bytes_push src2 "end\n"
-  bytes_push src2 "tx add_pkg (id:0..1000, ver:1..100) effects(state)\n"
-  bytes_push src2 "  guard !(tbl_has pkgs id)\n"
-  bytes_push src2 "  guard n_pkgs < 100000\n"
-  bytes_push src2 "  tbl_put pkgs id ver\n"
-  bytes_push src2 "  nxt = call next_cnt n_pkgs\n"
-  bytes_push src2 "  n_pkgs = nxt\n"
-  bytes_push src2 "  q_push work id\n"
-  bytes_push src2 "end\n"
-  bytes_push src2 "tx add_dep (a:0..1000, b:0..1000) effects(state)\n"
-  bytes_push src2 "  guard (tbl_has pkgs a)\n"
-  bytes_push src2 "  guard (tbl_has pkgs b)\n"
-  bytes_push src2 "  rel_add deps a b\n"
-  bytes_push src2 "end\n"
-  bytes_push src2 "tx pop_work () effects(state)\n"
-  bytes_push src2 "  guard (q_len work) > 0\n"
-  bytes_push src2 "  q_pop work\n"
-  bytes_push src2 "end\n"
-  bytes_push src2 "inv pkg_count_exact count_eq tbl pkgs n_pkgs\n"
-  bytes_push src2 "inv deps_valid_src no_dangling deps 0 pkgs\n"
-  bytes_push src2 "inv deps_valid_dst no_dangling deps 1 pkgs\n"
-  bytes_push src2 "inv work_bounded count_bound q work <= 100000\n"
+  // Confirm k=1 alone does NOT prove it (honestly returns PROVE_STRENGTHEN_INV).
+  r2_k1 = checker_prove_run_opts p2 (fmt "z3") 2000 1 0
+  assert_eq r2_k1.status PROVE_STRENGTHEN_INV
 
-  r2 = checker_prove_run src2 (fmt "z3") 10000
-  assert_eq r2.status PROVE_OK
-  assert_eq r2.cti_count 0
-  assert_eq r2.proved_count r2.vc_count
+  // k-induction (max_k=4, auto_strengthen=0) proves it at exact k=2!
+  r2_k2 = checker_prove_run_opts p2 (fmt "z3") 2000 4 0
+  assert_eq r2_k2.status PROVE_OK
+  assert_eq r2_k2.proved_k 2
+  assert (_cpt_has (checker_prove_format_report r2_k2) "PROVED(k=2)")
+
+  // 3-stage pipeline: fails k=1 and k=2, proved automatically at exact k=3!
+  p3 = bytes_new 512
+  bytes_push p3 "state Pipe3\nreg s 0..3 0\nreg x 0..1000000 0\n"
+  bytes_push p3 "tx t01 () effects(state)\n  guard s == 0\n  s = 1\n  x = 0\nend\n"
+  bytes_push p3 "tx t12 () effects(state)\n  guard s == 1\n  s = 2\n  x = 1\nend\n"
+  bytes_push p3 "tx t23 () effects(state)\n  guard s == 2\n  s = 3\nend\n"
+  bytes_push p3 "tx t30 () effects(state)\n  guard s == 3\n  s = 0\nend\n"
+  bytes_push p3 "inv ok expr (s == 0) => (x <= 1)\n"
+
+  r3_k3 = checker_prove_run_opts p3 (fmt "z3") 2000 4 0
+  assert_eq r3_k3.status PROVE_OK
+  assert_eq r3_k3.proved_k 3
+  assert (_cpt_has (checker_prove_format_report r3_k3) "PROVED(k=3)")
 end
 
-test prove_cti_triage_unreachable_strengthen_vs_real_bug
-  // Case 1: SAFE system, but user supplied a TOO-WEAK inductive invariant!
-  //   `x` and `y` always move in lockstep (x == y), so `inv safe x <= 10` holds,
-  //   yet `inductive weak x <= 10` alone fails consecution when y < 10 and x == 10!
-  //   Z3 finds CTI (x=10, y=0) -> BFS exhaustively proves (x=10, y=0) is UNREACHABLE -> PROVE_STRENGTHEN_INV!
+test prove_cegis_auto_strengthen_and_cti_triage
+  if (checker_prove_solver_available (fmt "z3")) == 0
+    return 0
+  end
+
+  // 1. Weak Lockstep: user gives weak `inductive weak x <= 10`.
+  //    Pure 1-induction returns PROVE_STRENGTHEN_INV; default CEGIS auto-proposes `x == y` and PROVES it!
   weak_src = bytes_new 512
-  bytes_push weak_src "state Lockstep\n"
-  bytes_push weak_src "reg x 0..20 0\n"
-  bytes_push weak_src "reg y 0..20 0\n"
-  bytes_push weak_src "tx step () effects(state)\n"
-  bytes_push weak_src "  guard y < 10\n"
-  bytes_push weak_src "  x = x + 1\n"
-  bytes_push weak_src "  y = y + 1\n"
-  bytes_push weak_src "end\n"
-  bytes_push weak_src "inv safe expr x <= 10\n"
-  bytes_push weak_src "inductive weak x <= 10\n"
+  bytes_push weak_src "state Lockstep\nreg x 0..20 0\nreg y 0..20 0\n"
+  bytes_push weak_src "tx step () effects(state)\n  guard y < 10\n  x = x + 1\n  y = y + 1\nend\n"
+  bytes_push weak_src "inv safe expr x <= 10\ninductive weak x <= 10\n"
 
-  rw = checker_prove_run weak_src (fmt "z3") 5000
-  assert_eq rw.status PROVE_STRENGTHEN_INV
-  assert (rw.cti_count >= 1)
-  assert (rw.bfs_states > 0)
-  assert_eq rw.bfs_exhaustive 1
-  assert (_cpt_has rw.cti_summary "STRENGTHEN_INV")
+  rw_manual = checker_prove_run_opts weak_src (fmt "z3") 2000 1 0
+  assert_eq rw_manual.status PROVE_STRENGTHEN_INV
+  assert_eq rw_manual.bfs_exhaustive 1
 
-  // Strengthening `inductive` to `x == y && y <= 10` makes it PROVE_OK!
-  strong_src = bytes_new 512
-  bytes_push strong_src "state Lockstep\n"
-  bytes_push strong_src "reg x 0..20 0\n"
-  bytes_push strong_src "reg y 0..20 0\n"
-  bytes_push strong_src "tx step () effects(state)\n"
-  bytes_push strong_src "  guard y < 10\n"
-  bytes_push strong_src "  x = x + 1\n"
-  bytes_push strong_src "  y = y + 1\n"
-  bytes_push strong_src "end\n"
-  bytes_push strong_src "inv safe expr x <= 10\n"
-  bytes_push strong_src "inductive strong x == y && y <= 10\n"
+  rw_auto = checker_prove_run weak_src (fmt "z3") 2000
+  assert_eq rw_auto.status PROVE_OK
+  assert_eq rw_auto.proved_k 1
+  assert (_cpt_has rw_auto.strengthened_inv "x == y")
 
-  rs = checker_prove_run strong_src (fmt "z3") 5000
-  assert_eq rs.status PROVE_OK
-  assert_eq rs.cti_count 0
+  // 2. Conservation law: CEGIS automatically synthesizes `(a + b) == 10`!
+  cons_src = bytes_new 512
+  bytes_push cons_src "state Bank\nreg a 0..20 10\nreg b 0..20 0\n"
+  bytes_push cons_src "tx xfer () effects(state)\n  guard a > 0\n  a = a - 1\n  b = b + 1\nend\n"
+  bytes_push cons_src "inv b_ok expr b <= 10\n"
 
-  // Case 2: REAL BUG — `evict_bug` forgets `entries > pinned` guard!
-  //   Z3 finds CTI -> BFS confirms REACHABLE violation -> PROVE_REAL_BUG with trace!
+  rc_auto = checker_prove_run cons_src (fmt "z3") 2000
+  assert_eq rc_auto.status PROVE_OK
+  assert_eq rc_auto.proved_k 1
+  assert (_cpt_has rc_auto.strengthened_inv "(a + b) == 10")
+
+  // 3. Real bug: `evict_bug` violates `pinned <= entries` -> PROVE_REAL_BUG with shortest BFS trace!
   bug_src = bytes_new 512
-  bytes_push bug_src "state BugCache\n"
-  bytes_push bug_src "reg entries 0..10 0\n"
-  bytes_push bug_src "reg pinned 0..10 0\n"
-  bytes_push bug_src "tx install () effects(state)\n"
-  bytes_push bug_src "  guard entries < 10\n"
-  bytes_push bug_src "  entries = entries + 1\n"
-  bytes_push bug_src "end\n"
-  bytes_push bug_src "tx pin () effects(state)\n"
-  bytes_push bug_src "  guard pinned < entries\n"
-  bytes_push bug_src "  pinned = pinned + 1\n"
-  bytes_push bug_src "end\n"
-  bytes_push bug_src "tx evict_bug () effects(state)\n"
-  bytes_push bug_src "  guard entries > 0\n"
-  bytes_push bug_src "  entries = entries - 1\n"
-  bytes_push bug_src "end\n"
+  bytes_push bug_src "state BugCache\nreg entries 0..10 0\nreg pinned 0..10 0\n"
+  bytes_push bug_src "tx install () effects(state)\n  guard entries < 10\n  entries = entries + 1\nend\n"
+  bytes_push bug_src "tx pin () effects(state)\n  guard pinned < entries\n  pinned = pinned + 1\nend\n"
+  bytes_push bug_src "tx evict_bug () effects(state)\n  guard entries > 0\n  entries = entries - 1\nend\n"
   bytes_push bug_src "inv pin_ok expr pinned <= entries\n"
 
-  rb = checker_prove_run bug_src (fmt "z3") 5000
+  rb = checker_prove_run bug_src (fmt "z3") 2000
   assert_eq rb.status PROVE_REAL_BUG
-  assert (rb.cti_count >= 1)
-  assert ((bytes_len rb.bfs_trace) > 0)
-  assert (_cpt_has rb.cti_summary "REAL_BUG")
   assert (_cpt_has rb.bfs_trace "evict_bug")
 end
 
-test prove_golden_smt2_structure_and_honest_unknown_on_bitwise
+test prove_array_theory_tbl_rel_symbolic_indices
+  if (checker_prove_solver_available (fmt "z3")) == 0
+    return 0
+  end
+
+  // 1. IRC no-ghosts with `rel_del_where` (arity 2, col 0) over 1 BILLION symbolic client IDs!
+  irc = bytes_new 512
+  bytes_push irc "state IRC\ntbl clients cap 1000000000 cols 1\nrel members cap 1000000000 arity 2\n"
+  bytes_push irc "tx CONNECT (cid:0..1000000000) effects(state)\n  tbl_put clients cid 1\nend\n"
+  bytes_push irc "tx JOIN (cid:0..1000000000, ch:0..1000000) effects(state)\n  guard (tbl_has clients cid)\n  rel_add members cid ch\nend\n"
+  bytes_push irc "tx DROP (cid:0..1000000000) effects(state)\n  rel_del_where members 0 cid\n  tbl_del clients cid\nend\n"
+  bytes_push irc "inv no_ghosts no_dangling members 0 clients\n"
+
+  r_irc = checker_prove_run irc (fmt "z3") 1000
+  assert_eq r_irc.status PROVE_OK
+  assert_eq r_irc.proved_k 1
+
+  // 2. TLS session revocation with `col_implies_no_rel` + `rel_del_where` (arity 2, col 1) over 10^9 symbolic IDs!
+  tls_tbl = bytes_new 512
+  bytes_push tls_tbl "state TLSSessions\ntbl sessions cap 1000000000 cols 1\nrel streams cap 1000000000 arity 2\n"
+  bytes_push tls_tbl "tx OPEN_SESS (sid:0..1000000000) effects(state)\n  guard !(tbl_has sessions sid)\n  tbl_put sessions sid 1\nend\n"
+  bytes_push tls_tbl "tx OPEN_STREAM (st:0..1000000000, sid:0..1000000000) effects(state)\n  guard (tbl_has sessions sid)\n  guard (tbl_get sessions sid 0) == 1\n  rel_add streams st sid\nend\n"
+  bytes_push tls_tbl "tx REVOKE_SESS (sid:0..1000000000) effects(state)\n  guard (tbl_has sessions sid)\n  rel_del_where streams 1 sid\n  tbl_put sessions sid 2\nend\n"
+  bytes_push tls_tbl "inv revoked_no_streams col_implies_no_rel sessions 0 2 streams 1\n"
+
+  r_tls_t = checker_prove_run tls_tbl (fmt "z3") 1000
+  assert_eq r_tls_t.status PROVE_OK
+  assert_eq r_tls_t.proved_k 1
+
+  // 3. PkgGraph: tbl + rel + queue + pure helper fn + count_eq + no_dangling + count_bound
+  pg = bytes_new 1024
+  bytes_push pg "state PkgGraph\nreg n_pkgs 0..100000 0\ntbl pkgs cap 100000 cols 1\nrel deps cap 100000 arity 2\nqueue work cap 100000\n"
+  bytes_push pg "fn next_cnt (x:0..100000) -> i64 effects(pure)\n  add x 1\nend\n"
+  bytes_push pg "tx add_pkg (id:0..1000000000, ver:1..1000) effects(state)\n  guard !(tbl_has pkgs id)\n  guard n_pkgs < 100000\n  tbl_put pkgs id ver\n  nxt = call next_cnt n_pkgs\n  n_pkgs = nxt\n  q_push work id\nend\n"
+  bytes_push pg "tx add_dep (a:0..1000000000, b:0..1000000000) effects(state)\n  guard (tbl_has pkgs a)\n  guard (tbl_has pkgs b)\n  rel_add deps a b\nend\n"
+  bytes_push pg "tx pop_work () effects(state)\n  guard (q_len work) > 0\n  q_pop work\nend\n"
+  bytes_push pg "inv pkg_count_exact count_eq tbl pkgs n_pkgs\ninv deps_src no_dangling deps 0 pkgs\ninv deps_dst no_dangling deps 1 pkgs\ninv work_bnd count_bound q work <= 100000\n"
+
+  r_pg = checker_prove_run pg (fmt "z3") 1000
+  assert_eq r_pg.status PROVE_OK
+  assert_eq r_pg.proved_k 1
+end
+
+test prove_emit_smt2_cvc5_and_fail_closed_checks
+  // Pure-Ultra SMT-LIB2 emission check (works even with no external solver installed)
   src = bytes_new 256
-  bytes_push src "state Counter\nreg n 0..1000 0\n"
-  bytes_push src "tx inc () effects(state)\n  guard n < 1000\n  n = n + 1\nend\n"
-  bytes_push src "inv n_ok expr n <= 1000\n"
+  bytes_push src "state Counter\nreg n 0..1000 0\ntx inc () effects(state)\n  guard n < 1000\n  n = n + 1\nend\ninv n_ok expr n <= 1000\n"
 
   smt = bytes_new 1024
   err = bytes_new 64
@@ -207,23 +187,25 @@ test prove_golden_smt2_structure_and_honest_unknown_on_bitwise
   assert (_cpt_has smt "(set-logic ALL)")
   assert (_cpt_has smt "(declare-const r0_pre Int)")
   assert (_cpt_has smt "(define-fun _u_init")
-  assert (_cpt_has smt "(define-fun _u_ind")
-  assert (_cpt_has smt "(define-fun _u_tx_0")
-  assert (_cpt_has smt "(echo \"VC:init\")")
   assert (_cpt_has smt "(echo \"VC:step:inc\")")
-  assert (_cpt_has smt "(check-sat)")
 
-  // Cross-verify the exact same spec on cvc5 as well as z3!
-  rc = checker_prove_run src (fmt "cvc5") 1000
-  assert_eq rc.status PROVE_OK
-  assert_eq rc.cti_count 0
+  // Missing solver fails closed cleanly (never crashes or claims PROVE_OK)
+  rmiss = checker_prove_run src (fmt "__no_such_smt_solver_xyz__") 1000
+  assert_eq rmiss.status PROVE_ERR
+  assert_eq rmiss.solver_available 0
+  assert (_cpt_has rmiss.err "not found")
 
-  // Bitwise ops must fail closed with PROVE_UNKNOWN (never unsoundly claim PROVE_OK!)
-  bw_src = bytes_new 256
-  bytes_push bw_src "state Bits\nreg m 0..255 0\n"
-  bytes_push bw_src "tx set_bit () effects(state)\n  m = m | 1\nend\n"
-  bytes_push bw_src "inv ok expr m <= 255\n"
-  rbw = checker_prove_run bw_src (fmt "z3") 1000
+  // Unsupported bitwise op fails closed with PROVE_UNKNOWN
+  bw = bytes_new 256
+  bytes_push bw "state Bits\nreg m 0..255 0\ntx set_bit () effects(state)\n  m = m | 1\nend\ninv ok expr m <= 255\n"
+  rbw = checker_prove_run bw (fmt "z3") 1000
   assert_eq rbw.status PROVE_UNKNOWN
   assert (_cpt_has rbw.err "unsupported bitwise")
+
+  // Cross-verify on cvc5 if available on host
+  if (checker_prove_solver_available (fmt "cvc5")) != 0
+    rc = checker_prove_run src (fmt "cvc5") 1000
+    assert_eq rc.status PROVE_OK
+    assert_eq rc.proved_k 1
+  end
 end

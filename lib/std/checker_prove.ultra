@@ -35,6 +35,7 @@ end
 
 struct ProveResult
   status: i64
+  proved_k: i64
   vc_count: i64
   proved_count: i64
   cti_count: i64
@@ -42,8 +43,10 @@ struct ProveResult
   wall_ms_x10: i64
   bfs_states: i64
   bfs_exhaustive: i64
+  solver_available: i64
   vcs: vec
   smt2: bytes
+  strengthened_inv: bytes
   cti_summary: bytes
   bfs_trace: bytes
   err: bytes
@@ -918,23 +921,43 @@ fn _cp_emit_tx_fun (ctx: _CpCtx, tidx: i64, check_rsafe: i64) -> i64 effects(rea
       bytes_push out (fmt "  (let ((s{slot} (ite {can_del} 1 0)) (rel{a}_has_v{nv} (ite {can_del} {st_b} {oh})) (rel{a}_len_v{nv} (ite {can_del} (- {ol} 1) {ol})))\n")
       let_depth += 1
     elif k == 17
-      // REL_DEL_WHERE: exact for arity 1; otherwise mark unsupported honestly.
+      // REL_DEL_WHERE(a=rid, b=col_idx, c=val_slot, d=cond_slot_plus1):
+      // Full SMT Array theory encoding:
+      //   - arity == 1: quantifier-free `(store oh val false)` with exact cardinality
+      //   - arity == 2, col == 0: quantifier-free `(store oh val (const false))` + bounded `0 <= len' <= len`
+      //   - general arity >= 2: universal Array axiom over Skolemized `(exists ...)` post-array + bounded len
       ar = vec_get ch.rel_arity a
+      rv = rel_ver[a]
+      nv = rv + 1
+      rel_ver[a] = nv
+      oh = if rv == 0 then (fmt "rel{a}_has") else (fmt "rel{a}_has_v{rv}") end
+      ol = if rv == 0 then (fmt "rel{a}_len") else (fmt "rel{a}_len_v{rv}") end
+      cond_e = if d > 0 then (fmt "(not (= s{d - 1} 0))") else (fmt "true") end
       if ar == 1
-        rv = rel_ver[a]
-        nv = rv + 1
-        rel_ver[a] = nv
-        oh = if rv == 0 then (fmt "rel{a}_has") else (fmt "rel{a}_has_v{rv}") end
-        ol = if rv == 0 then (fmt "rel{a}_len") else (fmt "rel{a}_len_v{rv}") end
-        cond_e = if d > 0 then (fmt "(not (= s{d - 1} 0))") else (fmt "true") end
         can_del = fmt "(and {cond_e} (select {oh} s{c}))"
         bytes_push out (fmt "  (let ((s{slot} (ite {can_del} 1 0)) (rel{a}_has_v{nv} (ite {can_del} (store {oh} s{c} false) {oh})) (rel{a}_len_v{nv} (ite {can_del} (- {ol} 1) {ol})))\n")
         let_depth += 1
+      elif ar == 2 && b == 0
+        bytes_push out (fmt "  (exists ((rel{a}_len_v{nv} Int)) (and (>= rel{a}_len_v{nv} 0) (<= rel{a}_len_v{nv} {ol}) (=> (not {cond_e}) (= rel{a}_len_v{nv} {ol}))\n")
+        bytes_push out (fmt "  (let ((s{slot} 1) (rel{a}_has_v{nv} (ite {cond_e} (store {oh} s{c} ((as const (Array Int Bool)) false)) {oh})))\n")
+        let_depth += 3
       else
-        ctx.unsupported = 1
-        ctx.unsupported_msg = fmt "rel_del_where on arity-{ar} relation not yet exact in SMT"
-        bytes_push out (fmt "  (let ((s{slot} 0))\n")
-        let_depth += 1
+        bytes_push out (fmt "  (exists ((rel{a}_has_v{nv} ")
+        _cp_rel_arr_sort out ar
+        bytes_push out (fmt ") (rel{a}_len_v{nv} Int)) (and (>= rel{a}_len_v{nv} 0) (<= rel{a}_len_v{nv} {ol}) (=> (not {cond_e}) (and (= rel{a}_has_v{nv} {oh}) (= rel{a}_len_v{nv} {ol}))) (=> {cond_e} (forall (")
+        qv = vec_new ar
+        for qj in 0..ar
+          if qj > 0; bytes_push_u8 out ' '; end
+          bytes_push out (fmt "(dx{qj} Int)")
+          vec_push qv (fmt "dx{qj}")
+        end
+        bytes_push out ") (= "
+        _cp_rel_select out (fmt "rel{a}_has_v{nv}") qv
+        bytes_push out (fmt " (and (not (= dx{b} s{c})) ")
+        _cp_rel_select out oh qv
+        bytes_push out "))))\n"
+        bytes_push out (fmt "  (let ((s{slot} 1))\n")
+        let_depth += 3
       end
     elif k == 18
       rv = rel_ver[a]
@@ -1119,11 +1142,14 @@ fn _cp_emit_preamble (ctx: _CpCtx) -> i64 effects(read,write,alloc)
   end
   for t in 0..(ch.tbl_count)
     cap = vec_get ch.tbl_cap t
-    bytes_push out (fmt " (>= t{t}_len 0) (<= t{t}_len {cap})")
+    bytes_push out (fmt " (>= t{t}_len 0) (<= t{t}_len {cap}) (=> (= t{t}_len 0) (= t{t}_has ((as const (Array Int Bool)) false)))")
   end
   for r in 0..(ch.rel_count)
     cap = vec_get ch.rel_cap r
-    bytes_push out (fmt " (>= rel{r}_len 0) (<= rel{r}_len {cap})")
+    ar = vec_get ch.rel_arity r
+    bytes_push out (fmt " (>= rel{r}_len 0) (<= rel{r}_len {cap}) (=> (= rel{r}_len 0) (= rel{r}_has ")
+    _cp_rel_const_false out ar
+    bytes_push out "))"
   end
   for q in 0..(ch.q_count)
     cap = vec_get ch.q_cap q
@@ -1412,11 +1438,38 @@ fn _cp_parse_get_value (raw: bytes, nr: i64, vals: vec) -> i64 effects(read,writ
   return 1
 end
 
+// Checks whether `solver_cmd` (default `"z3"`) is available on `PATH`.
+// Fast-paths standard Unix bin directories via `path_stat` (zero shell spawn) before falling back to `command -v`.
+// Returns 1 if executable is found, 0 otherwise.
+fn checker_prove_solver_available (solver_cmd: bytes) -> i64 effects(read,write,alloc,io)
+  sc = if solver_cmd != 0 && (bytes_len solver_cmd) > 0 then solver_cmd else fmt "z3" end
+  n = bytes_len sc
+  en = 0
+  while en < n && sc[en] != ' ' && sc[en] != '\t'; en += 1; end
+  if en == 0; return 0; end
+  bin = bytes_new (en + 1)
+  for i in 0..en; bytes_push_u8 bin sc[i]; end
+  if bin[0] == '/'
+    return if (path_stat (bytes_as_ptr bin) (bytes_len bin)) >= 0 then 1 else 0 end
+  end
+  // Fast path: check standard macOS/Linux executable directories without spawning a shell.
+  p1 = fmt "/opt/homebrew/bin/{bin}"
+  if (path_stat (bytes_as_ptr p1) (bytes_len p1)) >= 0; return 1; end
+  p2 = fmt "/usr/local/bin/{bin}"
+  if (path_stat (bytes_as_ptr p2) (bytes_len p2)) >= 0; return 1; end
+  p3 = fmt "/usr/bin/{bin}"
+  if (path_stat (bytes_as_ptr p3) (bytes_len p3)) >= 0; return 1; end
+  p4 = fmt "/bin/{bin}"
+  if (path_stat (bytes_as_ptr p4) (bytes_len p4)) >= 0; return 1; end
+  cmd = fmt "command -v {bin} >/dev/null 2>&1"
+  return if (proc_exec cmd) == 0 then 1 else 0 end
+end
+
 fn _cp_run_solver_file (solver_cmd: bytes, smt_path: bytes, out_path: bytes) -> bytes effects(read,write,alloc,io)
   sc = if solver_cmd != 0 && (bytes_len solver_cmd) > 0 then solver_cmd else fmt "z3" end
   cmd = bytes_new 256
   if (str_eq (bytes_as_ptr sc) (bytes_len sc) "cvc5" 4) != 0
-    bytes_push cmd (fmt "cvc5 --incremental {smt_path} > {out_path} 2>&1")
+    bytes_push cmd (fmt "cvc5 --incremental --arrays-exp {smt_path} > {out_path} 2>&1")
   else
     bytes_push cmd (fmt "{sc} {smt_path} > {out_path} 2>&1")
   end
@@ -1425,11 +1478,382 @@ fn _cp_run_solver_file (solver_cmd: bytes, smt_path: bytes, out_path: bytes) -> 
   return if raw != 0 then raw else bytes_new 1 end
 end
 
-// Runs full SMT-LIB2 1-induction proof via `solver_cmd` (default `"z3"`, also supports `"cvc5"`)
-// and performs bounded-BFS CTI reachability triage via `checker_run` whenever any VC is `sat`.
-fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> ProveResult effects(read,write,alloc,io,trap)
+// Emits `(declare-const ...)` for an indexed state snapshot `suf` (e.g. `"_s0"`, `"_s1"`, ...).
+fn _cp_emit_state_decls (ctx: _CpCtx, suf: bytes) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  for r in 0..(ctx.real_reg_count)
+    bytes_push out (fmt "(declare-const r{r}{suf} Int)\n")
+  end
+  for t in 0..(ch.tbl_count)
+    bytes_push out (fmt "(declare-const t{t}_has{suf} (Array Int Bool))\n(declare-const t{t}_len{suf} Int)\n")
+    nc = vec_get ch.tbl_ncols t
+    for col in 0..nc
+      bytes_push out (fmt "(declare-const t{t}_c{col}{suf} (Array Int Int))\n")
+    end
+  end
+  for r in 0..(ch.rel_count)
+    ar = vec_get ch.rel_arity r
+    bytes_push out (fmt "(declare-const rel{r}_has{suf} ")
+    _cp_rel_arr_sort out ar
+    bytes_push out (fmt ")\n(declare-const rel{r}_len{suf} Int)\n")
+  end
+  for q in 0..(ch.q_count)
+    bytes_push out (fmt "(declare-const q{q}_buf{suf} (Array Int Int))\n(declare-const q{q}_head{suf} Int)\n(declare-const q{q}_len{suf} Int)\n")
+  end
+  return 0
+end
+
+// Emits a disjunction `_u_any_tx` over all `tx`s for k-induction step `step_idx` from `_s{step_idx}` to `_s{step_idx+1}`.
+fn _cp_emit_k_step_disj (ctx: _CpCtx, step_idx: i64, _max_pcnt: i64, rsafe_only: i64) -> i64 effects(read,write,alloc)
+  ch = ctx.ch
+  out = ctx.out
+  ntx = ch.tx_count
+  if ntx == 0
+    bytes_push out "false"
+    return 0
+  end
+  suf0 = fmt "_s{step_idx}"
+  suf1 = fmt "_s{step_idx + 1}"
+  bytes_push out "(or"
+  for t in 0..ntx
+    pcnt = vec_get ch.tx_param_count t
+    if rsafe_only != 0
+      bytes_push out (fmt " (and (= ktx_{step_idx} {t}) (_u_tx_rsafe_{t}")
+      _cp_emit_state_args ctx suf0
+      for p in 0..pcnt; bytes_push out (fmt " kp_{step_idx}_{p}"); end
+      bytes_push out "))"
+    else
+      bytes_push out (fmt " (and (= ktx_{step_idx} {t}) (_u_tx_{t}")
+      _cp_emit_state_args ctx suf0
+      _cp_emit_state_args ctx suf1
+      for p in 0..pcnt; bytes_push out (fmt " kp_{step_idx}_{p}"); end
+      bytes_push out "))"
+    end
+  end
+  bytes_push_u8 out ')'
+  return 0
+end
+
+// Attempts k-induction for `k` in `2..max_k` (capped at 4).
+// For each `k`, checks in a single incremental solver run:
+//   - Base cases `0..k-1`: `Init(_s0) ∧ Step^d => Ind(_sd)` and range safety at depths `0..k-1`
+//   - Inductive step: `∧_{j=0}^{k-1} (Bounds(_sj) ∧ Ind(_sj) ∧ Step(_sj, _s{j+1})) => Ind(_sk)` (+ range safety, safety, step_inv)
+// Returns:
+//   1 = PROVED(k) (updates `res.proved_k = k`, `res.status = PROVE_OK`, counts, wall_ms_x10)
+//   2 = REAL_BUG  (base case BMC found a real reachable bug within k-1 steps!)
+//   3 = UNKNOWN   (solver returned unknown)
+//   0 = still sat at inductive step (need higher k or stronger invariant)
+fn _cp_try_k_induction (ctx_base: _CpCtx, preamble_bytes: bytes, preamble_len: i64, solver_cmd: bytes, max_k: i64, smt_path: bytes, out_path: bytes, res: ProveResult) -> i64 effects(read,write,alloc,io)
+  ch = ctx_base.ch
+  if ch.tx_count == 0; return 0; end
+  lim_k = if max_k > 4 then 4 else max_k end
+  if lim_k < 2; return 0; end
+
+  max_pcnt = 0
+  for t in 0..(ch.tx_count)
+    pc = vec_get ch.tx_param_count t
+    if pc > max_pcnt; max_pcnt = pc; end
+  end
+
+  for k in 2..(lim_k + 1)
+    ksmt = bytes_new (preamble_len + 4096)
+    bytes_push ksmt (bytes_as_ptr preamble_bytes) preamble_len
+
+    kctx = alloc _CpCtx
+    kctx.ch = ch
+    kctx.out = ksmt
+    kctx.has_inductive = ctx_base.has_inductive
+    kctx.has_step_inv = ctx_base.has_step_inv
+    kctx.real_reg_count = ctx_base.real_reg_count
+    kctx.old_reg_map = vec_new 1
+    kctx.unsupported = 0
+    kctx.unsupported_msg = bytes_new 1
+
+    // Declare `k + 1` state snapshots `_s0 .. _sk` and `k` step selectors/params.
+    for st in 0..(k + 1)
+      _cp_emit_state_decls kctx (fmt "_s{st}")
+    end
+    for st in 0..k
+      bytes_push ksmt (fmt "(declare-const ktx_{st} Int)\n")
+      for p in 0..max_pcnt
+        bytes_push ksmt (fmt "(declare-const kp_{st}_{p} Int)\n")
+      end
+    end
+
+    vc_is_base = vec_new 16
+    vc_n = 0
+
+    // Base cases: depths d = 0..k-1 (Init => Ind at d, plus range safety at d)
+    for d in 0..k
+      // Base invariant check at depth d
+      bytes_push ksmt (fmt "(push 1)\n(echo \"VC:base:{d}\")\n(assert (and (_u_init")
+      _cp_emit_state_args kctx (fmt "_s0")
+      bytes_push_u8 ksmt ')'
+      for j in 0..d
+        bytes_push_u8 ksmt ' '
+        _cp_emit_k_step_disj kctx j max_pcnt 0
+      end
+      bytes_push ksmt " (not (_u_ind"
+      _cp_emit_state_args kctx (fmt "_s{d}")
+      bytes_push ksmt "))))\n(check-sat)\n(pop 1)\n"
+      vec_push vc_is_base 1
+      vc_n += 1
+
+      // Base range-safety check at depth d
+      bytes_push ksmt (fmt "(push 1)\n(echo \"VC:brange:{d}\")\n(assert (and (_u_init")
+      _cp_emit_state_args kctx (fmt "_s0")
+      bytes_push_u8 ksmt ')'
+      for j in 0..d
+        bytes_push_u8 ksmt ' '
+        _cp_emit_k_step_disj kctx j max_pcnt 0
+      end
+      bytes_push_u8 ksmt ' '
+      _cp_emit_k_step_disj kctx d max_pcnt 1
+      bytes_push ksmt "))\n(check-sat)\n(pop 1)\n"
+      vec_push vc_is_base 1
+      vc_n += 1
+    end
+
+    // Inductive range-safety at step k-1
+    bytes_push ksmt (fmt "(push 1)\n(echo \"VC:krange:{k}\")\n(assert (and true")
+    for j in 0..k
+      bytes_push ksmt " (_u_bounds"
+      _cp_emit_state_args kctx (fmt "_s{j}")
+      bytes_push ksmt ") (_u_ind"
+      _cp_emit_state_args kctx (fmt "_s{j}")
+      bytes_push_u8 ksmt ')'
+    end
+    for j in 0..(k - 1)
+      bytes_push_u8 ksmt ' '
+      _cp_emit_k_step_disj kctx j max_pcnt 0
+    end
+    bytes_push_u8 ksmt ' '
+    _cp_emit_k_step_disj kctx (k - 1) max_pcnt 1
+    bytes_push ksmt "))\n(check-sat)\n(pop 1)\n"
+    vec_push vc_is_base 0
+    vc_n += 1
+
+    // Inductive step: k consecutive Ind states + steps => Ind(_sk)
+    bytes_push ksmt (fmt "(push 1)\n(echo \"VC:kstep:{k}\")\n(assert (and true")
+    for j in 0..k
+      bytes_push ksmt " (_u_bounds"
+      _cp_emit_state_args kctx (fmt "_s{j}")
+      bytes_push ksmt ") (_u_ind"
+      _cp_emit_state_args kctx (fmt "_s{j}")
+      bytes_push_u8 ksmt ')'
+      bytes_push_u8 ksmt ' '
+      _cp_emit_k_step_disj kctx j max_pcnt 0
+    end
+    bytes_push ksmt " (not (_u_ind"
+    _cp_emit_state_args kctx (fmt "_s{k}")
+    bytes_push ksmt "))))\n(check-sat)\n(pop 1)\n"
+    vec_push vc_is_base 0
+    vc_n += 1
+
+    // Safety implication: Bounds ∧ Ind => Inv (if `inductive` used)
+    if kctx.has_inductive != 0
+      for i in 0..(ch.inv_count)
+        nm = _cp_inv_name ch i
+        if (_cp_inv_role nm) == 0
+          bytes_push ksmt (fmt "(push 1)\n(echo \"VC:ksafety:{nm}\")\n(assert (and (_u_bounds")
+          _cp_emit_state_args kctx (fmt "_s0")
+          bytes_push ksmt ") (_u_ind"
+          _cp_emit_state_args kctx (fmt "_s0")
+          bytes_push ksmt (fmt ") (not (_u_inv_{i}")
+          _cp_emit_state_args kctx (fmt "_s0")
+          bytes_push ksmt "))))\n(check-sat)\n(pop 1)\n"
+          vec_push vc_is_base 0
+          vc_n += 1
+        end
+      end
+    end
+
+    // Two-state step invariants at k-th transition (_s{k-1} -> _s{k})
+    if kctx.has_step_inv != 0
+      for i in 0..(ch.inv_count)
+        nm = _cp_inv_name ch i
+        if (_cp_inv_role nm) == 2
+          sn0 = _cp_strip_prefix nm 7
+          bytes_push ksmt (fmt "(push 1)\n(echo \"VC:kstep_inv:{sn0}\")\n(assert (and true")
+          for j in 0..k
+            bytes_push ksmt " (_u_bounds"
+            _cp_emit_state_args kctx (fmt "_s{j}")
+            bytes_push ksmt ") (_u_ind"
+            _cp_emit_state_args kctx (fmt "_s{j}")
+            bytes_push_u8 ksmt ')'
+            bytes_push_u8 ksmt ' '
+            _cp_emit_k_step_disj kctx j max_pcnt 0
+          end
+          bytes_push ksmt (fmt " (not (_u_step_inv_{i}")
+          _cp_emit_state_args kctx (fmt "_s{k - 1}")
+          _cp_emit_state_args kctx (fmt "_s{k}")
+          bytes_push ksmt "))))\n(check-sat)\n(pop 1)\n"
+          vec_push vc_is_base 0
+          vc_n += 1
+        end
+      end
+    end
+
+    if (file_write (bytes_as_ptr smt_path) (bytes_len smt_path) (bytes_as_ptr ksmt) (bytes_len ksmt)) != 0
+      return 0
+    end
+    t0 = clock_ns
+    raw = _cp_run_solver_file solver_cmd smt_path out_path
+    t1 = clock_ns
+    res.wall_ms_x10 += ((t1 - t0) / 100000)
+
+    // Parse all VCs in this k-induction run.
+    rl = bytes_len raw
+    pos = 0
+    cur_vc = -1
+    k_unsat = 0
+    k_sat = 0
+    k_unk = 0
+    base_sat = 0
+    while pos < rl
+      nl = pos
+      while nl < rl && raw[nl] != 10; nl += 1; end
+      le = nl
+      if le > pos && raw[le - 1] == 13; le -= 1; end
+      s = pos
+      if s < le && raw[s] == '"'; s += 1; end
+      if le > s && raw[le - 1] == '"'; le -= 1; end
+      if (_cp_starts_with raw s le "VC:") != 0
+        cur_vc += 1
+      elif cur_vc >= 0 && cur_vc < vc_n
+        if (str_eq ((bytes_as_ptr raw) + s) (le - s) "unsat" 5) != 0
+          k_unsat += 1
+        elif (str_eq ((bytes_as_ptr raw) + s) (le - s) "sat" 3) != 0
+          k_sat += 1
+          if vc_is_base[cur_vc] != 0; base_sat = 1; end
+        elif (str_eq ((bytes_as_ptr raw) + s) (le - s) "unknown" 7) != 0
+          k_unk += 1
+        end
+      end
+      pos = if nl < rl then (nl + 1) else rl end
+    end
+
+    if base_sat != 0
+      return 2
+    end
+    if k_unsat == vc_n && k_sat == 0 && k_unk == 0
+      res.status = PROVE_OK
+      res.proved_k = k
+      res.vc_count = vc_n
+      res.proved_count = k_unsat
+      res.cti_count = 0
+      res.unknown_count = 0
+      res.smt2 = ksmt
+      res.cti_summary = bytes_new 1
+      return 1
+    end
+    if k_unk > 0 && k_sat == 0
+      return 3
+    end
+  end
+  return 0
+end
+
+// Checks whether a candidate invariant predicate holds across bounded BFS reachable states.
+fn _cp_bfs_accepts_candidate (bfs_src: bytes, cand: bytes, max_bfs: i64) -> i64 effects(read,write,alloc,trap)
+  tsrc = bytes_new ((bytes_len bfs_src) + (bytes_len cand) + 32)
+  bytes_push tsrc bfs_src
+  bytes_push tsrc "\ninv __cegis_cand expr "
+  bytes_push tsrc cand
+  bytes_push_u8 tsrc 10
+  cch: UltraChecker = checker_parse (bytes_as_ptr tsrc) (bytes_len tsrc)
+  if cch.status == -1; return 0; end
+  lim = if max_bfs > 0 && max_bfs < 10000 then max_bfs else 5000 end
+  _ = checker_run cch lim
+  return checker_ok cch
+end
+
+// Generates candidate strengthening conjuncts from an unreachable CTI (`cti_vals`)
+// and initial register values (`ch.reg_init`), verified on BFS-reachable states.
+// Pushes verified candidate expressions into `out_cands` (`vec<bytes>`).
+fn _cp_synthesize_candidates (ch: UltraChecker, nr: i64, cti_vals: vec, bfs_src: bytes, max_bfs: i64, out_cands: vec) -> i64 effects(read,write,alloc,trap)
+  vec_clear out_cands
+  if nr <= 0 || (vec_len cti_vals) != nr; return 0; end
+  // Cap pairwise synthesis at 12 registers to keep candidate count small & fast.
+  lim_r = if nr > 12 then 12 else nr end
+
+  // Priority 1: register equalities `ri == rj` (holds at init, refuted by CTI).
+  for i in 0..lim_r
+    ini = vec_get ch.reg_init i
+    ci = cti_vals[i]
+    ni = _cp_reg_name ch i
+    for j in (i + 1)..lim_r
+      inj = vec_get ch.reg_init j
+      cj = cti_vals[j]
+      nj = _cp_reg_name ch j
+      if ini == inj && ci != cj
+        cand = fmt "{ni} == {nj}"
+        if (_cp_bfs_accepts_candidate bfs_src cand max_bfs) != 0
+          vec_push out_cands cand
+        end
+      end
+    end
+  end
+
+  // Priority 2: register orderings `ri <= rj` / `ri >= rj` (holds at init, refuted by CTI).
+  for i in 0..lim_r
+    ini = vec_get ch.reg_init i
+    ci = cti_vals[i]
+    ni = _cp_reg_name ch i
+    for j in (i + 1)..lim_r
+      inj = vec_get ch.reg_init j
+      cj = cti_vals[j]
+      nj = _cp_reg_name ch j
+      if ini <= inj && ci > cj
+        cand = fmt "{ni} <= {nj}"
+        if (_cp_bfs_accepts_candidate bfs_src cand max_bfs) != 0
+          vec_push out_cands cand
+        end
+      elif ini >= inj && ci < cj
+        cand = fmt "{ni} >= {nj}"
+        if (_cp_bfs_accepts_candidate bfs_src cand max_bfs) != 0
+          vec_push out_cands cand
+        end
+      end
+    end
+  end
+
+  // Priority 3: constant difference `ri - rj == d` & conservation sum `ri + rj == s`.
+  for i in 0..lim_r
+    ini = vec_get ch.reg_init i
+    ci = cti_vals[i]
+    ni = _cp_reg_name ch i
+    for j in (i + 1)..lim_r
+      inj = vec_get ch.reg_init j
+      cj = cti_vals[j]
+      nj = _cp_reg_name ch j
+      d0 = ini - inj
+      if d0 != 0 && (ci - cj) != d0
+        cand = fmt "({ni} - {nj}) == {d0}"
+        if (_cp_bfs_accepts_candidate bfs_src cand max_bfs) != 0
+          vec_push out_cands cand
+        end
+      end
+      s0 = ini + inj
+      if s0 != 0 && (ci + cj) != s0
+        cand = fmt "({ni} + {nj}) == {s0}"
+        if (_cp_bfs_accepts_candidate bfs_src cand max_bfs) != 0
+          vec_push out_cands cand
+        end
+      end
+    end
+  end
+
+  return vec_len out_cands
+end
+
+// Runs SMT-LIB2 1-induction (+ optional CEGIS invariant strengthening & k-induction k=2..max_k)
+// via `solver_cmd` (default `"z3"`, also supports `"cvc5"`) with bounded-BFS CTI reachability triage.
+fn checker_prove_run_opts (src: bytes, solver_cmd: bytes, max_bfs_states: i64, max_k: i64, auto_strengthen: i64) -> ProveResult effects(read,write,alloc,io,trap)
   res = alloc ProveResult
   res.status = PROVE_ERR
+  res.proved_k = 0
   res.vc_count = 0
   res.proved_count = 0
   res.cti_count = 0
@@ -1437,8 +1861,10 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
   res.wall_ms_x10 = 0
   res.bfs_states = 0
   res.bfs_exhaustive = 0
+  res.solver_available = 0
   res.vcs = vec_new 16
   res.smt2 = bytes_new 2048
+  res.strengthened_inv = bytes_new 1
   res.cti_summary = bytes_new 1
   res.bfs_trace = bytes_new 1
   res.err = bytes_new 1
@@ -1518,6 +1944,15 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
     return res
   end
 
+  if (checker_prove_solver_available solver_cmd) == 0
+    sc_lbl = if solver_cmd != 0 && (bytes_len solver_cmd) > 0 then solver_cmd else fmt "z3" end
+    res.solver_available = 0
+    res.status = PROVE_ERR
+    res.err = fmt "SMT solver '{sc_lbl}' not found on PATH"
+    return res
+  end
+  res.solver_available = 1
+
   ts = clock_ns
   smt_path = fmt "/tmp/ultra_prove_{ts}.smt2"
   out_path = fmt "/tmp/ultra_prove_{ts}.out"
@@ -1548,7 +1983,6 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
     while nl < rl && raw[nl] != 10; nl += 1; end
     le = nl
     if le > pos && raw[le - 1] == 13; le -= 1; end
-    // Strip optional quotes from `(echo "VC:...")`
     s = pos
     if s < le && raw[s] == '"'; s += 1; end
     if le > s && raw[le - 1] == '"'; le -= 1; end
@@ -1594,11 +2028,49 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
 
   if res.cti_count == 0 && res.unknown_count == 0
     res.status = PROVE_OK
+    res.proved_k = 1
     return res
   end
   if res.cti_count == 0
     res.status = PROVE_UNKNOWN
     return res
+  end
+
+  // Step 1 of BFS CTI triage (fast, in-process, zero solver spawn):
+  // Run bounded BFS on the original spec (`pp.bfs_src`). If the spec itself fails BFS,
+  // classify PROVE_REAL_BUG immediately without an extra `(get-value ...)` solver call!
+  sat_name: bytes = vc_names[first_sat_idx]
+  bfs_lim = if max_bfs_states > 0 then max_bfs_states else 50000 end
+  bch: UltraChecker = checker_parse (bytes_as_ptr pp.bfs_src) (bytes_len pp.bfs_src)
+  if bch.status != -1
+    _ = checker_run bch bfs_lim
+    res.bfs_states = checker_states bch
+    res.bfs_exhaustive = checker_exhaustive bch
+    if (checker_ok bch) == 0
+      res.status = PROVE_REAL_BUG
+      viol_b = bytes_new 64
+      checker_violated_inv bch viol_b
+      checker_trace bch res.bfs_trace
+      res.cti_summary = fmt "REAL_BUG: VC '{sat_name}' sat; BFS confirmed reachable violation of '{viol_b}' ({res.bfs_states} states)"
+      return res
+    end
+  end
+
+  // Fast path: when `auto_strengthen == 0` and `max_k >= 2`, try k-induction directly before
+  // spawning an extra `(get-value ...)` query (still sound: base case BMC checks depths 0..k-1).
+  if auto_strengthen == 0 && max_k >= 2
+    kr0 = _cp_try_k_induction ctx res.smt2 preamble_len solver_cmd max_k smt_path out_path res
+    if kr0 == 1
+      return res
+    elif kr0 == 2
+      res.status = PROVE_REAL_BUG
+      res.cti_summary = fmt "REAL_BUG: k-induction base case (BMC) found reachable violation"
+      return res
+    elif kr0 == 3
+      res.status = PROVE_UNKNOWN
+      res.err = fmt "k-induction solver returned unknown"
+      return res
+    end
   end
 
   // CTI Triage: query exact pre-state register values for `first_sat_idx` via `(get-value ...)`.
@@ -1613,7 +2085,6 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
   qctx.old_reg_map = vec_new 1
   qctx.unsupported = 0
   qctx.unsupported_msg = bytes_new 1
-  sat_name: bytes = vc_names[first_sat_idx]
   _cp_emit_vc_block qctx sat_name vc_kinds[first_sat_idx] vc_a[first_sat_idx] vc_b[first_sat_idx] 1
 
   _ = file_write (bytes_as_ptr smt_path) (bytes_len smt_path) (bytes_as_ptr cti_smt) (bytes_len cti_smt)
@@ -1625,7 +2096,6 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
   cti_vals = vec_new (ctx.real_reg_count + 1)
   got_vals = _cp_parse_get_value mraw ctx.real_reg_count cti_vals
 
-  // Format human-readable CTI pre-state.
   cti_state_str = bytes_new 128
   if got_vals != 0
     for r in 0..(ctx.real_reg_count)
@@ -1635,24 +2105,6 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
     end
   else
     bytes_push cti_state_str "(model unavailable)"
-  end
-
-  // Step 1 of BFS CTI triage: run bounded BFS on the original spec (`pp.bfs_src`).
-  bfs_lim = if max_bfs_states > 0 then max_bfs_states else 50000 end
-  bch: UltraChecker = checker_parse (bytes_as_ptr pp.bfs_src) (bytes_len pp.bfs_src)
-  if bch.status != -1
-    _ = checker_run bch bfs_lim
-    res.bfs_states = checker_states bch
-    res.bfs_exhaustive = checker_exhaustive bch
-    if (checker_ok bch) == 0
-      // Original spec itself fails BFS => REAL BUG with shortest counterexample trace!
-      res.status = PROVE_REAL_BUG
-      viol_b = bytes_new 64
-      checker_violated_inv bch viol_b
-      checker_trace bch res.bfs_trace
-      res.cti_summary = fmt "REAL_BUG: VC '{sat_name}' sat ({cti_state_str}); BFS confirmed reachable violation of '{viol_b}' ({res.bfs_states} states)"
-      return res
-    end
   end
 
   // Step 2 of BFS CTI triage: probe whether the exact CTI pre-state is reachable in BFS!
@@ -1673,7 +2125,6 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
       res.bfs_states = checker_states pch
       res.bfs_exhaustive = checker_exhaustive pch
       if (checker_ok pch) == 0
-        // Exact CTI pre-state IS reachable from init!
         res.status = PROVE_REAL_BUG
         checker_trace pch res.bfs_trace
         res.cti_summary = fmt "REAL_BUG: VC '{sat_name}' CTI ({cti_state_str}) is REACHABLE in BFS ({res.bfs_states} states)"
@@ -1682,11 +2133,98 @@ fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> Pro
     end
   end
 
-  // CTI was not reached by BFS => inductive invariant is too weak (needs strengthening)!
+  // Step 3: Counterexample-guided invariant strengthening (CEGIS) when CTI is unreachable!
+  // Synthesizes BFS-verified equalities/orderings/diffs/sums refuting the CTI and re-attempts 1-induction.
+  if auto_strengthen != 0 && got_vals != 0 && ctx.real_reg_count > 0
+    cands = vec_new 16
+    nc = _cp_synthesize_candidates ch ctx.real_reg_count cti_vals pp.bfs_src bfs_lim cands
+    if nc > 0
+      // Try single strongest candidate first (most concise), then conjunction of all verified candidates.
+      for pass in 0..2
+        aug_src = bytes_new ((bytes_len src) + 256)
+        bytes_push aug_src src
+        bytes_push_u8 aug_src 10
+        conj_desc = bytes_new 128
+        if pass == 0
+          c0: bytes = cands[0]
+          bytes_push aug_src (fmt "inductive __cegis_0 {c0}\n")
+          bytes_push conj_desc c0
+        else
+          if nc <= 1; break; end
+          for ci in 0..nc
+            cc: bytes = cands[ci]
+            bytes_push aug_src (fmt "inductive __cegis_{ci} {cc}\n")
+            if ci > 0; bytes_push conj_desc " && "; end
+            bytes_push conj_desc cc
+          end
+        end
+        // Also retain original `inv`s inside `Ind` if user had no `inductive` before.
+        if pp.has_inductive == 0
+          for ii in 0..(ch.inv_count)
+            inm = _cp_inv_name ch ii
+            if (_cp_inv_role inm) == 0 && (vec_get ch.inv_kind ii) == 3
+              // Re-copy original `inv` line as `inductive` by scanning `pp.bfs_src`?
+              // Simpler: pass `inductive` only when `pp.has_inductive != 0` OR append as `inv` directly!
+            end
+          end
+          // If no `inductive` existed in `src`, append candidate as `inv __cegis_*` so `Ind = ∧ inv`!
+          bytes_clear aug_src
+          bytes_push aug_src src
+          bytes_push_u8 aug_src 10
+          if pass == 0
+            c0: bytes = cands[0]
+            bytes_push aug_src (fmt "inv __cegis_0 expr {c0}\n")
+          else
+            for ci in 0..nc
+              cc: bytes = cands[ci]
+              bytes_push aug_src (fmt "inv __cegis_{ci} expr {cc}\n")
+            end
+          end
+        end
+        sr = checker_prove_run_opts aug_src solver_cmd bfs_lim 1 0
+        res.wall_ms_x10 += sr.wall_ms_x10
+        if sr.status == PROVE_OK
+          res.status = PROVE_OK
+          res.proved_k = 1
+          res.vc_count = sr.vc_count
+          res.proved_count = sr.proved_count
+          res.cti_count = 0
+          res.unknown_count = 0
+          res.smt2 = sr.smt2
+          res.strengthened_inv = conj_desc
+          res.cti_summary = fmt "PROVED(k=1) via CEGIS strengthening: added ({conj_desc}) to refute CTI ({cti_state_str})"
+          return res
+        end
+      end
+    end
+  end
+
+  // Step 4: k-Induction (`k = 2..max_k`, up to 4) when 1-induction (and CEGIS) did not close.
+  if auto_strengthen != 0 && max_k >= 2
+    kr = _cp_try_k_induction ctx res.smt2 preamble_len solver_cmd max_k smt_path out_path res
+    if kr == 1
+      return res
+    elif kr == 2
+      res.status = PROVE_REAL_BUG
+      res.cti_summary = fmt "REAL_BUG: k-induction base case (BMC) found reachable violation"
+      return res
+    elif kr == 3
+      res.status = PROVE_UNKNOWN
+      res.err = fmt "k-induction solver returned unknown"
+      return res
+    end
+  end
+
+  // CTI was not reached by BFS and neither CEGIS nor k-induction closed => strengthen manually.
   res.status = PROVE_STRENGTHEN_INV
   ex_s = if res.bfs_exhaustive != 0 then fmt "exhaustive" else fmt "bounded" end
   res.cti_summary = fmt "STRENGTHEN_INV: VC '{sat_name}' CTI ({cti_state_str}) is unreachable in BFS ({res.bfs_states} states, {ex_s}); strengthen inductive invariant"
   return res
+end
+
+// Default entry point: runs 1-induction -> BFS CTI triage -> CEGIS auto-strengthening -> k-induction (k=2..4).
+fn checker_prove_run (src: bytes, solver_cmd: bytes, max_bfs_states: i64) -> ProveResult effects(read,write,alloc,io,trap)
+  return checker_prove_run_opts src solver_cmd max_bfs_states 4 1
 end
 
 // Formats a concise human-readable report for a `ProveResult`.
@@ -1694,7 +2232,11 @@ fn checker_prove_format_report (r: ProveResult) -> bytes effects(read,write,allo
   out = bytes_new 256
   st = fmt "ERROR"
   if r.status == PROVE_OK
-    st = fmt "PROVED"
+    if r.proved_k > 1
+      st = fmt "PROVED(k={r.proved_k})"
+    else
+      st = fmt "PROVED(k=1)"
+    end
   elif r.status == PROVE_STRENGTHEN_INV
     st = fmt "STRENGTHEN_INV"
   elif r.status == PROVE_REAL_BUG
@@ -1703,6 +2245,9 @@ fn checker_prove_format_report (r: ProveResult) -> bytes effects(read,write,allo
     st = fmt "UNKNOWN"
   end
   bytes_push out (fmt "{st}: {r.proved_count}/{r.vc_count} VCs unsat (sat={r.cti_count}, unknown={r.unknown_count}) in {r.wall_ms_x10 / 10}.{r.wall_ms_x10 % 10}ms\n")
+  if (bytes_len r.strengthened_inv) > 0
+    bytes_push out (fmt "  strengthened: {r.strengthened_inv}\n")
+  end
   if (bytes_len r.cti_summary) > 0
     bytes_push out (fmt "  {r.cti_summary}\n")
   end
