@@ -46,6 +46,43 @@ fn elf_data_rel_offset (code_len) effects(pure)
 fn elf_data_offset (code_len) effects(pure)
   return (elf_code_offset) + (elf_data_rel_offset code_len)
 
+// Opt-in dynamic Linux AArch64 ELF64 layout constants (used ONLY when `uses_ffi != 0`).
+// Fixed file offset of machine code (`0x300 = 768`) leaves room for Ehdr + 5 Phdrs +
+// `.interp` (`/lib/ld-linux-aarch64.so.1`), `.dynsym`, `.dynstr`, `.hash`, and `.rela.dyn`
+// inside `PT_LOAD #0`.
+fn elf_arm64_dyn_code_offset () effects(pure)
+  return 0x300
+
+// 16-byte aligned byte offset of rodata relative to `code_buf` start in dynamic ELF64.
+fn elf_arm64_dyn_data_rel_offset (code_len) effects(pure)
+  n = if code_len < 0 then 0 else code_len end
+  return (n + 15) & -16
+
+// 4 KiB-aligned file offset of RW segment (`.dynamic` + `.got` + callback `.bss`) in dynamic ELF64.
+fn elf_arm64_dyn_rw_file_offset (code_len, data_len) effects(pure)
+  cl = if code_len < 0 then 0 else code_len end
+  dl = if data_len < 0 then 0 else data_len end
+  rx_end = if dl > 0 then ((0x300 + ((cl + 15) & -16)) + dl) else (0x300 + cl) end
+  return (rx_end + 4095) & -4096
+
+// Virtual address offset (relative to `base_vaddr`) of RW segment in dynamic ELF64.
+// Adding `0x10000` guarantees both 64 KiB page separation from RX and exact 64 KiB congruence
+// (`(p_offset & 0xFFFF) == (p_vaddr & 0xFFFF)`) on 4 KiB, 16 KiB, and 64 KiB Linux AArch64 kernels.
+fn elf_arm64_dyn_rw_vaddr_offset (code_len, data_len) effects(pure)
+  return (elf_arm64_dyn_rw_file_offset code_len data_len) + 0x10000
+
+// Byte offset of dynamic GOT slot `slot_idx` (`0=dlopen, 1=dlsym, 2=dlclose, 3=__libc_start_main`)
+// relative to `code_buf` start (`0x300`), directly usable with `arm64_patch_adrp_add`.
+fn elf_arm64_dyn_got_rel_offset (code_len, data_len, slot_idx) effects(pure)
+  rw_voff = elf_arm64_dyn_rw_vaddr_offset code_len data_len
+  return (rw_voff + 176 + (slot_idx << 3)) - 0x300
+
+// Byte offset of the 64-slot W^X `ffi_callback_ref` `.bss` table (`rw_vaddr + 512`)
+// relative to `code_buf` start (`0x300`), directly usable with `arm64_patch_adrp_add`.
+fn elf_arm64_dyn_cb_rel_offset (code_len, data_len) effects(pure)
+  rw_voff = elf_arm64_dyn_rw_vaddr_offset code_len data_len
+  return (rw_voff + 512) - 0x300
+
 // =============================================================================
 // 2. Little-Endian Binary Encoding & Reading Helpers
 // =============================================================================
@@ -473,6 +510,182 @@ fn elf_build_arm64_exe_vaddr_rw (code_buf:bytes, data_buf:bytes, base_vaddr, out
 fn elf_build_arm64_exe_rw (code_buf:bytes, data_buf:bytes, out_buf:bytes) effects(read,write,alloc)
   return elf_build_arm64_exe_vaddr_rw code_buf data_buf (elf_default_vaddr) out_buf
 
+// Emits an opt-in dynamically linked Linux AArch64 ELF64 executable (`PT_INTERP`
+// `/lib/ld-linux-aarch64.so.1` + `PT_DYNAMIC` + `DT_NEEDED libc.so.6` + 4 `R_AARCH64_GLOB_DAT`
+// (1025) GOT slots for `dlopen`, `dlsym`, `dlclose`, and `__libc_start_main`, plus zero-filled
+// RW `.bss` at `rw_vaddr + 512` for W^X FFI callbacks). Strictly opt-in: static programs keep
+// using `elf_build_arm64_exe`.
+fn elf_build_arm64_dyn_exe_vaddr (code_buf:bytes, data_buf:bytes, base_vaddr, out_buf:bytes) effects(read,write,alloc)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  if base_vaddr <= 0 || (base_vaddr & 65535) != 0
+    return 0
+  end
+  bytes_clear out_buf
+
+  code_off = elf_arm64_dyn_code_offset
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  data_rel = elf_arm64_dyn_data_rel_offset code_len
+  data_off = code_off + data_rel
+  data_pad = if data_len > 0 then (data_off - (code_off + code_len)) else 0 end
+  rx_end = if data_len > 0 then (data_off + data_len) else (code_off + code_len) end
+  rw_foff = elf_arm64_dyn_rw_file_offset code_len data_len
+  rw_voff = elf_arm64_dyn_rw_vaddr_offset code_len data_len
+  dyn_sz = 176
+  got_voff = rw_voff + dyn_sz
+  rw_sz = dyn_sz + 32
+  e_entry = base_vaddr + code_off
+
+  // --- Elf64_Ehdr (64 bytes) ---
+  bytes_push_u8 out_buf 0x7F
+  bytes_push_u8 out_buf 'E'
+  bytes_push_u8 out_buf 'L'
+  bytes_push_u8 out_buf 'F'
+  bytes_push_u8 out_buf 2              // ELFCLASS64
+  bytes_push_u8 out_buf 1              // ELFDATA2LSB
+  bytes_push_u8 out_buf 1              // EV_CURRENT
+  bytes_push_u8 out_buf 0              // ELFOSABI_NONE
+  __elf_zeros out_buf 8
+
+  __elf_u16_le out_buf 2               // e_type = ET_EXEC
+  __elf_u16_le out_buf 183             // e_machine = EM_AARCH64
+  __elf_u32_le out_buf 1               // e_version = EV_CURRENT
+  __elf_u64_le out_buf e_entry         // e_entry = base + 0x300
+  __elf_u64_le out_buf 64              // e_phoff = 64
+  __elf_u64_le out_buf 0               // e_shoff = 0
+  __elf_u32_le out_buf 0               // e_flags = 0
+  __elf_u16_le out_buf 64              // e_ehsize
+  __elf_u16_le out_buf 56              // e_phentsize
+  __elf_u16_le out_buf 5               // e_phnum = 5 (PHDR, INTERP, LOAD RX, LOAD RW, DYNAMIC)
+  __elf_u16_le out_buf 0
+  __elf_u16_le out_buf 0
+  __elf_u16_le out_buf 0
+
+  // --- Phdr 0: PT_PHDR (off 64..344, 280 bytes) ---
+  __elf_u32_le out_buf 6               // PT_PHDR
+  __elf_u32_le out_buf 4               // PF_R
+  __elf_u64_le out_buf 64
+  __elf_u64_le out_buf (base_vaddr + 64)
+  __elf_u64_le out_buf (base_vaddr + 64)
+  __elf_u64_le out_buf 280
+  __elf_u64_le out_buf 280
+  __elf_u64_le out_buf 8
+
+  // --- Phdr 1: PT_INTERP (off 344..371, 27 bytes: "/lib/ld-linux-aarch64.so.1\0") ---
+  __elf_u32_le out_buf 3               // PT_INTERP
+  __elf_u32_le out_buf 4               // PF_R
+  __elf_u64_le out_buf 344
+  __elf_u64_le out_buf (base_vaddr + 344)
+  __elf_u64_le out_buf (base_vaddr + 344)
+  __elf_u64_le out_buf 27
+  __elf_u64_le out_buf 27
+  __elf_u64_le out_buf 1
+
+  // --- Phdr 2: PT_LOAD RX (0..rx_end, 64 KiB p_align) ---
+  __elf_u32_le out_buf 1               // PT_LOAD
+  __elf_u32_le out_buf 5               // PF_R | PF_X
+  __elf_u64_le out_buf 0
+  __elf_u64_le out_buf base_vaddr
+  __elf_u64_le out_buf base_vaddr
+  __elf_u64_le out_buf rx_end
+  __elf_u64_le out_buf rx_end
+  __elf_u64_le out_buf 0x10000
+
+  // --- Phdr 3: PT_LOAD RW (rw_foff..rw_foff+rw_sz file, 4096B memsz zero-filled for callbacks) ---
+  __elf_u32_le out_buf 1               // PT_LOAD
+  __elf_u32_le out_buf 6               // PF_R | PF_W
+  __elf_u64_le out_buf rw_foff
+  __elf_u64_le out_buf (base_vaddr + rw_voff)
+  __elf_u64_le out_buf (base_vaddr + rw_voff)
+  __elf_u64_le out_buf rw_sz
+  __elf_u64_le out_buf 4096
+  __elf_u64_le out_buf 0x10000
+
+  // --- Phdr 4: PT_DYNAMIC (rw_foff..rw_foff+dyn_sz) ---
+  __elf_u32_le out_buf 2               // PT_DYNAMIC
+  __elf_u32_le out_buf 6               // PF_R | PF_W
+  __elf_u64_le out_buf rw_foff
+  __elf_u64_le out_buf (base_vaddr + rw_voff)
+  __elf_u64_le out_buf (base_vaddr + rw_voff)
+  __elf_u64_le out_buf dyn_sz
+  __elf_u64_le out_buf dyn_sz
+  __elf_u64_le out_buf 8
+
+  // --- .interp at 344..371 (27 bytes) + 5 zero pad bytes -> 376 ---
+  bytes_push out_buf "/lib/ld-linux-aarch64.so.1" 26
+  bytes_push_u8 out_buf 0
+  __elf_zeros out_buf 5
+
+  // --- .dynsym at 376..496 (5 x 24 bytes: UNDEF, dlopen, dlsym, dlclose, __libc_start_main) ---
+  __elf_zeros out_buf 24               // sym 0: STN_UNDEF
+  // sym 1: dlopen (dynstr off 11)
+  __elf_u32_le out_buf 11; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __elf_u16_le out_buf 0; __elf_u64_le out_buf 0; __elf_u64_le out_buf 0
+  // sym 2: dlsym (dynstr off 18)
+  __elf_u32_le out_buf 18; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __elf_u16_le out_buf 0; __elf_u64_le out_buf 0; __elf_u64_le out_buf 0
+  // sym 3: dlclose (dynstr off 24)
+  __elf_u32_le out_buf 24; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __elf_u16_le out_buf 0; __elf_u64_le out_buf 0; __elf_u64_le out_buf 0
+  // sym 4: __libc_start_main (dynstr off 32)
+  __elf_u32_le out_buf 32; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __elf_u16_le out_buf 0; __elf_u64_le out_buf 0; __elf_u64_le out_buf 0
+
+  // --- .dynstr at 496..546 (50 bytes) ---
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "libc.so.6" 9; bytes_push_u8 out_buf 0
+  bytes_push out_buf "dlopen" 6; bytes_push_u8 out_buf 0
+  bytes_push out_buf "dlsym" 5; bytes_push_u8 out_buf 0
+  bytes_push out_buf "dlclose" 7; bytes_push_u8 out_buf 0
+  bytes_push out_buf "__libc_start_main" 17; bytes_push_u8 out_buf 0
+  __elf_zeros out_buf 6                // align to 552
+
+  // --- .hash at 552..584 (SysV hash: nbucket=1, nchain=5, 6 zero entries = 32 bytes) ---
+  __elf_u32_le out_buf 1
+  __elf_u32_le out_buf 5
+  __elf_zeros out_buf 24
+
+  // --- .rela.dyn at 584..680 (4 x 24 = 96 bytes, R_AARCH64_GLOB_DAT = 1025) ---
+  for rk in 0..4
+    __elf_u64_le out_buf (base_vaddr + got_voff + (rk << 3))
+    __elf_u64_le out_buf (((rk + 1) << 32) | 1025)
+    __elf_u64_le out_buf 0
+  end
+
+  // Pad to code_off (0x300 = 768)
+  __elf_zeros out_buf (code_off - (bytes_len out_buf))
+
+  // Emit ARM64 machine code + 16-byte aligned rodata
+  if code_len > 0
+    bytes_push out_buf code_buf
+  end
+  if data_len > 0
+    if data_pad > 0; __elf_zeros out_buf data_pad; end
+    bytes_push out_buf data_buf
+  end
+
+  // Pad to rw_foff for PT_LOAD #1 (RW)
+  __elf_zeros out_buf (rw_foff - (bytes_len out_buf))
+
+  // --- .dynamic at rw_foff (11 x 16 = 176 bytes) ---
+  __elf_u64_le out_buf 1;  __elf_u64_le out_buf 1                  // DT_NEEDED = "libc.so.6"
+  __elf_u64_le out_buf 5;  __elf_u64_le out_buf (base_vaddr + 496) // DT_STRTAB
+  __elf_u64_le out_buf 6;  __elf_u64_le out_buf (base_vaddr + 376) // DT_SYMTAB
+  __elf_u64_le out_buf 10; __elf_u64_le out_buf 50                 // DT_STRSZ
+  __elf_u64_le out_buf 11; __elf_u64_le out_buf 24                 // DT_SYMENT
+  __elf_u64_le out_buf 4;  __elf_u64_le out_buf (base_vaddr + 552) // DT_HASH
+  __elf_u64_le out_buf 7;  __elf_u64_le out_buf (base_vaddr + 584) // DT_RELA
+  __elf_u64_le out_buf 8;  __elf_u64_le out_buf 96                 // DT_RELASZ
+  __elf_u64_le out_buf 9;  __elf_u64_le out_buf 24                 // DT_RELAENT
+  __elf_u64_le out_buf 21; __elf_u64_le out_buf 0                  // DT_DEBUG
+  __elf_u64_le out_buf 0;  __elf_u64_le out_buf 0                  // DT_NULL
+
+  // --- .got at rw_foff + 176 (4 x 8 = 32 bytes, populated by ld.so via R_AARCH64_GLOB_DAT) ---
+  __elf_zeros out_buf 32
+
+  return bytes_len out_buf
+
+fn elf_build_arm64_dyn_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) effects(read,write,alloc)
+  return elf_build_arm64_dyn_exe_vaddr code_buf data_buf (elf_default_vaddr) out_buf
+
 // =============================================================================
 // 5. Pure-UltraLang ELF64 AArch64 Structural Verifier
 // =============================================================================
@@ -572,6 +785,38 @@ fn elf_validate_arm64 (buf_ptr, buf_len) effects(read)
     return 0
   end
   return 1
+
+// Structural validator for dynamically linked Linux AArch64 ELF64 executables:
+// checks base ELF64 invariants plus PT_INTERP (`/lib/ld-linux-aarch64.so.1`),
+// PT_DYNAMIC, and RW PT_LOAD.
+fn elf_validate_arm64_dyn (buf_ptr, buf_len) effects(read)
+  if (elf_validate_arm64 buf_ptr buf_len) == 0
+    return 0
+  end
+  e_phoff = __elf_ptr_read_u64_le buf_ptr 32
+  e_phnum = __elf_ptr_read_u16_le buf_ptr 56
+  has_interp = 0
+  has_dynamic = 0
+  has_rw = 0
+  for i in 0..e_phnum
+    ph = e_phoff + (i * 56)
+    p_type = __elf_ptr_read_u32_le buf_ptr ph
+    p_flags = __elf_ptr_read_u32_le buf_ptr (ph + 4)
+    p_offset = __elf_ptr_read_u64_le buf_ptr (ph + 8)
+    p_filesz = __elf_ptr_read_u64_le buf_ptr (ph + 32)
+    if p_type == 3
+      if p_filesz == 27 && p_offset + 27 <= buf_len && (mem_eq (buf_ptr + p_offset) "/lib/ld-linux-aarch64.so.1" 26) != 0 && (ptr_read_u8 buf_ptr (p_offset + 26)) == 0
+        has_interp = 1
+      end
+    elif p_type == 2
+      if p_filesz >= 16 && p_offset + p_filesz <= buf_len
+        has_dynamic = 1
+      end
+    elif p_type == 1 && (p_flags & 6) == 6
+      has_rw = 1
+    end
+  end
+  return if has_interp != 0 && has_dynamic != 0 && has_rw != 0 then 1 else 0 end
 
 // =============================================================================
 // 6. Native Inline Unit Tests
@@ -825,4 +1070,40 @@ test elf_validator_rejects_corrupt_header
 
   // Restored buffer is valid again
   assert_eq (elf_validate_arm64 ep sz) 1
+end
+
+test elf_arm64_dynamic_exe_structure
+  code = bytes_new 32
+  elf_emit_exit code 0
+  data = bytes_new 16
+  bytes_push data "libc.so.6\0" 10
+
+  exe = bytes_new 8192
+  sz = elf_build_arm64_dyn_exe code data exe
+  assert (sz > 4096)
+  ep = bytes_ptr exe
+  assert_eq (elf_validate_arm64 ep sz) 1
+  assert_eq (elf_validate_arm64_dyn ep sz) 1
+
+  // Verify EM_AARCH64 (183), e_entry = 0x400300, e_phnum = 5
+  assert_eq (__elf_read_u16_le exe 18) 183
+  assert_eq (__elf_read_u64_le exe 24) 0x400300
+  assert_eq (__elf_read_u16_le exe 56) 5
+
+  // Verify PT_INTERP = "/lib/ld-linux-aarch64.so.1\0" at offset 344
+  assert_eq (mem_eq (ep + 344) "/lib/ld-linux-aarch64.so.1" 26) 1
+  assert_eq exe[370] 0
+
+  // Verify 4 R_AARCH64_GLOB_DAT (1025) relocations at .rela.dyn (584..680)
+  for rk in 0..4
+    r_info = __elf_read_u64_le exe (584 + (rk * 24) + 8)
+    assert_eq (r_info & 0xFFFFFFFF) 1025
+    assert_eq (r_info >> 32) (rk + 1)
+  end
+
+  // Static build fails dynamic validator (strictly opt-in)
+  st_exe = bytes_new 512
+  st_sz = elf_build_arm64_exe code data st_exe
+  assert_eq (elf_validate_arm64 (bytes_ptr st_exe) st_sz) 1
+  assert_eq (elf_validate_arm64_dyn (bytes_ptr st_exe) st_sz) 0
 end

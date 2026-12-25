@@ -1,0 +1,71 @@
+// Linux AArch64 Dynamic ELF64 FFI Emission & Structural Verification Tests
+// Verifies opt-in `PT_INTERP` (`/lib/ld-linux-aarch64.so.1`), `PT_DYNAMIC`,
+// `DT_NEEDED libc.so.6`, 4 `R_AARCH64_GLOB_DAT` (1025) GOT relocations
+// (`dlopen`, `dlsym`, `dlclose`, `__libc_start_main`), W^X callback `.bss`
+// reservation, and strict opt-in preservation for static binaries.
+
+use binfmt/elf
+use compiler/ir
+use compiler/arm64
+
+fn __read_u16 (b: bytes, off: i64) -> i64 effects(read)
+  return b[off] | (b[off + 1] << 8)
+end
+
+fn __read_u32 (b: bytes, off: i64) -> i64 effects(read)
+  return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+end
+
+fn __read_u64 (b: bytes, off: i64) -> i64 effects(read)
+  return (__read_u32 b off) | ((__read_u32 b (off + 4)) << 32)
+end
+
+test elf_arm64_ffi_dynamic_emission_and_static_opt_in
+  // 1. Program using dl_open + dl_sym + dl_close + ffi_call + ffi_call_fp + ffi_callback_ref
+  src = "fn cb (a: i64, b: i64) -> i64 effects(pure)\n  return a - b\nend\nfn main () -> i64 effects(read,write,alloc,io)\n  h = dl_open \"libc.so.6\"\n  if h == 0; return 1; end\n  p = dl_sym h \"strlen\"\n  if p == 0; return 2; end\n  n = ffi_call(p, \"hi\")\n  c = ffi_callback_ref(cb)\n  fa = array i64 2\n  fo = array i64 4\n  ffi_call_fp(p, 0, 0, fa, 0, fo)\n  dl_close h\n  return if n == 2 && c != 0 then 0 else 3 end\nend\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  exe:bytes = ultra_emit_native_arm64_os u 1
+  assert (exe != 0)
+  sz = bytes_len exe
+  ep = bytes_ptr exe
+
+  assert_eq (elf_validate_arm64 ep sz) 1
+  assert_eq (elf_validate_arm64_dyn ep sz) 1
+  assert_eq (__read_u16 exe 18) 183          // EM_AARCH64
+  assert_eq (__read_u64 exe 24) 0x400300     // e_entry = base + 0x300
+  assert_eq (__read_u16 exe 56) 5            // PHDR, INTERP, LOAD RX, LOAD RW, DYNAMIC
+  assert_eq (mem_eq (ep + 344) "/lib/ld-linux-aarch64.so.1" 26) 1
+
+  // Verify 4 R_AARCH64_GLOB_DAT (1025) GOT relocations targeting RW segment
+  rw_vaddr = __read_u64 exe (64 + 3 * 56 + 16)
+  rw_foff  = __read_u64 exe (64 + 3 * 56 + 8)
+  rw_memsz = __read_u64 exe (64 + 3 * 56 + 40)
+  assert_eq (rw_foff & 0xFFFF) (rw_vaddr & 0xFFFF) // 64 KiB page congruence
+  assert (rw_memsz >= 4096)                        // room for .dynamic + .got + 64-slot callback table
+  for rk in 0..4
+    r_off  = __read_u64 exe (584 + rk * 24)
+    r_info = __read_u64 exe (584 + rk * 24 + 8)
+    assert_eq r_off (rw_vaddr + 176 + (rk << 3))
+    assert_eq (r_info & 0xFFFFFFFF) 1025
+    assert_eq (r_info >> 32) (rk + 1)
+  end
+
+  // Verify DT_NEEDED ("libc.so.6") in .dynamic at rw_foff
+  assert_eq (__read_u64 exe rw_foff) 1
+  dt_str_off = __read_u64 exe (rw_foff + 8)
+  assert_eq (mem_eq (ep + 496 + dt_str_off) "libc.so.6" 9) 1
+
+  // 2. Non-FFI static program stays strictly static (1 PT_LOAD, zero PT_INTERP / PT_DYNAMIC)
+  src_st = "fn main () -> i64 effects(pure)\n  return 0\nend\n"
+  u_st:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_st src_st (str_len src_st)) 1
+  exe_st:bytes = ultra_emit_native_arm64_os u_st 1
+  assert (exe_st != 0)
+  st_sz = bytes_len exe_st
+  assert_eq (elf_validate_arm64 (bytes_ptr exe_st) st_sz) 1
+  assert_eq (elf_validate_arm64_dyn (bytes_ptr exe_st) st_sz) 0
+  assert_eq (__read_u16 exe_st 56) 1         // single static PT_LOAD
+  assert_eq (__read_u64 exe_st 24) 0x400100  // static e_entry
+end
