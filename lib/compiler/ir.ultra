@@ -212,6 +212,8 @@ struct __UComp
   cf_np: i64           // per open block: name its value is assigned to
   cf_nl: i64
   cf_dk: i64           // per open block: type its value must have, or 0
+  cf_res: i64          // per open block: line of a Result that ends one of its arms, or 0
+  res_line: i64        // line of a Result that nothing has used yet, or 0
   cf_nn_len: i64
   nn_sc_depth: i64
   nn_fld_cnt: i64
@@ -4600,11 +4602,19 @@ fn __u_fit_text (c:__UComp, slot, k, sid, want) effects(read,write,alloc)
   c.last_expr_kind = 19; c.last_str_id = -1
   return __u_slice_to_str c slot sid
 
+// Kind of a value of kind k in slot: 23 for a parameter declared i64, which is 0 like one without
+// a type.
+fn __u_value_kind (c:__UComp, slot, k, sid) -> i64 effects(read)
+  if k != 0 || sid != -1 || slot < 0 || c.cur_fn_id < 0 || c.cur_fn_id >= (vec_len c.fn_arity); return __u_eff_kind k sid; end
+  if slot >= (ptr_read_i64 (vec_ptr c.fn_arity) (c.cur_fn_id << 3)); return 0; end
+  pi = (ptr_read_i64 (vec_ptr c.fn_param_off) (c.cur_fn_id << 3)) + slot
+  return if ((ptr_read_i64 (vec_ptr c.fn_param_consume) (pi << 3)) & 2) == 0 then 23 else 0 end
+
 // Fits the value given to Some, Ok, Err or unwrap_or (`what`) into the part declared `want` (0 when
 // nothing declares it). Leaves its kind in c.last_expr_kind.
 fn __u_fit_part (c:__UComp, slot, k, sid, want, what) effects(read,write,alloc)
   slot = if want == 0 then (__u_slice_to_str c slot (if k == 0 then sid else -1 end)) else (__u_fit_arm c slot k sid want want) end
-  got = __u_eff_kind (if want == 0 then k else c.last_expr_kind end) sid
+  got = __u_value_kind c slot (if want == 0 then k else c.last_expr_kind end) sid
   if got == 20; got = 19; end
   c.last_expr_kind = got; c.last_str_id = -1
   if (__u_part_compat c want got 1) != 0; return __u_emit_narrow c slot want; end
@@ -6194,7 +6204,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       pol_el = __u_scan_null_guards_after c el_cs ethen_p d_in_pos pool_in cond_pc_el
       pm_el_neg = if pol_el < 0 then (vec_len pool_in) else pm_el end
       c.tpos = ethen_p + 1
-      c.expected_kind = ek_in
+      c.expected_kind = if ek_in == 0 && res_k >= 5000000 && res_k < 7000000 then res_k else ek_in end
       ets = __u_parse_expr_context c end_pos 1 2
       c.expected_kind = 0
       __u_nn_pop_depth c d_in_pos
@@ -6242,7 +6252,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     vec_push end_jmps (__u_emit c 26 0 0 0)
     nfj_e = vec_len fjs_in
     for fj_k in 0..nfj_e; __u_patch_jmp c fjs_in[fj_k] (vec_len cv); end
-    c.expected_kind = ek_in
+    c.expected_kind = if ek_in == 0 && res_k >= 5000000 && res_k < 7000000 then res_k else ek_in end
     es = __u_parse_expr_context c end_pos 1 3
     c.expected_kind = 0
     __u_nn_pop_depth c d_in_neg
@@ -11144,10 +11154,73 @@ fn __u_open_each (c:__UComp, src_s, src_k, a_tok, b_tok) effects(read,write,allo
   vec_push cfa 0
   return 0
 
+// Reports the Result at c.res_line that no statement uses.
+fn __u_err_unused_result (c:__UComp) effects(read,write,alloc)
+  c.cur_line = c.res_line
+  __u_err c "unused Result<T, E> value (return it, or handle it with match, '?', or '_ = ...')" 82
+  return 1
+
+// A Result may stand alone only as the last value of the function, also at the end of its last
+// `if` or `match`. Called before each statement: anything after that value means it is unused.
+// Returns 1 after reporting an error.
+fn __u_check_result_used (c:__UComp) effects(read,write,alloc)
+  cfk:vec = c.cf_kind; cfr:vec = c.cf_res
+  d = (vec_len cfk) - 1
+  while (vec_len cfr) <= d; vec_push cfr 0; end
+  is_arm = 0; is_end = 0
+  if d >= 0 && (__u_tok_kind c 0) == 1
+    is_end = __u_tok_eq c 0 "end" 3
+    is_arm = if (__u_tok_eq c 0 "else" 4) != 0 || (__u_tok_eq c 0 "elif" 4) != 0 then 1 else 0 end
+  end
+  if d >= 0 && is_arm == 0 && is_end == 0 && (cfk[d] == 5 || cfk[d] == 6)
+    for i in 1..c.tcnt
+      if (__u_tok_kind c i) == 5 && (__u_tok_eq c i "=>" 2) != 0; is_arm = 1; break; end
+    end
+  end
+  if c.res_line != 0 && (is_arm != 0 || is_end != 0) && (__u_defer_has_err c (d + 1)) != 0
+    c.cur_line = c.res_line
+    __u_err c "write 'return' before this value: 'errdefer' runs only on return" 64
+    return 1
+  end
+  if is_arm != 0
+    if cfr[d] == 0; cfr[d] = c.res_line; end
+    c.res_line = 0
+    return 0
+  end
+  if is_end != 0
+    if c.res_line == 0; c.res_line = cfr[d]; end
+    cfr[d] = 0
+    if c.res_line == 0; return 0; end
+    cfs:vec = c.cf_stmt; cfa:vec = c.cf_aux
+    if (cfk[d] == 1 && cfa[d] != 0) || cfk[d] == 5 || cfk[d] == 6
+      if d < (vec_len cfs) && cfs[d] == 0; c.res_line = 0; end
+      return 0
+    end
+  end
+  return if c.res_line != 0 then (__u_err_unused_result c) else 0 end
+
+// The type wanted from a value that ends the current statement list: that of the block it is
+// assigned from, else what the function returns.
+fn __u_tail_kind (c:__UComp) -> i64 effects(read)
+  cfk:vec = c.cf_kind; cfs:vec = c.cf_stmt; cfdk:vec = c.cf_dk
+  d = (vec_len cfk) - 1
+  while d >= 0
+    k = ptr_read_i64 (vec_ptr cfk) (d << 3)
+    if k != 1 && k != 5 && k != 6; return 0; end
+    if d < (vec_len cfs) && (ptr_read_i64 (vec_ptr cfs) (d << 3)) == 0
+      // Without a declared type, later arms follow the first.
+      want = ptr_read_i64 (vec_ptr cfdk) (d << 3)
+      return if want != 0 then want else (ptr_read_i64 (vec_ptr c.cf_rk) (d << 3)) end
+    end
+    d -= 1
+  end
+  return c.cur_fn_ret_kind
+
 fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   if c.tcnt == 0 || c.had_err != 0
     return 0
   end
+  if (__u_check_result_used c) != 0; return 0; end
   c.prev_stmt_val = c.stmt_val; c.prev_val_k = c.val_k; c.prev_val_sid = c.val_sid
   c.prev_term = c.cf_term
   c.stmt_val = 0
@@ -12701,7 +12774,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       cfs_m:vec = c.cf_stmt
       if mk == 0 && mwild == 0 && mseen_raw != 0; mwild = __u_ranges_cover_all mseen_raw; end
-      if (mk == 0 || mk == 2) && mwild == 0 && depth <= (vec_len cfs_m) && cfs_m[depth - 1] == 0
+      if (mk == 0 || mk == 2) && mwild == 0 && (c.res_line != 0 || (depth <= (vec_len cfs_m) && cfs_m[depth - 1] == 0))
         __u_err c "match used as a value needs a default arm: _ => value" 53
         return 0
       end
@@ -13467,6 +13540,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     rs = __u_parse_expr c c.tcnt 1
     c.expected_kind = 0
     if c.had_err != 0; return 0; end
+    if c.cur_fn_ret_kind >= 5000000 && c.cur_fn_ret_kind < 7000000; c.last_expr_kind = __u_value_kind c rs c.last_expr_kind c.last_str_id; end
     rs = __u_fit_text c rs c.last_expr_kind c.last_str_id c.cur_fn_ret_kind
     ret_k = c.last_expr_kind
     ret_vp = c.last_var_ptr; ret_vl = c.last_var_len
@@ -13830,7 +13904,11 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
   end
   c.tpos = 0
+  if (__u_tok_eq c 0 "Ok" 2) != 0 || (__u_tok_eq c 0 "Err" 3) != 0 || (__u_tok_eq c 0 "Some" 4) != 0 || (__u_tok_eq c 0 "None" 4) != 0
+    c.expected_kind = __u_tail_kind c
+  end
   es = __u_parse_expr c c.tcnt 1
+  c.expected_kind = 0
   if c.had_err != 0; return 0; end
   if (__u_tok_kind c 0) == 1 && (__u_tok_eq c 0 "exit" 4) != 0 && (map_has c.loc_map "exit" 4) == 0 && (__u_sym_has c c.fn_map "exit" 4) == 0
     c.cf_term = 1
@@ -13843,8 +13921,17 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   c.stmt_val = if (__u_tok_eq c 0 "io_write" 8) != 0 then 0 else 1 end
   c.val_k = c.last_expr_kind; c.val_sid = c.last_str_id
   if (__u_is_result_kind c.last_expr_kind) != 0
-    __u_err c "unused Result<T, E> value (handle with match, '?', or bind with '_ = ...')" 74
-    return 0
+    c.res_line = c.cur_line
+    tk_r = __u_tail_kind c
+    if (__u_is_result_kind tk_r) != 0 && (__u_kinds_compat c tk_r c.last_expr_kind) == 0
+      em = bytes_new 128
+      bytes_push em "return type mismatch: expected "
+      __u_append_kind_name c em tk_r
+      bytes_push em ", got "
+      __u_append_kind_name c em c.last_expr_kind
+      __u_err_bytes c em
+      return 0
+    end
   end
   if must_use_io_l != 0
     em = bytes_new 128
@@ -17555,8 +17642,31 @@ fn __u_finish_observed_tx (c:__UComp, stop) effects(read,write,alloc)
 
 fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   slot = c.last_slot
+  ret_k = c.cur_fn_ret_kind
+  if c.res_line != 0 && c.had_err == 0
+    if is_test != 0 || (__u_is_result_kind ret_k) == 0; __u_err_unused_result c; end
+    c.res_line = 0
+  end
   if c.cf_term == 0 && c.had_err == 0
     __u_lin_check_exit c 0 0 0 0
+    if c.val_k == 0; c.val_k = __u_value_kind c slot 0 c.val_sid; end
+    if c.stmt_val != 0 && ((__u_is_result_kind ret_k) != 0 || (__u_is_option_kind ret_k) != 0)
+      if (__u_kinds_compat c ret_k (__u_eff_kind c.val_k c.val_sid)) == 0
+        em = bytes_new 128
+        bytes_push em "return type mismatch: expected "
+        __u_append_kind_name c em ret_k
+        bytes_push em ", got "
+        __u_append_kind_name c em (__u_eff_kind c.val_k c.val_sid)
+        __u_err_bytes c em
+      elif (__u_defer_has_err c 0) != 0
+        tag_s = __u_alloc_tmp c
+        __u_emit c 43 tag_s slot 0
+        jz_ok = __u_emit c 27 tag_s 0 0
+        __u_emit_defers c 0 1
+        __u_emit c 30 slot 0 0
+        __u_patch_jmp c jz_ok (vec_len c.code)
+      end
+    end
     if c.had_err == 0
       __u_emit_defers c 0 0
     end
@@ -18972,6 +19082,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.cf_nn_off = vec_new 8
   c.cf_stmt = vec_new 8
   c.cf_rk = vec_new 8; c.cf_np = vec_new 8; c.cf_nl = vec_new 8; c.cf_dk = vec_new 8
+  c.cf_res = vec_new 8; c.res_line = 0
   c.val_k = 0; c.val_sid = -1; c.prev_val_k = 0; c.prev_val_sid = -1; c.prev_term = 0
   c.in_main = 0; c.stmt_val = 0; c.prev_stmt_val = 0
   c.cf_nn_len = vec_new 8
