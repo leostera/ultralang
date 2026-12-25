@@ -597,3 +597,130 @@ test verify_regalloc_c99_stack_budget_and_frame_mismatch
   assert_eq (ultra_verify_c99_fn_frame u hfid 4 1 32 (-16)) 1
   _vra_assert_err u "heavy_c99" 9 "invalid C99 locals/ag/stack-array frame bounds" 46
 end
+
+// Helper with the exact 092f3d05 shape: a loop-escaping local defined inside a
+// conditional loop body while entry-live parameters are live across a call and
+// used before/after the loop. Before 092f3d05, the loop-escaping local got
+// slot_dom==0 with iv_lo>0, shared a callee-saved GPR with a parameter, and the
+// prologue `reg_z` zero-init clobbered that parameter at PC 0.
+fn _vra_regz_leaf (x:i64) -> i64 effects(pure)
+  return (x * 3) + 1
+
+fn _vra_loop_escape_regz_shape (p0:i64, p1:i64, p2:i64, n:i64) -> i64 effects(pure)
+  base = _vra_regz_leaf p0
+  for i in 0..n
+    if i == p1
+      escaped = p2 + (i * 10)
+    end
+  end
+  return base + p1 + p2 + escaped
+
+test verify_regalloc_slot_dom_zero_and_prologue_regz_clobber
+  // 1. Live execution of the 092f3d05 loop-escaping local + entry-live param shape.
+  //    n=0 -> escaped stays 0 (prologue zero-init), params p0/p1/p2 preserved intact.
+  assert_eq (_vra_loop_escape_regz_shape 7 2 100 0) (22 + 2 + 100 + 0)
+  //    n=5, p1=2 -> i==2 sets escaped = 100 + 20 = 120, params p0/p1/p2 preserved intact.
+  assert_eq (_vra_loop_escape_regz_shape 7 2 100 5) (22 + 2 + 100 + 120)
+  //    n=2, p1=9 -> branch never taken, escaped stays 0, params p0/p1/p2 preserved intact.
+  assert_eq (_vra_loop_escape_regz_shape 11 9 50 2) (34 + 9 + 50 + 0)
+
+  // 2. Compile the exact shape under --verify-opt --verify-regalloc on BOTH ARM64 & x86-64.
+  src = bytes_new 1024
+  bytes_push src "fn leaf_id (x:i64) -> i64 effects(pure)\n"
+  bytes_push src "  return (x * 3) + 1\n"
+  bytes_push src "fn loop_esc (p0:i64, p1:i64, p2:i64, n:i64) -> i64 effects(pure)\n"
+  bytes_push src "  base = leaf_id p0\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    if i == p1\n"
+  bytes_push src "      escaped = p2 + (i * 10)\n"
+  bytes_push src "    end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return base + p1 + p2 + escaped\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n"
+  bytes_push src "  return loop_esc 7 2 100 5\n"
+  u = _vra_compile src
+  ultra_set_verify_regalloc u 1
+  a64 = ultra_emit_native_arm64 u
+  assert (a64 != 0)
+  x64 = ultra_emit_native_x86_64 u
+  assert (x64 != 0)
+
+  fid = _vra_find_fn u "loop_esc" 8
+  assert (fid >= 0)
+  floc:vec = u.fn_locals
+  far:vec = u.fn_arity
+  nl = floc[fid]
+  ar = far[fid]
+  assert (ar == 4)
+  assert (nl > ar)
+
+  // 3. Synthetic fail-closed proof #1 (ARM64 & x86-64): slot_dom==0 with iv_lo>0 MUST fail.
+  reg_of = array i64 nl
+  skip = array i64 nl
+  sdom = array i64 nl
+  ivlo = array i64 nl
+  for i in 0..nl
+    reg_of[i] = -1
+    skip[i] = 0
+    sdom[i] = if i < ar then 0 else 1 end
+    ivlo[i] = if i < ar then 0 else 4 end
+  end
+  reg_of[0] = 19
+  reg_of[1] = 20
+  reg_of[2] = 21
+  reg_of[3] = 22
+  // Inject 092f3d05 bug: local slot `ar` has slot_dom==0 but iv_lo==7 (> 0).
+  sdom[ar] = 0
+  ivlo[ar] = 7
+  reg_z_a = array i64 32
+  mem_set reg_z_a 0 256
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_ARM64) reg_of skip sdom ivlo reg_z_a 0) 1
+  _vra_assert_err u "loop_esc" 8 "has slot_dom==0 with iv_lo=7 (must start at PC 0)" 49
+  reg_z_x = array i64 16
+  mem_set reg_z_x 0 128
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_X86_64) reg_of skip sdom ivlo reg_z_x 0) 1
+  _vra_assert_err u "loop_esc" 8 "has slot_dom==0 with iv_lo=7 (must start at PC 0)" 49
+
+  // 4. Synthetic fail-closed proof #2 (ARM64 & x86-64): prologue reg_z clobbering entry-live
+  //    parameter GPR MUST fail (even if iv_lo is fixed to 0).
+  ivlo[ar] = 0
+  // ARM64: parameter 1 is in X20 (reg 20), prologue reg_z[20] = 1 clobbers it!
+  reg_z_a[20] = 1
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_ARM64) reg_of skip sdom ivlo reg_z_a 0) 1
+  _vra_assert_err u "loop_esc" 8 "prologue reg_z clobbers entry-live parameter slot 1 in GPR 20" 61
+
+  // x86-64: parameter 2 is in RBX (reg 3), prologue reg_z[3] = 1 clobbers it!
+  reg_of[0] = 12
+  reg_of[1] = 13
+  reg_of[2] = 3
+  reg_of[3] = 14
+  reg_z_x[3] = 1
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_X86_64) reg_of skip sdom ivlo reg_z_x 0) 1
+  _vra_assert_err u "loop_esc" 8 "prologue reg_z clobbers entry-live parameter slot 2 in GPR 3" 60
+
+  // 5. Synthetic fail-closed proof #3: reg_z zeroing a reserved/non-allocatable GPR (X28 / RSP) fails.
+  reg_z_a[20] = 0
+  reg_z_a[28] = 1
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_ARM64) reg_of skip sdom ivlo reg_z_a 0) 1
+  _vra_assert_err u "loop_esc" 8 "prologue reg_z zeroes non-allocatable GPR 28" 44
+  reg_z_x[3] = 0
+  reg_z_x[4] = 1
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_X86_64) reg_of skip sdom ivlo reg_z_x 0) 1
+  _vra_assert_err u "loop_esc" 8 "prologue reg_z zeroes non-allocatable GPR 4" 43
+
+  // 6. Clean case: slot_dom==0 has iv_lo==0 and reg_z zeroes disjoint allocatable GPR (X23 / R10).
+  reg_z_a[28] = 0
+  reg_z_a[23] = 1
+  reg_of[0] = 19
+  reg_of[1] = 20
+  reg_of[2] = 21
+  reg_of[3] = 22
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_ARM64) reg_of skip sdom ivlo reg_z_a 0) 0
+  reg_z_x[4] = 0
+  reg_z_x[10] = 1
+  reg_of[0] = 12
+  reg_of[1] = 13
+  reg_of[2] = 3
+  reg_of[3] = 14
+  assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_X86_64) reg_of skip sdom ivlo reg_z_x 0) 0
+end
