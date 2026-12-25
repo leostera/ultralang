@@ -68,6 +68,11 @@ struct UiSemLog
   val_len:     vec
   lbl_buf:     bytes
   val_buf:     bytes
+  // Zero-alloc 512-slot open-addressed index for O(N+S) ui_sem_resolve_bounds (gen-stamped)
+  ht_gen:      i64
+  ht_stamp:    i64[]
+  ht_key:      i64[]
+  ht_val:      i64[]
 end
 
 struct UiSemUpdate
@@ -105,6 +110,10 @@ fn ui_sem_log_new () -> UiSemLog effects(read,write,alloc)
   s.val_len     = vec_new 64
   s.lbl_buf     = bytes_new 512
   s.val_buf     = bytes_new 256
+  s.ht_gen      = 0
+  s.ht_stamp    = array i64 512
+  s.ht_key      = array i64 512
+  s.ht_val      = array i64 512
   return s
 end
 
@@ -154,10 +163,10 @@ fn ui_sem_emit (u: Ui, node_id: i64, role: i64, flags: i64, lbl_p: i64, lbl_l: i
   end
   lo = bytes_len s.lbl_buf
   ll = if lbl_p != 0 && lbl_l > 0 then lbl_l else 0 end
-  for i in 0..ll; bytes_push_u8 s.lbl_buf (ptr_read_u8 lbl_p i); end
+  if ll > 0; bytes_push s.lbl_buf lbl_p ll; end
   vo = bytes_len s.val_buf
   vl = if val_p != 0 && val_l > 0 then val_l else 0 end
-  for i in 0..vl; bytes_push_u8 s.val_buf (ptr_read_u8 val_p i); end
+  if vl > 0; bytes_push s.val_buf val_p vl; end
 
   vec_push s.node_id node_id
   vec_push s.parent_id pid
@@ -172,16 +181,59 @@ fn ui_sem_emit (u: Ui, node_id: i64, role: i64, flags: i64, lbl_p: i64, lbl_l: i
 end
 
 // Populate resolved `x_fp/y_fp/w_fp/h_fp` from `u.shown` after layout & commit!
+// O(sn + s.count) via generation-stamped 512-slot hash index (falls back cleanly if sn > 384).
 fn ui_sem_resolve_bounds (u: Ui) -> i64 effects(read,write)
   if u == 0 || u.sem == 0; return 0; end
   s:UiSemLog = u.sem
   sh:UiShown = u.shown
-  if sh == 0; return 0; end
+  if sh == 0 || s.count <= 0; return 0; end
   sn = sh.count
   sids:vec = sh.id; sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
   nids:vec = s.node_id; pids:vec = s.parent_id
   ox:vec = s.x_fp; oy:vec = s.y_fp; ow:vec = s.w_fp; oh:vec = s.h_fp
   resolved = 0
+  if sn <= 384 && s.ht_stamp != 0
+    g = s.ht_gen + 1
+    s.ht_gen = g
+    hs = s.ht_stamp; hk = s.ht_key; hv = s.ht_val
+    // Insert in reverse so first-occurrence index wins (exact match with forward linear scan)
+    j = sn - 1
+    while j >= 0
+      k = sids[j]
+      sl = (k ^ (k >> 9)) & 511
+      while hs[sl] == g && hk[sl] != k
+        sl = (sl + 1) & 511
+      end
+      hs[sl] = g; hk[sl] = k; hv[sl] = j
+      j -= 1
+    end
+    for i in 0..(s.count)
+      tid = nids[i]
+      sl = (tid ^ (tid >> 9)) & 511
+      found = 0
+      while hs[sl] == g
+        if hk[sl] == tid
+          idx = hv[sl]
+          ox[i] = sx[idx]; oy[i] = sy[idx]; ow[i] = sw[idx]; oh[i] = shv[idx]
+          found = 1; resolved += 1; break
+        end
+        sl = (sl + 1) & 511
+      end
+      if found == 0
+        pid = pids[i]
+        sl2 = (pid ^ (pid >> 9)) & 511
+        while hs[sl2] == g
+          if hk[sl2] == pid
+            idx = hv[sl2]
+            ox[i] = sx[idx]; oy[i] = sy[idx]; ow[i] = sw[idx]; oh[i] = shv[idx]
+            resolved += 1; break
+          end
+          sl2 = (sl2 + 1) & 511
+        end
+      end
+    end
+    return resolved
+  end
   for i in 0..(s.count)
     tid = nids[i]
     found = 0
@@ -193,7 +245,6 @@ fn ui_sem_resolve_bounds (u: Ui) -> i64 effects(read,write)
         break
       end
     end
-    // Fallback: if composite widget emitted parent/container id, try parent_id
     if found == 0
       pid = pids[i]
       for j in 0..sn
@@ -236,10 +287,10 @@ fn ui_sem_snapshot (dst: UiSemLog, src: UiSemLog) -> i64 effects(read,write,allo
     vec_push dst.lbl_off s_lo[i]; vec_push dst.lbl_len s_ll[i]
     vec_push dst.val_off s_vo[i]; vec_push dst.val_len s_vl[i]
   end
-  lp = bytes_as_ptr src.lbl_buf; lsz = bytes_len src.lbl_buf
-  for i in 0..lsz; bytes_push_u8 dst.lbl_buf lp[i]; end
-  vp = bytes_as_ptr src.val_buf; vsz = bytes_len src.val_buf
-  for i in 0..vsz; bytes_push_u8 dst.val_buf vp[i]; end
+  lp = bytes_ptr src.lbl_buf; lsz = bytes_len src.lbl_buf
+  if lsz > 0; bytes_push dst.lbl_buf lp lsz; end
+  vp = bytes_ptr src.val_buf; vsz = bytes_len src.val_buf
+  if vsz > 0; bytes_push dst.val_buf vp vsz; end
   dst.count = src.count
   dst.next_focus = src.next_focus
   return src.count

@@ -148,6 +148,18 @@ struct UiSwDrawList
   blur_scale:      i64
   blur_ptr:        i64
   blur_cap:        i64
+  // When 0, skip dead dl.gpu f16/glyph ABI packing (SW/Metal/WebGPU scenes consume dl.cmd_* directly)
+  emit_gpu:        i64
+  // Incremental 128-bit frame fingerprint for O(1) unchanged-frame skip in ui_sw_rasterize_ex
+  frame_h1:        i64
+  frame_h2:        i64
+  prev_h1:         i64
+  prev_h2:         i64
+  prev_clear_rgba: i64
+  prev_sp_ver:     i64
+  prev_txt_h:      i64
+  prev_txt_l:      i64
+  prev_frost:      i64
 end
 
 fn __sw_ensure_blur_buf (dl: UiSwDrawList, w: i64) -> i64 effects(read,write,alloc)
@@ -222,6 +234,10 @@ fn ui_sw_dl_new (w: i64, h: i64) -> UiSwDrawList effects(read,write,alloc)
   dl.blur_scale = 1
   dl.blur_ptr = 0
   dl.blur_cap = 0
+  dl.emit_gpu = 1
+  dl.frame_h1 = 0xCBF29CE484222325; dl.frame_h2 = 0x9E3779B97F4A7C15
+  dl.prev_h1 = 0; dl.prev_h2 = 0; dl.prev_clear_rgba = 0
+  dl.prev_sp_ver = -1; dl.prev_txt_h = 0; dl.prev_txt_l = -1; dl.prev_frost = -1
   return dl
 end
 
@@ -249,11 +265,17 @@ fn ui_sw_dl_last_dirty_tiles (dl: UiSwDrawList) -> i64 effects(read)
 end
 
 fn ui_sw_dl_reset (dl: UiSwDrawList, w: i64, h: i64, clear_rgba: i64) -> i64 effects(read,write)
-  ui_frame_buffers_clear dl.gpu w h (__sw_u8_f32 (ui_color_r clear_rgba)) (__sw_u8_f32 (ui_color_g clear_rgba)) (__sw_u8_f32 (ui_color_b clear_rgba)) (__sw_u8_f32 (ui_color_a clear_rgba))
+  if dl.emit_gpu != 0
+    ui_frame_buffers_clear dl.gpu w h (__sw_u8_f32 (ui_color_r clear_rgba)) (__sw_u8_f32 (ui_color_g clear_rgba)) (__sw_u8_f32 (ui_color_b clear_rgba)) (__sw_u8_f32 (ui_color_a clear_rgba))
+  elif dl.gpu != 0
+    dl.gpu.width = w; dl.gpu.height = h
+  end
   dl.clip_cnt = 0
   vec_clear dl.clip_x; vec_clear dl.clip_y; vec_clear dl.clip_w; vec_clear dl.clip_h; vec_clear dl.clip_r
 
   dl.cmd_cnt = 0
+  dl.frame_h1 = 0xCBF29CE484222325
+  dl.frame_h2 = 0x9E3779B97F4A7C15
   vec_clear dl.cmd_layer; vec_clear dl.cmd_band; vec_clear dl.cmd_kind; vec_clear dl.cmd_clip_ix
   vec_clear dl.cmd_x0; vec_clear dl.cmd_y0; vec_clear dl.cmd_x1; vec_clear dl.cmd_y1
   vec_clear dl.cmd_x2; vec_clear dl.cmd_y2
@@ -286,8 +308,13 @@ fn ui_sw_dl_intern_clip (dl: UiSwDrawList, cx: i64, cy: i64, cw: i64, ch: i64, r
   end
   idx = dl.clip_cnt
   vec_push vx cx; vec_push vy cy; vec_push vw cw; vec_push vh ch; vec_push vr rad
-  rf = f32_from_i64 rad
-  ui_frame_push_clip dl.gpu (f32_from_i64 cx) (f32_from_i64 cy) (f32_from_i64 cw) (f32_from_i64 ch) rf rf rf rf
+  if dl.emit_gpu != 0
+    rf = f32_from_i64 rad
+    ui_frame_push_clip dl.gpu (f32_from_i64 cx) (f32_from_i64 cy) (f32_from_i64 cw) (f32_from_i64 ch) rf rf rf rf
+  end
+  ch_mix = ((cx << 32) ^ (cy & 0xFFFFFFFF)) ^ ((cw << 17) ^ (ch << 3) ^ (rad << 48) ^ idx)
+  dl.frame_h1 = (dl.frame_h1 ^ ch_mix) * 1099511628211
+  dl.frame_h2 = (dl.frame_h2 ^ (ch_mix + 0x9E3779B97F4A7C15)) * 1099511628211
   dl.clip_cnt = idx + 1
   return idx
 end
@@ -319,42 +346,54 @@ fn __ui_sw_dl_push_cmd (dl: UiSwDrawList, layer: i64, band: i64, kind: i64, clip
     bt[bucket] = idx
   end
   dl.cmd_cnt = idx + 1
+  // O(1) incremental 128-bit command fingerprint (used for instant unchanged-frame skip)
+  spid = dl.cur_spatial_id
+  m1 = ((bucket << 4) | kind) ^ (clip_ix << 16) ^ (spid << 32)
+  m2 = (x0 << 32) ^ (y0 & 0xFFFFFFFF) ^ (x1 << 17) ^ (y1 << 1)
+  m3 = (x2 << 32) ^ (y2 & 0xFFFFFFFF) ^ col ^ (col2 << 21)
+  m4 = (aux0 << 32) ^ (aux1 & 0xFFFFFFFF) ^ (aux2 << 11)
+  h1 = ((dl.frame_h1 ^ m1) * 1099511628211 ^ m2) * 1099511628211
+  h1 = ((h1 ^ m3) * 1099511628211 ^ m4) * 1099511628211
+  h2 = ((dl.frame_h2 ^ (m1 + m3)) * 1099511628211 ^ (m2 + m4 + idx)) * 1099511628211
+  dl.frame_h1 = h1; dl.frame_h2 = h2
   return idx
 end
 
 // Emit a filled/rounded rect (+ optional border) into both `dl.gpu` (`UiQuadInst`, 80 B) and SW command list.
 fn ui_sw_dl_emit_quad (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, radius: i64, fill_rgba: i64, border_w: i64, border_rgba: i64) -> i64 effects(read,write,alloc)
-  fl:UiFrameBuffers = dl.gpu
-  q:bytes = fl.quads
-  gt:bytes = dl.gpu_tmp
-  gp = bytes_ptr gt
-  ptr_write_u32 gp 0 (f32_bits (f32_from_i64 x))
-  ptr_write_u32 gp 4 (f32_bits (f32_from_i64 y))
-  ptr_write_u32 gp 8 (f32_bits (f32_from_i64 w))
-  ptr_write_u32 gp 12 (f32_bits (f32_from_i64 h))
-  ptr_write_i64 gp 16 0
-  ptr_write_i64 gp 24 0
-  ptr_write_u32 gp 32 UI_QUAD_SOLID
-  ptr_write_u32 gp 36 (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
-  rf16 = ui_f32_to_f16 (f32_from_i64 radius)
-  rf64 = rf16 | (rf16 << 16) | (rf16 << 32) | (rf16 << 48)
-  ptr_write_i64 gp 40 rf64
-  bw16 = ui_f32_to_f16 (f32_from_i64 border_w)
-  br16 = ui_u8_to_f16 (border_rgba & 255)
-  bg16 = ui_u8_to_f16 ((border_rgba >> 8) & 255)
-  bb16 = ui_u8_to_f16 ((border_rgba >> 16) & 255)
-  ptr_write_i64 gp 48 (bw16 | (br16 << 16) | (bg16 << 32) | (bb16 << 48))
-  fr16 = ui_u8_to_f16 (fill_rgba & 255)
-  fg16 = ui_u8_to_f16 ((fill_rgba >> 8) & 255)
-  fb16 = ui_u8_to_f16 ((fill_rgba >> 16) & 255)
-  fa16 = ui_u8_to_f16 ((fill_rgba >> 24) & 255)
-  ptr_write_i64 gp 56 (fr16 | (fg16 << 16) | (fb16 << 32) | (fa16 << 48))
-  ptr_write_i64 gp 64 0
-  ptr_write_i64 gp 72 0
-  bytes_push q gp 80
-  fl.quad_count = fl.quad_count + 1
+  if dl.emit_gpu != 0
+    fl:UiFrameBuffers = dl.gpu
+    q:bytes = fl.quads
+    gt:bytes = dl.gpu_tmp
+    gp = bytes_ptr gt
+    ptr_write_u32 gp 0 (f32_bits (f32_from_i64 x))
+    ptr_write_u32 gp 4 (f32_bits (f32_from_i64 y))
+    ptr_write_u32 gp 8 (f32_bits (f32_from_i64 w))
+    ptr_write_u32 gp 12 (f32_bits (f32_from_i64 h))
+    ptr_write_i64 gp 16 0
+    ptr_write_i64 gp 24 0
+    ptr_write_u32 gp 32 UI_QUAD_SOLID
+    ptr_write_u32 gp 36 (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
+    rf16 = ui_f32_to_f16 (f32_from_i64 radius)
+    rf64 = rf16 | (rf16 << 16) | (rf16 << 32) | (rf16 << 48)
+    ptr_write_i64 gp 40 rf64
+    bw16 = ui_f32_to_f16 (f32_from_i64 border_w)
+    br16 = ui_u8_to_f16 (border_rgba & 255)
+    bg16 = ui_u8_to_f16 ((border_rgba >> 8) & 255)
+    bb16 = ui_u8_to_f16 ((border_rgba >> 16) & 255)
+    ptr_write_i64 gp 48 (bw16 | (br16 << 16) | (bg16 << 32) | (bb16 << 48))
+    fr16 = ui_u8_to_f16 (fill_rgba & 255)
+    fg16 = ui_u8_to_f16 ((fill_rgba >> 8) & 255)
+    fb16 = ui_u8_to_f16 ((fill_rgba >> 16) & 255)
+    fa16 = ui_u8_to_f16 ((fill_rgba >> 24) & 255)
+    ptr_write_i64 gp 56 (fr16 | (fg16 << 16) | (fb16 << 32) | (fa16 << 48))
+    ptr_write_i64 gp 64 0
+    ptr_write_i64 gp 72 0
+    bytes_push q gp 80
+    fl.quad_count = fl.quad_count + 1
+  end
   if layer == 1 && (band == 200 || band == 205) && dl.frost_overlays > 0 && w >= 140 && h >= 64
-    __sw_ensure_blur_buf dl fl.width
+    __sw_ensure_blur_buf dl dl.gpu.width
   end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_QUAD clip_ix x y w h radius border_w fill_rgba border_rgba 0 0 0
 end
@@ -362,27 +401,35 @@ end
 fn ui_sw_dl_emit_glass (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, radius: i64, kind: i64, tint_rgba: i64, border_w: i64, aux_rgba: i64) -> i64 effects(read,write,alloc)
   qk = if kind == UI_QUAD_FROST then UI_QUAD_FROST else UI_QUAD_GLASS end
   __sw_ensure_blur_buf dl dl.gpu.width
-  ui_sw_push_gpu_glass dl.gpu qk x y w h radius tint_rgba border_w aux_rgba band clip_ix
+  if dl.emit_gpu != 0
+    ui_sw_push_gpu_glass dl.gpu qk x y w h radius tint_rgba border_w aux_rgba band clip_ix
+  end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_QUAD clip_ix x y w h radius border_w tint_rgba aux_rgba qk 0 0
 end
 
 // Emit a line segment into both `dl.gpu` (`UiStrokeInst`, 64 B) and SW command list.
 fn ui_sw_dl_emit_line (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, rgba: i64) -> i64 effects(read,write,alloc)
-  mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
-  my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
-  ui_frame_push_stroke dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 width) 1.0f32 (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  if dl.emit_gpu != 0
+    mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
+    my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
+    ui_frame_push_stroke dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 width) 1.0f32 (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_STROKE clip_ix x0 y0 x1 y1 0 0 rgba 0 width UI_STROKE_LINE 0
 end
 
 // Emit a circle (filled or stroked) / arc into both `dl.gpu` (`UiStrokeInst`, 64 B) and SW command list.
 fn ui_sw_dl_emit_arc (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, cx_p: i64, cy_p: i64, radius: i64, start_deg: i64, end_deg: i64, stroke_w: i64, rgba: i64) -> i64 effects(read,write,alloc)
-  ui_frame_push_stroke dl.gpu (f32_from_i64 cx_p) (f32_from_i64 cy_p) (f32_from_i64 radius) (f32_from_i64 stroke_w) (f32_from_i64 start_deg) (f32_from_i64 end_deg) (f32_from_i64 stroke_w) 1.0f32 (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  if dl.emit_gpu != 0
+    ui_frame_push_stroke dl.gpu (f32_from_i64 cx_p) (f32_from_i64 cy_p) (f32_from_i64 radius) (f32_from_i64 stroke_w) (f32_from_i64 start_deg) (f32_from_i64 end_deg) (f32_from_i64 stroke_w) 1.0f32 (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_CIRCLE clip_ix cx_p cy_p radius stroke_w start_deg end_deg rgba 0 0 UI_STROKE_ARC 0
 end
 
 // Emit a filled triangle into both `dl.gpu` (`UiTriInst`, 64 B) and SW command list.
 fn ui_sw_dl_emit_tri (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgba: i64) -> i64 effects(read,write,alloc)
-  ui_frame_push_tri dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 x2) (f32_from_i64 y2) (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  if dl.emit_gpu != 0
+    ui_frame_push_tri dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 x2) (f32_from_i64 y2) (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_TRI clip_ix x0 y0 x1 y1 x2 y2 rgba 0 0 0 0
 end
 
@@ -407,52 +454,54 @@ end
 // Emit a text run as `UiTextRun` (64 B) + per-glyph `UiGlyphInst` (32 B) into `dl.gpu` + SW draw command.
 fn ui_sw_dl_emit_text (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, text_off: i64, text_len: i64, font_scale: i64, rgba: i64) -> i64 effects(read,write,alloc)
   sc = if font_scale > 0 then font_scale else 1 end
-  fl:UiFrameBuffers = dl.gpu
-  tr:bytes = fl.text_runs
-  gt:bytes = dl.gpu_tmp
-  gp = bytes_ptr gt
-  flg = ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id
-  r16 = ui_u8_to_f16 (rgba & 255)
-  g16 = ui_u8_to_f16 ((rgba >> 8) & 255)
-  b16 = ui_u8_to_f16 ((rgba >> 16) & 255)
-  a16 = ui_u8_to_f16 ((rgba >> 24) & 255)
-  rgba64 = r16 | (g16 << 16) | (b16 << 32) | (a16 << 48)
-  yf32 = f32_bits (f32_from_i64 y)
-  ptr_write_u32 gp 0 (f32_bits (f32_from_i64 x))
-  ptr_write_u32 gp 4 yf32
-  ptr_write_u32 gp 8 (f32_bits (f32_from_i64 w))
-  ptr_write_u32 gp 12 (f32_bits (f32_from_i64 h))
-  ptr_write_i64 gp 16 0
-  ptr_write_i64 gp 24 rgba64
-  ptr_write_u32 gp 32 0
-  ptr_write_u32 gp 36 text_off
-  ptr_write_u32 gp 40 text_len
-  ptr_write_u32 gp 44 flg
-  ptr_write_u32 gp 48 (f32_bits (f32_from_i64 (UI_FONT_GLYPH_H * sc)))
-  ptr_write_u32 gp 52 0
-  ptr_write_i64 gp 56 0
-  bytes_push tr gp 64
-  fl.text_run_count = fl.text_run_count + 1
-
-  // Hoist all loop-invariant glyph fields (28 of 32 bytes) once outside per-char loop!
-  if text_len > 0
-    gb:bytes = fl.glyphs
-    gw = UI_FONT_GLYPH_W * sc
-    gh = UI_FONT_GLYPH_H * sc
-    gw16 = ui_f32_to_f16 (f32_from_i64 gw)
-    gh16 = ui_f32_to_f16 (f32_from_i64 gh)
+  if dl.emit_gpu != 0
+    fl:UiFrameBuffers = dl.gpu
+    tr:bytes = fl.text_runs
+    gt:bytes = dl.gpu_tmp
+    gp = bytes_ptr gt
+    flg = ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id
+    r16 = ui_u8_to_f16 (rgba & 255)
+    g16 = ui_u8_to_f16 ((rgba >> 8) & 255)
+    b16 = ui_u8_to_f16 ((rgba >> 16) & 255)
+    a16 = ui_u8_to_f16 ((rgba >> 24) & 255)
+    rgba64 = r16 | (g16 << 16) | (b16 << 32) | (a16 << 48)
+    yf32 = f32_bits (f32_from_i64 y)
+    ptr_write_u32 gp 0 (f32_bits (f32_from_i64 x))
     ptr_write_u32 gp 4 yf32
-    ptr_write_i64 gp 8 rgba64
-    // [16..19]=sw,sh; [20..23]=u0(0),v0(0); [24..27]=uw(1.0=0x3C00),vh(1.0=0x3C00); [28..31]=flags
-    ptr_write_i64 gp 16 (gw16 | (gh16 << 16))
-    ptr_write_i64 gp 24 (0x3C003C00 | (flg << 32))
-    cur_gx = x
-    for gi in 0..text_len
-      ptr_write_u32 gp 0 (f32_bits (f32_from_i64 cur_gx))
-      bytes_push gb gp 32
-      cur_gx += gw
+    ptr_write_u32 gp 8 (f32_bits (f32_from_i64 w))
+    ptr_write_u32 gp 12 (f32_bits (f32_from_i64 h))
+    ptr_write_i64 gp 16 0
+    ptr_write_i64 gp 24 rgba64
+    ptr_write_u32 gp 32 0
+    ptr_write_u32 gp 36 text_off
+    ptr_write_u32 gp 40 text_len
+    ptr_write_u32 gp 44 flg
+    ptr_write_u32 gp 48 (f32_bits (f32_from_i64 (UI_FONT_GLYPH_H * sc)))
+    ptr_write_u32 gp 52 0
+    ptr_write_i64 gp 56 0
+    bytes_push tr gp 64
+    fl.text_run_count = fl.text_run_count + 1
+
+    // Hoist all loop-invariant glyph fields (28 of 32 bytes) once outside per-char loop!
+    if text_len > 0
+      gb:bytes = fl.glyphs
+      gw = UI_FONT_GLYPH_W * sc
+      gh = UI_FONT_GLYPH_H * sc
+      gw16 = ui_f32_to_f16 (f32_from_i64 gw)
+      gh16 = ui_f32_to_f16 (f32_from_i64 gh)
+      ptr_write_u32 gp 4 yf32
+      ptr_write_i64 gp 8 rgba64
+      // [16..19]=sw,sh; [20..23]=u0(0),v0(0); [24..27]=uw(1.0=0x3C00),vh(1.0=0x3C00); [28..31]=flags
+      ptr_write_i64 gp 16 (gw16 | (gh16 << 16))
+      ptr_write_i64 gp 24 (0x3C003C00 | (flg << 32))
+      cur_gx = x
+      for gi in 0..text_len
+        ptr_write_u32 gp 0 (f32_bits (f32_from_i64 cur_gx))
+        bytes_push gb gp 32
+        cur_gx += gw
+      end
+      fl.glyph_count = fl.glyph_count + text_len
     end
-    fl.glyph_count = fl.glyph_count + text_len
   end
 
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_TEXT clip_ix x y w h 0 0 rgba 0 text_off text_len sc
@@ -461,46 +510,52 @@ end
 // Emit an icon run as `UiIconRun` (48 B) into `dl.gpu` + SW draw command.
 fn ui_sw_dl_emit_icon (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, scale: i64, icon_id: i64, rgba: i64) -> i64 effects(read,write,alloc)
   sc = if scale > 0 then scale else 1 end
-  fl:UiFrameBuffers = dl.gpu
-  ib:bytes = fl.icon_runs
-  __sw_push_f32 ib (f32_from_i64 x); __sw_push_f32 ib (f32_from_i64 y)
-  __sw_push_f32 ib (f32_from_i64 (UI_FONT_GLYPH_W * sc)); __sw_push_f32 ib (f32_from_i64 (UI_FONT_GLYPH_H * sc))
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_r rgba))
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_g rgba))
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b rgba))
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a rgba))
-  __sw_push_u32 ib icon_id
-  __sw_push_u32 ib (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
-  __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0
-  fl.icon_run_count = fl.icon_run_count + 1
+  if dl.emit_gpu != 0
+    fl:UiFrameBuffers = dl.gpu
+    ib:bytes = fl.icon_runs
+    __sw_push_f32 ib (f32_from_i64 x); __sw_push_f32 ib (f32_from_i64 y)
+    __sw_push_f32 ib (f32_from_i64 (UI_FONT_GLYPH_W * sc)); __sw_push_f32 ib (f32_from_i64 (UI_FONT_GLYPH_H * sc))
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_r rgba))
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_g rgba))
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b rgba))
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a rgba))
+    __sw_push_u32 ib icon_id
+    __sw_push_u32 ib (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
+    __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0
+    fl.icon_run_count = fl.icon_run_count + 1
+  end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_ICON clip_ix x y (UI_FONT_GLYPH_W * sc) (UI_FONT_GLYPH_H * sc) 0 0 rgba 0 icon_id sc 0
 end
 
 // Emit a quadratic Bezier stroke into `dl.gpu` (`UiStrokeInst`, 64 B) + SW draw command.
 fn ui_sw_dl_emit_bezier (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, width: i64, cap: i64, feather_px: i64, rgba: i64) -> i64 effects(read,write,alloc)
-  ui_frame_push_stroke dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 x2) (f32_from_i64 y2) (f32_from_i64 width) (f32_from_i64 (if feather_px > 0 then feather_px else 1 end)) (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  if dl.emit_gpu != 0
+    ui_frame_push_stroke dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 x2) (f32_from_i64 y2) (f32_from_i64 width) (f32_from_i64 (if feather_px > 0 then feather_px else 1 end)) (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_BEZIER clip_ix x0 y0 x1 y1 x2 y2 rgba 0 width cap feather_px
 end
 
 // Emit a textured RGBA8 image quad into `dl.gpu` (`UiImageInst`, 64 B) + SW draw command.
 // UV coordinates are in 0..1024 fixed-point (0 = 0.0, 1024 = 1.0).
 fn ui_sw_dl_emit_image (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, u0_fp: i64, v0_fp: i64, u1_fp: i64, v1_fp: i64, tex_id: i64, tint_rgba: i64) -> i64 effects(read,write,alloc)
-  fl:UiFrameBuffers = dl.gpu
-  ib:bytes = fl.images
-  __sw_push_f32 ib (f32_from_i64 x); __sw_push_f32 ib (f32_from_i64 y)
-  __sw_push_f32 ib (f32_from_i64 w); __sw_push_f32 ib (f32_from_i64 h)
-  __sw_push_f32 ib ((f32_from_i64 u0_fp) / 1024.0f32)
-  __sw_push_f32 ib ((f32_from_i64 v0_fp) / 1024.0f32)
-  __sw_push_f32 ib ((f32_from_i64 u1_fp) / 1024.0f32)
-  __sw_push_f32 ib ((f32_from_i64 v1_fp) / 1024.0f32)
-  __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_r tint_rgba))
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_g tint_rgba))
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b tint_rgba))
-  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a tint_rgba))
-  __sw_push_u32 ib tex_id
-  __sw_push_u32 ib (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
-  fl.image_count = fl.image_count + 1
+  if dl.emit_gpu != 0
+    fl:UiFrameBuffers = dl.gpu
+    ib:bytes = fl.images
+    __sw_push_f32 ib (f32_from_i64 x); __sw_push_f32 ib (f32_from_i64 y)
+    __sw_push_f32 ib (f32_from_i64 w); __sw_push_f32 ib (f32_from_i64 h)
+    __sw_push_f32 ib ((f32_from_i64 u0_fp) / 1024.0f32)
+    __sw_push_f32 ib ((f32_from_i64 v0_fp) / 1024.0f32)
+    __sw_push_f32 ib ((f32_from_i64 u1_fp) / 1024.0f32)
+    __sw_push_f32 ib ((f32_from_i64 v1_fp) / 1024.0f32)
+    __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_r tint_rgba))
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_g tint_rgba))
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b tint_rgba))
+    __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a tint_rgba))
+    __sw_push_u32 ib tex_id
+    __sw_push_u32 ib (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
+    fl.image_count = fl.image_count + 1
+  end
   uv0_pack = ((u0_fp & 65535) << 16) | (v0_fp & 65535)
   uv1_pack = ((u1_fp & 65535) << 16) | (v1_fp & 65535)
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_IMAGE clip_ix x y w h uv0_pack uv1_pack tint_rgba 0 tex_id 0 0
@@ -1900,6 +1955,15 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
   can_tile = fb_w > 0 && fb_h > 0 && tx_cnt <= 32 && ty_cnt <= 32 && n_tiles > 0 && n_tiles <= 1024 && bp != 0 && dl.tile_cur != 0
   tex_cnt = if tex_store != 0 then tex_store.count else 0 end
   have_prev = can_tile && dl.cache_valid != 0 && dl.cache_fb_ptr == bp && dl.cache_w == fb_w && dl.cache_h == fb_h && dl.cache_stride == fb_st && dl.cache_tex_cnt == tex_cnt
+  sp_ver = if dl.spatial != 0 then dl.spatial.rev else 0 end
+  txt_l = if text_buf != 0 then (bytes_len text_buf) else 0 end
+  txt_h = if txt_l > 0 && tp != 0 then (mem_hash tp txt_l) else 0 end
+
+  // O(1) unchanged-frame fast path: skip tile seeding, bbox calc, tile hash scatter, & tile compare!
+  if have_prev != 0 && dl.frame_h1 == dl.prev_h1 && dl.frame_h2 == dl.prev_h2 && dl.prev_clear_rgba == clear_rgba && dl.prev_sp_ver == sp_ver && dl.prev_txt_l == txt_l && dl.prev_txt_h == txt_h && dl.prev_frost == dl.frost_overlays
+    dl.last_dirty_tiles = 0
+    return dl.cmd_cnt
+  end
 
   // Insertion-sort active buckets ascending (typically k = 2..8 buckets vs 512 empty!)
   ub:vec = dl.used_buckets
@@ -2172,6 +2236,9 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
         for ti in 0..n_tiles
           if tdirty[ti] != 0; tprev[ti] = tcur[ti]; end
         end
+        dl.prev_h1 = dl.frame_h1; dl.prev_h2 = dl.frame_h2
+        dl.prev_clear_rgba = clear_rgba; dl.prev_sp_ver = sp_ver
+        dl.prev_txt_h = txt_h; dl.prev_txt_l = txt_l; dl.prev_frost = dl.frost_overlays
         return executed
       end
     end
@@ -2186,6 +2253,9 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
       dl.cache_valid = 1
       dl.cache_fb_ptr = bp; dl.cache_w = fb_w; dl.cache_h = fb_h
       dl.cache_stride = fb_st; dl.cache_tex_cnt = tex_cnt
+      dl.prev_h1 = dl.frame_h1; dl.prev_h2 = dl.frame_h2
+      dl.prev_clear_rgba = clear_rgba; dl.prev_sp_ver = sp_ver
+      dl.prev_txt_h = txt_h; dl.prev_txt_l = txt_l; dl.prev_frost = dl.frost_overlays
     else
       dl.cache_valid = 0
     end
