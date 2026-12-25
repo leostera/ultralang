@@ -677,12 +677,130 @@ fn uc_lib_path_entry_end (p, n, es, is_win) effects(read)
   return ee
 end
 
+// Returns index offset of the first user CLI argument (0 normally; 2 if argv starts
+// with `--default-lib-dir <dir>`; 1 if argv starts with `--default-lib-dir=<dir>`).
+fn uc_cli_arg_base () effects(read,io)
+  ac = arg_count
+  if ac >= 2 && (str_eq (arg_ptr 0) (arg_len 0) "--default-lib-dir" 17) != 0
+    return 2
+  end
+  if ac >= 1 && (arg_len 0) > 18 && (mem_eq (arg_ptr 0) "--default-lib-dir=" 18) != 0
+    return 1
+  end
+  return 0
+end
+
+// Writes the leading `--default-lib-dir` value into `out` if present. Returns 1 if found.
+fn uc_cli_default_lib_dir (out:bytes) effects(read,write,alloc,io)
+  bytes_clear out
+  ac = arg_count
+  if ac >= 2 && (str_eq (arg_ptr 0) (arg_len 0) "--default-lib-dir" 17) != 0
+    vl = arg_len 1
+    if vl > 0
+      bytes_push out (arg_ptr 1) vl
+      return 1
+    end
+    return 0
+  end
+  if ac >= 1 && (arg_len 0) > 18 && (mem_eq (arg_ptr 0) "--default-lib-dir=" 18) != 0
+    bytes_push out ((arg_ptr 0) + 18) ((arg_len 0) - 18)
+    return 1
+  end
+  return 0
+end
+
+// Probes `<exe_dir>/../share/ultralang/lib`, `<exe_dir>/../Resources/share/ultralang/lib`,
+// `<exe_dir>/share/ultralang/lib`, and `<exe_dir>/../lib` relative to an executable path.
+fn uc_probe_exe_path_libs (ld:UltracLoader, exe_p, exe_l, sp_p, sp_l, out_path:bytes) effects(read,write,alloc,io)
+  if exe_l <= 0; return 0; end
+  exe_u8 = ptr_cast(u8, exe_p)
+  last_sl = -1
+  for i in 0..exe_l
+    if (exe_u8[i]) == '/'
+      last_sl = i
+    end
+  end
+  if last_sl <= 0; return 0; end
+  cand = bytes_new (last_sl + 48)
+  // 1. <exe_dir>/../share/ultralang/lib (e.g. <prefix>/bin/ultra -> <prefix>/share/ultralang/lib)
+  bytes_push cand exe_p last_sl
+  bytes_push cand "/../share/ultralang/lib"
+  if (uc_probe_lib_root ld (bytes_as_ptr cand) (bytes_len cand) sp_p sp_l out_path) != 0; return 1; end
+  // 2. <exe_dir>/../Resources/share/ultralang/lib (macOS .app bundle)
+  bytes_clear cand
+  bytes_push cand exe_p last_sl
+  bytes_push cand "/../Resources/share/ultralang/lib"
+  if (uc_probe_lib_root ld (bytes_as_ptr cand) (bytes_len cand) sp_p sp_l out_path) != 0; return 1; end
+  // 3. <exe_dir>/share/ultralang/lib (portable layout)
+  bytes_clear cand
+  bytes_push cand exe_p last_sl
+  bytes_push cand "/share/ultralang/lib"
+  if (uc_probe_lib_root ld (bytes_as_ptr cand) (bytes_len cand) sp_p sp_l out_path) != 0; return 1; end
+  // 4. <exe_dir>/../lib (e.g. <share>/bin/ultra -> <share>/lib)
+  bytes_clear cand
+  bytes_push cand exe_p last_sl
+  bytes_push cand "/../lib"
+  if (uc_probe_lib_root ld (bytes_as_ptr cand) (bytes_len cand) sp_p sp_l out_path) != 0; return 1; end
+  return 0
+end
+
+// Discovers stdlib relative to the running executable without env vars:
+//   - Linux: first absolute mapped path in `/proc/self/maps` (main executable image)
+//   - POSIX shells / macOS: standard POSIX `$_` executable path when absolute/relative
+fn uc_probe_exe_relative (ld:UltracLoader, is_win, sp_p, sp_l, out_path:bytes) effects(read,write,alloc,io)
+  if is_win != 0; return 0; end
+  maps = file_read "/proc/self/maps" 15
+  if maps != 0 && (bytes_len maps) > 0
+    mp = bytes_as_ptr maps
+    ml = bytes_len maps
+    checked = 0
+    ls = 0
+    while ls < ml && checked < 4
+      le = ls
+      while le < ml && (mp[le]) != 10
+        le += 1
+      end
+      // Find first '/' past permissions/offset columns (col >= 20)
+      sl_pos = -1
+      k = ls + 20
+      while k < le
+        if (mp[k]) == '/'
+          sl_pos = k
+          break
+        end
+        k += 1
+      end
+      if sl_pos >= 0
+        checked += 1
+        end_p = le
+        while end_p > sl_pos && ((mp[end_p - 1]) == 13 || (mp[end_p - 1]) == 32)
+          end_p -= 1
+        end
+        if (uc_probe_exe_path_libs ld (mp + sl_pos) (end_p - sl_pos) sp_p sp_l out_path) != 0
+          return 1
+        end
+      end
+      ls = le + 1
+    end
+  end
+  ue = env_get "_"
+  if ue != 0 && (bytes_len ue) > 0
+    if (uc_probe_exe_path_libs ld (bytes_as_ptr ue) (bytes_len ue) sp_p sp_l out_path) != 0
+      return 1
+    end
+  end
+  return 0
+end
+
 // Resolves `spec` (bare `<pkg>`, `<pkg>/<subpath>`, `./rel`, `../rel`, or quoted `"..."`):
 //   1. Relative (`./`, `../`, `/`) or quoted: resolve directly against importing `basedir`.
-//   2. Bare package `<pkg>[/<subpath>]` (zero-ceremony multi-library discovery):
-//      a. `ULTRA_LIB_PATH` (`:` or `;` separated on POSIX; `;` separated on Windows, preserving drive colons)
-//      b. Explicit `--lib-dir` (or `--std-dir` alias)
+//   2. Bare package `<pkg>[/<subpath>]` (flags-over-env zero-ceremony discovery):
+//      a. Explicit `--lib-dir` (or `--std-dir` alias) — flags ALWAYS win over env vars
+//      b. Silent back-compat `ULTRA_LIB_PATH` / `ULTRA_LIB_DIR`
 //      c. Walk ancestor directories from importing file (`basedir`) & CWD looking for `lib/`
+//      c1. Launcher `--default-lib-dir <dir>` fallback (below workspace `./lib/`)
+//      c2. Exe-relative installed prefix (`/proc/self/maps` on Linux, POSIX `$_`)
+//      c3. Standard OS installed prefixes
 //      d. Local `<basedir>/<spec>` fallback
 // Returns 1 if found, 0 otherwise; sets `out_is_std[0] = 1` for discovered library imports.
 fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_path:bytes, out_is_std:i64[]) effects(read,write,alloc,io)
@@ -705,7 +823,27 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path 0
   end
 
-  // (a) Search `ULTRA_LIB_PATH` and `ULTRA_LIB_DIR` (`:` or `;` on POSIX; `;` on Windows)
+  // (a) Search explicit `--lib-dir` / `--std-dir` FIRST (flags always beat env vars)
+  sd:bytes = ld.std_dir
+  sdl = bytes_len sd
+  if sdl > 0
+    sdp = bytes_as_ptr sd
+    if (uc_probe_lib_root ld sdp sdl sp_p sp_l out_path) != 0
+      out_is_std[0] = 1
+      return 1
+    end
+    // Compat: if `--std-dir <path>/std` was passed pointing to `lib/std`, also check its parent `lib/`
+    if (uc_basename_eq sdp sdl "std" 3) != 0
+      pdir = bytes_new 256
+      uc_dirname sdp sdl pdir
+      if (uc_probe_lib_root ld (bytes_as_ptr pdir) (bytes_len pdir) sp_p sp_l out_path) != 0
+        out_is_std[0] = 1
+        return 1
+      end
+    end
+  end
+
+  // (b) Silent back-compat `ULTRA_LIB_PATH` and `ULTRA_LIB_DIR` (`:` or `;` on POSIX; `;` on Windows)
   is_win = uc_host_is_windows
   env_p = env_get "ULTRA_LIB_PATH"
   if env_p != 0 && (bytes_len env_p) > 0
@@ -737,26 +875,6 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
         end
       end
       ds = de + 1
-    end
-  end
-
-  // (b) Search explicit `--lib-dir` / `--std-dir` if specified
-  sd:bytes = ld.std_dir
-  sdl = bytes_len sd
-  if sdl > 0
-    sdp = bytes_as_ptr sd
-    if (uc_probe_lib_root ld sdp sdl sp_p sp_l out_path) != 0
-      out_is_std[0] = 1
-      return 1
-    end
-    // Compat: if `--std-dir <path>/std` was passed pointing to `lib/std`, also check its parent `lib/`
-    if (uc_basename_eq sdp sdl "std" 3) != 0
-      pdir = bytes_new 256
-      uc_dirname sdp sdl pdir
-      if (uc_probe_lib_root ld (bytes_as_ptr pdir) (bytes_len pdir) sp_p sp_l out_path) != 0
-        out_is_std[0] = 1
-        return 1
-      end
     end
   end
 
@@ -815,7 +933,22 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     cand_lib = up_next
   end
 
-  // (c2) Standard installed toolchain prefixes (deb/rpm/pkg/dmg/msi/msix/install.sh/install.ps1)
+  // (c1) Launcher `--default-lib-dir <dir>` fallback (below workspace `./lib/`)
+  def_lib = bytes_new 128
+  if (uc_cli_default_lib_dir def_lib) != 0
+    if (uc_probe_lib_root ld (bytes_as_ptr def_lib) (bytes_len def_lib) sp_p sp_l out_path) != 0
+      out_is_std[0] = 1
+      return 1
+    end
+  end
+
+  // (c2) Native exe-relative stdlib discovery (no env var required)
+  if (uc_probe_exe_relative ld is_win sp_p sp_l out_path) != 0
+    out_is_std[0] = 1
+    return 1
+  end
+
+  // (c3) Standard installed toolchain prefixes (deb/rpm/pkg/dmg/msi/msix/install.sh/install.ps1)
   if is_win == 0
     if (uc_probe_lib_root ld "/usr/share/ultralang/lib" 24 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end
     if (uc_probe_lib_root ld "/usr/local/share/ultralang/lib" 30 sp_p sp_l out_path) != 0; out_is_std[0] = 1; return 1; end

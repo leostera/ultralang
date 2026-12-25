@@ -222,6 +222,10 @@ grep -F "Stdlib:" "${TMP_WORK}/install.log" >/dev/null || {
   cat "${TMP_WORK}/install.log" >&2
   exit 1
 }
+if grep -F "ULTRA_LIB_PATH" "${PREFIX_BIN}/ultra" "${PREFIX_BIN}/ultrac" >/dev/null 2>&1; then
+  printf 'error: installed launchers must not depend on ULTRA_LIB_PATH env vars\n' >&2
+  exit 1
+fi
 
 SMOKE_SRC="${TMP_WORK}/smoke.ultra"
 cat > "$SMOKE_SRC" <<'EOF'

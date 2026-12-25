@@ -282,42 +282,7 @@ install_wrapper() {
   q_lib="$(sh_quote "$lib_dir")"
   cat > "$tmp_dst" <<EOF
 #!/bin/sh
-_ul_lib=${q_lib}
-_ul_explicit=0
-for _ul_arg in "\$@"; do
-  case "\$_ul_arg" in
-    --lib-dir|--lib-dir=*|--std-dir|--std-dir=*)
-      _ul_explicit=1
-      break
-      ;;
-  esac
-done
-if [ "\$_ul_explicit" -eq 0 ]; then
-  if [ -n "\${ULTRA_LIB_PATH:-}" ]; then
-    case ":\${ULTRA_LIB_PATH}:" in
-      *":\${_ul_lib}:"*) ;;
-      *) export ULTRA_LIB_PATH="\${ULTRA_LIB_PATH}:\${_ul_lib}" ;;
-    esac
-  else
-    _ul_dir="\${PWD:-.}"
-    _ul_local=0
-    while :; do
-      if [ -f "\${_ul_dir}/lib/std/lib.ultra" ]; then
-        _ul_local=1
-        break
-      fi
-      _ul_parent="\${_ul_dir%/*}"
-      if [ -z "\$_ul_parent" ] || [ "\$_ul_parent" = "\$_ul_dir" ]; then
-        break
-      fi
-      _ul_dir="\$_ul_parent"
-    done
-    if [ "\$_ul_local" -eq 0 ]; then
-      export ULTRA_LIB_PATH="\$_ul_lib"
-    fi
-  fi
-fi
-exec ${q_bin} "\$@"
+exec ${q_bin} --default-lib-dir ${q_lib} "\$@"
 EOF
   chmod 755 "$tmp_dst"
   mv -f "$tmp_dst" "$dst"

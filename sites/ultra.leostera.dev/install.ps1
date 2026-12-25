@@ -23,7 +23,7 @@
 .PARAMETER Archive
   Install from a local .tar.gz or .zip archive instead of downloading.
 .PARAMETER NoModifyPath
-  Skip adding InstallDir to User PATH and stdlib to User ULTRA_LIB_PATH.
+  Skip adding InstallDir to User PATH.
 #>
 [CmdletBinding()]
 param(
@@ -210,11 +210,26 @@ try {
   }
 
   $Installed = @()
+  $DefaultLib = Join-Path $HOME ".local\share\ultralang\lib"
+  $UseDefaultDiscovery = (-not $InstalledLib) -or ($InstalledLib.TrimEnd('\', '/').Equals($DefaultLib.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase))
+  $RealBinDir = if ($UseDefaultDiscovery) { $InstallDir } else { Join-Path $ShareDir "bin" }
+  New-Item -ItemType Directory -Path $RealBinDir -Force | Out-Null
   foreach ($bin in @("ultra.exe", "ultrac.exe")) {
     $found = Get-ChildItem -Path $ExtractDir -Recurse -File -Filter $bin | Select-Object -First 1
     if ($null -ne $found) {
-      $dest = Join-Path $InstallDir $bin
-      Copy-Item -Path $found.FullName -Destination $dest -Force
+      $realDest = Join-Path $RealBinDir $bin
+      Copy-Item -Path $found.FullName -Destination $realDest -Force
+      if (-not $UseDefaultDiscovery) {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($bin)
+        $cmdPath = Join-Path $InstallDir "$stem.cmd"
+        $cmdTxt = "@echo off`r`nsetlocal`r`n`"$realDest`" --default-lib-dir `"$InstalledLib`" %*`r`n"
+        [IO.File]::WriteAllText($cmdPath, $cmdTxt)
+        # Remove any stale direct .exe in InstallDir so PATHEXT resolves the launcher.
+        $staleExe = Join-Path $InstallDir $bin
+        if ((Test-Path $staleExe) -and (-not $staleExe.Equals($realDest, [System.StringComparison]::OrdinalIgnoreCase))) {
+          Remove-Item -Path $staleExe -Force
+        }
+      }
       $Installed += $bin
     }
   }
@@ -226,31 +241,7 @@ try {
   Write-Info ""
   Write-Info ("Installed: " + ($Installed -join ", ") + " -> $InstallDir")
   if ($InstalledLib) {
-    Write-Info "Stdlib:    $InstalledLib"
-    if (-not $SkipModifyPath) {
-      $userLib = [Environment]::GetEnvironmentVariable("ULTRA_LIB_PATH", "User")
-      $libSegs = @()
-      if ($userLib) {
-        $libSegs = $userLib -split ';' | Where-Object { $_ -and $_.Trim() -ne "" }
-      }
-      $hasLib = $false
-      foreach ($seg in $libSegs) {
-        if ($seg.TrimEnd('\', '/').Equals($InstalledLib.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
-          $hasLib = $true
-          break
-        }
-      }
-      if (-not $hasLib) {
-        $newLib = if ($userLib) { "$userLib;$InstalledLib" } else { $InstalledLib }
-        [Environment]::SetEnvironmentVariable("ULTRA_LIB_PATH", $newLib, "User")
-        if ($env:ULTRA_LIB_PATH) {
-          if ($env:ULTRA_LIB_PATH -notlike "*$InstalledLib*") { $env:ULTRA_LIB_PATH = "$($env:ULTRA_LIB_PATH);$InstalledLib" }
-        } else {
-          $env:ULTRA_LIB_PATH = $InstalledLib
-        }
-        Write-Info "Added $InstalledLib to User ULTRA_LIB_PATH (restart new terminals to pick it up)."
-      }
-    }
+    Write-Info "Stdlib:    $InstalledLib (auto-discovered from installed prefix; override with --lib-dir)"
   }
 
   if (-not $SkipModifyPath) {

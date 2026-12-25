@@ -88,18 +88,9 @@ export const ALLOWLIST = [
   {
     file: "lib/cli/process.ultra",
     name: "ULTRA_TEST_BIN_DIR",
-    status: "gap",
-    plannedFlag: "--temp-dir <dir>",
-    owner: "e72c3132",
-    note: "Fallback scratch/temp parent dir for native `ultra` artifact execution; no CLI flag yet",
-  },
-  {
-    file: "lib/cli/ui_watch.ultra",
-    name: "ULTRA_TEST_BIN_DIR",
-    status: "gap",
-    plannedFlag: "--temp-dir <dir>",
-    owner: "e72c3132",
-    note: "Scratch parent dir for `ultra ui watch` builds; no CLI flag yet",
+    status: "ok",
+    flag: "--temp-dir <dir>",
+    note: "Silent back-compat env fallback for `--temp-dir <dir>` on `ultra run|test|ui watch`",
   },
 
   // --- sites/ultra.leostera.dev/install.sh (POSIX installer) ---
@@ -152,14 +143,6 @@ export const ALLOWLIST = [
     flag: "--libc <glibc|musl>",
     note: "Silent back-compat env fallback for --libc",
   },
-  {
-    file: "sites/ultra.leostera.dev/install.sh",
-    name: "ULTRA_LIB_PATH",
-    status: "gap",
-    plannedFlag: "--lib-dir <dir> (exe-relative stdlib discovery)",
-    owner: "e72c3132",
-    note: "Generated shell wrapper exports ULTRA_LIB_PATH instead of native exe-relative stdlib discovery",
-  },
 
   // --- sites/ultra.leostera.dev/install.ps1 (Windows PowerShell installer) ---
   {
@@ -203,14 +186,6 @@ export const ALLOWLIST = [
     status: "ok",
     flag: "-NoModifyPath",
     note: "Silent back-compat env fallback for -NoModifyPath",
-  },
-  {
-    file: "sites/ultra.leostera.dev/install.ps1",
-    name: "ULTRA_LIB_PATH",
-    status: "gap",
-    plannedFlag: "--lib-dir <dir> (exe-relative stdlib discovery)",
-    owner: "e72c3132",
-    note: "Sets User ULTRA_LIB_PATH env var instead of native exe-relative stdlib discovery",
   },
 
   // --- tools/** entry scripts ---
@@ -546,13 +521,27 @@ function runSelfTest() {
       throw new Error(`self-test case 1 (clean) failed: ${clean.offenders.join("; ")}`);
     }
 
-    // 2. --strict-no-gaps on gap entry -> FAIL
+    // 2. --strict-no-gaps on clean allowlist -> PASS, and on synthetic gap -> FAIL
     mk("lib/cli/process.ultra", 'fn p ()\n  x = env_get "ULTRA_TEST_BIN_DIR"\nend\n');
-    const strict = checkEnvFlags(tmp, { strictNoGaps: true });
-    if (strict.ok) {
-      throw new Error("self-test case 2 (--strict-no-gaps) did not reject gap entries");
+    const strictOk = checkEnvFlags(tmp, { strictNoGaps: true });
+    if (!strictOk.ok) {
+      throw new Error(`self-test case 2a (--strict-no-gaps clean) failed: ${strictOk.offenders.join("; ")}`);
     }
+    ALLOWLIST.push({
+      file: "lib/cli/_synthetic_gap.ultra",
+      name: "ULTRA_SYNTHETIC_GAP",
+      status: "gap",
+      plannedFlag: "--synthetic-gap",
+      owner: "self-test",
+    });
+    mk("lib/cli/_synthetic_gap.ultra", 'fn sg ()\n  x = env_get "ULTRA_SYNTHETIC_GAP"\nend\n');
+    const strictFail = checkEnvFlags(tmp, { strictNoGaps: true });
+    ALLOWLIST.pop();
+    fs.unlinkSync(path.join(tmp, "lib/cli/_synthetic_gap.ultra"));
     fs.unlinkSync(path.join(tmp, "lib/cli/process.ultra"));
+    if (strictFail.ok) {
+      throw new Error("self-test case 2b (--strict-no-gaps) did not reject synthetic gap entry");
+    }
 
     // 3. New undocumented ULTRA_* knob in lib/cli/ -> FAIL
     mk("lib/cli/bad.ultra", 'fn g ()\n  x = env_get "ULTRA_SECRET_MODE"\nend\n');
