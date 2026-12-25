@@ -623,15 +623,23 @@ async function createWebGPUPresenter(canvas, ex, initW, initH, dpr, scaleFp) {
   if (!device) return null;
   // Ensure Wasm host + WebGPU state (shaders & glyph atlas) are initialized BEFORE shader compilation
   ex.ui_web_gpu_frame(BigInt(initW), BigInt(initH), scaleFp);
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  let renderer;
+  try {
+    // Compile WGSL shaders & pipelines BEFORE acquiring canvas.getContext('webgpu'),
+    // so a shader/pipeline failure leaves the <canvas> free for WebGL2 / Canvas 2D fallback.
+    renderer = await createWebGPURenderer({ device, format, ex });
+  } catch (err) {
+    device.destroy();
+    throw err;
+  }
   const bw0 = Math.max(1, Math.round(initW * dpr));
   const bh0 = Math.max(1, Math.round(initH * dpr));
   canvas.width = bw0;
   canvas.height = bh0;
   const ctx = canvas.getContext('webgpu');
   if (!ctx) { device.destroy(); return null; }
-  const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: 'opaque' });
-  const renderer = await createWebGPURenderer({ device, format, ex });
   return {
     name: 'WebGPU',
     isGpu: true,
