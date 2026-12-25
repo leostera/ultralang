@@ -1,0 +1,327 @@
+use compiler/range
+use compiler/ir
+
+fn _ror_find_fn (u:UltraEnv, name_p, name_l) -> i64 effects(read)
+  return map_get_i64 u.fn_map name_p name_l -1
+end
+
+fn _ror_find_op (u:UltraEnv, fid, want_op, want_a) -> i64 effects(read)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    if cv[ip] == want_op && (want_a < 0 || cv[ip + 2] == want_a)
+      return i
+    end
+  end
+  return -1
+end
+
+fn _ror_bitwise_rt (x:i64, y:i64) -> i64 effects(pure)
+  min_i64 = (-9223372036854775807) - 1
+  a = (x | 0xFF) | 0x0F
+  b = (x & 0xFF) & (y | 0xFF)
+  c = ((x | 0x80) ^ 0x80) & 0x80
+  d = ((x | 1) + 1) & 1
+  e = ((x << 1) + 1) & 1
+  f = (-(x | 1)) & 1
+  g = (x | min_i64) >> 63
+  h = ((x | 0x0F) ^ (y | 0x0F)) & 0x0F
+  nz = if (x | 1) != 0 then 1 else 0 end
+  dead = if (x | 1) == 0 then 999 else 0 end
+  neg_not = if !(x | 1) then 777 else 0 end
+  return (a & 0xFF) + b + c + d + e + f + g + h + nz + dead + neg_not
+end
+
+fn _ror_subrange_rt (b:bytes, start:i64, limit:i64, end_idx:i64) -> i64 effects(read)
+  n = bytes_len b
+  if start < 0 || start > limit || limit > end_idx || end_idx > n
+    return -1
+  end
+  acc = 0
+  i = start
+  while i < limit
+    if i < end_idx && start <= end_idx && i != end_idx
+      v1 = b[i]
+      off = i - start
+      v2 = b[off]
+      acc += v1 * 3 + v2
+    end
+    i += 1
+  end
+  return acc
+end
+
+fn _ror_ring_mod_rt (i:i64, n:i64) -> i64 effects(trap)
+  if n > 0
+    if i < 0 || i >= n
+      return -1
+    end
+    // Tests BOTH `i % n == i` AND `(i + 1) % n` dynamic conditional-subtract rewrite!
+    a = i % n
+    q = i / n
+    nxt = (i + 1) % n
+    // Alias case where divisor slot `m` is overwritten by `m = (i + 1) % m`:
+    m = n
+    if m > 0
+      m = (i + 1) % m
+    end
+    return a * 10000 + q * 1000 + nxt * 10 + m
+  end
+  return -1
+end
+
+test omask_bitwise_carry_shift_and_tighten_facts
+  src = bytes_new 2048
+  bytes_push src "fn f_omask (x:i64, y:i64) -> i64 effects(pure)\n"
+  bytes_push src "  minv = (-9223372036854775807) - 1\n"
+  bytes_push src "  a = x | 0xA5\n"
+  bytes_push src "  b = (x | 0xFF) & (y | 0x0F)\n"
+  bytes_push src "  c = (x | 0x80) ^ (y | 0x80)\n"
+  bytes_push src "  d = (x | 1) + 1\n"
+  bytes_push src "  e = (x << 1) + 1\n"
+  bytes_push src "  f = -(x | 1)\n"
+  bytes_push src "  g = (x | minv) >> 63\n"
+  bytes_push src "  h = (y & 0xFF) | 0x10\n"
+  bytes_push src "  return a + b + c + d + e + f + g + h\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+  fid = _ror_find_fn u "f_omask" 7
+  assert (fid >= 0)
+  res:UltraRangeResult = ultra_range_analyze_fn u fid u.fn_effects
+  assert_eq res.valid 1
+  assert_eq (ultra_range_verify_fn u fid u.fn_effects res) 1
+
+  // Find `OP_OR` (15), `OP_XOR` (16), `OP_SHR` (18), `OP_NEG` (23) and check exact omask/zmask/interval facts.
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  s_pc = fpc[fid]
+  facts = array i64 12
+
+  i_or = _ror_find_op u fid 15 (-1)
+  assert (i_or >= 0)
+  s_a = cv[s_pc + (i_or << 2) + 1]
+  assert_eq (ultra_range_query_slot_ext u fid u.fn_effects res i_or s_a 1 facts 1) 1
+  assert_eq (facts[7] & 0xA5) 0xA5
+
+  i_xor = _ror_find_op u fid 16 (-1)
+  assert (i_xor >= 0)
+  s_c = cv[s_pc + (i_xor << 2) + 1]
+  assert_eq (ultra_range_query_slot_ext u fid u.fn_effects res i_xor s_c 1 facts 1) 1
+  assert_eq (facts[3] & 0x80) 0x80
+  assert_eq (facts[7] & 0x80) 0
+
+  i_neg = _ror_find_op u fid 23 (-1)
+  assert (i_neg >= 0)
+  s_f = cv[s_pc + (i_neg << 2) + 1]
+  assert_eq (ultra_range_query_slot_ext u fid u.fn_effects res i_neg s_f 1 facts 1) 1
+  assert_eq (facts[7] & 1) 1
+
+  i_shr = _ror_find_op u fid 18 (-1)
+  assert (i_shr >= 0)
+  s_g = cv[s_pc + (i_shr << 2) + 1]
+  assert_eq (ultra_range_query_slot_ext u fid u.fn_effects res i_shr s_g 1 facts 1) 1
+  assert_eq facts[1] (-1)
+  assert_eq facts[2] (-1)
+  assert_eq facts[7] (-1)
+
+  // Interval <-> omask tightening on bounded positive & negative intervals.
+  src2 = bytes_new 1024
+  bytes_push src2 "fn f_tighten (x:i64, y:i64) -> i64 effects(pure)\n"
+  bytes_push src2 "  r = 0\n"
+  bytes_push src2 "  if x >= 8 && x <= 11\n"
+  bytes_push src2 "    r = x & 8\n"
+  bytes_push src2 "  end\n"
+  bytes_push src2 "  if y >= -4 && y <= -1\n"
+  bytes_push src2 "    r += y >> 2\n"
+  bytes_push src2 "  end\n"
+  bytes_push src2 "  return r\n"
+  bytes_push src2 "end\n"
+
+  stats = array i64 8
+  assert_eq (ultra_opt_range_stats (bytes_as_ptr src2) (bytes_len src2) stats 1) 1
+  // `x & 8` folds to 8 (omask bit 3 known 1, all others masked 0) and `y >> 2` folds to -1 (omask top 62 bits 1)!
+  assert (stats[2] >= 2)
+  assert_eq stats[6] 0
+end
+
+test omask_consumers_folds_nonzero_and_adversarial_fail_closed
+  src = bytes_new 2048
+  bytes_push src "fn f_folds (x:i64, y:i64) -> i64 effects(pure)\n"
+  bytes_push src "  minv = (-9223372036854775807) - 1\n"
+  bytes_push src "  a = (x | 0xFF) | 0x0F\n"
+  bytes_push src "  b = (x & 0xFF) & (y | 0xFF)\n"
+  bytes_push src "  c = ((x | 0x80) ^ 0x80) & 0x80\n"
+  bytes_push src "  d = ((x | 1) + 1) & 1\n"
+  bytes_push src "  e = (x | minv) >> 63\n"
+  bytes_push src "  f = !(x | 1)\n"
+  bytes_push src "  g = if (x | 1) != 0 then 1 else 99 end\n"
+  bytes_push src "  h = if (x | 1) == 0 then 88 else 2 end\n"
+  bytes_push src "  return a + b + c + d + e + f + g + h\n"
+  bytes_push src "end\n"
+
+  stats = array i64 8
+  assert_eq (ultra_opt_range_stats (bytes_as_ptr src) (bytes_len src) stats 1) 1
+  assert (stats[2] >= 8)
+  assert_eq stats[6] 0
+
+  // Adversarial: forged omask in UltraRangeResult MUST fail verification!
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+  fid = _ror_find_fn u "f_folds" 7
+  assert (fid >= 0)
+  res:UltraRangeResult = ultra_range_analyze_fn u fid u.fn_effects
+  assert_eq (ultra_range_verify_fn u fid u.fn_effects res) 1
+  in_om:i64[] = res.in_omask
+  assert (in_om != 0)
+  in_om[0] = 1
+  res.verified = 0
+  assert_eq (ultra_range_verify_fn u fid u.fn_effects res) 0
+
+  // Runtime boundary verification on optimized native code:
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+  // For any (x, y):
+  //   a&255 = 255, b = x&255, c = 0, d = 0, e = 1, f = 1, g = -1, h = 0, nz = 1, dead = 0, neg_not = 0
+  //   sum = 255 + (x&255) + 0 + 0 + 1 + 1 - 1 + 0 + 1 + 0 + 0 = 257 + (x & 255)
+  assert_eq (_ror_bitwise_rt 0 0) 257
+  assert_eq (_ror_bitwise_rt 42 99) (257 + 42)
+  assert_eq (_ror_bitwise_rt (-1) 0) (257 + 255)
+  assert_eq (_ror_bitwise_rt minv maxv) (257 + 0)
+  assert_eq (_ror_bitwise_rt maxv minv) (257 + 255)
+end
+
+test relational_two_var_transitivity_and_subrange_bce
+  src = bytes_new 2048
+  bytes_push src "fn f_subrange (b:bytes, start:i64, limit:i64, end_idx:i64) -> i64 effects(read)\n"
+  bytes_push src "  n = bytes_len b\n"
+  bytes_push src "  if start < 0 || start > limit || limit > end_idx || end_idx > n\n"
+  bytes_push src "    return 0\n"
+  bytes_push src "  end\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  i = start\n"
+  bytes_push src "  while i < limit\n"
+  bytes_push src "    if i < end_idx && start <= end_idx && i != end_idx\n"
+  bytes_push src "      v1 = bytes_get b i\n"
+  bytes_push src "      off = i - start\n"
+  bytes_push src "      v2 = bytes_get b off\n"
+  bytes_push src "      acc += v1 + v2\n"
+  bytes_push src "    end\n"
+  bytes_push src "    i += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+  bytes_push src "end\n"
+
+  stats = array i64 8
+  assert_eq (ultra_opt_range_stats (bytes_as_ptr src) (bytes_len src) stats 1) 1
+  // Both `bytes_get b i` AND `bytes_get b (i - start)` MUST be BCE'd!
+  assert (stats[0] >= 2)
+  // Redundant comparisons (`i < end_idx`, `start <= end_idx`, `i != end_idx`) MUST fold!
+  assert (stats[2] >= 3)
+  assert_eq stats[6] 0
+
+  // Out-of-order check: `start < end_idx` BEFORE `end_idx <= vec_len v` MUST still prove BCE via rel chain!
+  src2 = bytes_new 1024
+  bytes_push src2 "fn f_ooo (v:vec, start:i64, end_idx:i64) -> i64 effects(read,trap)\n"
+  bytes_push src2 "  if start >= 0 && start < end_idx\n"
+  bytes_push src2 "    if end_idx <= vec_len v\n"
+  bytes_push src2 "      return vec_get v start\n"
+  bytes_push src2 "    end\n"
+  bytes_push src2 "  end\n"
+  bytes_push src2 "  return 0\n"
+  bytes_push src2 "end\n"
+  assert_eq (ultra_opt_range_stats (bytes_as_ptr src2) (bytes_len src2) stats 1) 1
+  assert_eq stats[0] 1
+  assert_eq stats[6] 0
+
+  // Relational div/mod identity + dynamic conditional-subtract `(i + 1) % n`!
+  src3 = bytes_new 1024
+  bytes_push src3 "fn f_rel_mod (i:i64, n:i64) -> i64 effects(trap)\n"
+  bytes_push src3 "  if n <= 0; return 0; end\n"
+  bytes_push src3 "  if i < 0 || i >= n; return 0; end\n"
+  bytes_push src3 "  a = i % n\n"
+  bytes_push src3 "  q = i / n\n"
+  bytes_push src3 "  nxt = (i + 1) % n\n"
+  bytes_push src3 "  return a + q + nxt\n"
+  bytes_push src3 "end\n"
+  assert_eq (ultra_opt_range_stats (bytes_as_ptr src3) (bytes_len src3) stats 1) 1
+  assert (stats[2] >= 3)
+  assert_eq stats[6] 0
+
+  // Runtime correctness of subrange & ring modulo (including dst == divisor alias):
+  b = bytes_new 64
+  for k in 0..64
+    bytes_push_u8 b ((k * 7 + 3) & 255)
+  end
+  expected = 0
+  for i in 5..20
+    expected += b[i] * 3 + b[i - 5]
+  end
+  assert_eq (_ror_subrange_rt b 5 20 30) expected
+  assert_eq (_ror_subrange_rt b 10 10 10) 0
+  assert_eq (_ror_subrange_rt b (-1) 5 10) (-1)
+  assert_eq (_ror_subrange_rt b 10 5 10) (-1)
+  assert_eq (_ror_subrange_rt b 5 20 65) (-1)
+
+  assert_eq (_ror_ring_mod_rt 0 1) 0
+  assert_eq (_ror_ring_mod_rt 0 7) 11
+  assert_eq (_ror_ring_mod_rt 5 7) (5 * 10000 + 66)
+  assert_eq (_ror_ring_mod_rt 6 7) (6 * 10000 + 0)
+  assert_eq (_ror_ring_mod_rt 999 1000) (999 * 10000 + 0)
+  assert_eq (_ror_ring_mod_rt 7 7) (-1)
+  assert_eq (_ror_ring_mod_rt (-1) 7) (-1)
+  assert_eq (_ror_ring_mod_rt 0 0) (-1)
+end
+
+test relational_fail_closed_mutation_overflow_and_corrupt_lb
+  // 1. Mutating upper bound target `end_idx` MUST invalidate `i < end_idx` (no BCE, no cmp fold)!
+  src_mut = bytes_new 1024
+  bytes_push src_mut "fn f_mut (b:bytes, i:i64, end_idx:i64) -> i64 effects(read)\n"
+  bytes_push src_mut "  n = bytes_len b\n"
+  bytes_push src_mut "  if i < 0 || i >= end_idx || end_idx > n\n"
+  bytes_push src_mut "    return 0\n"
+  bytes_push src_mut "  end\n"
+  bytes_push src_mut "  end_idx = end_idx - 1\n"
+  bytes_push src_mut "  // After decrementing end_idx, `i < end_idx` is NO LONGER true!\n"
+  bytes_push src_mut "  if i < end_idx\n"
+  bytes_push src_mut "    return 1\n"
+  bytes_push src_mut "  end\n"
+  bytes_push src_mut "  return 2\n"
+  bytes_push src_mut "end\n"
+  stats = array i64 8
+  assert_eq (ultra_opt_range_stats (bytes_as_ptr src_mut) (bytes_len src_mut) stats 1) 1
+  assert_eq stats[2] 0
+  assert_eq stats[6] 0
+
+  // 2. Signed overflow `i + 1` when `i` can be `INT64_MAX` MUST NOT prove `i + 1 >= i`!
+  src_ovf = bytes_new 1024
+  bytes_push src_ovf "fn f_ovf (i:i64) -> i64 effects(pure)\n"
+  bytes_push src_ovf "  j = i + 1\n"
+  bytes_push src_ovf "  if j >= i\n"
+  bytes_push src_ovf "    return 1\n"
+  bytes_push src_ovf "  end\n"
+  bytes_push src_ovf "  return 0\n"
+  bytes_push src_ovf "end\n"
+  assert_eq (ultra_opt_range_stats (bytes_as_ptr src_ovf) (bytes_len src_ovf) stats 1) 1
+  assert_eq stats[2] 0
+  assert_eq stats[6] 0
+
+  // 3. Forged lower-bound `in_rel_ls` MUST fail `ultra_range_verify_fn`!
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src_mut) (bytes_len src_mut)) 1
+  fid = _ror_find_fn u "f_mut" 5
+  assert (fid >= 0)
+  res:UltraRangeResult = ultra_range_analyze_fn u fid u.fn_effects
+  assert_eq (ultra_range_verify_fn u fid u.fn_effects res) 1
+  in_rls:i64[] = res.in_rel_ls
+  assert (in_rls != 0)
+  in_rls[0] = 1
+  res.verified = 0
+  assert_eq (ultra_range_verify_fn u fid u.fn_effects res) 0
+end
