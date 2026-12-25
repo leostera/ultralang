@@ -1977,6 +1977,16 @@ fn __u_is_literal_zero (c:__UComp, idx) effects(read)
 fn __u_err_bytes (c:__UComp, msg:bytes) effects(read,write,alloc)
   return __u_err c (bytes_as_ptr msg) (bytes_len msg)
 
+// 1 when string literal sid ends inside an unclosed `{`.
+fn __u_str_open_brace (c:__UComp, sid) effects(read)
+  if sid < 0 || sid >= (vec_len c.str_off); return 0; end
+  p = ptr_cast(u8, (bytes_as_ptr c.str_data) + (ptr_read_i64 (vec_ptr c.str_off) (sid << 3)))
+  open = 0
+  for i in 0..(ptr_read_i64 (vec_ptr c.str_len) (sid << 3))
+    if p[i] == '{'; open = 1; elif p[i] == '}'; open = 0; end
+  end
+  return open
+
 // Accepted spelling for a word or symbol that other languages use here, or "".
 fn __u_habit_hint (c:__UComp, ti, out:bytes) effects(read,write,alloc)
   if (__u_tok_eq c ti "null" 4) != 0 || (__u_tok_eq c ti "nil" 3) != 0; bytes_push out " (use 0)"
@@ -1985,6 +1995,9 @@ fn __u_habit_hint (c:__UComp, ti, out:bytes) effects(read,write,alloc)
   elif (__u_tok_eq c ti "loop" 4) != 0; bytes_push out " (use while 1)"
   elif (__u_tok_eq c ti "elsif" 5) != 0 || (__u_tok_eq c ti "elseif" 6) != 0; bytes_push out " (use elif)"
   elif (__u_tok_eq c ti "?" 1) != 0; bytes_push out " (use if c then a else b end)"
+  elif (__u_tok_eq c ti "->" 2) != 0; bytes_push out " (match arms use =>)"
+  elif ti > 0 && (__u_tok_kind c (ti - 1)) == 8 && (__u_str_open_brace c (__u_tok_val c (ti - 1))) != 0
+    bytes_push out " (a string inside {..} ends the literal: assign it to a variable first)"
   end
   return 0
 
@@ -8798,7 +8811,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]; vec_push fargs z0
         elif rcnt == 2
           if raw_k[0] < 3000000 || raw_k[0] >= 4000000
-            __u_err c "map_get on an untyped map: use m[k] or map_get_i64 m k for integers, or type it for text: m = map_new<str, str>" 109
+            __u_err c "map_get on an untyped map: use m[k] or map_get_i64 m k for integers, or type it for text: m = map_new<str, str>" 111
             return 0
           end
           if (__u_expand_map_key c raw_k[0] raw_s[1] raw_sid[1] raw_k[1] pair) == 0; return 0; end
@@ -9931,9 +9944,9 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
       end
       mk_h = 2
       mlen_h = len_s
-    elif c.last_expr_kind == 1 || c.last_str_id != -1
+    elif c.last_expr_kind == 1 || c.last_expr_kind == 19 || c.last_str_id != -1
       mpair = array i64 2
-      __u_expand_slice c scrut c.last_str_id mpair
+      __u_expand_slice c scrut (__u_text_sid c scrut c.last_expr_kind c.last_str_id) mpair
       scrut = mpair[0]
       mlen_h = mpair[1]
       mk_h = 2
@@ -10802,13 +10815,43 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
               pv = __u_sym_get c c.sconst_map pp pl 0
               pi += 1
             else
-              __u_err c "unknown constant or variant in match arm" 40
+              __u_err_tok c "unknown constant or variant in match arm (the default arm is _ =>)" 66 pi
               return 0
             end
             end
           else
-            pv = __u_tok_val c pi
+            __u_err_tok c "match arm on an integer expects a number, a range a..b, or a constant" 69 pi
+            return 0
+          end
+          if got_ev == 0 && pi < arrow_pos && (__u_tok_eq c pi ".." 2) != 0
+            incl = if pi + 1 < arrow_pos && (__u_tok_eq c (pi + 1) "=" 1) != 0 then 1 else 0 end
+            pi += 1 + incl
+            sign = 1
+            if pi < arrow_pos && (__u_tok_eq c pi "-" 1) != 0; sign = -1; pi += 1; end
+            hi = pv
+            if pi < arrow_pos && (__u_tok_kind c pi) == 2
+              hi = sign * (__u_tok_val c pi)
+            elif pi < arrow_pos && (__u_tok_kind c pi) == 1 && (__u_sym_has c c.sconst_map (__u_tok_ptr c pi) (__u_tok_len c pi)) != 0
+              hi = sign * (__u_sym_get c c.sconst_map (__u_tok_ptr c pi) (__u_tok_len c pi) 0)
+            else
+              __u_err c "range in match arm expects an end: a..b or a..=b" 48
+              return 0
+            end
             pi += 1
+            if hi < pv || (hi == pv && incl == 0)
+              __u_err c "range in match arm is empty" 27
+              return 0
+            end
+            lo_s = __u_alloc_tmp c; __u_emit c 1 lo_s pv 0
+            hi_s = __u_alloc_tmp c; __u_emit c 1 hi_s hi 0
+            ge_s = __u_alloc_tmp c; __u_emit c 13 ge_s cfv[m_depth - 1] lo_s
+            lt_s = __u_alloc_tmp c; __u_emit c (10 + incl) lt_s cfv[m_depth - 1] hi_s
+            eq_s = __u_alloc_tmp c; __u_emit c 14 eq_s ge_s lt_s
+          else
+            pv_s = __u_alloc_tmp c
+            __u_emit c 1 pv_s pv 0
+            eq_s = __u_alloc_tmp c
+            __u_emit c 8 eq_s cfv[m_depth - 1] pv_s
           end
           if got_ev != 0
             if mk == 0
@@ -10833,10 +10876,6 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             end
             sb_cur[rel_v] = 1
           end
-          pv_s = __u_alloc_tmp c
-          __u_emit c 1 pv_s pv 0
-          eq_s = __u_alloc_tmp c
-          __u_emit c 8 eq_s cfv[m_depth - 1] pv_s
           if acc_eq < 0
             acc_eq = eq_s
           else
@@ -11957,6 +11996,11 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           end
           return 0
         end
+      end
+      cfs_m:vec = c.cf_stmt
+      if (mk == 0 || mk == 2) && mwild == 0 && depth <= (vec_len cfs_m) && cfs_m[depth - 1] == 0
+        __u_err c "match used as a value needs a default arm: _ => value" 53
+        return 0
       end
       is_exh_m = if mwild != 0 || mk == 1 || mk == 3 || mk == 4 || mk == 5 then 1 else 0 end
       __u_lin_cf_end c is_exh_m
