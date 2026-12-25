@@ -1,14 +1,37 @@
-// 100% UltraLang Cloudflare Worker exercising pkg-proxy capabilities (`examples/workers_proxy_caps/main.ultra`):
+// 100% UltraLang Cloudflare Worker exercising pkg-proxy & async continuation capabilities:
 //   - Arbitrary binary responses (`cf_resp_bytes`, `cf_resp_alloc`, 1 MiB non-UTF-8 payloads)
-//   - Binary request body echo (`POST /echo`, up to 1 MiB+)
-//   - `HEAD` handling, `If-None-Match` -> 304, custom response headers (`ETag`, `Cache-Control`, `X-Ultra-DirHash`, `Location`)
-//   - Query param parsing (`?since=&limit=`), status helpers (304/410/429/500/302)
-//   - Binary KV `get` (`CF_KV_GET_BYTES`), binary R2 `get`, and `CF_ACT_AI` (`CF_AI_RUN`)
+//   - Binary request body echo (`POST /echo`), direct binary PUT (`PUT /r2-put/<k>`, `PUT /kv-put/<k>`)
+//   - Byte-range R2 GET (`GET /r2-range/<k>?off=&len=` -> 206 Partial Content)
+//   - `HEAD` handling, `If-None-Match` -> 304, custom response headers, query parsing, 410/429/500/302
+//   - Multi-step async continuation (`GET /proxy/<key>?upstream=<url>[&bg=1]`):
+//       R2 get -> on miss, outbound `cf_fetch_start` (allowlist headers, timeout, 5xx->502)
+//              -> R2 put (sync step 3 or `ctx.waitUntil` background when `bg=1`) -> 200
+//   - Binary KV `get`, binary R2 `get`, and `CF_ACT_AI` (`CF_AI_RUN`)
 
 use cf/worker
 use cf/kv
 use cf/r2
 use cf/ai
+use cf/async
+
+state ProxyCtx
+reg pctx_key_ptr 0..4294967295 0
+reg pctx_key_len 0..1024 0
+reg pctx_up_ptr 0..4294967295 0
+reg pctx_up_len 0..2048 0
+reg pctx_bg 0..1 0
+reg pctx_body_ptr 0..4294967295 0
+reg pctx_body_len 0..67108864 0
+reg pctx_auth_ptr 0..4294967295 0
+reg pctx_auth_len 0..512 0
+
+fn _pctx_ensure () -> i64 effects(write,alloc,state,trap)
+  if (reg_get pctx_key_ptr) == 0
+    reg_set pctx_key_ptr (buf_alloc 1024)
+    reg_set pctx_up_ptr (buf_alloc 2048)
+    reg_set pctx_auth_ptr (buf_alloc 512)
+  end
+  return 0
 
 fn _parse_u64 (p:ptr u8, n:i64) -> i64 effects(read,trap)
   if n <= 0
@@ -23,6 +46,38 @@ fn _parse_u64 (p:ptr u8, n:i64) -> i64 effects(read,trap)
     v = v * 10 + (c - 48)
   end
   return v
+
+fn _hex_val (c:i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57
+    return c - 48
+  end
+  if c >= 65 && c <= 70
+    return c - 55
+  end
+  if c >= 97 && c <= 102
+    return c - 87
+  end
+  return -1
+
+fn _url_decode_in_place (p:ptr u8, n:i64) -> i64 effects(read,write,trap)
+  r = 0
+  w = 0
+  while r < n
+    if p[r] == 37 && (r + 2) < n
+      hi = _hex_val (p[r + 1])
+      lo = _hex_val (p[r + 2])
+      if hi >= 0 && lo >= 0
+        p[w] = (hi * 16) + lo
+        w += 1
+        r += 3
+        continue
+      end
+    end
+    p[w] = p[r]
+    w += 1
+    r += 1
+  end
+  return w
 
 fn _fmt_i64_buf (out:ptr u8, v0:i64) -> i64 effects(write,trap)
   if v0 <= 0
@@ -44,9 +99,53 @@ fn _fmt_i64_buf (out:ptr u8, v0:i64) -> i64 effects(write,trap)
 
 fn worker_fetch (path_len:i64) -> i64 effects(read,write,alloc,state,trap)
   cf_worker_init
+  cf_async_reset
   p = cf_worker_req_ptr
   n = path_len
   tmp = ptr_cast(u8, buf_alloc 128)
+
+  // Multi-step async proxy: GET /proxy/<key>?upstream=<url>[&bg=1]
+  if (cf_path_starts_with p 0 n "/proxy/" 7) != 0 && n > 7
+    _pctx_ensure
+    klen = if (n - 7) > 1024 then 1024 else n - 7 end
+    kp = ptr_cast(u8, reg_get pctx_key_ptr)
+    for i in 0..klen
+      kp[i] = p[7 + i]
+    end
+    reg_set pctx_key_len klen
+
+    up = ptr_cast(u8, reg_get pctx_up_ptr)
+    ulen0 = cf_req_query_get "upstream" up 2048
+    ulen = if ulen0 > 0 then _url_decode_in_place up ulen0 else 0 end
+    reg_set pctx_up_len ulen
+
+    bgl = cf_req_query_get "bg" tmp 8
+    reg_set pctx_bg (if bgl == 1 && tmp[0] == 49 then 1 else 0 end)
+
+    ap = ptr_cast(u8, reg_get pctx_auth_ptr)
+    al = cf_req_header_get "Authorization" ap 480
+    reg_set pctx_auth_len (if al > 0 then al else 0 end)
+
+    cf_async_set_step 1
+    return cf_r2_get_async "BIN_R2" kp klen
+  end
+
+  // Direct binary PUT -> R2 / KV and Range GET -> R2 (206)
+  if (cf_path_starts_with p 0 n "/r2-put/" 8) != 0 && n > 8
+    return cf_r2_put_bytes "BIN_R2" p 8 (n - 8) "application/octet-stream"
+  end
+
+  if (cf_path_starts_with p 0 n "/kv-put/" 8) != 0 && n > 8
+    return cf_kv_put_bytes "BIN_KV" p 8 (n - 8)
+  end
+
+  if (cf_path_starts_with p 0 n "/r2-range/" 10) != 0 && n > 10
+    o_len = cf_req_query_get "off" tmp 32
+    off = if o_len > 0 then _parse_u64 tmp o_len else 0 end
+    l_len = cf_req_query_get "len" tmp 32
+    rlen = if l_len > 0 then _parse_u64 tmp l_len else 64 end
+    return cf_r2_get_range "BIN_R2" p 10 (n - 10) off rlen
+  end
 
   if (cf_path_eq p 0 n "/binary" 7) != 0
     qlen = cf_req_query_get "size" tmp 32
@@ -144,6 +243,124 @@ fn worker_fetch (path_len:i64) -> i64 effects(read,write,alloc,state,trap)
 
   return cf_worker_respond_404 p 0 n
 
+fn worker_resume (handle:i64) -> i64 effects(read,write,alloc,state,trap)
+  step = cf_async_step
+  pst = cf_fetch_poll handle
+  sc = cf_fetch_resp_status
+
+  // Step 1: R2 GET completed
+  if step == 1
+    if pst == (CF_ASYNC_DONE) && sc == 200
+      bl = cf_fetch_resp_body_len
+      bp = cf_fetch_resp_body_ptr
+      out = cf_resp_alloc bl
+      if bl > 0 && bp != 0
+        src = ptr_cast(u8, bp)
+        for i in 0..bl
+          out[i] = src[i]
+        end
+      end
+      cf_http_reset
+      cf_resp_status_set 200
+      cf_resp_content_type "application/octet-stream"
+      cf_resp_header "X-Cache" "HIT"
+      cf_resp_bytes out bl
+      return CF_ACT_RESPOND
+    end
+    // Cache miss -> outbound fetch to upstream
+    ulen = reg_get pctx_up_len
+    if ulen <= 0
+      cf_resp_text 404 "cache miss and no upstream\n"
+      return CF_ACT_RESPOND
+    end
+    up = ptr_cast(u8, reg_get pctx_up_ptr)
+    hdr_buf = ptr_cast(u8, buf_alloc 544)
+    hlen = 0
+    al = reg_get pctx_auth_len
+    if al > 0
+      ap = ptr_cast(u8, reg_get pctx_auth_ptr)
+      pfx:ptr u8 = "Authorization: "
+      for i in 0..15
+        hdr_buf[i] = pfx[i]
+      end
+      for j in 0..al
+        hdr_buf[15 + j] = ap[j]
+      end
+      hdr_buf[15 + al] = 10
+      hdr_buf[16 + al] = 0
+      hlen = 16 + al
+    else
+      hdr_buf[0] = 0
+    end
+    cf_async_set_step 2
+    _ = cf_fetch_start up ulen "GET" hdr_buf 0 0 5000
+    return CF_ACT_ASYNC
+  end
+
+  // Step 2: Outbound fetch completed
+  if step == 2
+    if pst == (CF_ASYNC_ERR)
+      err_st = if sc == 504 then 504 else 502 end
+      cf_resp_text err_st "upstream network error\n"
+      return CF_ACT_RESPOND
+    end
+    if sc >= 500
+      cf_resp_text 502 "upstream 5xx -> 502\n"
+      cf_resp_header "X-Upstream-Status" "500"
+      return CF_ACT_RESPOND
+    end
+    if sc != 200
+      cf_resp_text sc "upstream non-200\n"
+      return CF_ACT_RESPOND
+    end
+    bl = cf_fetch_resp_body_len
+    bp = cf_fetch_resp_body_ptr
+    out = cf_resp_alloc bl
+    if bl > 0 && bp != 0
+      src = ptr_cast(u8, bp)
+      for i in 0..bl
+        out[i] = src[i]
+      end
+    end
+    reg_set pctx_body_ptr out
+    reg_set pctx_body_len bl
+
+    kp = ptr_cast(u8, reg_get pctx_key_ptr)
+    klen = reg_get pctx_key_len
+
+    // Background waitUntil R2 write mode (`?bg=1`)
+    if (reg_get pctx_bg) != 0
+      cf_wait_until_begin
+      cf_wait_until_r2_put "BIN_R2" kp klen out bl "application/octet-stream"
+      _ = cf_wait_until_end
+      cf_http_reset
+      cf_resp_status_set 200
+      cf_resp_content_type "application/octet-stream"
+      cf_resp_header "X-Cache" "MISS-BG"
+      cf_resp_bytes out bl
+      return CF_ACT_RESPOND
+    end
+
+    // Synchronous R2 put before responding (step 3)
+    cf_async_set_step 3
+    return cf_r2_put_bytes_async "BIN_R2" kp klen out bl "application/octet-stream"
+  end
+
+  // Step 3: Synchronous R2 PUT completed -> serve cached bytes
+  if step == 3
+    out = ptr_cast(u8, reg_get pctx_body_ptr)
+    bl = reg_get pctx_body_len
+    cf_http_reset
+    cf_resp_status_set 200
+    cf_resp_content_type "application/octet-stream"
+    cf_resp_header "X-Cache" "MISS"
+    cf_resp_bytes out bl
+    return CF_ACT_RESPOND
+  end
+
+  cf_resp_500 "invalid async step\n"
+  return CF_ACT_RESPOND
+
 fn _put_path (s:ptr u8) -> i64 effects(read,write,alloc,state,trap)
   n = cf_cstr_len s
   dst = cf_worker_req_ptr
@@ -159,6 +376,7 @@ fn main () -> i64 effects(read,write,alloc,state,trap)
   if (worker_fetch (_put_path "/gone")) != (CF_ACT_RESPOND); return 4; end
   if (cf_resp_status) != 410; return 5; end
   if (worker_fetch (_put_path "/ai")) != (CF_AI_RUN); return 6; end
+  if (worker_fetch (_put_path "/proxy/pkg.tgz")) != (CF_ACT_ASYNC); return 7; end
   return 0
 
 test workers_proxy_caps_basic
@@ -176,3 +394,8 @@ test workers_proxy_caps_basic
   assert_eq (worker_fetch (_put_path "/ai")) (CF_AI_RUN)
   assert_eq (worker_fetch (_put_path "/kv-bin/a.tgz")) (CF_KV_GET_BYTES)
   assert_eq (worker_fetch (_put_path "/r2-bin/a.tgz")) (CF_R2_GET)
+  assert_eq (worker_fetch (_put_path "/r2-put/a.tgz")) (CF_R2_PUT_BYTES)
+  assert_eq (worker_fetch (_put_path "/kv-put/a.tgz")) (CF_KV_PUT_BYTES)
+  assert_eq (worker_fetch (_put_path "/r2-range/a.tgz")) (CF_R2_GET_RANGE)
+  assert_eq (worker_fetch (_put_path "/proxy/a.tgz")) (CF_ACT_ASYNC)
+  assert_eq (cf_async_op) (CF_OP_R2_GET)

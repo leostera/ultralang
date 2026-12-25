@@ -1,0 +1,463 @@
+// UltraLang Cloudflare Workers Multi-Step Async Continuation, Outbound Fetch,
+// Binary R2/KV Ops, and `ctx.waitUntil` Background Work (`use cf/async`)
+//
+// Zero-WASI, zero-extern state-machine continuation protocol:
+//   1. `worker_fetch` stages an async op (`cf_r2_get_async`, `cf_fetch`,
+//      `cf_r2_put_bytes_async`, `cf_kv_put_bytes_async`, etc.) and returns `CF_ACT_ASYNC` (60).
+//   2. The generated JS shim executes the op asynchronously, writes the result
+//      into Wasm via `cf_async_set_result(...)`, and calls `worker_resume(handle)`.
+//   3. `worker_resume` inspects `cf_async_step()` / `cf_fetch_poll(handle)` /
+//      `cf_fetch_resp_status()` / `cf_fetch_resp_body_*()`, either staging the
+//      next async step (returning `CF_ACT_ASYNC`) or writing the final HTTP
+//      response (`cf_resp_*`, optionally queuing `cf_wait_until_*`) and returning `CF_ACT_RESPOND` (0).
+
+use ./http
+use ./worker
+
+const CF_ACT_ASYNC = 60
+
+const CF_ASYNC_IDLE = 0
+const CF_ASYNC_PENDING = 1
+const CF_ASYNC_DONE = 2
+const CF_ASYNC_ERR = 3
+
+const CF_OP_FETCH = 1
+const CF_OP_R2_GET = 2
+const CF_OP_R2_GET_RANGE = 3
+const CF_OP_R2_PUT_BYTES = 4
+const CF_OP_R2_HEAD = 5
+const CF_OP_R2_DELETE = 6
+const CF_OP_R2_LIST = 7
+const CF_OP_KV_GET_BYTES = 8
+const CF_OP_KV_PUT_BYTES = 9
+
+const CF_WU_R2_PUT = 1
+const CF_WU_KV_PUT = 2
+
+const CF_ASYNC_ARGS_CAP = 8192
+const CF_ASYNC_META_CAP = 4096
+const CF_FETCH_DEFAULT_TIMEOUT_MS = 10000
+const CF_FETCH_MAX_TIMEOUT_MS = 30000
+
+state CfAsyncState
+reg cf_as_args_ptr 0..4294967295 0
+reg cf_as_args_len 0..8192 0
+reg cf_as_res_meta_ptr 0..4294967295 0
+reg cf_as_res_meta_len 0..4096 0
+reg cf_as_res_slab_ptr 0..4294967295 0
+reg cf_as_res_slab_cap 0..67108864 0
+reg cf_as_data_ptr 0..4294967295 0
+reg cf_as_data_len 0..67108864 0
+reg cf_as_res_body_ptr 0..4294967295 0
+reg cf_as_res_body_len 0..67108864 0
+reg cf_as_handle 0..4294967295 0
+reg cf_as_op 0..31 0
+reg cf_as_state 0..7 0
+reg cf_as_status 0..999 0
+reg cf_as_step 0..255 0
+reg cf_wu_args_ptr 0..4294967295 0
+reg cf_wu_args_len 0..4096 0
+reg cf_wu_data_ptr 0..4294967295 0
+reg cf_wu_data_len 0..67108864 0
+reg cf_wu_op 0..15 0
+reg cf_wu_count 0..1 0
+
+fn _cf_as_ensure () -> i64 effects(write,alloc,state,trap)
+  if (reg_get cf_as_args_ptr) == 0
+    reg_set cf_as_args_ptr (buf_alloc (CF_ASYNC_ARGS_CAP))
+    reg_set cf_as_res_meta_ptr (buf_alloc (CF_ASYNC_META_CAP))
+    reg_set cf_wu_args_ptr (buf_alloc (CF_HDRS_CAP))
+  end
+  return 0
+
+fn cf_async_reset () -> i64 effects(write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_as_args_len 0
+  reg_set cf_as_res_meta_len 0
+  reg_set cf_as_data_ptr 0
+  reg_set cf_as_data_len 0
+  reg_set cf_as_res_body_ptr 0
+  reg_set cf_as_res_body_len 0
+  reg_set cf_as_op 0
+  reg_set cf_as_state (CF_ASYNC_IDLE)
+  reg_set cf_as_status 0
+  reg_set cf_as_step 0
+  reg_set cf_wu_args_len 0
+  reg_set cf_wu_data_ptr 0
+  reg_set cf_wu_data_len 0
+  reg_set cf_wu_op 0
+  reg_set cf_wu_count 0
+  return 0
+
+fn cf_async_handle () -> i64 effects(state)
+  return reg_get cf_as_handle
+
+fn cf_async_op () -> i64 effects(state)
+  return reg_get cf_as_op
+
+fn cf_async_step () -> i64 effects(state)
+  return reg_get cf_as_step
+
+fn cf_async_set_step (step:i64) -> i64 effects(write,state)
+  s = if step < 0 then 0 elif step > 255 then 255 else step end
+  reg_set cf_as_step s
+  return s
+
+fn cf_async_args_buf () -> ptr u8 effects(write,alloc,state,trap)
+  _cf_as_ensure
+  return ptr_cast(u8, reg_get cf_as_args_ptr)
+
+fn cf_async_args_len () -> i64 effects(state)
+  return reg_get cf_as_args_len
+
+fn cf_async_data_ptr () -> ptr? u8 effects(state)
+  p = reg_get cf_as_data_ptr
+  if p == 0
+    return 0
+  end
+  return ptr_cast(u8, p)
+
+fn cf_async_data_len () -> i64 effects(state)
+  return reg_get cf_as_data_len
+
+fn cf_async_res_meta_buf () -> ptr u8 effects(write,alloc,state,trap)
+  _cf_as_ensure
+  return ptr_cast(u8, reg_get cf_as_res_meta_ptr)
+
+// Reusable slab for incoming async response bodies (zero leak across repeated requests).
+fn cf_async_result_alloc (n:i64) -> ptr u8 effects(write,alloc,state,trap)
+  need = if n <= 0 then 16 else n end
+  if need <= (reg_get cf_as_res_slab_cap) && (reg_get cf_as_res_slab_ptr) != 0
+    return ptr_cast(u8, reg_get cf_as_res_slab_ptr)
+  end
+  p = buf_alloc need
+  reg_set cf_as_res_slab_ptr p
+  reg_set cf_as_res_slab_cap need
+  return ptr_cast(u8, p)
+
+// Called by generated shim when an async op settles before invoking `worker_resume(handle)`.
+fn cf_async_set_result (handle:i64, st:i64, status:i64, meta_len:i64, body_ptr:ptr? u8, body_len:i64) -> i64 effects(write,alloc,state,trap)
+  _cf_as_ensure
+  if handle != (reg_get cf_as_handle)
+    return 1
+  end
+  s = if st < 0 then 0 elif st > 7 then 3 else st end
+  sc = if status < 0 then 0 elif status > 999 then 500 else status end
+  ml = if meta_len < 0 then 0 elif meta_len > (CF_ASYNC_META_CAP) then CF_ASYNC_META_CAP else meta_len end
+  bl = if body_len < 0 then 0 elif body_len > 67108864 then 67108864 else body_len end
+  reg_set cf_as_state s
+  reg_set cf_as_status sc
+  reg_set cf_as_res_meta_len ml
+  reg_set cf_as_res_body_ptr body_ptr
+  reg_set cf_as_res_body_len bl
+  return 0
+
+fn _cf_as_args_byte (b:i64) -> i64 effects(write,state,trap)
+  n = reg_get cf_as_args_len
+  if n < (CF_ASYNC_ARGS_CAP)
+    p = ptr_cast(u8, reg_get cf_as_args_ptr)
+    p[n] = b
+    reg_set cf_as_args_len (n + 1)
+  end
+  return 0
+
+fn _cf_as_args_cstr (s:ptr? u8) -> i64 effects(read,write,state,trap)
+  if s == 0
+    return 0
+  end
+  p = ptr_cast(u8, s)
+  i = 0
+  while p[i] != 0
+    _cf_as_args_byte (p[i])
+    i += 1
+  end
+  return i
+
+fn _cf_as_args_mem (p:ptr u8, off:i64, n:i64) -> i64 effects(read,write,state,trap)
+  if n <= 0
+    return 0
+  end
+  for i in 0..n
+    _cf_as_args_byte (p[off + i])
+  end
+  return n
+
+fn _cf_as_args_i64 (v0:i64) -> i64 effects(write,state,trap)
+  v = v0
+  if v < 0
+    _cf_as_args_byte 45
+    v = 0 - v
+  end
+  if v == 0
+    _cf_as_args_byte 48
+    return 0
+  end
+  d = 1
+  while (v / d) >= 10
+    d = d * 10
+  end
+  while d > 0
+    _cf_as_args_byte (48 + ((v / d) % 10))
+    d = d / 10
+  end
+  return 0
+
+fn _cf_as_stage (op:i64, data_p:ptr? u8, data_l:i64) -> i64 effects(write,alloc,state,trap)
+  _cf_as_ensure
+  h = (reg_get cf_as_handle) + 1
+  if h <= 0 || h > 4000000000
+    h = 1
+  end
+  dl = if data_l < 0 then 0 elif data_l > 67108864 then 67108864 else data_l end
+  reg_set cf_as_handle h
+  reg_set cf_as_op op
+  reg_set cf_as_state (CF_ASYNC_PENDING)
+  reg_set cf_as_status 0
+  reg_set cf_as_res_meta_len 0
+  reg_set cf_as_res_body_ptr 0
+  reg_set cf_as_res_body_len 0
+  reg_set cf_as_data_ptr data_p
+  reg_set cf_as_data_len dl
+  return h
+
+// --- Outbound fetch API ---
+
+fn cf_fetch_start (url_p:ptr u8, url_l:i64, method:ptr u8, hdrs:ptr? u8, body_p:ptr? u8, body_l:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_as_args_len 0
+  tmo = if timeout_ms <= 0 then CF_FETCH_DEFAULT_TIMEOUT_MS elif timeout_ms > (CF_FETCH_MAX_TIMEOUT_MS) then CF_FETCH_MAX_TIMEOUT_MS else timeout_ms end
+  _cf_as_args_mem url_p 0 url_l
+  _cf_as_args_byte 10
+  _cf_as_args_cstr method
+  _cf_as_args_byte 10
+  _cf_as_args_i64 tmo
+  _cf_as_args_byte 10
+  if hdrs != 0 && (cf_cstr_len hdrs) > 0
+    _cf_as_args_cstr hdrs
+  end
+  return _cf_as_stage (CF_OP_FETCH) body_p body_l
+
+fn cf_fetch (url:ptr u8, method:ptr u8, hdrs:ptr? u8, body_p:ptr? u8, body_l:i64) -> i64 effects(read,write,alloc,state,trap)
+  _ = cf_fetch_start url (cf_cstr_len url) method hdrs body_p body_l (CF_FETCH_DEFAULT_TIMEOUT_MS)
+  return CF_ACT_ASYNC
+
+fn cf_fetch_poll (handle:i64) -> i64 effects(state)
+  if handle != (reg_get cf_as_handle)
+    return CF_ASYNC_ERR
+  end
+  return reg_get cf_as_state
+
+fn cf_fetch_resp_status () -> i64 effects(state)
+  return reg_get cf_as_status
+
+fn cf_fetch_resp_body_ptr () -> ptr? u8 effects(state)
+  p = reg_get cf_as_res_body_ptr
+  if p == 0
+    return 0
+  end
+  return ptr_cast(u8, p)
+
+fn cf_fetch_resp_body_len () -> i64 effects(state)
+  return reg_get cf_as_res_body_len
+
+fn cf_fetch_resp_hdrs_ptr () -> ptr u8 effects(write,alloc,state,trap)
+  return cf_async_res_meta_buf
+
+fn cf_fetch_resp_hdrs_len () -> i64 effects(state)
+  return reg_get cf_as_res_meta_len
+
+fn _cf_as_lower (b:i64) -> i64 effects(pure)
+  return if b >= 65 && b <= 90 then b + 32 else b end
+
+fn cf_fetch_resp_header_get (name:ptr u8, out_p:ptr u8, cap:i64) -> i64 effects(read,write,state,trap)
+  nl = cf_cstr_len name
+  ml = reg_get cf_as_res_meta_len
+  if ml <= 0 || nl <= 0 || cap <= 0
+    return -1
+  end
+  mp = ptr_cast(u8, reg_get cf_as_res_meta_ptr)
+  pos = 0
+  while pos < ml
+    end_p = pos
+    while end_p < ml && mp[end_p] != 10
+      end_p += 1
+    end
+    col = -1
+    for j in pos..end_p
+      if mp[j] == 58
+        col = j
+        break
+      end
+    end
+    if col >= 0 && (col - pos) == nl
+      ok = 1
+      for k in 0..nl
+        if (_cf_as_lower (mp[pos + k])) != (_cf_as_lower (name[k]))
+          ok = 0
+          break
+        end
+      end
+      if ok != 0
+        vs = col + 1
+        while vs < end_p && mp[vs] == 32
+          vs += 1
+        end
+        vlen = end_p - vs
+        clip = if vlen > cap then cap else vlen end
+        for m in 0..clip
+          out_p[m] = mp[vs + m]
+        end
+        return clip
+      end
+    end
+    pos = end_p + 1
+  end
+  return -1
+
+// --- Async R2 & KV continuation operations ---
+
+fn cf_r2_get_async (binding:ptr u8, key_p:ptr u8, key_l:i64) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_as_args_len 0
+  _cf_as_args_cstr binding
+  _cf_as_args_byte 10
+  _cf_as_args_mem key_p 0 key_l
+  _ = _cf_as_stage (CF_OP_R2_GET) 0 0
+  return CF_ACT_ASYNC
+
+fn cf_r2_get_range_async (binding:ptr u8, key_p:ptr u8, key_l:i64, off:i64, len:i64) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_as_args_len 0
+  _cf_as_args_cstr binding
+  _cf_as_args_byte 10
+  _cf_as_args_mem key_p 0 key_l
+  _cf_as_args_byte 10
+  _cf_as_args_i64 off
+  _cf_as_args_byte 10
+  _cf_as_args_i64 len
+  _ = _cf_as_stage (CF_OP_R2_GET_RANGE) 0 0
+  return CF_ACT_ASYNC
+
+fn cf_r2_put_bytes_async (binding:ptr u8, key_p:ptr u8, key_l:i64, body_p:ptr? u8, body_l:i64, content_type:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_as_args_len 0
+  _cf_as_args_cstr binding
+  _cf_as_args_byte 10
+  _cf_as_args_mem key_p 0 key_l
+  _cf_as_args_byte 10
+  _cf_as_args_cstr content_type
+  _ = _cf_as_stage (CF_OP_R2_PUT_BYTES) body_p body_l
+  return CF_ACT_ASYNC
+
+fn cf_kv_get_bytes_async (binding:ptr u8, key_p:ptr u8, key_l:i64) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_as_args_len 0
+  _cf_as_args_cstr binding
+  _cf_as_args_byte 10
+  _cf_as_args_mem key_p 0 key_l
+  _ = _cf_as_stage (CF_OP_KV_GET_BYTES) 0 0
+  return CF_ACT_ASYNC
+
+fn cf_kv_put_bytes_async (binding:ptr u8, key_p:ptr u8, key_l:i64, body_p:ptr? u8, body_l:i64) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_as_args_len 0
+  _cf_as_args_cstr binding
+  _cf_as_args_byte 10
+  _cf_as_args_mem key_p 0 key_l
+  _ = _cf_as_stage (CF_OP_KV_PUT_BYTES) body_p body_l
+  return CF_ACT_ASYNC
+
+// --- Background `ctx.waitUntil(...)` staging ---
+
+fn _cf_wu_byte (b:i64) -> i64 effects(write,state,trap)
+  n = reg_get cf_wu_args_len
+  if n < (CF_HDRS_CAP)
+    p = ptr_cast(u8, reg_get cf_wu_args_ptr)
+    p[n] = b
+    reg_set cf_wu_args_len (n + 1)
+  end
+  return 0
+
+fn _cf_wu_cstr (s:ptr? u8) -> i64 effects(read,write,state,trap)
+  if s == 0
+    return 0
+  end
+  p = ptr_cast(u8, s)
+  i = 0
+  while p[i] != 0
+    _cf_wu_byte (p[i])
+    i += 1
+  end
+  return i
+
+fn _cf_wu_mem (p:ptr u8, off:i64, n:i64) -> i64 effects(read,write,state,trap)
+  if n <= 0
+    return 0
+  end
+  for i in 0..n
+    _cf_wu_byte (p[off + i])
+  end
+  return n
+
+fn cf_wait_until_begin () -> i64 effects(write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_wu_args_len 0
+  reg_set cf_wu_data_ptr 0
+  reg_set cf_wu_data_len 0
+  reg_set cf_wu_op 0
+  reg_set cf_wu_count 0
+  return 0
+
+fn cf_wait_until_r2_put (binding:ptr u8, key_p:ptr u8, key_l:i64, body_p:ptr? u8, body_l:i64, content_type:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_wu_args_len 0
+  _cf_wu_cstr binding
+  _cf_wu_byte 10
+  _cf_wu_mem key_p 0 key_l
+  _cf_wu_byte 10
+  _cf_wu_cstr content_type
+  dl = if body_l < 0 then 0 elif body_l > 67108864 then 67108864 else body_l end
+  reg_set cf_wu_data_ptr body_p
+  reg_set cf_wu_data_len dl
+  reg_set cf_wu_op (CF_WU_R2_PUT)
+  reg_set cf_wu_count 1
+  return 0
+
+fn cf_wait_until_kv_put (binding:ptr u8, key_p:ptr u8, key_l:i64, body_p:ptr? u8, body_l:i64) -> i64 effects(read,write,alloc,state,trap)
+  _cf_as_ensure
+  reg_set cf_wu_args_len 0
+  _cf_wu_cstr binding
+  _cf_wu_byte 10
+  _cf_wu_mem key_p 0 key_l
+  dl = if body_l < 0 then 0 elif body_l > 67108864 then 67108864 else body_l end
+  reg_set cf_wu_data_ptr body_p
+  reg_set cf_wu_data_len dl
+  reg_set cf_wu_op (CF_WU_KV_PUT)
+  reg_set cf_wu_count 1
+  return 0
+
+fn cf_wait_until_end () -> i64 effects(state)
+  return reg_get cf_wu_count
+
+fn cf_wait_until_count () -> i64 effects(state)
+  return reg_get cf_wu_count
+
+fn cf_wait_until_op () -> i64 effects(state)
+  return reg_get cf_wu_op
+
+fn cf_wait_until_args_buf () -> ptr u8 effects(write,alloc,state,trap)
+  _cf_as_ensure
+  return ptr_cast(u8, reg_get cf_wu_args_ptr)
+
+fn cf_wait_until_args_len () -> i64 effects(state)
+  return reg_get cf_wu_args_len
+
+fn cf_wait_until_data_ptr () -> ptr? u8 effects(state)
+  p = reg_get cf_wu_data_ptr
+  if p == 0
+    return 0
+  end
+  return ptr_cast(u8, p)
+
+fn cf_wait_until_data_len () -> i64 effects(state)
+  return reg_get cf_wu_data_len

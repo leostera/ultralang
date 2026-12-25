@@ -10,6 +10,7 @@ use ./r2
 use ./d1
 use ./queues
 use ./ai
+use ./async
 use ./bundle
 
 fn _cf_test_put_req (s:ptr u8) -> i64 effects(read,write,alloc,state,trap)
@@ -190,18 +191,72 @@ test cf_bundle_renders_spec_v1_with_security_defaults
   wn = cf_bundle_render_worker_config w spec
   assert (wn > 300)
 
-  s = bytes_new 8192
+  s = bytes_new 16384
   sn = cf_bundle_render_shim s spec
   assert (sn > 2500)
-  assert (sn < 8192)
-  assert ((mem_find (bytes_as_ptr s) sn "act >= 10 && act <= 14" 22) >= 0)
-  assert ((mem_find (bytes_as_ptr s) sn "act >= 20 && act <= 24" 22) >= 0)
+  assert (sn < 16384)
+  assert ((mem_find (bytes_as_ptr s) sn "act >= 10 && act <= 15" 22) >= 0)
+  assert ((mem_find (bytes_as_ptr s) sn "act >= 20 && act <= 26" 22) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "act >= 30 && act <= 33" 22) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "act === 40 || act === 41" 24) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "act === 50" 10) >= 0)
+  assert ((mem_find (bytes_as_ptr s) sn "act === 60 && x.worker_resume" 29) >= 0)
+  assert ((mem_find (bytes_as_ptr s) sn "ALLOW_HDRS" 10) >= 0)
+  assert ((mem_find (bytes_as_ptr s) sn "scheduleWaitUntil" 17) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "extends DurableObject" 21) >= 0)
   assert ((mem_find (bytes_as_ptr w) wn "\"workersDev\": false" 19) >= 0)
   assert ((mem_find (bytes_as_ptr w) wn "\"previewUrls\": false" 20) >= 0)
+
+test cf_async_continuation_fetch_and_wait_until
+  cf_async_reset
+  assert_eq (cf_async_step) 0
+  cf_async_set_step 2
+  assert_eq (cf_async_step) 2
+
+  url:ptr u8 = "https://upstream.example/pkg.tgz"
+  h = cf_fetch_start url 32 "GET" "If-None-Match: \"v1\"\nAuthorization: Bearer tok\n" 0 0 5000
+  assert (h >= 1)
+  assert_eq (cf_fetch_poll h) (CF_ASYNC_PENDING)
+  assert_eq (cf_async_op) (CF_OP_FETCH)
+  assert ((mem_find (cf_async_args_buf) (cf_async_args_len) "5000\nIf-None-Match" 18) >= 0)
+
+  // Deliver async result with response headers + binary body
+  meta:ptr u8 = "etag: \"u-v1\"\ncontent-type: application/gzip\n"
+  ml = cf_cstr_len meta
+  mp = cf_async_res_meta_buf
+  for i in 0..ml
+    mp[i] = meta[i]
+  end
+  rb = cf_async_result_alloc 4
+  rb[0] = 31
+  rb[1] = 139
+  rb[2] = 8
+  rb[3] = 0
+  assert_eq (cf_async_set_result h (CF_ASYNC_DONE) 200 ml rb 4) 0
+  assert_eq (cf_fetch_poll h) (CF_ASYNC_DONE)
+  assert_eq (cf_fetch_resp_status) 200
+  assert_eq (cf_fetch_resp_body_len) 4
+  assert_eq (cf_fetch_resp_body_ptr) rb
+
+  hbuf = ptr_cast(u8, buf_alloc 64)
+  hl = cf_fetch_resp_header_get "ETag" hbuf 64
+  assert_eq hl 6
+  assert_eq (cf_path_eq hbuf 0 hl "\"u-v1\"" 6) 1
+
+  // Stage R2 async & waitUntil background write
+  key:ptr u8 = "pkg/a.tgz"
+  assert_eq (cf_r2_get_async "BIN_R2" key 9) (CF_ACT_ASYNC)
+  assert_eq (cf_async_op) (CF_OP_R2_GET)
+  assert_eq (cf_r2_put_bytes_async "BIN_R2" key 9 rb 4 "application/gzip") (CF_ACT_ASYNC)
+  assert_eq (cf_async_op) (CF_OP_R2_PUT_BYTES)
+  assert_eq (cf_async_data_len) 4
+
+  cf_wait_until_begin
+  cf_wait_until_r2_put "BIN_R2" key 9 rb 4 "application/gzip"
+  assert_eq (cf_wait_until_end) 1
+  assert_eq (cf_wait_until_count) 1
+  assert_eq (cf_wait_until_op) (CF_WU_R2_PUT)
+  assert_eq (cf_wait_until_data_len) 4
 
 test cf_bundle_non_do_worker_omits_do_class
   spec:CfBundleSpec = cf_bundle_spec_new "0f436d2aabf1f872be90b8dd9d5715e6" "ultra-kv-worker" "2026-04-01" "ultra.leostera.dev/_spike/kv/*" "leostera.dev" "" "" "worker.wasm" ".cloudflare/output"
@@ -227,7 +282,7 @@ test cf_bundle_non_do_worker_omits_do_class
   assert ((mem_find (bytes_as_ptr w) wn "\"workersDev\": false" 19) >= 0)
   assert ((mem_find (bytes_as_ptr w) wn "\"previewUrls\": false" 20) >= 0)
 
-  s = bytes_new 8192
+  s = bytes_new 16384
   sn = cf_bundle_render_shim s spec
   assert (sn > 2500)
   assert ((mem_find (bytes_as_ptr s) sn "DurableObject" 13) < 0)
@@ -235,7 +290,7 @@ test cf_bundle_non_do_worker_omits_do_class
 
   // Opt-in ptr_i32 drops BigInt Number() conversion on pointer returns
   cf_bundle_set_ptr_i32 spec 1
-  s32 = bytes_new 8192
+  s32 = bytes_new 16384
   sn32 = cf_bundle_render_shim s32 spec
   assert ((mem_find (bytes_as_ptr s32) sn32 "const ptr = (v) => v >>> 0;" 27) >= 0)
   assert ((mem_find (bytes_as_ptr s32) sn32 "const ptr = (v) => Number(v);" 29) < 0)

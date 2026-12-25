@@ -13,6 +13,7 @@
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -80,8 +81,8 @@ const aiStub = {
   },
 };
 export default {
-  async fetch(req, env) {
-    return inner.fetch(req, { ...env, AI: aiStub });
+  async fetch(req, env, ctx) {
+    return inner.fetch(req, { ...env, AI: aiStub }, ctx);
   },
 };
 `;
@@ -258,7 +259,136 @@ export default {
       });
     });
 
-    console.log(`OK proxy_caps workerd tests: ${passed}/15 passed`);
+    // 11. Local mock upstream HTTP server for multi-step async proxy + concurrency tests
+    const upPayloadOk = new Uint8Array(4096);
+    for (let i = 0; i < upPayloadOk.length; i++) upPayloadOk[i] = (i * 29 + 3) & 255;
+    const upPayloadBg = new Uint8Array(2048);
+    for (let i = 0; i < upPayloadBg.length; i++) upPayloadBg[i] = (i * 53 + 11) & 255;
+    const upPayloadA = new Uint8Array(8192).fill(0xAA);
+    const upPayloadB = new Uint8Array(8192).fill(0x55);
+    let hitsOk = 0, seenAuth = "";
+
+    const mockServer = http.createServer((mreq, mres) => {
+      if (mreq.url === "/ok") {
+        hitsOk += 1;
+        seenAuth = mreq.headers["authorization"] || "";
+        mres.writeHead(200, { "content-type": "application/octet-stream", etag: '"up-ok"' });
+        mres.end(Buffer.from(upPayloadOk));
+      } else if (mreq.url === "/ok-bg") {
+        mres.writeHead(200, { "content-type": "application/octet-stream" });
+        mres.end(Buffer.from(upPayloadBg));
+      } else if (mreq.url === "/err500") {
+        mres.writeHead(500, { "content-type": "text/plain" });
+        mres.end("upstream boom");
+      } else if (mreq.url === "/slow-a") {
+        setTimeout(() => { mres.writeHead(200); mres.end(Buffer.from(upPayloadA)); }, 60);
+      } else if (mreq.url === "/slow-b") {
+        setTimeout(() => { mres.writeHead(200); mres.end(Buffer.from(upPayloadB)); }, 25);
+      } else {
+        mres.writeHead(404); mres.end("no");
+      }
+    });
+    await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+    const upPort = mockServer.address().port;
+    const upBase = `http://127.0.0.1:${upPort}`;
+
+    try {
+      // 16. R2 miss -> upstream fetch (with Authorization passthrough) -> R2 put -> 200
+      const rProxyMiss = await req(
+        `/proxy/mod-a.tgz?upstream=${encodeURIComponent(upBase + "/ok")}`,
+        { headers: { Authorization: "Bearer test-direct-tok" } }
+      );
+      check("GET /proxy/mod-a.tgz (R2 miss -> upstream -> R2 put -> 200)", rProxyMiss.ms, () => {
+        assert.equal(rProxyMiss.status, 200);
+        assert.equal(rProxyMiss.headers.get("x-cache"), "MISS");
+        assert.equal(hitsOk, 1);
+        assert.equal(seenAuth, "Bearer test-direct-tok");
+        assert.deepEqual(rProxyMiss.buf, upPayloadOk);
+      });
+
+      // 17. Second request hits R2 directly (0 upstream hits)
+      const rProxyHit = await req(`/proxy/mod-a.tgz?upstream=${encodeURIComponent(upBase + "/ok")}`);
+      check("GET /proxy/mod-a.tgz (2nd req R2 HIT, 0 upstream calls)", rProxyHit.ms, () => {
+        assert.equal(rProxyHit.status, 200);
+        assert.equal(rProxyHit.headers.get("x-cache"), "HIT");
+        assert.equal(hitsOk, 1, "upstream must not be hit on R2 cache HIT");
+        assert.deepEqual(rProxyHit.buf, upPayloadOk);
+      });
+
+      // 18. Upstream 500 -> 502 Bad Gateway
+      const rUp500 = await req(`/proxy/mod-err.tgz?upstream=${encodeURIComponent(upBase + "/err500")}`);
+      check("GET /proxy/mod-err.tgz (upstream 500 -> 502)", rUp500.ms, () => {
+        assert.equal(rUp500.status, 502);
+        assert.equal(rUp500.headers.get("x-upstream-status"), "500");
+      });
+
+      // 19. Direct binary R2 PUT from request body + verify via GET
+      const putPayload = new Uint8Array(512);
+      for (let i = 0; i < 512; i++) putPayload[i] = (255 - (i & 255));
+      const rR2Put = await req("/r2-put/direct.bin", { method: "PUT", body: putPayload });
+      const rR2GetDirect = await req("/r2-bin/direct.bin");
+      check("PUT /r2-put/direct.bin + GET verify (binary R2 put)", rR2Put.ms, () => {
+        assert.equal(rR2Put.status, 200);
+        assert.equal(JSON.parse(rR2Put.text).size, 512);
+        assert.equal(rR2GetDirect.status, 200);
+        assert.deepEqual(rR2GetDirect.buf, putPayload);
+      });
+
+      // 20. Direct binary KV PUT from request body + verify via GET
+      const rKvPut = await req("/kv-put/direct.bin", { method: "PUT", body: putPayload });
+      const rKvGetDirect = await req("/kv-bin/direct.bin");
+      check("PUT /kv-put/direct.bin + GET verify (binary KV put)", rKvPut.ms, () => {
+        assert.equal(rKvPut.status, 200);
+        assert.equal(JSON.parse(rKvPut.text).size, 512);
+        assert.equal(rKvGetDirect.status, 200);
+        assert.deepEqual(rKvGetDirect.buf, putPayload);
+      });
+
+      // 21. Byte-range R2 GET -> 206 Partial Content + Content-Range
+      const rRange = await req("/r2-range/direct.bin?off=10&len=32");
+      check("GET /r2-range/direct.bin?off=10&len=32 (206 Partial Content)", rRange.ms, () => {
+        assert.equal(rRange.status, 206);
+        assert.equal(rRange.headers.get("content-range"), "bytes 10-41/512");
+        assert.deepEqual(rRange.buf, putPayload.slice(10, 42));
+      });
+
+      // 22. ctx.waitUntil background R2 write completes after 200 response
+      const rBg = await req(`/proxy/mod-bg.tgz?upstream=${encodeURIComponent(upBase + "/ok-bg")}&bg=1`);
+      // Allow background waitUntil R2 put promise to settle in local workerd
+      await new Promise((r) => setTimeout(r, 80));
+      const rBgVerify = await req("/r2-bin/mod-bg.tgz");
+      check("GET /proxy/mod-bg.tgz?bg=1 (waitUntil background R2 write)", rBg.ms, () => {
+        assert.equal(rBg.status, 200);
+        assert.equal(rBg.headers.get("x-cache"), "MISS-BG");
+        assert.deepEqual(rBg.buf, upPayloadBg);
+        assert.equal(rBgVerify.status, 200);
+        assert.deepEqual(rBgVerify.buf, upPayloadBg);
+      });
+
+      // 23. Concurrent isolation: 2 requests genuinely in flight simultaneously (60ms vs 25ms)
+      const tConc = performance.now();
+      const [rA, rB] = await Promise.all([
+        req(`/proxy/conc-a.bin?upstream=${encodeURIComponent(upBase + "/slow-a")}`),
+        req(`/proxy/conc-b.bin?upstream=${encodeURIComponent(upBase + "/slow-b")}`),
+      ]);
+      const concMs = performance.now() - tConc;
+      const [rAVerify, rBVerify] = await Promise.all([
+        req("/r2-bin/conc-a.bin"),
+        req("/r2-bin/conc-b.bin"),
+      ]);
+      check("Concurrent 2-in-flight async proxy requests isolated", concMs, () => {
+        assert.equal(rA.status, 200);
+        assert.equal(rB.status, 200);
+        assert.deepEqual(rA.buf, upPayloadA);
+        assert.deepEqual(rB.buf, upPayloadB);
+        assert.deepEqual(rAVerify.buf, upPayloadA);
+        assert.deepEqual(rBVerify.buf, upPayloadB);
+      });
+    } finally {
+      mockServer.close();
+    }
+
+    console.log(`OK proxy_caps workerd tests: ${passed}/23 passed`);
   } finally {
     await mf.dispose();
   }
