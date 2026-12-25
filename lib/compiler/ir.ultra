@@ -187,6 +187,12 @@ struct __UComp
   nn_slots: i64
   nn_depth: i64
   cf_nn_slot: i64
+  cf_nn_pool: i64
+  cf_nn_off: i64
+  cf_nn_len: i64
+  nn_sc_depth: i64
+  fn_tbaa_local: i64
+  tbaa_dirty_slots: i64
   had_err: i64
   model_only: i64
   err_buf: i64
@@ -1854,6 +1860,172 @@ fn __u_detect_null_guard (c:__UComp, s_i, e_i) effects(read,write,alloc)
   return __u_scan_null_guards c s_i e_i (-1)
 end
 
+fn __u_scan_null_guards_pool (c:__UComp, s_i, e_i, push_depth, pool:vec) effects(read,write,alloc)
+  // Zero-allocation De Morgan null-guard scanner:
+  //   - Pure `&&` chain (no top-level `||`): pushes all `p != 0` / `0 != p` nullable slots at `push_depth` (if >= 0);
+  //     returns +1 if any `p != 0` was found.
+  //   - Pure `||` chain (or single `p == 0` with no `&&`): appends all `p == 0` / `0 == p` nullable slots to `pool`;
+  //     returns -1 if any `p == 0` was appended (meaning FALSE of the condition proves ALL appended slots non-null).
+  //   - Mixed top-level `&&` and `||`, or no guards: returns 0.
+  s = s_i; e = e_i
+  while s + 2 <= e && (__u_tok_kind c s) == 3 && (__u_find_matching c s e 3 4) == e - 1
+    s += 1; e -= 1
+  end
+  if e - s < 3; return 0; end
+  dep = 0; has_and = 0; has_or = 0
+  for i s e
+    tk = __u_tok_kind c i
+    if tk == 3 || tk == 6; dep += 1
+    elif tk == 4 || tk == 7; dep -= 1
+    elif dep == 0 && tk == 5
+      if (__u_tok_eq c i "||" 2) != 0; has_or = 1; end
+      if (__u_tok_eq c i "&&" 2) != 0; has_and = 1; end
+    end
+  end
+  if has_and != 0 && has_or != 0; return 0; end
+  pol = 0
+  cs = s
+  while cs < e
+    dep = 0; ce = cs
+    while ce < e
+      tk = __u_tok_kind c ce
+      if tk == 3 || tk == 6; dep += 1
+      elif tk == 4 || tk == 7; dep -= 1
+      elif dep == 0 && tk == 5
+        if has_or != 0 && (__u_tok_eq c ce "||" 2) != 0; break; end
+        if has_or == 0 && (__u_tok_eq c ce "&&" 2) != 0; break; end
+      end
+      ce += 1
+    end
+    ts = cs; te = ce
+    while ts + 2 <= te && (__u_tok_kind c ts) == 3 && (__u_find_matching c ts te 3 4) == te - 1
+      ts += 1; te -= 1
+    end
+    if te - ts == 3 && (__u_tok_kind c (ts + 1)) == 5
+      is_ne = __u_tok_eq c (ts + 1) "!=" 2
+      is_eq = __u_tok_eq c (ts + 1) "==" 2
+      want = 0
+      if is_ne != 0 && has_or == 0; want = 1
+      elif is_eq != 0 && has_and == 0; want = -1
+      end
+      if want != 0
+        vi = -1
+        if (__u_tok_kind c ts) == 1 && (__u_tok_kind c (ts + 2)) == 2 && (__u_tok_val c (ts + 2)) == 0
+          vi = ts
+        elif (__u_tok_kind c ts) == 2 && (__u_tok_val c ts) == 0 && (__u_tok_kind c (ts + 2)) == 1
+          vi = ts + 2
+        end
+        if vi >= 0
+          vp = __u_tok_ptr c vi; vl = __u_tok_len c vi
+          lsl = map_get_i64 c.loc_map vp vl -1
+          if lsl >= 0
+            lk = map_get_i64 c.loc_kind vp vl 0
+            if (__u_is_ptr_kind lk) != 0 && (__u_is_nonnull_ptr_kind lk) == 0
+              if want > 0
+                if push_depth >= 0; __u_nn_push c lsl push_depth; end
+                pol = 1
+              elif pool != 0
+                vec_push pool lsl
+                pol = -1
+              end
+            end
+          end
+        end
+      end
+    end
+    cs = ce + 1
+  end
+  return pol
+end
+
+fn __u_is_const_neg (c:__UComp, s_i, e_i) effects(read)
+  s = s_i; e = e_i
+  while s + 2 <= e && (__u_tok_kind c s) == 3 && (__u_find_matching c s e 3 4) == e - 1
+    s += 1; e -= 1
+  end
+  if s + 2 == e && (__u_tok_kind c s) == 5 && (__u_tok_eq c s "-" 1) != 0 && (__u_tok_kind c (s + 1)) == 2 && (__u_tok_val c (s + 1)) > 0
+    return 1
+  end
+  return 0
+end
+
+fn __u_ptr_elem_align (c:__UComp, ek) effects(read)
+  if ek == 5 || ek == 7 || ek == 99; return 1; end
+  if ek == 8 || ek == 9; return 2; end
+  if ek == 6 || ek == 16 || ek == 22; return 4; end
+  if ek == 4 || ek == 18; return 8; end
+  if (__u_is_struct_kind ek) != 0
+    sa_v:vec = c.struct_align
+    sid = ek - 100
+    if sid >= 0 && sid < (vec_len sa_v) && sa_v[sid] > 0; return sa_v[sid]; end
+    return 8
+  end
+  return 1
+end
+
+fn __u_check_ptr_cast_align (c:__UComp, target_ek, s_i, e_i) effects(read)
+  al = __u_ptr_elem_align c target_ek
+  if al <= 1; return 1; end
+  s = s_i; e = e_i
+  while s + 2 <= e && (__u_tok_kind c s) == 3 && (__u_find_matching c s e 3 4) == e - 1
+    s += 1; e -= 1
+  end
+  if s + 2 >= e || (__u_tok_kind c s) != 1 || (__u_tok_eq c s "ptr_add" 7) == 0; return 1; end
+  // Check `ptr_add(base, const_int)` or `ptr_add base const_int` where const_int is a literal integer.
+  ci_pos = -1
+  if (__u_tok_kind c (s + 1)) == 3 && (__u_find_matching c (s + 1) e 3 4) == e - 1
+    dep = 0; cm = -1
+    for i (s + 2) (e - 1)
+      tk = __u_tok_kind c i
+      if tk == 3 || tk == 6; dep += 1
+      elif tk == 4 || tk == 7; dep -= 1
+      elif dep == 0 && tk == 5 && (__u_tok_eq c i "," 1) != 0; cm = i; break
+      end
+    end
+    if cm > 0 && cm + 2 == e - 1 && (__u_tok_kind c (cm + 1)) == 2
+      ci_pos = cm + 1
+    end
+  elif e >= s + 3 && (__u_tok_kind c (e - 1)) == 2
+    ci_pos = e - 1
+  end
+  if ci_pos >= 0
+    off_v = __u_tok_val c ci_pos
+    if (off_v & (al - 1)) != 0
+      return 0
+    end
+  end
+  return 1
+end
+
+fn __u_mark_tbaa_local (c:__UComp, fid) effects(read,write,alloc)
+  if fid < 0; return 0; end
+  tl:vec = c.fn_tbaa_local
+  if tl == 0; return 0; end
+  while (vec_len tl) <= fid; vec_push tl 0; end
+  tl[fid] = 1
+  return 0
+end
+
+fn __u_slot_set_tbaa_dirty (c:__UComp, slot, val) effects(read,write,alloc)
+  if slot < 0; return 0; end
+  ds:vec = c.tbaa_dirty_slots
+  if ds == 0; return 0; end
+  if val == 0
+    if slot < (vec_len ds); ds[slot] = 0; end
+    return 0
+  end
+  while (vec_len ds) <= slot; vec_push ds 0; end
+  ds[slot] = 1
+  return 0
+end
+
+fn __u_slot_tbaa_dirty (c:__UComp, slot) effects(read)
+  if slot < 0; return 0; end
+  ds:vec = c.tbaa_dirty_slots
+  if ds == 0 || slot >= (vec_len ds); return 0; end
+  return ds[slot]
+end
+
 fn __u_scan_null_guards (c:__UComp, s_i, e_i, push_depth) effects(read,write,alloc)
   // When `push_depth >= 0`, pushes ALL `!= 0` nullable pointer conjuncts in a
   // top-level `&&` chain at `push_depth`. Returns the first `slot >= 0`, or
@@ -2480,6 +2652,10 @@ fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
   end
   if got_k == 19 || got_k == 20
     if exp_k == 0 || (__u_is_narrow_int_kind exp_k) != 0 || exp_k == 19 || exp_k == 20; return 1; end
+    if got_k == 19 && (__u_is_ptr_kind exp_k) != 0
+      pek_s = __u_ptr_elem_kind exp_k
+      if pek_s == 5 || pek_s == 99; return 1; end
+    end
     if (__u_is_struct_kind exp_k) != 0
       src_rc_s:vec = c.struct_is_repr_c
       sid_s = exp_k - 100
@@ -2519,10 +2695,13 @@ fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
       return 0
     end
     // `got_k` is `ptr T`/`ptr? T` and `exp_k` is non-ptr:
-    // Allow untyped `i64` (0) for coexistence with legacy code/FFI, and non-null `ptr S -> S`.
+    // Allow untyped `i64` (0) for coexistence with legacy code/FFI, non-null `ptr S -> S`, and non-null `ptr T -> T[]`.
     if exp_k == 0; return 1; end
-    if (__u_is_nonnull_ptr_kind got_k) != 0 && (__u_is_struct_kind exp_k) != 0 && (__u_ptr_elem_kind got_k) == exp_k
-      return 1
+    if (__u_is_nonnull_ptr_kind got_k) != 0
+      gek_np = __u_ptr_elem_kind got_k
+      if gek_np == exp_k && ((exp_k >= 4 && exp_k <= 9) || exp_k == 16 || exp_k == 18 || exp_k == 22 || (__u_is_struct_kind exp_k) != 0)
+        return 1
+      end
     end
     return 0
   end
@@ -4012,7 +4191,8 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         cur_k = c.last_expr_kind; cur_sid = c.last_str_id
         continue
       end
-      c.tpos = c.tpos + 1
+      idx_ts_r = c.tpos + 1
+      c.tpos = idx_ts_r
       idx_s = __u_parse_expr c close_br 1
       idx_k = c.last_expr_kind
       idx_sid = c.last_str_id
@@ -4026,6 +4206,10 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         pek_idx = __u_ptr_elem_kind cur_k
         if pek_idx == 99
           __u_err c "cannot dereference ptr void" 27
+          return 0
+        end
+        if (__u_is_const_neg c idx_ts_r close_br) != 0
+          __u_err c "negative constant index on ptr T" 32
           return 0
         end
         if (__u_is_struct_kind pek_idx) != 0
@@ -4574,7 +4758,7 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       __u_err_bytes c em
       return 0
     end
-    if (__u_tbaa_arr_bit exp_k) != 0 && got_ak != exp_k
+    if (__u_tbaa_arr_bit exp_k) != 0 && (got_ak != exp_k || (__u_slot_tbaa_dirty c args[ai]) != 0)
       __u_mark_tbaa_unsafe c fid
     end
     if (poff + ai) < (vec_len fpc_v) && fpc_v[poff + ai] != 0 && avl[ai] > 0
@@ -6024,6 +6208,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       end
       dst = __u_alloc_tmp c
       __u_emit c 3 dst pa_p pa_off
+      if (__u_slot_tbaa_dirty c pa_p) != 0; __u_slot_set_tbaa_dirty c dst 1; end
       c.last_expr_kind = pa_pk; c.last_str_id = -1
       return __u_apply_postfix c dst pa_pk -1 end_pos 1
     end
@@ -6066,6 +6251,10 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
         end
         p_ty_k = 7000000 + pek_c
       end
+      if (__u_check_ptr_cast_align c (__u_ptr_elem_kind p_ty_k) (cm_pc + 1) cp_pc) == 0
+        __u_err c "misaligned constant byte offset in ptr_cast" 43
+        return 0
+      end
       c.tpos = cm_pc + 1
       pv_s = __u_parse_expr c cp_pc 1
       if c.had_err != 0; return 0; end
@@ -6074,9 +6263,12 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
         return 0
       end
       c.tpos = cp_pc + 1
-      __u_mark_tbaa_unsafe c c.cur_fn_id
+      __u_mark_tbaa_local c c.cur_fn_id
+      dst_pc = __u_alloc_tmp c
+      __u_emit c 2 dst_pc pv_s 0
+      __u_slot_set_tbaa_dirty c dst_pc 1
       c.last_expr_kind = p_ty_k; c.last_str_id = -1
-      return __u_apply_postfix c pv_s p_ty_k -1 end_pos 1
+      return __u_apply_postfix c dst_pc p_ty_k -1 end_pos 1
     end
     if ((__u_tok_eq c pos "bytes_as_ptr" 12) != 0 || (__u_tok_eq c pos "str_as_ptr" 10) != 0) && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
       is_str_ap = __u_tok_eq c pos "str_as_ptr" 10
@@ -6913,7 +7105,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       __u_emit c 28 1 m_slot 0
       dst = __u_alloc_tmp c
       __u_emit c 45 dst 250 2
-      c.last_expr_kind = 0; c.last_str_id = -1
+      c.last_expr_kind = 7100099; c.last_str_id = -1
       return dst
     end
     if (__u_tok_eq c pos "dl_sym" 6) != 0
@@ -6974,7 +7166,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       __u_emit c 28 1 nm_slot 0
       dst = __u_alloc_tmp c
       __u_emit c 45 dst 251 2
-      c.last_expr_kind = 0; c.last_str_id = -1
+      c.last_expr_kind = 7100099; c.last_str_id = -1
       return dst
     end
     if (__u_tok_eq c pos "ffi_call" 8) != 0
@@ -6992,6 +7184,10 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       end
       if ff_n < 1 || ff_n > 12
         __u_err c "ffi_call expects 1 to 12 arguments: ffi_call(fn_ptr [, a0 .. a10])" 66
+        return 0
+      end
+      if (__u_is_ptr_kind ff_k[0]) != 0 && (__u_is_nonnull_ptr_kind ff_k[0]) == 0
+        __u_err c "ffi_call fn_ptr cannot be nullable ptr? without non-null check" 62
         return 0
       end
       for fi_a in 0..ff_n
@@ -7015,6 +7211,10 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       end
       if ffp_n != 6
         __u_err c "ffi_call_fp expects 6 arguments: ffi_call_fp(fn_ptr, int_args, n_int, fp_args, n_fp, out_fp)" 92
+        return 0
+      end
+      if (__u_is_ptr_kind ffp_k[0]) != 0 && (__u_is_nonnull_ptr_kind ffp_k[0]) == 0
+        __u_err c "ffi_call_fp fn_ptr cannot be nullable ptr? without non-null check" 65
         return 0
       end
       for fi_a in 0..6
@@ -7930,6 +8130,7 @@ fn __u_parse_expr (c:__UComp, end_pos, min_prec) effects(read,write,alloc,trap)
   return __u_parse_expr_context c end_pos min_prec 0
 
 fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(read,write,alloc,trap)
+  lhs_start = c.tpos
   lhs = __u_parse_atom_context c end_pos 1 inline_stop
   if c.had_err != 0
     return 0
@@ -7946,10 +8147,16 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
       break
     end
     if op == 19
-      c.tpos = c.tpos + 1
+      op_pos_sc = c.tpos
+      c.tpos = op_pos_sc + 1
       dst = __u_alloc_tmp c
       jz1 = __u_emit c 27 lhs 0 0
+      c.nn_sc_depth = c.nn_sc_depth + 1
+      sc_d19 = 1000000 + c.nn_sc_depth
+      _ = __u_scan_null_guards_pool c lhs_start op_pos_sc sc_d19 0
       rhs = __u_parse_expr_context c end_pos (prec + 1) inline_stop
+      __u_nn_pop_depth c sc_d19
+      c.nn_sc_depth = c.nn_sc_depth - 1
       if c.had_err != 0; return 0; end
       jz2 = __u_emit c 27 rhs 0 0
       __u_emit c 1 dst 1 0
@@ -7965,12 +8172,23 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
       continue
     end
     if op == 20
-      c.tpos = c.tpos + 1
+      op_pos_sc = c.tpos
+      c.tpos = op_pos_sc + 1
       dst = __u_alloc_tmp c
       jz1 = __u_emit c 27 lhs 0 0
       j_ok1 = __u_emit c 26 0 0 0
       __u_patch_jmp c jz1 (vec_len cv)
+      c.nn_sc_depth = c.nn_sc_depth + 1
+      sc_d20 = 1000000 + c.nn_sc_depth
+      pool20:vec = c.cf_nn_pool
+      pm20 = vec_len pool20
+      if (__u_scan_null_guards_pool c lhs_start op_pos_sc (-1) pool20) < 0
+        for pi20 in pm20..(vec_len pool20); __u_nn_push c pool20[pi20] sc_d20; end
+      end
+      vec_trunc pool20 pm20
       rhs = __u_parse_expr_context c end_pos (prec + 1) inline_stop
+      __u_nn_pop_depth c sc_d20
+      c.nn_sc_depth = c.nn_sc_depth - 1
       if c.had_err != 0; return 0; end
       jz2 = __u_emit c 27 rhs 0 0
       j_ok2 = __u_emit c 26 0 0 0
@@ -8030,8 +8248,14 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
       c.last_str_id = -1
     else
       __u_emit c op dst lhs rhs
-      lhs = dst
-      c.last_expr_kind = 23
+      if (op == 3 || op == 4) && lhs_k == 7000005 && (__u_is_ptr_kind rhs_k) == 0
+        if (__u_slot_tbaa_dirty c lhs) != 0; __u_slot_set_tbaa_dirty c dst 1; end
+        lhs = dst
+        c.last_expr_kind = 7000005
+      else
+        lhs = dst
+        c.last_expr_kind = 23
+      end
       c.last_str_id = -1
     end
   end
@@ -8149,15 +8373,25 @@ fn __u_compile_cond_jump_pol (c:__UComp, start_i, end_i, out_jumps:vec, jump_on_
   nor = vec_len or_pos
   if nor > 0
     seg_s = s
+    c.nn_sc_depth = c.nn_sc_depth + 1
+    sc_dor = 1000000 + c.nn_sc_depth
+    pool_or:vec = c.cf_nn_pool
     if jump_on_true == 0
       true_jmps = vec_new (nor + 1)
       for oi in 0..nor
         op_i = or_pos[oi]
         __u_compile_cond_jump_pol c seg_s op_i true_jmps 1
-        if c.had_err != 0; return 0; end
+        if c.had_err != 0; __u_nn_pop_depth c sc_dor; c.nn_sc_depth = c.nn_sc_depth - 1; return 0; end
+        pm_or = vec_len pool_or
+        if (__u_scan_null_guards_pool c seg_s op_i (-1) pool_or) < 0
+          for pi_or in pm_or..(vec_len pool_or); __u_nn_push c pool_or[pi_or] sc_dor; end
+        end
+        vec_trunc pool_or pm_or
         seg_s = op_i + 1
       end
       __u_compile_cond_jump_pol c seg_s e out_jumps 0
+      __u_nn_pop_depth c sc_dor
+      c.nn_sc_depth = c.nn_sc_depth - 1
       if c.had_err != 0; return 0; end
       ntj = vec_len true_jmps
       for tj_i in 0..ntj; __u_patch_jmp c true_jmps[tj_i] (vec_len cv); end
@@ -8165,33 +8399,48 @@ fn __u_compile_cond_jump_pol (c:__UComp, start_i, end_i, out_jumps:vec, jump_on_
       for oi in 0..nor
         op_i = or_pos[oi]
         __u_compile_cond_jump_pol c seg_s op_i out_jumps 1
-        if c.had_err != 0; return 0; end
+        if c.had_err != 0; __u_nn_pop_depth c sc_dor; c.nn_sc_depth = c.nn_sc_depth - 1; return 0; end
+        pm_or = vec_len pool_or
+        if (__u_scan_null_guards_pool c seg_s op_i (-1) pool_or) < 0
+          for pi_or in pm_or..(vec_len pool_or); __u_nn_push c pool_or[pi_or] sc_dor; end
+        end
+        vec_trunc pool_or pm_or
         seg_s = op_i + 1
       end
       __u_compile_cond_jump_pol c seg_s e out_jumps 1
+      __u_nn_pop_depth c sc_dor
+      c.nn_sc_depth = c.nn_sc_depth - 1
     end
     return 0
   end
   nand = vec_len and_pos
   if nand > 0
     seg_s = s
+    c.nn_sc_depth = c.nn_sc_depth + 1
+    sc_dan = 1000000 + c.nn_sc_depth
     if jump_on_true == 0
       for ai in 0..nand
         ap_i = and_pos[ai]
         __u_compile_cond_jump_pol c seg_s ap_i out_jumps 0
-        if c.had_err != 0; return 0; end
+        if c.had_err != 0; __u_nn_pop_depth c sc_dan; c.nn_sc_depth = c.nn_sc_depth - 1; return 0; end
+        _ = __u_scan_null_guards_pool c seg_s ap_i sc_dan 0
         seg_s = ap_i + 1
       end
       __u_compile_cond_jump_pol c seg_s e out_jumps 0
+      __u_nn_pop_depth c sc_dan
+      c.nn_sc_depth = c.nn_sc_depth - 1
     else
       false_jmps = vec_new (nand + 1)
       for ai in 0..nand
         ap_i = and_pos[ai]
         __u_compile_cond_jump_pol c seg_s ap_i false_jmps 0
-        if c.had_err != 0; return 0; end
+        if c.had_err != 0; __u_nn_pop_depth c sc_dan; c.nn_sc_depth = c.nn_sc_depth - 1; return 0; end
+        _ = __u_scan_null_guards_pool c seg_s ap_i sc_dan 0
         seg_s = ap_i + 1
       end
       __u_compile_cond_jump_pol c seg_s e out_jumps 1
+      __u_nn_pop_depth c sc_dan
+      c.nn_sc_depth = c.nn_sc_depth - 1
       if c.had_err != 0; return 0; end
       nfj = vec_len false_jmps
       for fj_i in 0..nfj; __u_patch_jmp c false_jmps[fj_i] (vec_len cv); end
@@ -8250,6 +8499,11 @@ fn __u_lin_reset (c:__UComp) effects(read,write)
   vec_clear c.nn_slots
   vec_clear c.nn_depth
   vec_clear c.cf_nn_slot
+  vec_clear c.cf_nn_pool
+  vec_clear c.cf_nn_off
+  vec_clear c.cf_nn_len
+  c.nn_sc_depth = 0
+  vec_clear c.tbaa_dirty_slots
   lnb:bytes = c.lin_names
   bytes_clear lnb
   lno:vec = c.lin_name_off; lnl:vec = c.lin_name_len
@@ -8685,10 +8939,14 @@ fn __u_open_if (c:__UComp, start_i, assign_slot, do_ret) effects(read,write,allo
   __u_push_cf_fj c (vec_len cfk) fjs
   __u_lin_cf_push c
   d_if = vec_len cfk
-  ng_if = __u_scan_null_guards c start_i c.tcnt d_if
-  cfnn:vec = c.cf_nn_slot
-  while (vec_len cfnn) < d_if; vec_push cfnn -1; end
-  cfnn[d_if - 1] = ng_if
+  cfp_if:vec = c.cf_nn_pool
+  cfo_if:vec = c.cf_nn_off
+  cfl_if:vec = c.cf_nn_len
+  while (vec_len cfo_if) < d_if; vec_push cfo_if 0; vec_push cfl_if 0; end
+  off_if = vec_len cfp_if
+  cfo_if[d_if - 1] = off_if
+  pol_if = __u_scan_null_guards_pool c start_i c.tcnt d_if cfp_if
+  cfl_if[d_if - 1] = if pol_if < 0 then ((vec_len cfp_if) - off_if) else 0 end
   return 0
 
 fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,trap)
@@ -9923,6 +10181,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_set_slot_narrow c lslot lkind
       __u_nn_kill_slot c lslot
       __u_emit c 2 lslot rhs 0
+      __u_slot_set_tbaa_dirty c lslot (__u_slot_tbaa_dirty c rhs)
       c.last_slot = lslot
       return 0
     end
@@ -10147,6 +10406,10 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             pek_w = __u_ptr_elem_kind base_k
             if pek_w == 99
               __u_err c "cannot dereference ptr void" 27
+              return 0
+            end
+            if (__u_is_const_neg c (open_br + 1) (asgn_pos - 1)) != 0
+              __u_err c "negative constant index on ptr T" 32
               return 0
             end
             if (__u_is_struct_kind pek_w) != 0
@@ -10431,12 +10694,12 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         return 0
       end
     elif (__u_vec_elem_width c old_lk) != 0 || (__u_is_ptr_kind old_lk) != 0
-      if (__u_kinds_compat c old_lk inferred_k) == 0
+      if (__u_kinds_compat c old_lk (__u_eff_kind inferred_k c.last_str_id)) == 0
         em = bytes_new 128
         bytes_push em "type mismatch in assignment: expected "
         __u_append_kind_name c em old_lk
         bytes_push em ", got "
-        __u_append_kind_name c em inferred_k
+        __u_append_kind_name c em (__u_eff_kind inferred_k c.last_str_id)
         __u_err_bytes c em
         return 0
       end
@@ -10457,6 +10720,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       map_set_i64 c.loc_kind lp ll 0
     end
     __u_emit c 2 lslot rhs 0
+    __u_slot_set_tbaa_dirty c lslot (__u_slot_tbaa_dirty c rhs)
     c.last_slot = lslot
     return 0
   end
@@ -10490,14 +10754,18 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_lin_cf_end c aux
       if c.had_err != 0; return 0; end
       __u_nn_pop_depth c depth
-      cfnn_e:vec = c.cf_nn_slot
-      if aux == 0 && was_term_if != 0 && (depth - 1) < (vec_len cfnn_e)
-        ng_e = cfnn_e[depth - 1]
-        if ng_e <= -2 && ng_e > -1000000
-          __u_nn_push c (0 - ng_e - 2) (depth - 1)
+      cfp_e:vec = c.cf_nn_pool
+      cfo_e:vec = c.cf_nn_off
+      cfl_e:vec = c.cf_nn_len
+      if (depth - 1) < (vec_len cfo_e)
+        off_e = cfo_e[depth - 1]
+        len_e = cfl_e[depth - 1]
+        if aux == 0 && was_term_if != 0 && len_e > 0
+          for nei in off_e..(off_e + len_e); __u_nn_push c cfp_e[nei] (depth - 1); end
         end
+        cfl_e[depth - 1] = 0
+        if (vec_len cfp_e) > off_e; vec_trunc cfp_e off_e; end
       end
-      if (depth - 1) < (vec_len cfnn_e); cfnn_e[depth - 1] = -1; end
       end_pc = vec_len cv
       if jpc >= 0
         __u_patch_jmp c jpc end_pc
@@ -10904,7 +11172,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     __u_patch_cf_fj c depth (vec_len cv)
     cfj[depth - 1] = -1
     __u_lin_cf_branch_start c
-    cfnn_el:vec = c.cf_nn_slot
+    cfp_el:vec = c.cf_nn_pool
+    cfo_el:vec = c.cf_nn_off
+    cfl_el:vec = c.cf_nn_len
     if (__u_tok_eq c 1 "if" 2) != 0
       if c.tcnt == 2
         __u_err c "else if expects a condition" 27
@@ -10914,18 +11184,18 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_compile_cond_jump c 2 c.tcnt fjs_e
       if c.had_err != 0; return 0; end
       __u_push_cf_fj c depth fjs_e
-      ng_ei = __u_scan_null_guards c 2 c.tcnt depth
-      while (vec_len cfnn_el) < depth; vec_push cfnn_el -1; end
-      cfnn_el[depth - 1] = if ng_ei <= -2 then (ng_ei - 1000000) else ng_ei end
+      while (vec_len cfo_el) < depth; vec_push cfo_el 0; vec_push cfl_el 0; end
+      off_ei = cfo_el[depth - 1]
+      if (vec_len cfp_el) > off_ei; vec_trunc cfp_el off_ei; end
+      pol_ei = __u_scan_null_guards_pool c 2 c.tcnt depth cfp_el
+      cfl_el[depth - 1] = if pol_ei < 0 then (0 - ((vec_len cfp_el) - off_ei)) else 0 end
     else
       cfa[depth - 1] = 1
-      if (depth - 1) < (vec_len cfnn_el)
-        ng_es = cfnn_el[depth - 1]
-        if ng_es <= -1000002
-          __u_nn_push c (0 - (ng_es + 1000000) - 2) depth
-        elif ng_es <= -2
-          __u_nn_push c (0 - ng_es - 2) depth
-        end
+      if (depth - 1) < (vec_len cfo_el)
+        off_es = cfo_el[depth - 1]
+        len_es = cfl_el[depth - 1]
+        cnt_es = if len_es < 0 then (0 - len_es) else len_es end
+        for nei in off_es..(off_es + cnt_es); __u_nn_push c cfp_el[nei] depth; end
       end
       __u_compile_stmt_tail c 1
     end
@@ -10968,10 +11238,14 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     __u_compile_cond_jump c 1 c.tcnt fjs_el
     if c.had_err != 0; return 0; end
     __u_push_cf_fj c depth fjs_el
-    ng_el = __u_scan_null_guards c 1 c.tcnt depth
-    cfnn_l:vec = c.cf_nn_slot
-    while (vec_len cfnn_l) < depth; vec_push cfnn_l -1; end
-    cfnn_l[depth - 1] = if ng_el <= -2 then (ng_el - 1000000) else ng_el end
+    cfp_l:vec = c.cf_nn_pool
+    cfo_l:vec = c.cf_nn_off
+    cfl_l:vec = c.cf_nn_len
+    while (vec_len cfo_l) < depth; vec_push cfo_l 0; vec_push cfl_l 0; end
+    off_el = cfo_l[depth - 1]
+    if (vec_len cfp_l) > off_el; vec_trunc cfp_l off_el; end
+    pol_el = __u_scan_null_guards_pool c 1 c.tcnt depth cfp_l
+    cfl_l[depth - 1] = if pol_el < 0 then (0 - ((vec_len cfp_l) - off_el)) else 0 end
     return 0
   end
 
@@ -11716,6 +11990,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   c.tpos = 0
   es = __u_parse_expr c c.tcnt 1
   if c.had_err != 0; return 0; end
+  if (__u_tok_kind c 0) == 1 && (__u_tok_eq c 0 "exit" 4) != 0 && (map_has c.loc_map "exit" 4) == 0 && (__u_sym_has c c.fn_map "exit" 4) == 0
+    c.cf_term = 1
+  end
   if c.tpos != c.tcnt
     __u_err c "unexpected trailing tokens in expression" 40
     return 0
@@ -16681,6 +16958,12 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.nn_slots = vec_new 8
   c.nn_depth = vec_new 8
   c.cf_nn_slot = vec_new 8
+  c.cf_nn_pool = vec_new 16
+  c.cf_nn_off = vec_new 8
+  c.cf_nn_len = vec_new 8
+  c.nn_sc_depth = 0
+  c.fn_tbaa_local = vec_new 32
+  c.tbaa_dirty_slots = vec_new 32
   c.had_err = 0
   c.model_only = 0
   c.err_buf = err_buf
@@ -20825,9 +21108,13 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.fn_param_kind = c.fn_param_kind
   // Finalize whole-program TBAA-lite safety vector (transitive call propagation + fail-closed global taint)
   tu_fin:vec = c.fn_tbaa_unsafe
+  tloc_fin:vec = c.fn_tbaa_local
   nf_tu = c.fn_count
   while (vec_len tu_fin) < nf_tu
     vec_push tu_fin 0
+  end
+  while (vec_len tloc_fin) < nf_tu
+    vec_push tloc_fin 0
   end
   if c.tbaa_global_unsafe != 0
     for f_tu in 0..nf_tu; tu_fin[f_tu] = 1; end
@@ -20842,7 +21129,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
     while tu_changed != 0
       tu_changed = 0
       for f_tu in 0..nf_tu
-        if tu_fin[f_tu] != 0 && f_tu < (vec_len tfs_tu) && tfs_tu[f_tu] != 0
+        if (tu_fin[f_tu] != 0 || tloc_fin[f_tu] != 0) && f_tu < (vec_len tfs_tu) && tfs_tu[f_tu] != 0
           tu_glob = 1
           break
         end
@@ -20855,7 +21142,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
               if tu_fin[f_tu] != 0 && tu_fin[cf_tu] == 0
                 tu_fin[cf_tu] = 1
                 tu_changed = 1
-              elif tu_fin[cf_tu] != 0 && tu_fin[f_tu] == 0 && (__u_tbaa_arr_bit frk_tu[cf_tu]) != 0
+              elif (tu_fin[cf_tu] != 0 || tloc_fin[cf_tu] != 0) && tu_fin[f_tu] == 0 && (__u_tbaa_arr_bit frk_tu[cf_tu]) != 0
                 tu_fin[f_tu] = 1
                 tu_changed = 1
               end
@@ -20868,6 +21155,9 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
         for f_tu in 0..nf_tu; tu_fin[f_tu] = 1; end
         break
       end
+    end
+    for f_tu in 0..nf_tu
+      if tloc_fin[f_tu] != 0; tu_fin[f_tu] = 1; end
     end
   end
   u.fn_tbaa_unsafe = tu_fin
