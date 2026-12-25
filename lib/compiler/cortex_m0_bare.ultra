@@ -1,0 +1,1361 @@
+// Pure-UltraLang Bare-Metal ARMv6-M Cortex-M0/M0+ (`thumbv6m` / Thumb-1) ELF32 Backend.
+// Target: `cortex-m0-bare` (ID 16, alias `thumbv6m`, zero OS, zero heap, zero C compiler).
+//
+// Supported boards:
+//   - `rp2040`   : Raspberry Pi Pico (Cortex-M0+), 256-byte CRC-32/MPEG-2 XIP boot2 at
+//                  0x10000000, app vector table at 0x10000100, PL011 UART0 @ 0x40034000,
+//                  SysTick @ 0xE000E010, SRAM @ 0x20000000 (264 KiB).
+//   - `microbit` : BBC micro:bit nRF51822 (Cortex-M0), vector table at 0x00000000,
+//                  nRF51 UART0 @ 0x40002000, TIMER0 @ 0x40008000, SRAM @ 0x20000000 (16 KiB),
+//                  ARM semihosting exit (`bkpt #0xab`), QEMU `microbit` verified.
+//
+// Emits strictly ARMv6-M instructions (16-bit Thumb-1 + 32-bit BL / MSR MSP / DMB SY),
+// with software 32-bit signed/unsigned divide/modulo helpers.
+
+use ./ir
+use ./lifetime
+use ./boards
+use binfmt/thumb1
+
+struct _Cm0Ctx
+  bp: BoardProfile
+  code: bytes
+  call_sites: vec
+  call_targets: vec
+  str_sites: vec
+  str_ids: vec
+  const_sites: vec
+  const_ids: vec
+  fn_offs: vec
+  str_offs: vec
+  const_offs: vec
+  need_write: i64
+  need_print_i64: i64
+  need_mem_eq: i64
+  need_mem_copy: i64
+  need_mem_set: i64
+  need_crc32: i64
+  need_strlen: i64
+  need_udiv: i64
+  need_sdivmod: i64
+  h_write: i64
+  h_print_i64: i64
+  h_mem_eq: i64
+  h_mem_copy: i64
+  h_mem_set: i64
+  h_crc32: i64
+  h_strlen: i64
+  h_exit: i64
+  h_udiv: i64
+  h_sdivmod: i64
+  boot2_off: i64
+  vec_entries: i64
+  default_isr_off: i64
+  range_err: i64
+end
+
+fn _cm0_set_err (err:bytes, msg, len) -> i64 effects(read,write,alloc)
+  bytes_clear err
+  bytes_push err msg len
+  return 0
+end
+
+fn _cm0_set_err_id (err:bytes, prefix, plen, id) -> i64 effects(read,write,alloc)
+  bytes_clear err
+  bytes_push err prefix plen
+  bytes_push_i64 err id
+  return 0
+end
+
+fn _cm0_is_supported_op (op) -> i64 effects(pure)
+  if op >= 1 && op <= 36; return 1; end
+  if op == 39 || op == 40 || op == 41 || op == 42; return 1; end
+  if op == 45 || op == 46; return 1; end
+  if (op >= 48 && op <= 52) || op == 59 || op == 62 || op == 63; return 1; end
+  return 0
+end
+
+fn _cm0_is_supported_bid (bid) -> i64 effects(pure)
+  if bid == 31 || bid == 32 || bid == 34 || bid == 35 || bid == 200 || bid == 201 || bid == 202 || bid == 203 || bid == 208 || bid == 210
+    return 1
+  end
+  if bid == 220 || bid == 221 || bid == 222 || bid == 224 || bid == 225 || bid == 226
+    return 1
+  end
+  if bid == 242 || bid == 243 || bid == 244 || bid == 245
+    return 1
+  end
+  if bid == 45 || bid == 68 || bid == 62 || bid == 63 || bid == 72
+    return 1
+  end
+  if bid == 55 || bid == 58 || bid == 59 || bid == 61 || bid == 71 || bid == 84 || bid == 247
+    return 1
+  end
+  return 0
+end
+
+fn _cm0_verify_and_scan (u:UltraEnv, cm:_Cm0Ctx, live_fn:vec, err:bytes) -> i64 effects(read,write,alloc)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  main_fid = map_get_i64 u.fn_map "main" 4 (-1)
+  if main_fid < 0
+    return _cm0_set_err err "cortex-m0-bare: program must define fn main()" 45
+  end
+  for f in 0..(u.fn_count)
+    if live_fn[f] == 0; continue; end
+    pc = fpc[f]
+    epc = fepc[f]
+    while pc < epc
+      op = cv[pc]
+      a = cv[pc + 2]
+      pc += 4
+      if (_cm0_is_supported_op op) == 0
+        if (op >= 65 && op <= 94)
+          return _cm0_set_err err "cortex-m0-bare: float32/float64 unsupported on bare-metal soft-ABI target" 73
+        end
+        if op == 37 || op == 38 || op == 43 || op == 44 || op == 53 || op == 54 || op == 55
+          return _cm0_set_err err "cortex-m0-bare: 64-bit memory/atomic ops unsupported on 32-bit target" 69
+        end
+        return _cm0_set_err_id err "cortex-m0-bare: unsupported IR opcode " 38 op
+      end
+      if op == 1
+        if a < (-2147483648) || a > 4294967295
+          return _cm0_set_err err "cortex-m0-bare: 64-bit integer literal out of 32-bit range" 58
+        end
+      elif op == 6 || op == 7
+        cm.need_udiv = 1
+        cm.need_sdivmod = 1
+      elif op == 33 || op == 46
+        cm.need_write = 1
+        cm.need_print_i64 = 1
+        cm.need_udiv = 1
+      elif op == 45
+        if a == 1 || a == 10 || a == 20 || a == 37 || a == 44 || a == 230 || (a >= 100 && a <= 119)
+          return _cm0_set_err_id err "cortex-m0-bare: heap allocation unsupported (no heap), builtin=" 63 a
+        end
+        if (a >= 2 && a <= 19) || (a >= 21 && a <= 30) || (a >= 231 && a <= 241)
+          return _cm0_set_err_id err "cortex-m0-bare: heap container unsupported (no heap), builtin=" 62 a
+        end
+        if a == 33 || a == 36 || a == 204 || a == 205 || a == 209 || a == 211 || a == 223 || a == 227
+          return _cm0_set_err_id err "cortex-m0-bare: 64-bit pointer op unsupported on 32-bit target, builtin=" 72 a
+        end
+        if (_cm0_is_supported_bid a) == 0
+          return _cm0_set_err_id err "cortex-m0-bare: OS/FFI/GPU builtin unsupported on bare-metal target, id=" 72 a
+        end
+        if a == 45 || a == 68; cm.need_write = 1; end
+        if a == 55 || a == 61; cm.need_mem_eq = 1; end
+        if a == 58; cm.need_mem_copy = 1; end
+        if a == 59; cm.need_mem_set = 1; end
+        if a == 84; cm.need_crc32 = 1; end
+        if a == 71; cm.need_strlen = 1; end
+      end
+    end
+    fn_n = (epc - fpc[f]) >> 2
+    if fn_n > 0
+      has_sa = 0
+      p_sa = fpc[f]
+      while p_sa < epc
+        if cv[p_sa] == 45 && cv[p_sa + 2] == 247; has_sa = 1; break; end
+        p_sa += 4
+      end
+      if has_sa != 0
+        sa_sz = array i64 fn_n
+        ultra_fn_stack_arrays u f 4096 sa_sz
+        for si in 0..fn_n
+          sp = fpc[f] + (si << 2)
+          if cv[sp] == 45 && cv[sp + 2] == 247 && sa_sz[si] <= 0
+            return _cm0_set_err err "cortex-m0-bare: stack_array escapes or exceeds 4096 B" 53
+          end
+        end
+      end
+    end
+  end
+  return 1
+end
+
+// --- Low-level SP & slot helpers (pure 16-bit Thumb-1) ---
+// Slots 0..3 live in callee-saved low registers r4..r7;
+// slots >= 4 live at [sp + spill_base + (slot - 4)*4].
+
+fn _cm0_sub_sp (code:bytes, n) -> i64 effects(read,write,alloc)
+  rem = n
+  while rem > 508
+    t1_sub_sp_imm code 127
+    rem = rem - 508
+  end
+  if rem > 0
+    t1_sub_sp_imm code (rem >> 2)
+  end
+  return 0
+end
+
+fn _cm0_add_sp (code:bytes, n) -> i64 effects(read,write,alloc)
+  rem = n
+  while rem > 508
+    t1_add_sp_imm code 127
+    rem = rem - 508
+  end
+  if rem > 0
+    t1_add_sp_imm code (rem >> 2)
+  end
+  return 0
+end
+
+fn _cm0_slot_reg (slot) -> i64 effects(pure)
+  if slot >= 0 && slot < 4; return 4 + slot; end
+  return -1
+end
+
+// Load slot into `dst_reg` (0..3). Uses r3 as temp if spill offset > 1020.
+fn _cm0_load_slot (code:bytes, slot, dst_reg, spill_base, allow_alias) -> i64 effects(read,write,alloc)
+  r = _cm0_slot_reg slot
+  if r >= 0
+    if allow_alias != 0; return r; end
+    if r != dst_reg; t1_mov_hi code dst_reg r; end
+    return dst_reg
+  end
+  off = spill_base + ((slot - 4) << 2)
+  if off <= 1020
+    t1_ldr_sp code dst_reg (off >> 2)
+  else
+    t1_mov_imm32 code 3 off
+    t1_add_hi code 3 13
+    t1_ldr_imm code dst_reg 3 0
+  end
+  return dst_reg
+end
+
+// Store `src_reg` (never pass r3 when spill_base may exceed 1020!) into `slot`.
+fn _cm0_store_slot (code:bytes, slot, src_reg, spill_base) -> i64 effects(read,write,alloc)
+  r = _cm0_slot_reg slot
+  if r >= 0
+    if r != src_reg; t1_mov_hi code r src_reg; end
+    return 0
+  end
+  off = spill_base + ((slot - 4) << 2)
+  if off <= 1020
+    t1_str_sp code src_reg (off >> 2)
+  else
+    t1_mov_imm32 code 3 off
+    t1_add_hi code 3 13
+    t1_str_imm code src_reg 3 0
+  end
+  return 0
+end
+
+fn _cm0_emit_call (cm:_Cm0Ctx, target_id) -> i64 effects(read,write,alloc)
+  vec_push cm.call_sites (bytes_len cm.code)
+  vec_push cm.call_targets target_id
+  return t1_bl cm.code 0
+end
+
+// Emit `r0 = (cond ? 1 : 0)` after `cmp` without clobbering flags before branch.
+fn _cm0_setcc_r0 (code:bytes, cc) -> i64 effects(read,write,alloc)
+  t1_bcc_imm8 code cc 6
+  t1_movs_imm code 0 0
+  t1_b_imm11 code 4
+  return t1_movs_imm code 0 1
+end
+
+// --- Optional RP2040 256-byte boot2 + Vector table + `_start` + exit ---
+
+fn _cm0_emit_start (cm:_Cm0Ctx, u:UltraEnv) -> i64 effects(read,write,alloc)
+  code:bytes = cm.code
+  bp:BoardProfile = cm.bp
+  if cm.boot2_off > 0
+    rp2040_emit_boot2 code
+  end
+  ve = cm.vec_entries
+  vt_off = cm.boot2_off
+  reset_off = vt_off + (ve << 2)
+  // Vector table at offset `vt_off`: [0] = initial MSP, [1] = Reset_Handler | 1
+  t1_emit32_le code bp.sp_init
+  t1_emit32_le code (bp.flash_base + reset_off + 1)
+  for vi in 2..ve
+    t1_emit32_le code 0
+  end
+
+  // Reset_Handler (_start) at offset `reset_off`:
+  // 1. Board-specific UART TX init
+  if bp.uart_kind == (UART_KIND_NRF51)
+    // nRF51822 UART0 @ 0x40002000: ENABLE (+0x500) = 4, TASKS_STARTTX (+0x008) = 1
+    t1_mov_imm32 code 0 bp.uart_base
+    t1_mov_imm32 code 1 0x500
+    t1_movs_imm code 2 4
+    t1_str_reg code 2 0 1
+    t1_movs_imm code 2 1
+    t1_str_imm code 2 0 2
+    // nRF51822 TIMER0 @ 0x40008000: MODE(+0x504)=0, BITMODE(+0x508)=3, TASKS_START(+0)=1
+    t1_mov_imm32 code 0 bp.timer_base
+    t1_mov_imm32 code 1 0x504
+    t1_movs_imm code 2 0
+    t1_str_reg code 2 0 1
+    t1_adds_imm8 code 1 4
+    t1_movs_imm code 2 3
+    t1_str_reg code 2 0 1
+    t1_movs_imm code 2 1
+    t1_str_imm code 2 0 0
+  else
+    // RP2040 PL011 UART0 @ 0x40034000: UARTCR (+0x30) = 0x301 (UARTEN | TXE | RXE)
+    t1_mov_imm32 code 0 bp.uart_base
+    t1_mov_imm32 code 1 0x301
+    t1_str_imm code 1 0 12
+    // Cortex-M0+ SysTick @ 0xE000E010: RVR=0x00FFFFFF, CVR=0, CSR=5
+    t1_mov_imm32 code 0 bp.timer_base
+    t1_mov_imm32 code 1 0x00FFFFFF
+    t1_str_imm code 1 0 1
+    t1_movs_imm code 1 0
+    t1_str_imm code 1 0 2
+    t1_movs_imm code 1 5
+    t1_str_imm code 1 0 0
+  end
+
+  // 2. Static `reg` SRAM base in r11 = bp.sram_base; zero reg slots if any
+  t1_mov_imm32 code 0 bp.sram_base
+  t1_mov_hi code 11 0
+  n_regs = u.reg_count
+  if n_regs > 0
+    t1_mov_imm32 code 1 (n_regs << 2)
+    t1_adds_reg code 1 0 1
+    t1_movs_imm code 2 0
+    lp = bytes_len code
+    t1_str_imm code 2 0 0
+    t1_adds_imm8 code 0 4
+    t1_cmp_reg code 0 1
+    t1_bcc_imm8 code (T1_CC_CC) (lp - (bytes_len code))
+  end
+
+  // Enable Cortex-M interrupts when vector table has ISR handlers
+  if ve > 2
+    t1_cpsie_i code
+  end
+
+  // 3. Call user `main()` -> exit code in r0
+  main_fid = map_get_i64 u.fn_map "main" 4 (-1)
+  _cm0_emit_call cm main_fid
+
+  // 4. Shared `_cm0_exit(r0 = code)` (ARM semihosting or clean self-branch halt)
+  cm.h_exit = bytes_len code
+  if bp.exit_kind == (EXIT_KIND_SEMIHOSTING)
+    t1_sub_sp_imm code 2
+    t1_mov_imm32 code 1 0x20026
+    t1_str_sp code 1 0
+    t1_str_sp code 0 1
+    t1_movs_imm code 0 0x20
+    t1_mov_hi code 1 13
+    t1_bkpt code 0xAB
+  end
+  hang = bytes_len code
+  t1_b_imm11 code (hang - (bytes_len code))
+
+  // Default empty ISR stub for unpopulated vector slots (2 bytes: bx lr)
+  if ve > 2
+    cm.default_isr_off = bytes_len code
+    t1_bx code 14
+  end
+  return 0
+end
+
+// --- On-demand pure Thumb-1 runtime helpers ---
+
+fn _cm0_emit_helpers (cm:_Cm0Ctx) -> i64 effects(read,write,alloc)
+  code:bytes = cm.code
+  bp:BoardProfile = cm.bp
+
+  // -9: _cm0_udiv(r0=n, r1=d) -> r0=quot, r1=rem (restoring 32-bit unsigned division)
+  if cm.need_udiv != 0
+    cm.h_udiv = bytes_len code
+    t1_cmp_imm code 1 0
+    j_dz = bytes_len code
+    t1_bcc_imm8 code (T1_CC_NE) 0
+    t1_movs_imm code 0 0
+    t1_movs_imm code 1 0
+    t1_bx code 14
+    t1_patch_bcc_imm8 code j_dz (T1_CC_NE) ((bytes_len code) - j_dz)
+    // Save r4..r6
+    t1_push code 0x70 0
+    t1_mov_hi code 4 0          // r4 = dividend
+    t1_mov_hi code 5 1          // r5 = divisor
+    t1_movs_imm code 2 0        // r2 = remainder
+    t1_movs_imm code 0 0        // r0 = quotient
+    t1_movs_imm code 3 32       // r3 = bit counter
+    lp_u = bytes_len code
+    t1_lsrs_imm code 6 4 31     // r6 = top bit of r4
+    t1_lsls_imm code 4 4 1
+    t1_lsls_imm code 2 2 1
+    t1_orrs code 2 6
+    t1_lsls_imm code 0 0 1
+    t1_cmp_reg code 2 5
+    j_skip = bytes_len code
+    t1_bcc_imm8 code (T1_CC_CC) 0
+    t1_subs_reg code 2 2 5
+    t1_adds_imm8 code 0 1
+    t1_patch_bcc_imm8 code j_skip (T1_CC_CC) ((bytes_len code) - j_skip)
+    t1_subs_imm8 code 3 1
+    t1_bcc_imm8 code (T1_CC_NE) (lp_u - (bytes_len code))
+    t1_mov_hi code 1 2          // r1 = remainder
+    t1_pop code 0x70 0
+    t1_bx code 14
+  end
+
+  // -10: _cm0_sdivmod(r0=n, r1=d, r2=want_rem) -> r0 (signed 32-bit div/mod, /0 -> 0)
+  if cm.need_sdivmod != 0
+    cm.h_sdivmod = bytes_len code
+    t1_push code 0x70 1         // save r4, r5, r6, lr
+    t1_cmp_imm code 1 0
+    j_sz = bytes_len code
+    t1_bcc_imm8 code (T1_CC_NE) 0
+    t1_movs_imm code 0 0
+    t1_pop code 0x70 1
+    t1_patch_bcc_imm8 code j_sz (T1_CC_NE) ((bytes_len code) - j_sz)
+    t1_mov_hi code 6 2          // r6 = want_rem
+    // r4 = sign of quotient = (r0 ^ r1) >> 31
+    t1_mov_hi code 4 0
+    t1_eors code 4 1
+    t1_lsrs_imm code 4 4 31
+    // r5 = sign of remainder = r0 >> 31
+    t1_lsrs_imm code 5 0 31
+    // r0 = abs(r0)
+    t1_cmp_imm code 0 0
+    j_p0 = bytes_len code
+    t1_bcc_imm8 code (T1_CC_GE) 0
+    t1_rsbs_zero code 0 0
+    t1_patch_bcc_imm8 code j_p0 (T1_CC_GE) ((bytes_len code) - j_p0)
+    // r1 = abs(r1)
+    t1_cmp_imm code 1 0
+    j_p1 = bytes_len code
+    t1_bcc_imm8 code (T1_CC_GE) 0
+    t1_rsbs_zero code 1 1
+    t1_patch_bcc_imm8 code j_p1 (T1_CC_GE) ((bytes_len code) - j_p1)
+    _cm0_emit_call cm (-9)
+    // If want_rem != 0 -> return signed rem, else signed quot
+    t1_cmp_imm code 6 0
+    j_wantq = bytes_len code
+    t1_bcc_imm8 code (T1_CC_EQ) 0
+    t1_mov_hi code 0 1
+    t1_cmp_imm code 5 0
+    j_done_r = bytes_len code
+    t1_bcc_imm8 code (T1_CC_EQ) 0
+    t1_rsbs_zero code 0 0
+    t1_patch_bcc_imm8 code j_done_r (T1_CC_EQ) ((bytes_len code) - j_done_r)
+    t1_pop code 0x70 1
+    t1_patch_bcc_imm8 code j_wantq (T1_CC_EQ) ((bytes_len code) - j_wantq)
+    t1_cmp_imm code 4 0
+    j_done_q = bytes_len code
+    t1_bcc_imm8 code (T1_CC_EQ) 0
+    t1_rsbs_zero code 0 0
+    t1_patch_bcc_imm8 code j_done_q (T1_CC_EQ) ((bytes_len code) - j_done_q)
+    t1_pop code 0x70 1
+  end
+
+  // -1: _cm0_write(r0=fd, r1=ptr, r2=len) -> r0=len
+  if cm.need_write != 0
+    cm.h_write = bytes_len code
+    t1_cmp_imm code 2 0
+    j_wdone = bytes_len code
+    t1_bcc_imm8 code (T1_CC_GT) 0
+    t1_movs_imm code 0 0
+    t1_bx code 14
+    t1_patch_bcc_imm8 code j_wdone (T1_CC_GT) ((bytes_len code) - j_wdone)
+    t1_push code 0x70 0         // save r4, r5, r6
+    t1_mov_imm32 code 3 bp.uart_base
+    t1_adds_reg code 6 1 2      // r6 = end pointer
+    if bp.uart_kind == (UART_KIND_NRF51)
+      // nRF51822 UART0: write TXD @ +0x51C
+      t1_mov_imm32 code 4 0x51C
+      lp_n = bytes_len code
+      t1_ldrb_imm code 0 1 0
+      t1_str_reg code 0 3 4
+      t1_adds_imm8 code 1 1
+      t1_cmp_reg code 1 6
+      t1_bcc_imm8 code (T1_CC_CC) (lp_n - (bytes_len code))
+    else
+      // RP2040 PL011 UART0: poll FR @ +0x18 bit 5 (TXFF == 0x20), write DR @ +0x00
+      t1_movs_imm code 4 0x20
+      lp_p = bytes_len code
+      t1_ldr_imm code 0 3 6
+      t1_tst code 0 4
+      t1_bcc_imm8 code (T1_CC_NE) (lp_p - (bytes_len code))
+      t1_ldrb_imm code 0 1 0
+      t1_str_imm code 0 3 0
+      t1_adds_imm8 code 1 1
+      t1_cmp_reg code 1 6
+      t1_bcc_imm8 code (T1_CC_CC) (lp_p - (bytes_len code))
+    end
+    t1_pop code 0x70 0
+    t1_mov_hi code 0 2
+    t1_bx code 14
+  end
+
+  // -2: _cm0_print_i64(r0=val, r1=no_nl) -> r0=0
+  if cm.need_print_i64 != 0
+    cm.h_print_i64 = bytes_len code
+    // Save r4..r7, lr (20 B) + 28 B digit buffer -> total 48 B (8-byte aligned)
+    t1_push code 0xF0 1
+    t1_sub_sp_imm code 7
+    t1_mov_hi code 4 0          // r4 = val
+    t1_mov_hi code 5 1          // r5 = no_nl
+    t1_add_rd_sp_imm code 6 6   // r6 = sp + 24 (end of digit buf)
+    t1_mov_hi code 7 6          // r7 = cursor (grows down)
+    t1_cmp_imm code 5 0
+    j_nonl = bytes_len code
+    t1_bcc_imm8 code (T1_CC_NE) 0
+    t1_subs_imm8 code 7 1
+    t1_movs_imm code 0 10
+    t1_strb_imm code 0 7 0
+    t1_patch_bcc_imm8 code j_nonl (T1_CC_NE) ((bytes_len code) - j_nonl)
+    // r5 = neg flag
+    t1_movs_imm code 5 0
+    t1_cmp_imm code 4 0
+    j_pos = bytes_len code
+    t1_bcc_imm8 code (T1_CC_GE) 0
+    t1_movs_imm code 5 1
+    t1_rsbs_zero code 4 4
+    t1_patch_bcc_imm8 code j_pos (T1_CC_GE) ((bytes_len code) - j_pos)
+    // Digit extraction via _cm0_udiv(r4, 10) -> r0=q, r1=rem
+    lp_d = bytes_len code
+    t1_mov_hi code 0 4
+    t1_movs_imm code 1 10
+    _cm0_emit_call cm (-9)
+    t1_adds_imm8 code 1 48
+    t1_subs_imm8 code 7 1
+    t1_strb_imm code 1 7 0
+    t1_mov_hi code 4 0
+    t1_cmp_imm code 4 0
+    t1_bcc_imm8 code (T1_CC_NE) (lp_d - (bytes_len code))
+    t1_cmp_imm code 5 0
+    j_nosign = bytes_len code
+    t1_bcc_imm8 code (T1_CC_EQ) 0
+    t1_subs_imm8 code 7 1
+    t1_movs_imm code 0 45
+    t1_strb_imm code 0 7 0
+    t1_patch_bcc_imm8 code j_nosign (T1_CC_EQ) ((bytes_len code) - j_nosign)
+    t1_movs_imm code 0 1
+    t1_mov_hi code 1 7
+    t1_subs_reg code 2 6 7
+    _cm0_emit_call cm (-1)
+    t1_movs_imm code 0 0
+    t1_add_sp_imm code 7
+    t1_pop code 0xF0 1
+  end
+
+  // -3: _cm0_mem_eq(r0=a, r1=b, r2=len) -> r0=0/1
+  if cm.need_mem_eq != 0
+    cm.h_mem_eq = bytes_len code
+    t1_push code 0x30 0
+    lp_e = bytes_len code
+    t1_cmp_imm code 2 0
+    j_ok = bytes_len code
+    t1_bcc_imm8 code (T1_CC_LE) 0
+    t1_ldrb_imm code 3 0 0
+    t1_ldrb_imm code 4 1 0
+    t1_cmp_reg code 3 4
+    j_no = bytes_len code
+    t1_bcc_imm8 code (T1_CC_NE) 0
+    t1_adds_imm8 code 0 1
+    t1_adds_imm8 code 1 1
+    t1_subs_imm8 code 2 1
+    t1_b_imm11 code (lp_e - (bytes_len code))
+    t1_patch_bcc_imm8 code j_ok (T1_CC_LE) ((bytes_len code) - j_ok)
+    t1_movs_imm code 0 1
+    t1_pop code 0x30 0
+    t1_bx code 14
+    t1_patch_bcc_imm8 code j_no (T1_CC_NE) ((bytes_len code) - j_no)
+    t1_movs_imm code 0 0
+    t1_pop code 0x30 0
+    t1_bx code 14
+  end
+
+  // -4: _cm0_mem_copy(r0=dst, r1=src, r2=len) -> r0=0
+  if cm.need_mem_copy != 0
+    cm.h_mem_copy = bytes_len code
+    lp_c = bytes_len code
+    t1_cmp_imm code 2 0
+    j_cd = bytes_len code
+    t1_bcc_imm8 code (T1_CC_LE) 0
+    t1_ldrb_imm code 3 1 0
+    t1_strb_imm code 3 0 0
+    t1_adds_imm8 code 0 1
+    t1_adds_imm8 code 1 1
+    t1_subs_imm8 code 2 1
+    t1_b_imm11 code (lp_c - (bytes_len code))
+    t1_patch_bcc_imm8 code j_cd (T1_CC_LE) ((bytes_len code) - j_cd)
+    t1_movs_imm code 0 0
+    t1_bx code 14
+  end
+
+  // -5: _cm0_mem_set(r0=dst, r1=byte, r2=len) -> r0=0
+  if cm.need_mem_set != 0
+    cm.h_mem_set = bytes_len code
+    lp_s = bytes_len code
+    t1_cmp_imm code 2 0
+    j_sd = bytes_len code
+    t1_bcc_imm8 code (T1_CC_LE) 0
+    t1_strb_imm code 1 0 0
+    t1_adds_imm8 code 0 1
+    t1_subs_imm8 code 2 1
+    t1_b_imm11 code (lp_s - (bytes_len code))
+    t1_patch_bcc_imm8 code j_sd (T1_CC_LE) ((bytes_len code) - j_sd)
+    t1_movs_imm code 0 0
+    t1_bx code 14
+  end
+
+  // -6: _cm0_crc32(r0=ptr, r1=len, r2=seed) -> r0=crc32 (IEEE 0xEDB88320)
+  if cm.need_crc32 != 0
+    cm.h_crc32 = bytes_len code
+    t1_push code 0xF0 0         // save r4..r7
+    t1_mvns code 2 2            // crc = ~seed
+    t1_mov_imm32 code 4 0xEDB88320
+    t1_movs_imm code 5 1
+    outer_c = bytes_len code
+    t1_cmp_imm code 1 0
+    j_done_c = bytes_len code
+    t1_bcc_imm8 code (T1_CC_LE) 0
+    t1_ldrb_imm code 3 0 0
+    t1_eors code 2 3
+    t1_movs_imm code 6 8
+    inner_c = bytes_len code
+    t1_mov_hi code 7 2
+    t1_ands code 7 5
+    t1_lsrs_imm code 2 2 1
+    t1_cmp_imm code 7 0
+    j_nx = bytes_len code
+    t1_bcc_imm8 code (T1_CC_EQ) 0
+    t1_eors code 2 4
+    t1_patch_bcc_imm8 code j_nx (T1_CC_EQ) ((bytes_len code) - j_nx)
+    t1_subs_imm8 code 6 1
+    t1_bcc_imm8 code (T1_CC_NE) (inner_c - (bytes_len code))
+    t1_adds_imm8 code 0 1
+    t1_subs_imm8 code 1 1
+    t1_b_imm11 code (outer_c - (bytes_len code))
+    t1_patch_bcc_imm8 code j_done_c (T1_CC_LE) ((bytes_len code) - j_done_c)
+    t1_mvns code 0 2
+    t1_pop code 0xF0 0
+    t1_bx code 14
+  end
+
+  // -7: _cm0_strlen(r0=ptr) -> r0=len
+  if cm.need_strlen != 0
+    cm.h_strlen = bytes_len code
+    t1_movs_imm code 1 0
+    t1_cmp_imm code 0 0
+    j_null = bytes_len code
+    t1_bcc_imm8 code (T1_CC_EQ) 0
+    lp_l = bytes_len code
+    t1_ldrb_reg code 2 0 1
+    t1_cmp_imm code 2 0
+    j_end_l = bytes_len code
+    t1_bcc_imm8 code (T1_CC_EQ) 0
+    t1_adds_imm8 code 1 1
+    t1_b_imm11 code (lp_l - (bytes_len code))
+    t1_patch_bcc_imm8 code j_null (T1_CC_EQ) ((bytes_len code) - j_null)
+    t1_patch_bcc_imm8 code j_end_l (T1_CC_EQ) ((bytes_len code) - j_end_l)
+    t1_mov_hi code 0 1
+    t1_bx code 14
+  end
+  return 0
+end
+
+// --- Function compilation (100% pure ARMv6-M Thumb-1) ---
+
+fn _cm0_emit_fn (cm:_Cm0Ctx, u:UltraEnv, fid) -> i64 effects(read,write,alloc)
+  code:bytes = cm.code
+  bp:BoardProfile = cm.bp
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  far:vec = u.fn_arity
+
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  nl = floc[fid]
+  ar = far[fid]
+  if nl < ar; nl = ar; end
+  n_insns = (end_pc - start_pc) >> 2
+
+  has_call = 0
+  max_cargs = 0
+  p = start_pc
+  while p < end_pc
+    op = cv[p]
+    b = cv[p + 3]
+    if op == 6 || op == 7 || op == 29 || op == 33 || op == 46
+      has_call = 1
+      if op == 29 && b > max_cargs; max_cargs = b; end
+    elif op == 45
+      a = cv[p + 2]
+      if a == 45 || a == 68 || a == 62 || a == 63 || a == 55 || a == 58 || a == 59 || a == 61 || a == 71 || a == 84
+        has_call = 1
+      end
+    end
+    p += 4
+  end
+
+  n_saved = if nl > 4 then 4 else nl end
+  n_spill = if nl > 4 then (nl - 4) else 0 end
+  out_arg_slots = if max_cargs > 4 then (max_cargs - 4) else 0 end
+
+  // Stack-local fixed arrays (`stack_array`, bid == 247)
+  sa_n = if n_insns > 0 then n_insns else 1 end
+  sa_sz = array i64 sa_n
+  sa_off = array i64 sa_n
+  sa_total = 0
+  if n_insns > 0
+    has_sa_f = 0
+    for si_f in 0..n_insns
+      if cv[start_pc + (si_f << 2)] == 45 && cv[start_pc + (si_f << 2) + 2] == 247; has_sa_f = 1; break; end
+    end
+    if has_sa_f != 0
+      ultra_fn_stack_arrays u fid 4096 sa_sz
+      for si_f in 0..n_insns
+        if sa_sz[si_f] > 0 && cv[start_pc + (si_f << 2)] == 45 && cv[start_pc + (si_f << 2) + 2] == 247
+          sa_off[si_f] = (out_arg_slots << 2) + sa_total
+          sa_total += (sa_sz[si_f] + 7) & (-8)
+        end
+      end
+    end
+  end
+
+  // Build 16-bit PUSH mask (r4..r{3+n_saved}) + push_lr
+  push_mask = 0
+  push_cnt = 0
+  for si in 0..n_saved
+    push_mask = push_mask | (1 << (4 + si))
+    push_cnt += 1
+  end
+  if has_call != 0
+    push_cnt += 1
+  end
+
+  spill_base = (out_arg_slots << 2) + sa_total
+  sub_sp = spill_base + (n_spill << 2)
+  if (((push_cnt << 2) + sub_sp) & 7) != 0
+    sub_sp += 4
+  end
+  total_frame = (push_cnt << 2) + sub_sp
+
+  // Prologue
+  if push_mask != 0 || has_call != 0
+    t1_push code push_mask has_call
+  end
+  if sub_sp > 0
+    _cm0_sub_sp code sub_sp
+  end
+
+  // Copy incoming args into slots 0..ar-1
+  for ai in 0..ar
+    if ai < 4
+      _cm0_store_slot code ai ai spill_base
+    else
+      in_off = total_frame + ((ai - 4) << 2)
+      if in_off <= 1020
+        t1_ldr_sp code 0 (in_off >> 2)
+      else
+        t1_mov_imm32 code 3 in_off
+        t1_add_hi code 3 13
+        t1_ldr_imm code 0 3 0
+      end
+      _cm0_store_slot code ai 0 spill_base
+    end
+  end
+
+  insn_offs = array i64 (n_insns + 1)
+  br_sites = vec_new 16
+  br_tgts = vec_new 16
+  epil_sites = vec_new 4
+
+  as_cap = if max_cargs > 16 then max_cargs else 16 end
+  arg_slots = array i64 as_cap
+  for ai in 0..as_cap; arg_slots[ai] = 0; end
+
+  idx = 0
+  pc = start_pc
+  while pc < end_pc
+    insn_offs[idx] = bytes_len code
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+
+    if op == 1
+      t1_mov_imm32 code 0 a
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 2
+      if dst != a
+        sr = _cm0_load_slot code a 0 spill_base 1
+        _cm0_store_slot code dst sr spill_base
+      end
+    elif op == 3 || op == 4 || op == 5 || op == 14 || op == 15 || op == 16 || op == 17 || op == 18 || op == 48 || op == 62
+      _cm0_load_slot code a 0 spill_base 0
+      _cm0_load_slot code b 1 spill_base 0
+      if op == 3; t1_adds_reg code 0 0 1
+      elif op == 4; t1_subs_reg code 0 0 1
+      elif op == 5; t1_muls code 0 1
+      elif op == 14; t1_ands code 0 1
+      elif op == 15; t1_orrs code 0 1
+      elif op == 16; t1_eors code 0 1
+      elif op == 17; t1_lsls_reg code 0 1
+      elif op == 18; t1_asrs_reg code 0 1
+      elif op == 48; t1_lsrs_reg code 0 1
+      else; t1_rors code 0 1
+      end
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 6 || op == 7
+      _cm0_load_slot code a 0 spill_base 0
+      _cm0_load_slot code b 1 spill_base 0
+      want_rem = if op == 7 then 1 else 0 end
+      t1_movs_imm code 2 want_rem
+      _cm0_emit_call cm (-10)
+      _cm0_store_slot code dst 0 spill_base
+    elif (op >= 8 && op <= 13) || (op >= 49 && op <= 52)
+      ra = _cm0_load_slot code a 0 spill_base 1
+      rb = _cm0_load_slot code b 1 spill_base 1
+      t1_cmp_reg code ra rb
+      if op == 8; _cm0_setcc_r0 code (T1_CC_EQ)
+      elif op == 9; _cm0_setcc_r0 code (T1_CC_NE)
+      elif op == 10; _cm0_setcc_r0 code (T1_CC_LT)
+      elif op == 11; _cm0_setcc_r0 code (T1_CC_LE)
+      elif op == 12; _cm0_setcc_r0 code (T1_CC_GT)
+      elif op == 13; _cm0_setcc_r0 code (T1_CC_GE)
+      elif op == 49; _cm0_setcc_r0 code (T1_CC_CC)
+      elif op == 50; _cm0_setcc_r0 code (T1_CC_LS)
+      elif op == 51; _cm0_setcc_r0 code (T1_CC_HI)
+      else; _cm0_setcc_r0 code (T1_CC_CS)
+      end
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 19
+      // logical AND: (a != 0) && (b != 0)
+      ra = _cm0_load_slot code a 0 spill_base 1
+      t1_cmp_imm code ra 0
+      j_f1 = bytes_len code
+      t1_bcc_imm8 code (T1_CC_EQ) 0
+      rb = _cm0_load_slot code b 1 spill_base 1
+      t1_cmp_imm code rb 0
+      j_f2 = bytes_len code
+      t1_bcc_imm8 code (T1_CC_EQ) 0
+      t1_movs_imm code 0 1
+      j_aend = bytes_len code
+      t1_b_imm11 code 0
+      t1_patch_bcc_imm8 code j_f1 (T1_CC_EQ) ((bytes_len code) - j_f1)
+      t1_patch_bcc_imm8 code j_f2 (T1_CC_EQ) ((bytes_len code) - j_f2)
+      t1_movs_imm code 0 0
+      t1_patch_b_imm11 code j_aend ((bytes_len code) - j_aend)
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 20
+      // logical OR: (a != 0) || (b != 0)
+      _cm0_load_slot code a 0 spill_base 0
+      _cm0_load_slot code b 1 spill_base 0
+      t1_orrs code 0 1
+      t1_cmp_imm code 0 0
+      _cm0_setcc_r0 code (T1_CC_NE)
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 21 || op == 22
+      _cm0_load_slot code a 0 spill_base 0
+      _cm0_load_slot code b 1 spill_base 0
+      t1_cmp_reg code 0 1
+      mm_cc = if op == 21 then (T1_CC_LT) else (T1_CC_GT) end
+      t1_bcc_imm8 code mm_cc 4
+      t1_mov_hi code 0 1
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 23
+      ra = _cm0_load_slot code a 0 spill_base 1
+      t1_rsbs_zero code 0 ra
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 24
+      ra = _cm0_load_slot code a 0 spill_base 1
+      t1_cmp_imm code ra 0
+      _cm0_setcc_r0 code (T1_CC_EQ)
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 25
+      _cm0_load_slot code a 0 spill_base 0
+      t1_cmp_imm code 0 0
+      t1_bcc_imm8 code (T1_CC_GE) 4
+      t1_rsbs_zero code 0 0
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 26
+      tgt_i = (a - start_pc) >> 2
+      vec_push br_sites (bytes_len code)
+      vec_push br_tgts tgt_i
+      t1_b_imm11 code 0
+    elif op == 27
+      rc = _cm0_load_slot code dst 0 spill_base 1
+      t1_cmp_imm code rc 0
+      t1_bcc_imm8 code (T1_CC_NE) 4
+      tgt_i = (a - start_pc) >> 2
+      vec_push br_sites (bytes_len code)
+      vec_push br_tgts tgt_i
+      t1_b_imm11 code 0
+    elif op == 28
+      if dst >= 0 && dst < as_cap; arg_slots[dst] = a; end
+    elif op == 29
+      argc = b
+      for ai in 4..argc
+        sr = _cm0_load_slot code arg_slots[ai] 0 spill_base 1
+        t1_str_sp code sr (ai - 4)
+      end
+      n_reg_a = if argc > 4 then 4 else argc end
+      for ai in 0..n_reg_a
+        _cm0_load_slot code arg_slots[ai] ai spill_base 0
+      end
+      _cm0_emit_call cm a
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 30
+      _cm0_load_slot code dst 0 spill_base 0
+      if idx + 1 < n_insns
+        vec_push epil_sites (bytes_len code)
+        t1_b_imm11 code 0
+      end
+    elif op == 31
+      // reg_get -> [r11 + a*4]
+      t1_mov_hi code 2 11
+      off = a << 2
+      if off <= 124
+        t1_ldr_imm code 0 2 a
+      else
+        t1_mov_imm32 code 1 off
+        t1_ldr_reg code 0 2 1
+      end
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 32
+      // reg_set -> [r11 + dst*4]
+      _cm0_load_slot code a 0 spill_base 0
+      t1_mov_hi code 2 11
+      off = dst << 2
+      if off <= 124
+        t1_str_imm code 0 2 dst
+      else
+        t1_mov_imm32 code 1 off
+        t1_str_reg code 0 2 1
+      end
+    elif op == 33
+      _cm0_load_slot code dst 0 spill_base 0
+      t1_movs_imm code 1 a
+      _cm0_emit_call cm (-2)
+    elif op == 34
+      // OP_STR: fixed-size 14-byte Thumb-1 mov32 patched to Flash .rodata address
+      sp_pos = bytes_len code
+      t1_mov_imm32_fixed code 0 0
+      vec_push cm.str_sites sp_pos
+      vec_push cm.str_ids a
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 35
+      clv_g:vec = u.const_len
+      _cm0_load_slot code b 1 spill_base 0
+      t1_cmp_imm code 1 0
+      j_oob1 = bytes_len code
+      t1_bcc_imm8 code (T1_CC_LT) 0
+      t1_mov_imm32 code 2 clv_g[a]
+      t1_cmp_reg code 1 2
+      j_oob2 = bytes_len code
+      t1_bcc_imm8 code (T1_CC_GE) 0
+      cp_pos = bytes_len code
+      t1_mov_imm32_fixed code 2 0
+      vec_push cm.const_sites cp_pos
+      vec_push cm.const_ids a
+      t1_lsls_imm code 1 1 2
+      t1_ldr_reg code 0 2 1
+      j_cg_d = bytes_len code
+      t1_b_imm11 code 0
+      t1_patch_bcc_imm8 code j_oob1 (T1_CC_LT) ((bytes_len code) - j_oob1)
+      t1_patch_bcc_imm8 code j_oob2 (T1_CC_GE) ((bytes_len code) - j_oob2)
+      t1_movs_imm code 0 0
+      t1_patch_b_imm11 code j_cg_d ((bytes_len code) - j_cg_d)
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 36
+      clv:vec = u.const_len
+      t1_mov_imm32 code 0 clv[a]
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 39 || op == 41
+      _cm0_load_slot code a 0 spill_base 0
+      _cm0_load_slot code b 1 spill_base 0
+      t1_cmp_imm code 0 0
+      j_ln = bytes_len code
+      t1_bcc_imm8 code (T1_CC_EQ) 0
+      if op == 39
+        t1_ldrb_reg code 0 0 1
+      else
+        t1_lsls_imm code 1 1 2
+        t1_ldr_reg code 0 0 1
+      end
+      t1_patch_bcc_imm8 code j_ln (T1_CC_EQ) ((bytes_len code) - j_ln)
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 40 || op == 42
+      _cm0_load_slot code dst 0 spill_base 0
+      _cm0_load_slot code a 1 spill_base 0
+      _cm0_load_slot code b 2 spill_base 0
+      t1_cmp_imm code 0 0
+      j_sn = bytes_len code
+      t1_bcc_imm8 code (T1_CC_EQ) 0
+      if op == 40
+        t1_strb_reg code 2 0 1
+      else
+        t1_lsls_imm code 1 1 2
+        t1_str_reg code 2 0 1
+      end
+      t1_patch_bcc_imm8 code j_sn (T1_CC_EQ) ((bytes_len code) - j_sn)
+    elif op == 63
+      ra = _cm0_load_slot code a 0 spill_base 1
+      t1_rev code 0 ra
+      _cm0_store_slot code dst 0 spill_base
+    elif op == 59
+      t1_dmb_sy code
+    elif op == 46
+      t1_movs_imm code 0 1
+      _cm0_emit_call cm (-8)
+    elif op == 45
+      bid = a
+      if bid == 31 || bid == 208 || bid == 220 || bid == 200 || bid == 221 || bid == 32 || bid == 201 || bid == 222 || bid == 242 || bid == 244
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[1] 1 spill_base 0
+        t1_cmp_imm code 0 0
+        j_bln = bytes_len code
+        t1_bcc_imm8 code (T1_CC_EQ) 0
+        if bid >= 220 && bid <= 222; t1_dmb_sy code; end
+        if bid == 31 || bid == 208 || bid == 220
+          t1_ldrb_reg code 0 0 1
+        elif bid == 200 || bid == 221 || bid == 242
+          if bid == 242; t1_lsls_imm code 1 1 1; end
+          t1_ldrh_reg code 0 0 1
+        elif bid == 244
+          t1_lsls_imm code 1 1 2
+          t1_ldr_reg code 0 0 1
+        else
+          t1_ldr_reg code 0 0 1
+        end
+        if bid >= 220 && bid <= 222; t1_dmb_sy code; end
+        t1_patch_bcc_imm8 code j_bln (T1_CC_EQ) ((bytes_len code) - j_bln)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 34 || bid == 210 || bid == 224 || bid == 202 || bid == 225 || bid == 35 || bid == 203 || bid == 226 || bid == 243 || bid == 245
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[1] 1 spill_base 0
+        _cm0_load_slot code arg_slots[2] 2 spill_base 0
+        t1_cmp_imm code 0 0
+        j_bsn = bytes_len code
+        t1_bcc_imm8 code (T1_CC_EQ) 0
+        if bid >= 224 && bid <= 226; t1_dmb_sy code; end
+        if bid == 34 || bid == 210 || bid == 224
+          t1_strb_reg code 2 0 1
+        elif bid == 202 || bid == 225 || bid == 243
+          if bid == 243; t1_lsls_imm code 1 1 1; end
+          t1_strh_reg code 2 0 1
+        elif bid == 245
+          t1_lsls_imm code 1 1 2
+          t1_str_reg code 2 0 1
+        else
+          t1_str_reg code 2 0 1
+        end
+        if bid >= 224 && bid <= 226; t1_dmb_sy code; end
+        t1_patch_bcc_imm8 code j_bsn (T1_CC_EQ) ((bytes_len code) - j_bsn)
+        t1_movs_imm code 0 0
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 45
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[1] 1 spill_base 0
+        _cm0_load_slot code arg_slots[2] 2 spill_base 0
+        _cm0_emit_call cm (-1)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 68
+        t1_movs_imm code 0 2
+        _cm0_load_slot code arg_slots[0] 1 spill_base 0
+        _cm0_load_slot code arg_slots[1] 2 spill_base 0
+        _cm0_emit_call cm (-1)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 72
+        if bp.uart_kind == (UART_KIND_NRF51)
+          // nRF51 TIMER0: TASKS_CAPTURE[0] (+0x40) = 1, read CC[0] (+0x540)
+          t1_mov_imm32 code 1 bp.timer_base
+          t1_movs_imm code 2 1
+          t1_str_imm code 2 1 16
+          t1_mov_imm32 code 2 0x540
+          t1_ldr_reg code 0 1 2
+        else
+          // Cortex-M0+ SysTick: 0 if CVR==0 else 0x00FFFFFF - CVR
+          t1_mov_imm32 code 1 bp.timer_base
+          t1_ldr_imm code 0 1 2
+          t1_cmp_imm code 0 0
+          j_cz = bytes_len code
+          t1_bcc_imm8 code (T1_CC_EQ) 0
+          t1_mov_imm32 code 2 0x00FFFFFF
+          t1_subs_reg code 0 2 0
+          t1_patch_bcc_imm8 code j_cz (T1_CC_EQ) ((bytes_len code) - j_cz)
+        end
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 62
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_emit_call cm (-8)
+      elif bid == 63
+        t1_movs_imm code 0 1
+        _cm0_emit_call cm (-8)
+      elif bid == 55
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[1] 1 spill_base 0
+        _cm0_load_slot code arg_slots[2] 2 spill_base 0
+        _cm0_emit_call cm (-3)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 61
+        _cm0_load_slot code arg_slots[1] 0 spill_base 0
+        _cm0_load_slot code arg_slots[3] 1 spill_base 0
+        t1_cmp_reg code 0 1
+        j_neq = bytes_len code
+        t1_bcc_imm8 code (T1_CC_NE) 0
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[2] 1 spill_base 0
+        _cm0_load_slot code arg_slots[1] 2 spill_base 0
+        _cm0_emit_call cm (-3)
+        j_se = bytes_len code
+        t1_b_imm11 code 0
+        t1_patch_bcc_imm8 code j_neq (T1_CC_NE) ((bytes_len code) - j_neq)
+        t1_movs_imm code 0 0
+        t1_patch_b_imm11 code j_se ((bytes_len code) - j_se)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 58
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[1] 1 spill_base 0
+        _cm0_load_slot code arg_slots[2] 2 spill_base 0
+        _cm0_emit_call cm (-4)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 59
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[1] 1 spill_base 0
+        _cm0_load_slot code arg_slots[2] 2 spill_base 0
+        _cm0_emit_call cm (-5)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 84
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_load_slot code arg_slots[1] 1 spill_base 0
+        _cm0_load_slot code arg_slots[2] 2 spill_base 0
+        _cm0_emit_call cm (-6)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 71
+        _cm0_load_slot code arg_slots[0] 0 spill_base 0
+        _cm0_emit_call cm (-7)
+        _cm0_store_slot code dst 0 spill_base
+      elif bid == 247
+        // stack_array: zero-init [sp + sa_off[idx] .. +s_len) and return base pointer
+        s_off = sa_off[idx]
+        s_len = (sa_sz[idx] + 7) & (-8)
+        if s_off <= 1020
+          t1_add_rd_sp_imm code 0 (s_off >> 2)
+        else
+          t1_mov_imm32 code 0 s_off
+          t1_add_hi code 0 13
+        end
+        t1_mov_hi code 1 0
+        t1_mov_imm32 code 2 s_len
+        t1_adds_reg code 2 0 2
+        t1_movs_imm code 3 0
+        lp_z = bytes_len code
+        t1_str_imm code 3 1 0
+        t1_adds_imm8 code 1 4
+        t1_cmp_reg code 1 2
+        t1_bcc_imm8 code (T1_CC_CC) (lp_z - (bytes_len code))
+        _cm0_store_slot code dst 0 spill_base
+      end
+    end
+
+    pc += 4
+    idx += 1
+  end
+
+  insn_offs[n_insns] = bytes_len code
+
+  // Epilogue
+  epil_off = bytes_len code
+  for ei in 0..(vec_len epil_sites)
+    d_e = epil_off - epil_sites[ei]
+    if d_e < (-2044) || d_e > 2050
+      cm.range_err = 1
+    end
+    t1_patch_b_imm11 code epil_sites[ei] d_e
+  end
+  if sub_sp > 0
+    _cm0_add_sp code sub_sp
+  end
+  if push_mask != 0 || has_call != 0
+    t1_pop code push_mask has_call
+    if has_call == 0
+      t1_bx code 14
+    end
+  else
+    t1_bx code 14
+  end
+
+  // Patch intra-function branches (16-bit B imm11, ±2046 B range)
+  for bi in 0..(vec_len br_sites)
+    site = br_sites[bi]
+    tgt_i = br_tgts[bi]
+    tgt_off = if tgt_i >= 0 && tgt_i <= n_insns then insn_offs[tgt_i] else epil_off end
+    d_b = tgt_off - site
+    if d_b < (-2044) || d_b > 2050
+      cm.range_err = 1
+    end
+    t1_patch_b_imm11 code site d_b
+  end
+  return 0
+end
+
+// --- Top-level entrypoints ---
+
+fn ultra_emit_cortex_m0_board (u:UltraEnv, board_id, out_elf:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_elf
+  bytes_clear err
+  bp:BoardProfile = board_profile_for board_id
+  if bp.target_id != 16
+    return _cm0_set_err err "cortex-m0-bare: board profile is not an ARMv6-M Cortex-M0/M0+ board" 67
+  end
+  live_fn:vec = ultra_opt_dce u 0
+
+  cm = alloc _Cm0Ctx
+  cm.bp = bp
+  cm.code = bytes_new 2048
+  cm.boot2_off = if board_id == (BOARD_RP2040) then 256 else 0 end
+  cm.range_err = 0
+
+  max_vec = -1
+  if u.fn_isr_vec != 0
+    fisr_m:vec = u.fn_isr_vec
+    nf_m = vec_len fisr_m
+    for fi_m in 0..(u.fn_count)
+      if fi_m < nf_m
+        iv_m = fisr_m[fi_m]
+        if iv_m == 107; iv_m = 15; end
+        if iv_m >= 2 && iv_m < 80 && iv_m > max_vec
+          max_vec = iv_m
+        end
+      end
+    end
+  end
+  ve_cnt = 2
+  if max_vec >= 16
+    ve_cnt = max_vec + 1
+  elif max_vec >= 0
+    ve_cnt = 16
+  end
+  cm.vec_entries = ve_cnt
+  cm.call_sites = vec_new 32
+  cm.call_targets = vec_new 32
+  cm.str_sites = vec_new 16
+  cm.str_ids = vec_new 16
+  cm.const_sites = vec_new 8
+  cm.const_ids = vec_new 8
+  cm.fn_offs = vec_new (u.fn_count + 1)
+  cm.str_offs = vec_new (u.str_count + 1)
+  cm.const_offs = vec_new (u.const_count + 1)
+  for fi in 0..(u.fn_count); vec_push cm.fn_offs 0; end
+
+  if (_cm0_verify_and_scan u cm live_fn err) == 0
+    return 0
+  end
+
+  // 1. Optional 256 B RP2040 boot2 + vector table + _start + exit
+  _cm0_emit_start cm u
+
+  // 2. Compiled functions (4-byte aligned)
+  fn_offs:vec = cm.fn_offs
+  for f in 0..(u.fn_count)
+    if live_fn[f] == 0; continue; end
+    while ((bytes_len cm.code) & 3) != 0; t1_nop cm.code; end
+    fn_offs[f] = bytes_len cm.code
+    _cm0_emit_fn cm u f
+  end
+  if cm.range_err != 0
+    return _cm0_set_err err "cortex-m0-bare: intra-function Thumb-1 branch exceeds +/-2 KiB range" 68
+  end
+
+  // 3. On-demand Thumb-1 runtime helpers
+  while ((bytes_len cm.code) & 3) != 0; t1_nop cm.code; end
+  _cm0_emit_helpers cm
+
+  // 4. Patch all 32-bit BL calls (user functions & helpers)
+  csites:vec = cm.call_sites
+  ctgts:vec = cm.call_targets
+  for ci in 0..(vec_len csites)
+    site = csites[ci]
+    tid = ctgts[ci]
+    tgt = 0
+    if tid >= 0; tgt = fn_offs[tid]
+    elif tid == (-1); tgt = cm.h_write
+    elif tid == (-2); tgt = cm.h_print_i64
+    elif tid == (-3); tgt = cm.h_mem_eq
+    elif tid == (-4); tgt = cm.h_mem_copy
+    elif tid == (-5); tgt = cm.h_mem_set
+    elif tid == (-6); tgt = cm.h_crc32
+    elif tid == (-7); tgt = cm.h_strlen
+    elif tid == (-8); tgt = cm.h_exit
+    elif tid == (-9); tgt = cm.h_udiv
+    elif tid == (-10); tgt = cm.h_sdivmod
+    end
+    t1_patch_bl cm.code site (tgt - site)
+  end
+
+  // 4b. Patch Cortex-M vector table slots [2..vec_entries-1] when @isr handlers exist
+  if cm.vec_entries > 2
+    vt_off = cm.boot2_off
+    def_addr = bp.flash_base + cm.default_isr_off + 1
+    for vi_p in 2..(cm.vec_entries)
+      t1_patch_u32_le cm.code (vt_off + (vi_p << 2)) def_addr
+    end
+    if u.fn_isr_vec != 0
+      fisr_p:vec = u.fn_isr_vec
+      nf_p = vec_len fisr_p
+      for fi_p in 0..(u.fn_count)
+        if fi_p < nf_p && live_fn[fi_p] != 0
+          iv_p = fisr_p[fi_p]
+          if iv_p == 107; iv_p = 15; end
+          if iv_p >= 2 && iv_p < cm.vec_entries
+            t1_patch_u32_le cm.code (vt_off + (iv_p << 2)) (bp.flash_base + fn_offs[fi_p] + 1)
+          end
+        end
+      end
+    end
+  end
+
+  // 5. Append .rodata (strings + 32-bit const tables, 4-byte aligned)
+  while ((bytes_len cm.code) & 3) != 0; bytes_push_u8 cm.code 0; end
+  sv:vec = u.str_off
+  slv:vec = u.str_len
+  sbuf:bytes = u.str_data
+  str_offs:vec = cm.str_offs
+  for si in 0..(u.str_count)
+    vec_push str_offs (bytes_len cm.code)
+    if slv[si] > 0
+      bytes_push cm.code ((bytes_ptr sbuf) + sv[si]) slv[si]
+    end
+    bytes_push_u8 cm.code 0
+  end
+  while ((bytes_len cm.code) & 3) != 0; bytes_push_u8 cm.code 0; end
+  co:vec = u.const_off
+  cl:vec = u.const_len
+  cd:vec = u.const_vals
+  const_offs:vec = cm.const_offs
+  for ci in 0..(u.const_count)
+    vec_push const_offs (bytes_len cm.code)
+    base = co[ci]
+    for k in 0..cl[ci]
+      t1_emit32_le cm.code (cd[base + k] & 0xFFFFFFFF)
+    end
+  end
+
+  // 6. Patch 32-bit Flash addresses for strings & const tables
+  ssites:vec = cm.str_sites
+  sids:vec = cm.str_ids
+  for si in 0..(vec_len ssites)
+    t1_patch_mov_imm32_fixed cm.code ssites[si] 0 (bp.flash_base + str_offs[sids[si]])
+  end
+  consites:vec = cm.const_sites
+  conids:vec = cm.const_ids
+  for ci in 0..(vec_len consites)
+    t1_patch_mov_imm32_fixed cm.code consites[ci] 2 (bp.flash_base + const_offs[conids[ci]])
+  end
+
+  // 7. Wrap in bare-metal ARMv6-M ELF32
+  entry_addr = if cm.boot2_off > 0 then (bp.flash_base + 1) else (bp.flash_base + (cm.vec_entries << 2) + 1) end
+  elf32_build_arm_v6m cm.code bp.flash_base entry_addr out_elf
+  return 1
+end
+
+fn ultra_emit_cortex_m0_rp2040 (u:UltraEnv, out_elf:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  return ultra_emit_cortex_m0_board u (BOARD_RP2040) out_elf err
+end
