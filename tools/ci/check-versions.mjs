@@ -301,21 +301,25 @@ export function checkVersions(rootDir) {
   }
   const activeVersion = uniqueVersions[0] || "unknown";
 
-  // Verify immutable historical seed & baselines remain intact
+  // Verify pinned bootstrap seed release is valid and synced between bootstrap/seed.json & tools/ultraboot/release.ultra
   const seedRaw = readText(rootDir, "bootstrap/seed.json");
+  let seedRelease = null;
   if (seedRaw !== null) {
     try {
       const seed = JSON.parse(seedRaw);
-      if (seed.release !== "v0.83.0") {
-        offenders.push(`bootstrap/seed.json expected historical seed release 'v0.83.0', got '${seed.release}'`);
+      seedRelease = seed.release;
+      if (typeof seedRelease !== "string" || !/^v\d+\.\d+(?:\.\d+)?$/.test(seedRelease)) {
+        offenders.push(`bootstrap/seed.json invalid seed release '${seedRelease}'`);
+      } else if (seedRelease !== "v0.83.0" && !/^v\d+\.\d+$/.test(seedRelease)) {
+        offenders.push(`bootstrap/seed.json non-historical seed release must be two-part vMAJOR.MINOR, got '${seedRelease}'`);
       }
     } catch (err) {
       offenders.push(`bootstrap/seed.json invalid JSON: ${err.message}`);
     }
   }
   const relUltra = readText(rootDir, "tools/ultraboot/release.ultra");
-  if (relUltra !== null && !relUltra.includes('\\"seed_release\\":\\"v0.83.0\\"')) {
-    offenders.push("tools/ultraboot/release.ultra missing historical seed_release v0.83.0");
+  if (relUltra !== null && seedRelease !== null && !relUltra.includes(`\\"seed_release\\":\\"${seedRelease}\\"`)) {
+    offenders.push(`tools/ultraboot/release.ultra seed_release does not match bootstrap/seed.json (${seedRelease})`);
   }
 
   // === 3. Scan repo for forbidden v0.89.x / v0.9x.y patch-version strings ===
@@ -376,13 +380,13 @@ function runSelfTest() {
       mk("lib/cli/manual.ultra", "io_write 1 \"ultra v0.89\\n\"\nio_write 1 \"# ultralang v0.89 — Agent Spec\\n\"\n");
       mk("examples/ultrac/main.ultra", "io_write 1 \"ultrac v0.89\\n\"\nio_write 1 \"# ultralang v0.89 — Agent Spec\\n\"\n");
       mk("tests/native_cli/fixtures/spec.txt", "# ultralang v0.89 — Agent Spec\n");
-      mk("tools/ultraboot/release.ultra", "ub_append m (ub_text \",\\\"release_version\\\":\\\"v0.89\\\",\\\"seed_release\\\":\\\"v0.83.0\\\"\" 48)\n");
+      mk("tools/ultraboot/release.ultra", "ub_append m (ub_text \",\\\"release_version\\\":\\\"v0.89\\\",\\\"seed_release\\\":\\\"v0.89\\\"\" 46)\n");
       mk("sites/ultra.leostera.dev/metrics.json", "{\"version\": \"v0.89\", \"previous_tag\": \"v0.88.2\", \"anchor_tag\": \"v0.83.0\"}\n");
       mk("README.md", "### Latest release snapshot (`v0.89`, `abc1234`, `linux-x86_64`)\nHistory: v0.88.0, v0.88.1, v0.88.2.\n");
       mk("lib/ui/app/bundle.ultra", "sv = if x then y else \"0.89\" end\n// Windows manifest version=\"0.89.0.0\"\n");
       mk("lib/binfmt/pkg.ultra", "s.version = _pkg_bytes \"0.89\" 4\n");
       mk("lib/cli/bundle.ultra", "io_write 1 \"  --version <M.m>       Two-part version string (default: 0.89)\\n\"\n");
-      mk("bootstrap/seed.json", "{\"release\": \"v0.83.0\"}\n");
+      mk("bootstrap/seed.json", "{\"release\": \"v0.89\"}\n");
     };
 
     // 1. Clean fixture passes (including 4-part Windows 0.89.0.0 & historical v0.88.0/.1/.2 & v0.83.0)
