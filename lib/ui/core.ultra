@@ -378,8 +378,10 @@ struct UiStyleTable
   count:         i64
   cap:           i64
   ht_cap:        i64
-  ht_slot:       i64   // vec<i64> of size ht_cap: -1 = empty, else style_id
+  ht_gen:        i64   // O(1) generation stamp (avoids 2048-slot clear loop every frame!)
+  ht_slot:       i64   // vec<i64> of size ht_cap: style_id when ht_stamp[i] == ht_gen
   ht_hash:       i64   // vec<i64>
+  ht_stamp:      i64   // vec<i64>
   bg:            i64   // vec<i64>
   border_color:  i64
   text_color:    i64
@@ -410,14 +412,18 @@ fn ui_style_table_new () -> UiStyleTable effects(read,write,alloc)
   st.count = 0
   st.cap = cap
   st.ht_cap = htc
+  st.ht_gen = 1
   hs = vec_new htc
   hh = vec_new htc
+  hst = vec_new htc
   for i in 0..htc
     vec_push hs -1
     vec_push hh 0
+    vec_push hst 0
   end
   st.ht_slot = hs
   st.ht_hash = hh
+  st.ht_stamp = hst
   st.bg = vec_new cap
   st.border_color = vec_new cap
   st.text_color = vec_new cap
@@ -437,9 +443,13 @@ end
 
 fn ui_style_table_reset (st: UiStyleTable) -> i64 effects(read,write)
   st.count = 0
-  hs:vec = st.ht_slot
-  for i in 0..(st.ht_cap)
-    hs[i] = -1
+  st.ht_gen = st.ht_gen + 1
+  if st.ht_gen <= 0
+    st.ht_gen = 1
+    hst:vec = st.ht_stamp
+    for i in 0..(st.ht_cap)
+      hst[i] = 0
+    end
   end
   vec_clear st.bg; vec_clear st.border_color; vec_clear st.text_color
   vec_clear st.border_w; vec_clear st.radius
@@ -490,24 +500,29 @@ end
 fn __ui_style_rehash (st: UiStyleTable) -> i64 effects(read,write,alloc)
   new_cap = st.ht_cap << 1
   mask = new_cap - 1
+  gen = st.ht_gen
   nhs = vec_new new_cap
   nhh = vec_new new_cap
-  for i in 0..new_cap; vec_push nhs -1; vec_push nhh 0; end
+  nhst = vec_new new_cap
+  for i in 0..new_cap; vec_push nhs -1; vec_push nhh 0; vec_push nhst 0; end
   ohs:vec = st.ht_slot
   ohh:vec = st.ht_hash
+  ohst:vec = st.ht_stamp
   for i in 0..(st.ht_cap)
-    sid = ohs[i]
-    if sid >= 0
+    if ohst[i] == gen
+      sid = ohs[i]
       h = ohh[i]
       pos = h & mask
-      while nhs[pos] >= 0; pos = (pos + 1) & mask; end
+      while nhst[pos] == gen; pos = (pos + 1) & mask; end
       nhs[pos] = sid
       nhh[pos] = h
+      nhst[pos] = gen
     end
   end
   st.ht_cap = new_cap
   st.ht_slot = nhs
   st.ht_hash = nhh
+  st.ht_stamp = nhst
   return new_cap
 end
 
@@ -517,15 +532,21 @@ fn ui_style_intern (st: UiStyleTable, s: UiStyle) -> i64 effects(read,write,allo
   end
   h = __ui_style_hash s
   mask = st.ht_cap - 1
+  gen = st.ht_gen
   hs:vec = st.ht_slot
   hh:vec = st.ht_hash
+  hst:vec = st.ht_stamp
+  hs_p = vec_ptr hs
+  hh_p = vec_ptr hh
+  hst_p = vec_ptr hst
   pos = h & mask
   for probe in 0..(st.ht_cap)
-    sid = hs[pos]
-    if sid < 0
+    po = pos << 3
+    if (ptr_read_i64 hst_p po) != gen
       new_id = st.count
-      hs[pos] = new_id
-      hh[pos] = h
+      ptr_write_i64 hs_p po new_id
+      ptr_write_i64 hh_p po h
+      ptr_write_i64 hst_p po gen
       vec_push st.bg s.bg
       vec_push st.border_color s.border_color
       vec_push st.text_color s.text_color
@@ -543,8 +564,11 @@ fn ui_style_intern (st: UiStyleTable, s: UiStyle) -> i64 effects(read,write,allo
       st.count = new_id + 1
       return new_id
     end
-    if hh[pos] == h && (__ui_style_eq_at st sid s) != 0
-      return sid
+    if (ptr_read_i64 hh_p po) == h
+      sid = ptr_read_i64 hs_p po
+      if (__ui_style_eq_at st sid s) != 0
+        return sid
+      end
     end
     pos = (pos + 1) & mask
   end
@@ -1222,12 +1246,18 @@ fn ui_core_commit_shown (u: Ui) -> i64 effects(read,write,alloc)
   dmt:vec = d.msg_tag; dma:vec = d.msg_arg; dto:vec = d.text_off; dtl:vec = d.text_len; dsp:vec = d.spatial_id
   lx:vec = l.x; ly:vec = l.y; lw:vec = l.w; lh:vec = l.h
   st_clip:vec = st.clip_children; st_rad:vec = st.radius
+  s_id:vec = s.id; s_k:vec = s.kind; s_si:vec = s.style_id
+  s_x:vec = s.x; s_y:vec = s.y; s_w:vec = s.w; s_h:vec = s.h
+  scx:vec = s.clip_x; scy:vec = s.clip_y; scw:vec = s.clip_w; sch:vec = s.clip_h; scr:vec = s.clip_radius
+  s_vis:vec = s.visible; s_hov:vec = s.hovered; s_prs:vec = s.pressed; s_foc:vec = s.focused
+  s_mt:vec = s.msg_tag; s_ma:vec = s.msg_arg; s_to:vec = s.text_off; s_tl:vec = s.text_len; s_sp:vec = s.spatial_id
+  vp_w = u.viewport_w; vp_h = u.viewport_h
+  hov_id = u.hover_id; prs_id = u.press_id; foc_id = u.focus_id
 
   for i in 0..n
-    cx = 0; cy = 0; cw = u.viewport_w; ch = u.viewport_h; crad = 0
+    cx = 0; cy = 0; cw = vp_w; ch = vp_h; crad = 0
     par = dpar[i]
     if par >= 0
-      scx:vec = s.clip_x; scy:vec = s.clip_y; scw:vec = s.clip_w; sch:vec = s.clip_h; scr:vec = s.clip_radius
       cx = scx[par]; cy = scy[par]; cw = scw[par]; ch = sch[par]; crad = scr[par]
       psid = dsi[par]
       if st_clip[psid] != 0 || dk[par] == UI_NODE_SCROLL
@@ -1247,24 +1277,24 @@ fn ui_core_commit_shown (u: Ui) -> i64 effects(read,write,alloc)
     spid = dsp[i]
     vis = if spid > 0 then (if nw > 0 && nh > 0 && cw > 0 && ch > 0 then 1 else 0 end) else (if nw > 0 && nh > 0 && cw > 0 && ch > 0 && (nx + nw) > cx && nx < (cx + cw) && (ny + nh) > cy && ny < (cy + ch) then 1 else 0 end) end
     nid = did[i]
-    hov = if nid != UI_NO_KEY && nid == u.hover_id then 1 else 0 end
-    prs = if nid != UI_NO_KEY && nid == u.press_id then 1 else 0 end
-    foc = if nid != UI_NO_KEY && nid == u.focus_id then 1 else 0 end
+    hov = if nid != UI_NO_KEY && nid == hov_id then 1 else 0 end
+    prs = if nid != UI_NO_KEY && nid == prs_id then 1 else 0 end
+    foc = if nid != UI_NO_KEY && nid == foc_id then 1 else 0 end
 
-    vec_push s.id nid
-    vec_push s.kind dk[i]
-    vec_push s.style_id dsi[i]
-    vec_push s.x nx; vec_push s.y ny; vec_push s.w nw; vec_push s.h nh
-    vec_push s.clip_x cx; vec_push s.clip_y cy; vec_push s.clip_w cw; vec_push s.clip_h ch; vec_push s.clip_radius crad
-    vec_push s.visible vis
-    vec_push s.hovered hov
-    vec_push s.pressed prs
-    vec_push s.focused foc
-    vec_push s.msg_tag dmt[i]
-    vec_push s.msg_arg dma[i]
-    vec_push s.text_off dto[i]
-    vec_push s.text_len dtl[i]
-    vec_push s.spatial_id spid
+    vec_push s_id nid
+    vec_push s_k dk[i]
+    vec_push s_si dsi[i]
+    vec_push s_x nx; vec_push s_y ny; vec_push s_w nw; vec_push s_h nh
+    vec_push scx cx; vec_push scy cy; vec_push scw cw; vec_push sch ch; vec_push scr crad
+    vec_push s_vis vis
+    vec_push s_hov hov
+    vec_push s_prs prs
+    vec_push s_foc foc
+    vec_push s_mt dmt[i]
+    vec_push s_ma dma[i]
+    vec_push s_to dto[i]
+    vec_push s_tl dtl[i]
+    vec_push s_sp spid
   end
   s.count = n
   return n
