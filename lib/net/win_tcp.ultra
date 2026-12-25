@@ -23,6 +23,7 @@ use net/resolver
 // =============================================================================
 
 const _WT_AF_INET = 2
+const _WT_AF_INET6 = 23
 const _WT_SOCK_STREAM = 1
 const _WT_IPPROTO_TCP = 6
 const _WT_SOL_SOCKET = 0xFFFF
@@ -35,6 +36,9 @@ const _WT_WSAEWOULDBLOCK = 10035
 const _WT_WSAEINPROGRESS = 10036
 const _WT_WSAETIMEDOUT = 10060
 const _WT_WINSOCK_V2_2 = 0x0202
+const _NET_CONNECT_MAX_IPS = 8
+const _UX_AF_INET6_MACOS = 30
+const _UX_AF_INET6_LINUX = 10
 
 // =============================================================================
 // 2. Module-Private WinSock2 FFI Function Cache
@@ -56,6 +60,12 @@ reg _wt_ioctlsocket = 0
 reg _wt_select = 0
 reg _wt_getaddrinfo = 0
 reg _wt_freeaddrinfo = 0
+
+// Cached Unix libc FFI handles for pure-lib IPv6 (`net_tcp_connect6` prototype)
+reg _ux6_state = 0 // 0=uninit, 1=ready, -1=unavailable
+reg _ux6_socket = 0
+reg _ux6_connect = 0
+reg _ux6_close = 0
 
 // =============================================================================
 // 3. Internal Win64 ABI Helpers
@@ -558,4 +568,243 @@ fn net_resolve_ipv4_all (host:bytes, out_ips:i64[], max_ips:i64) -> i64 effects(
     return win_tcp_resolve_ipv4_all host out_ips max_ips
   end
   return resolve_ipv4_all host out_ips max_ips
+end
+
+// =============================================================================
+// 8. Multi-Address Connect (`net_tcp_connect_any`) for `net/tls13` & `net/http1`
+// =============================================================================
+
+fn _net_rem_ms (deadline_ns:i64) -> i64 effects(read,io)
+  rem = deadline_ns - (clock_ns)
+  if rem <= 0
+    return 0
+  end
+  ms = (rem + 999999) / 1000000
+  return if ms < 1 then 1 else ms end
+end
+
+// Tries each IPv4 candidate in `ips[0..count]` against `port` with a shared overall
+// `timeout_ms` budget (when `timeout_ms > 0`). First successful connection wins.
+// Returns handle >= 0 on success, -2 if any attempt timed out / budget expired, else -1.
+fn net_tcp_connect_ips (ips:i64[], count:i64, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  if ips == 0 || count <= 0 || port <= 0 || port > 65535
+    return -1
+  end
+  has_deadline = if timeout_ms > 0 then 1 else 0 end
+  deadline_ns = if has_deadline != 0 then (clock_ns) + (timeout_ms * 1000000) else 0 end
+  saw_timeout = 0
+  for i in 0..count
+    rem_ms = 0
+    if has_deadline != 0
+      rem_ms = _net_rem_ms deadline_ns
+      if rem_ms <= 0
+        return -2
+      end
+    end
+    fd = net_tcp_connect_timeout ips[i] port rem_ms
+    if fd >= 0
+      return fd
+    end
+    if fd == (-2)
+      saw_timeout = 1
+    end
+  end
+  return if saw_timeout != 0 then -2 else -1 end
+end
+
+// Resolves `host` (multi-A, up to 8 IPv4 candidates) via `net_resolve_ipv4_all` and
+// attempts `net_tcp_connect_timeout` in order until one succeeds.
+// Returns:
+//   >= 0 : connected socket handle (Unix fd or Win64 SOCKET)
+//   -2   : connect timeout (`net_tcp_connect_timeout` / budget expired)
+//   < 0  : negative `RESOLVE_ERR_*` if resolution failed (e.g. `-3` NXDOMAIN, `-4` DNS timeout),
+//          or `-1` if all connect attempts failed.
+fn net_tcp_connect_any (host:bytes, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  if host == 0 || (bytes_len host) == 0 || port <= 0 || port > 65535
+    return RESOLVE_ERR_INVALID
+  end
+  ips = array i64 _NET_CONNECT_MAX_IPS
+  cnt = net_resolve_ipv4_all host ips _NET_CONNECT_MAX_IPS
+  if cnt <= 0
+    return if cnt < 0 then cnt else RESOLVE_ERR_NOT_FOUND end
+  end
+  return net_tcp_connect_ips ips cnt port timeout_ms
+end
+
+// Configurable variant of `net_tcp_connect_any` allowing custom `hosts_path`, `resolv_path`,
+// and `dns_port` on Unix (deterministic loopback testing without env vars).
+fn net_tcp_connect_any_with_config (host:bytes, hosts_path:bytes, resolv_path:bytes, dns_port:i64, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  if host == 0 || (bytes_len host) == 0 || port <= 0 || port > 65535
+    return RESOLVE_ERR_INVALID
+  end
+  ips = array i64 _NET_CONNECT_MAX_IPS
+  cnt = 0
+  if (net_is_windows) != 0
+    cnt = win_tcp_resolve_ipv4_all host ips _NET_CONNECT_MAX_IPS
+  else
+    dns_tmo = if timeout_ms > 0 then timeout_ms else RESOLVE_DEFAULT_TIMEOUT_MS end
+    cnt = resolve_ipv4_with_config host hosts_path resolv_path dns_port dns_tmo RESOLVE_DEFAULT_RETRIES ips _NET_CONNECT_MAX_IPS
+  end
+  if cnt <= 0
+    return if cnt < 0 then cnt else RESOLVE_ERR_NOT_FOUND end
+  end
+  return net_tcp_connect_ips ips cnt port timeout_ms
+end
+
+// =============================================================================
+// 9. Pure-Lib IPv6 Connect Prototype (Zero Compiler Changes)
+// =============================================================================
+// Connects to a 16-byte network-order IPv6 address (`ip16`, `bytes_len == 16`)
+// on `port` (`1..65535`) using:
+//   - Windows: `ws2_32.dll` `socket(AF_INET6=23, SOCK_STREAM=1, IPPROTO_TCP=6)` + 28B `sockaddr_in6`
+//   - macOS/Linux: libc `socket`/`connect` via `dl_open(0)` (`AF_INET6=30` on macOS, `10` on Linux)
+// Returned handle works with `net_tcp_read`, `net_tcp_write`, `net_tcp_close`.
+
+fn _wt_fill_sockaddr_in6 (buf:bytes, family:i64, has_sin6_len:i64, ip16:bytes, port:i64) effects(read,write)
+  p = bytes_as_ptr buf
+  mem_set p 0 28
+  if has_sin6_len != 0
+    // BSD/macOS sockaddr_in6: u8 sin6_len (28) @ +0, u8 sin6_family (30) @ +1
+    p[0] = 28
+    p[1] = family & 255
+  else
+    // Linux/Windows sockaddr_in6: u16 sin6_family (LE) @ +0..1
+    _wt_write_u16_le p 0 family
+  end
+  // sin6_port (BE u16) @ +2..3; sin6_flowinfo (u32 0) @ +4..7
+  p[2] = (port >> 8) & 255
+  p[3] = port & 255
+  // sin6_addr (16B network order) @ +8..23; sin6_scope_id (u32 0) @ +24..27
+  mem_copy (p + 8) (bytes_as_ptr ip16) 16
+end
+
+fn win_tcp_connect6 (ip16:bytes, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  if ip16 == 0 || (bytes_len ip16) != 16 || port <= 0 || port > 65535
+    return -1
+  end
+  if (win_tcp_init) == 0
+    return -1
+  end
+  sock = ffi_call(_wt_socket, _WT_AF_INET6, _WT_SOCK_STREAM, _WT_IPPROTO_TCP)
+  if (_wt_is_invalid_socket sock) != 0
+    return -1
+  end
+  sa6 = bytes_new 28
+  _wt_fill_sockaddr_in6 sa6 _WT_AF_INET6 0 ip16 port
+
+  if timeout_ms > 0 && _wt_ioctlsocket != 0 && _wt_select != 0
+    if (_wt_set_nonblock sock 1) != 0
+      _ = ffi_call(_wt_closesocket, sock)
+      return -1
+    end
+    rc = _wt_sext32 (ffi_call(_wt_connect, sock, (bytes_as_ptr sa6), 28))
+    if rc != 0
+      err = _wt_last_error
+      if err != _WT_WSAEWOULDBLOCK && err != _WT_WSAEINPROGRESS
+        _ = ffi_call(_wt_closesocket, sock)
+        return -1
+      end
+      wfds = bytes_new 520
+      efds = bytes_new 520
+      mem_set (bytes_as_ptr wfds) 0 520
+      mem_set (bytes_as_ptr efds) 0 520
+      _wt_write_u32_le (bytes_as_ptr wfds) 0 1
+      _wt_write_u32_le (bytes_as_ptr efds) 0 1
+      w64 = ptr_cast(i64, bytes_as_ptr wfds)
+      e64 = ptr_cast(i64, bytes_as_ptr efds)
+      w64[1] = sock
+      e64[1] = sock
+      tv = bytes_new 8
+      sec = timeout_ms / 1000
+      usec = (timeout_ms - sec * 1000) * 1000
+      _wt_write_u32_le (bytes_as_ptr tv) 0 sec
+      _wt_write_u32_le (bytes_as_ptr tv) 4 usec
+      sel = _wt_sext32 (ffi_call(_wt_select, 0, 0, (bytes_as_ptr wfds), (bytes_as_ptr efds), (bytes_as_ptr tv)))
+      if sel == 0
+        _ = ffi_call(_wt_closesocket, sock)
+        return -2
+      end
+      e32 = ptr_cast(i32, bytes_as_ptr efds)
+      if sel < 0 || e32[0] > 0
+        _ = ffi_call(_wt_closesocket, sock)
+        return -1
+      end
+      if _wt_getsockopt != 0
+        so_err = bytes_new 4
+        so_len = bytes_new 4
+        mem_set (bytes_as_ptr so_err) 0 4
+        _wt_write_u32_le (bytes_as_ptr so_len) 0 4
+        gr = _wt_sext32 (ffi_call(_wt_getsockopt, sock, _WT_SOL_SOCKET, _WT_SO_ERROR, (bytes_as_ptr so_err), (bytes_as_ptr so_len)))
+        se32 = ptr_cast(i32, bytes_as_ptr so_err)
+        if gr != 0 || se32[0] != 0
+          _ = ffi_call(_wt_closesocket, sock)
+          return -1
+        end
+      end
+    end
+    _ = _wt_set_nonblock sock 0
+  else
+    rc = _wt_sext32 (ffi_call(_wt_connect, sock, (bytes_as_ptr sa6), 28))
+    if rc != 0
+      _ = ffi_call(_wt_closesocket, sock)
+      return -1
+    end
+  end
+  _wt_set_nodelay sock
+  return sock
+end
+
+fn _ux6_init () -> i64 effects(read,write,alloc,io,state)
+  if _ux6_state == 1; return 1; end
+  if _ux6_state == (-1); return 0; end
+  tgt = native_image_target
+  if tgt != 0 && tgt != 3 && tgt != 4
+    _ux6_state = -1
+    return 0
+  end
+  h = dl_open(0)
+  if h == 0
+    _ux6_state = -1
+    return 0
+  end
+  fs = dl_sym(h, "socket")
+  fc = dl_sym(h, "connect")
+  fcl = dl_sym(h, "close")
+  if fs == 0 || fc == 0 || fcl == 0
+    _ux6_state = -1
+    return 0
+  end
+  _ux6_socket = fs
+  _ux6_connect = fc
+  _ux6_close = fcl
+  _ux6_state = 1
+  return 1
+end
+
+fn net_tcp_connect6 (ip16:bytes, port:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  if ip16 == 0 || (bytes_len ip16) != 16 || port <= 0 || port > 65535
+    return -1
+  end
+  if (net_is_windows) != 0
+    return win_tcp_connect6 ip16 port timeout_ms
+  end
+  if (_ux6_init) == 0
+    return -1
+  end
+  tgt = native_image_target
+  is_macos = if tgt == 0 then 1 else 0 end
+  fam = if is_macos != 0 then _UX_AF_INET6_MACOS else _UX_AF_INET6_LINUX end
+  fd = _wt_sext32 (ffi_call(_ux6_socket, fam, _WT_SOCK_STREAM, _WT_IPPROTO_TCP))
+  if fd < 0
+    return -1
+  end
+  sa6 = bytes_new 28
+  _wt_fill_sockaddr_in6 sa6 fam is_macos ip16 port
+  rc = _wt_sext32 (ffi_call(_ux6_connect, fd, (bytes_as_ptr sa6), 28))
+  if rc != 0
+    _ = ffi_call(_ux6_close, fd)
+    return -1
+  end
+  _ = timeout_ms
+  return fd
 end

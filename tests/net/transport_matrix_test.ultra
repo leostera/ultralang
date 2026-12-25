@@ -1,0 +1,447 @@
+// Self-contained cross-platform transport matrix test suite (RFD0039 Phase 1a Track T10).
+// Covers `net_tcp_connect_any`, `net_tcp_connect_ips`, `net_tcp_connect_any_with_config`,
+// `net_tcp_read`/`write`/`close`, and `net_tcp_connect6` against in-process loopback
+// TCP echo + mock DNS-over-TCP servers (`thread_spawn` + `tcp_listen`):
+//   - `/etc/hosts` (`localhost`) connect_any + multi-frame echo + EOF
+//   - IPv4 literal (`127.0.0.1`) connect_any + echo
+//   - Multi-A failover (`[255.255.255.255, 127.0.0.1]` -> skips unreachable IP #1, connects IP #2)
+//   - CNAME -> A resolution + connect_any + echo
+//   - Failure paths: invalid args, NXDOMAIN, DNS timeout, refused port, non-blocking read timeout
+//   - Pure-lib IPv6 `net_tcp_connect6` validation & closed-port fail-closed check
+
+use net/dns
+use net/resolver
+use net/win_tcp
+
+// =============================================================================
+// 1. In-Process Loopback TCP Echo & Mock DNS Servers
+// =============================================================================
+
+struct MatrixEchoSrv
+  lfd: i64
+  port: i64
+  stop: i64
+  hold_ms: i64
+  conns: i64
+end
+
+struct MatrixDnsSrv
+  lfd: i64
+  port: i64
+  stop: i64
+end
+
+fn _m_bytes (s: ptr u8, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new n
+  bytes_push b s n
+  return b
+end
+
+fn _m_sleep_ms (ms:i64) effects(read,write,alloc,io)
+  pfd = net_poll_new
+  if pfd < 0; return; end
+  rfds = vec_new 2
+  revs = vec_new 2
+  _ = net_poll_wait pfd rfds revs ms
+  _ = net_poll_close pfd
+end
+
+fn _m_push_u16_be (b:bytes, v:i64) effects(read,write,alloc)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b (v & 255)
+end
+
+fn _m_push_u32_be (b:bytes, v:i64) effects(read,write,alloc)
+  bytes_push_u8 b ((v >> 24) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b (v & 255)
+end
+
+fn _m_read_exact_fd (cfd:i64, buf:bytes, target:i64) -> i64 effects(read,write,alloc,io)
+  pfd = net_poll_new
+  if pfd < 0; return 0; end
+  _ = net_poll_add pfd cfd 1
+  rfds = vec_new 2
+  revs = vec_new 2
+  ok = 1
+  while (bytes_len buf) < target
+    n = tcp_read cfd buf (target - (bytes_len buf))
+    if n > 0
+      continue
+    elif n == (-2)
+      if (net_poll_wait pfd rfds revs 1000) <= 0
+        ok = 0
+        break
+      end
+    else
+      ok = 0
+      break
+    end
+  end
+  _ = net_poll_close pfd
+  return ok
+end
+
+fn _m_echo_thread (arg:i64) -> i64 effects(read,write,alloc,io)
+  srv:MatrixEchoSrv = arg
+  pfd = net_poll_new
+  if pfd < 0; return -1; end
+  _ = net_set_nonblock srv.lfd
+  _ = net_poll_add pfd srv.lfd 1
+  rfds = vec_new 4
+  revs = vec_new 4
+  while srv.stop == 0
+    if (net_poll_wait pfd rfds revs 15) > 0
+      cfd = tcp_accept srv.lfd
+      if cfd >= 0
+        srv.conns += 1
+        if srv.hold_ms > 0
+          _m_sleep_ms srv.hold_ms
+          _ = tcp_close cfd
+          continue
+        end
+        // Echo all frames until client closes
+        cpfd = net_poll_new
+        if cpfd >= 0
+          _ = net_set_nonblock cfd
+          _ = net_poll_add cpfd cfd 1
+          cr = vec_new 2
+          ce = vec_new 2
+          buf = bytes_new 256
+          while srv.stop == 0
+            bytes_clear buf
+            n = tcp_read cfd buf 256
+            if n > 0
+              _ = tcp_write cfd buf
+            elif n == (-2)
+              if (net_poll_wait cpfd cr ce 500) <= 0
+                break
+              end
+            else
+              break
+            end
+          end
+          _ = net_poll_close cpfd
+        end
+        _ = tcp_close cfd
+      end
+    end
+  end
+  _ = net_poll_close pfd
+  return srv.conns
+end
+
+fn _m_start_echo (start_port:i64, hold_ms:i64) -> MatrixEchoSrv effects(read,write,alloc,io)
+  srv = alloc MatrixEchoSrv
+  srv.lfd = -1
+  srv.port = 0
+  srv.stop = 0
+  srv.hold_ms = hold_ms
+  srv.conns = 0
+  for p in start_port..(start_port + 80)
+    fd = tcp_listen p
+    if fd >= 0
+      srv.lfd = fd
+      srv.port = p
+      break
+    end
+  end
+  return srv
+end
+
+fn _m_push_a_rr (pkt:bytes, name:bytes, a:i64, b:i64, c:i64, d:i64) effects(read,write,alloc)
+  _ = dns_encode_name name pkt
+  _m_push_u16_be pkt DNS_TYPE_A
+  _m_push_u16_be pkt DNS_CLASS_IN
+  _m_push_u32_be pkt 60
+  _m_push_u16_be pkt 4
+  bytes_push_u8 pkt a
+  bytes_push_u8 pkt b
+  bytes_push_u8 pkt c
+  bytes_push_u8 pkt d
+end
+
+fn _m_push_cname_rr (pkt:bytes, name:bytes, target:bytes) effects(read,write,alloc)
+  _ = dns_encode_name name pkt
+  _m_push_u16_be pkt DNS_TYPE_CNAME
+  _m_push_u16_be pkt DNS_CLASS_IN
+  _m_push_u32_be pkt 60
+  rdata = bytes_new 64
+  _ = dns_encode_name target rdata
+  _m_push_u16_be pkt (bytes_len rdata)
+  bytes_push pkt (bytes_as_ptr rdata) (bytes_len rdata)
+end
+
+fn _m_handle_dns (cfd:i64) effects(read,write,alloc,io)
+  h2 = bytes_new 2
+  if (_m_read_exact_fd cfd h2 2) == 0; return; end
+  ql = (h2[0] << 8) | h2[1]
+  if ql < DNS_HEADER_LEN || ql > 4096; return; end
+  qp = bytes_new ql
+  if (_m_read_exact_fd cfd qp ql) == 0; return; end
+  hdr:DnsHeader = dns_header_new
+  if (dns_parse_header qp hdr) < 0; return; end
+  qn = bytes_new 64
+  if (dns_decode_name qp DNS_HEADER_LEN qn) < 0; return; end
+  qptr = bytes_as_ptr qn
+  qlen = bytes_len qn
+
+  if (str_eq qptr qlen "slow.matrix.test") != 0
+    _m_sleep_ms 250
+    return
+  end
+
+  resp = bytes_new 256
+  if (str_eq qptr qlen "failover.matrix.test") != 0
+    // Two A records: 255.255.255.255 (instant fail) then 127.0.0.1 (echo server)
+    _m_push_u16_be resp hdr.id
+    _m_push_u16_be resp 0x8180
+    _m_push_u16_be resp 1
+    _m_push_u16_be resp 2
+    _m_push_u16_be resp 0
+    _m_push_u16_be resp 0
+    _ = dns_encode_name qn resp
+    _m_push_u16_be resp DNS_TYPE_A
+    _m_push_u16_be resp DNS_CLASS_IN
+    _m_push_a_rr resp qn 255 255 255 255
+    _m_push_a_rr resp qn 127 0 0 1
+  elif (str_eq qptr qlen "cname.matrix.test") != 0
+    tgt = _m_bytes "real.matrix.test" 16
+    _m_push_u16_be resp hdr.id
+    _m_push_u16_be resp 0x8180
+    _m_push_u16_be resp 1
+    _m_push_u16_be resp 2
+    _m_push_u16_be resp 0
+    _m_push_u16_be resp 0
+    _ = dns_encode_name qn resp
+    _m_push_u16_be resp DNS_TYPE_A
+    _m_push_u16_be resp DNS_CLASS_IN
+    _m_push_cname_rr resp qn tgt
+    _m_push_a_rr resp tgt 127 0 0 1
+  else
+    // NXDOMAIN
+    _m_push_u16_be resp hdr.id
+    _m_push_u16_be resp (0x8180 | DNS_RCODE_NXDOMAIN)
+    _m_push_u16_be resp 1
+    _m_push_u16_be resp 0
+    _m_push_u16_be resp 0
+    _m_push_u16_be resp 0
+    _ = dns_encode_name qn resp
+    _m_push_u16_be resp DNS_TYPE_A
+    _m_push_u16_be resp DNS_CLASS_IN
+  end
+
+  out = bytes_new (2 + (bytes_len resp))
+  _m_push_u16_be out (bytes_len resp)
+  bytes_push out (bytes_as_ptr resp) (bytes_len resp)
+  _ = tcp_write cfd out
+end
+
+fn _m_dns_thread (arg:i64) -> i64 effects(read,write,alloc,io)
+  srv:MatrixDnsSrv = arg
+  pfd = net_poll_new
+  if pfd < 0; return -1; end
+  _ = net_set_nonblock srv.lfd
+  _ = net_poll_add pfd srv.lfd 1
+  rfds = vec_new 4
+  revs = vec_new 4
+  while srv.stop == 0
+    if (net_poll_wait pfd rfds revs 15) > 0
+      cfd = tcp_accept srv.lfd
+      if cfd >= 0
+        _m_handle_dns cfd
+        _ = tcp_close cfd
+      end
+    end
+  end
+  _ = net_poll_close pfd
+  return 0
+end
+
+fn _m_start_dns (start_port:i64) -> MatrixDnsSrv effects(read,write,alloc,io)
+  srv = alloc MatrixDnsSrv
+  srv.lfd = -1
+  srv.port = 0
+  srv.stop = 0
+  for p in start_port..(start_port + 80)
+    fd = tcp_listen p
+    if fd >= 0
+      srv.lfd = fd
+      srv.port = p
+      break
+    end
+  end
+  return srv
+end
+
+fn _m_read_all_expected (fd:i64, out:bytes, expected:i64) -> i64 effects(read,write,alloc,io,state)
+  while (bytes_len out) < expected
+    n = net_tcp_read fd out (expected - (bytes_len out))
+    if n <= 0
+      return 0
+    end
+  end
+  return 1
+end
+
+// =============================================================================
+// 2. Transport Matrix Tests
+// =============================================================================
+
+test transport_connect_any_localhost_and_literal_echo
+  srv = _m_start_echo 43600 0
+  assert srv.lfd >= 0
+  tid = thread_spawn _m_echo_thread srv
+  assert tid > 0
+
+  // 1. `/etc/hosts` localhost resolution + connect_any + multi-frame write/read/close
+  fd = net_tcp_connect_any (_m_bytes "localhost" 9) srv.port 2000
+  assert fd >= 0
+  assert_eq (net_tcp_set_timeout fd 2000) 0
+
+  m1 = _m_bytes "hello-t10-frame1|" 17
+  m2 = _m_bytes "frame2-done" 11
+  assert_eq (net_tcp_write fd m1) 17
+  assert_eq (net_tcp_write fd m2) 11
+
+  got = bytes_new 64
+  assert_eq (_m_read_all_expected fd got 28) 1
+  assert (str_eq (bytes_as_ptr got) 28 "hello-t10-frame1|frame2-done")
+  assert_eq (net_tcp_close fd) 0
+
+  // 2. IPv4 literal fast path via connect_any
+  fd2 = net_tcp_connect_any (_m_bytes "127.0.0.1" 9) srv.port 2000
+  assert fd2 >= 0
+  m3 = _m_bytes "literal-ok" 10
+  assert_eq (net_tcp_write fd2 m3) 10
+  got2 = bytes_new 32
+  assert_eq (_m_read_all_expected fd2 got2 10) 1
+  assert (str_eq (bytes_as_ptr got2) 10 "literal-ok")
+  assert_eq (net_tcp_close fd2) 0
+
+  srv.stop = 1
+  _ = thread_join tid
+  _ = tcp_close srv.lfd
+end
+
+test transport_connect_any_multi_a_failover_and_cname
+  esrv = _m_start_echo 43700 0
+  assert esrv.lfd >= 0
+  etid = thread_spawn _m_echo_thread esrv
+  assert etid > 0
+
+  dsrv = _m_start_dns 43800
+  assert dsrv.lfd >= 0
+  dtid = thread_spawn _m_dns_thread dsrv
+  assert dtid > 0
+
+  hosts_p = _m_bytes "/tmp/ultra_t10_hosts.tmp" 24
+  resolv_p = _m_bytes "/tmp/ultra_t10_resolv.tmp" 25
+  empty_hosts = _m_bytes "# empty\n" 8
+  resolv_body = _m_bytes "nameserver 127.0.0.1\n" 21
+  _ = file_write (bytes_as_ptr hosts_p) (bytes_len hosts_p) (bytes_as_ptr empty_hosts) (bytes_len empty_hosts)
+  _ = file_write (bytes_as_ptr resolv_p) (bytes_len resolv_p) (bytes_as_ptr resolv_body) (bytes_len resolv_body)
+
+  // 1. Multi-A failover: IP #1 (255.255.255.255) fails -> IP #2 (127.0.0.1) connects & echoes
+  fd1 = net_tcp_connect_any_with_config (_m_bytes "failover.matrix.test" 20) hosts_p resolv_p dsrv.port esrv.port 2000
+  assert fd1 >= 0
+  p1 = _m_bytes "MULTI-A-WIN" 11
+  assert_eq (net_tcp_write fd1 p1) 11
+  g1 = bytes_new 32
+  assert_eq (_m_read_all_expected fd1 g1 11) 1
+  assert (str_eq (bytes_as_ptr g1) 11 "MULTI-A-WIN")
+  assert_eq (net_tcp_close fd1) 0
+
+  // 2. CNAME -> A resolution + connect_any + echo
+  fd2 = net_tcp_connect_any_with_config (_m_bytes "cname.matrix.test" 17) hosts_p resolv_p dsrv.port esrv.port 2000
+  assert fd2 >= 0
+  p2 = _m_bytes "CNAME-WIN" 9
+  assert_eq (net_tcp_write fd2 p2) 9
+  g2 = bytes_new 32
+  assert_eq (_m_read_all_expected fd2 g2 9) 1
+  assert (str_eq (bytes_as_ptr g2) 9 "CNAME-WIN")
+  assert_eq (net_tcp_close fd2) 0
+
+  // 3. Failure: NXDOMAIN via mock DNS
+  assert_eq (net_tcp_connect_any_with_config (_m_bytes "nx.matrix.test" 14) hosts_p resolv_p dsrv.port esrv.port 1000) RESOLVE_ERR_NXDOMAIN
+
+  // 4. Failure: DNS timeout (mock DNS holds 250ms, client timeout 100ms)
+  t0 = clock_ns
+  assert_eq (net_tcp_connect_any_with_config (_m_bytes "slow.matrix.test" 16) hosts_p resolv_p dsrv.port esrv.port 100) RESOLVE_ERR_TIMEOUT
+  elapsed_ms = ((clock_ns) - t0) / 1000000
+  assert elapsed_ms >= 80
+  assert elapsed_ms < 2000
+
+  _ = path_remove (bytes_as_ptr hosts_p) (bytes_len hosts_p)
+  _ = path_remove (bytes_as_ptr resolv_p) (bytes_len resolv_p)
+
+  dsrv.stop = 1
+  esrv.stop = 1
+  _ = thread_join dtid
+  _ = thread_join etid
+  _ = tcp_close dsrv.lfd
+  _ = tcp_close esrv.lfd
+end
+
+test transport_failure_paths_invalid_refused_and_read_timeout
+  // 1. Invalid inputs
+  assert_eq (net_tcp_connect_any (_m_bytes "" 0) 80 500) RESOLVE_ERR_INVALID
+  assert_eq (net_tcp_connect_any (_m_bytes "localhost" 9) 0 500) RESOLVE_ERR_INVALID
+  assert_eq (net_tcp_connect_any (_m_bytes "localhost" 9) 70000 500) RESOLVE_ERR_INVALID
+
+  // 2. Refused port (bind ephemeral port then close it immediately)
+  probe_lfd = -1
+  closed_port = 0
+  for p in 43900..43980
+    fd = tcp_listen p
+    if fd >= 0
+      probe_lfd = fd
+      closed_port = p
+      break
+    end
+  end
+  assert probe_lfd >= 0
+  assert_eq (tcp_close probe_lfd) 0
+  assert_eq (net_tcp_connect_any (_m_bytes "127.0.0.1" 9) closed_port 500) (-1)
+
+  // 3. Peer accepts but stalls -> non-blocking read returns -2 (EAGAIN) + poll times out
+  hsrv = _m_start_echo 44000 220
+  assert hsrv.lfd >= 0
+  htid = thread_spawn _m_echo_thread hsrv
+  assert htid > 0
+
+  fd = net_tcp_connect_any (_m_bytes "127.0.0.1" 9) hsrv.port 1000
+  assert fd >= 0
+  if (net_is_windows) == 0
+    assert_eq (net_set_nonblock fd) 0
+    buf = bytes_new 16
+    assert_eq (net_tcp_read fd buf 16) (-2)
+    pfd = net_poll_new
+    assert pfd >= 0
+    assert_eq (net_poll_add pfd fd 1) 0
+    rfds = vec_new 2
+    revs = vec_new 2
+    assert_eq (net_poll_wait pfd rfds revs 60) 0
+    assert_eq (net_poll_close pfd) 0
+  end
+  assert_eq (net_tcp_close fd) 0
+
+  hsrv.stop = 1
+  _ = thread_join htid
+  _ = tcp_close hsrv.lfd
+end
+
+test transport_ipv6_prototype_validation
+  short_b = _m_bytes "1234" 4
+  assert_eq (net_tcp_connect6 short_b 80 200) (-1)
+
+  ip6_loopback = bytes_new 16
+  for i in 0..15; bytes_push_u8 ip6_loopback 0; end
+  bytes_push_u8 ip6_loopback 1
+  assert_eq (net_tcp_connect6 ip6_loopback 0 200) (-1)
+  assert_eq (net_tcp_connect6 ip6_loopback 70000 200) (-1)
+
+  // Connecting to a closed port on ::1 fails closed cleanly (-1)
+  assert_eq (net_tcp_connect6 ip6_loopback 44099 200) (-1)
+end
