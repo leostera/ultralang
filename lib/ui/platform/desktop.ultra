@@ -958,10 +958,9 @@ end
 
 const _UMAC_AF_UNIX     = 1
 const _UMAC_SOCK_STREAM = 1
-const _UMAC_F_SETFL     = 4
-const _UMAC_O_NONBLOCK  = 4
-const _UMAC_O_CREAT_RW  = 0x0202
+const _UMAC_O_RDWR      = 2
 const _UMAC_LOCK_EX_NB  = 6
+const _UMAC_POLLIN      = 1
 
 struct UiMacSingleInstance
   h_sys:      i64
@@ -970,6 +969,7 @@ struct UiMacSingleInstance
   is_primary: i64
   lock_path:  bytes
   sock_path:  bytes
+  fn_poll:    i64
   fn_accept:  i64
   fn_recv:    i64
   fn_close:   i64
@@ -1017,18 +1017,24 @@ fn ui_macos_single_instance_acquire (app_id_p:i64, app_id_l:i64) -> UiMacSingleI
   f_sock   = dl_sym h "socket"
   f_bind   = dl_sym h "bind"
   f_lstn   = dl_sym h "listen"
+  f_poll   = dl_sym h "poll"
   f_acpt   = dl_sym h "accept"
   f_recv   = dl_sym h "recv"
-  f_fcnt   = dl_sym h "fcntl"
   f_clos   = dl_sym h "close"
-  if f_open == 0 || f_flock == 0 || f_sock == 0 || f_bind == 0 || f_lstn == 0 || f_acpt == 0 || f_clos == 0
+  if f_open == 0 || f_flock == 0 || f_sock == 0 || f_bind == 0 || f_lstn == 0 || f_poll == 0 || f_acpt == 0 || f_clos == 0
     dl_close h
     return 0
   end
 
   lp = __udsk_build_path "/tmp/ultralang." 15 app_id_p app_id_l ".lock" 5
   sp = __udsk_build_path "/tmp/ultralang." 15 app_id_p app_id_l ".sock" 5
-  lfd = ((ffi_call(f_open, (bytes_ptr lp), _UMAC_O_CREAT_RW, 0x180)) << 32) >> 32 // 0600
+  // Open existing lockfile without variadic O_CREAT mode arg (ARM64 Darwin ABI);
+  // if absent, create it via file_write then open O_RDWR.
+  lfd = ((ffi_call(f_open, (bytes_ptr lp), _UMAC_O_RDWR)) << 32) >> 32
+  if lfd < 0
+    _ = file_write (bytes_ptr lp) ((bytes_len lp) - 1) "0\n" 2
+    lfd = ((ffi_call(f_open, (bytes_ptr lp), _UMAC_O_RDWR)) << 32) >> 32
+  end
   if lfd < 0
     dl_close h
     return 0
@@ -1039,13 +1045,13 @@ fn ui_macos_single_instance_acquire (app_id_p:i64, app_id_l:i64) -> UiMacSingleI
   si.h_sys     = h
   si.lock_path = lp
   si.sock_path = sp
+  si.fn_poll   = f_poll
   si.fn_accept = f_acpt
   si.fn_recv   = f_recv
   si.fn_close  = f_clos
   si.fn_unlink = f_unlink
 
   if rc_fl == 0
-    // We own the exclusive lock: unlink any stale socket and bind fresh listener
     if f_unlink != 0; _ = ffi_call(f_unlink, (bytes_ptr sp)); end
     sfd = ((ffi_call(f_sock, _UMAC_AF_UNIX, _UMAC_SOCK_STREAM, 0)) << 32) >> 32
     if sfd >= 0
@@ -1054,7 +1060,6 @@ fn ui_macos_single_instance_acquire (app_id_p:i64, app_id_l:i64) -> UiMacSingleI
       rc_b = ((ffi_call(f_bind, sfd, (bytes_ptr sun), alen)) << 32) >> 32
       if rc_b == 0
         _ = ffi_call(f_lstn, sfd, 8)
-        if f_fcnt != 0; _ = ffi_call(f_fcnt, sfd, _UMAC_F_SETFL, _UMAC_O_NONBLOCK); end
       else
         _ = ffi_call(f_clos, sfd)
         sfd = -1
@@ -1109,8 +1114,15 @@ end
 
 // Non-blocking poll for one incoming activation payload from a secondary instance.
 fn ui_macos_single_instance_poll (si:UiMacSingleInstance, out_payload:bytes) -> i64 effects(read,write,alloc,io)
-  if si == 0 || si.is_primary == 0 || si.sock_fd < 0 || out_payload == 0; return -1; end
+  if si == 0 || si.is_primary == 0 || si.sock_fd < 0 || out_payload == 0 || si.fn_poll == 0; return -1; end
   bytes_clear out_payload
+  pfd = bytes_new 8
+  for i in 0..8; bytes_push_u8 pfd 0; end
+  pp = bytes_ptr pfd
+  ptr_write_u32 pp 0 si.sock_fd
+  ptr_write_u8  pp 4 _UMAC_POLLIN
+  pr = ((ffi_call(si.fn_poll, pp, 1, 0)) << 32) >> 32
+  if pr <= 0; return 0; end
   cfd = ((ffi_call(si.fn_accept, si.sock_fd, 0, 0)) << 32) >> 32
   if cfd < 0; return 0; end
   buf = bytes_new 4096
