@@ -1,0 +1,185 @@
+use ui/framebuffer
+use ui/render/sw
+use ui/render/vulkan
+use ui/tokens/text_wrap
+use ui/inspect/png
+use ui/platform/linux_desktop
+use ui/platform/windows_desktop
+use ui/app/desktop_app
+use ui/app/scene
+
+fn r29_mock_wait_timeout (_dev:i64, _cnt:i64, _fens:i64, _all:i64, _to:i64) -> i64 effects(pure)
+  // Return VK_TIMEOUT (2) with upper-32-bit register garbage (0xDEAD00000000 | 2)
+  return (0xDEAD << 32) | 2
+end
+
+fn r29_mock_wait_lost (_dev:i64, _cnt:i64, _fens:i64, _all:i64, _to:i64) -> i64 effects(pure)
+  // Return VK_ERROR_DEVICE_LOST (-4 as u32 = 0xFFFFFFFC) with upper-32-bit garbage
+  return (0xBEEF << 32) | 0xFFFFFFFC
+end
+
+fn r29_mock_wait_ok (_dev:i64, _cnt:i64, _fens:i64, _all:i64, _to:i64) -> i64 effects(pure)
+  // Return VK_SUCCESS (0) with non-zero upper 32 bits
+  return 0x1234 << 32
+end
+
+fn r29_opt_alias_loop (a:i64, b:i64, c:i64) -> i64 effects(read,write,trap)
+  arr = stack_array i64 16
+  for i in 0..16
+    arr[i] = ((a * (i + 1)) ^ (b + 17)) % 97
+  end
+  acc = c
+  k = 0
+  lim = (a & 7) + 4
+  for j in 1..lim
+    arr[j] = arr[j] + arr[j - 1]
+    if (arr[j] & 3) == 0
+      arr[j] = arr[j] - arr[j - 1] + 5
+    else
+      acc = acc + arr[j]
+    end
+    acc = acc + (arr[j] / (-7)) + (arr[j] % (-7))
+    acc = (acc ^ (arr[j] << 3)) + min(arr[j], arr[j - 1]) - max(arr[j], k)
+    idx = (j + (acc & 3)) & 15
+    arr[idx] = arr[idx] ^ j
+    k += 1
+  end
+  s = acc
+  for i in 0..16; s = s * 31 + arr[i]; end
+  return s
+end
+
+test r29_vulkan_ring_acquire_timeout_and_vkresult_sign_ext
+  // 1. ui_vk_result_i32 sign-extension & upper-32-bit masking
+  assert_eq (ui_vk_result_i32 0) 0
+  assert_eq (ui_vk_result_i32 (0xDEAD << 32)) 0
+  assert_eq (ui_vk_result_i32 ((0xBEEF << 32) | 2)) 2
+  assert_eq (ui_vk_result_i32 ((0xCAFE << 32) | 1000001003)) 1000001003
+  assert_eq (ui_vk_result_i32 0xFFFFFFFC) (-4)
+  assert_eq (ui_vk_result_i32 ((0x1234 << 32) | 0xFFFFFFFC)) (-4)
+
+  // 2. Regression: __uvk_ring_acquire must NOT clear ring_in_flight or advance ring_idx on timeout/error
+  c = alloc UiVulkanCtx
+  c.scr = bytes_new 1024
+  for i in 0..1024; bytes_push_u8 c.scr 0; end
+  c.ring_fences = array i64 6
+  c.ring_in_flight = array i64 6
+  c.ring_fences[0] = 0x1111
+  c.ring_in_flight[0] = 1
+  c.ring_idx = 0
+  c.device = 0x2222
+  c.present_timeouts = 0
+
+  cb_to = ffi_callback_ref(fn_ref r29_mock_wait_timeout)
+  cb_ls = ffi_callback_ref(fn_ref r29_mock_wait_lost)
+  cb_ok = ffi_callback_ref(fn_ref r29_mock_wait_ok)
+  if cb_to != 0 && cb_ls != 0 && cb_ok != 0
+    c.fn_wait_fences = cb_to
+    assert_eq (__uvk_ring_acquire c) UI_VK_ERR_TIMEOUT
+    assert_eq c.ring_in_flight[0] 1
+    assert_eq c.ring_idx 0
+    assert_eq c.present_timeouts 1
+
+    c.fn_wait_fences = cb_ls
+    assert_eq (__uvk_ring_acquire c) UI_VK_ERR_RENDER
+    assert_eq c.ring_in_flight[0] 1
+    assert_eq c.ring_idx 0
+
+    c.fn_wait_fences = cb_ok
+    assert_eq (__uvk_ring_acquire c) 0
+    assert_eq c.ring_in_flight[0] 0
+    assert_eq c.ring_idx 1
+  end
+end
+
+test r29_theme_hint_and_desktop_app_mock
+  assert_eq (ui_linux_parse_theme_hint "prefer-dark" 11) 0
+  assert_eq (ui_linux_parse_theme_hint "Adwaita:dark" 12) 0
+  assert_eq (ui_linux_parse_theme_hint "prefer-light" 12) 1
+  assert_eq (ui_linux_parse_theme_hint "default" 7) 1
+  assert_eq (ui_linux_parse_theme_hint "Yaru" 4) 1
+  assert_eq (ui_linux_parse_theme_hint "unknown-xyz" 11) (-1)
+  assert_eq (ui_linux_parse_theme_hint "" 0) (-1)
+
+  assert_eq (ui_win_theme_mode_from_dword 0) 0
+  assert_eq (ui_win_theme_mode_from_dword 1) 1
+  assert_eq (ui_win_theme_mode_from_dword 0xFFFFFFFF) 1
+  // Null Win32 desktop context fails closed to 0 (dark)
+  assert_eq (ui_win_system_theme_mode 0) 0
+
+  app = ui_app_new_mock "R29" 3
+  assert_eq (ui_app_system_theme_mode app) 0
+  assert_eq (ui_app_set_mock_theme_mode app 1) 1
+  assert_eq (ui_app_system_theme_mode app) 1
+  _ = ui_app_close app
+
+  sc = ui_scene_new 120 80
+  assert_eq (ui_app_present_scene_once_mock sc 120 80) 1
+end
+
+test r29_ffi_call_fp_libm_mixed_args
+  h = dl_open "/usr/lib/libSystem.B.dylib"
+  if h == 0; h = dl_open "libm.so.6"; end
+  if h != 0
+    fn_pow   = dl_sym h "pow"
+    fn_hypot = dl_sym h "hypot"
+    fn_ldexp = dl_sym h "ldexp"
+    fn_fma   = dl_sym h "fma"
+    if fn_pow != 0 && fn_hypot != 0 && fn_ldexp != 0 && fn_fma != 0
+      ia = array i64 2
+      fa = array f64 4
+      out = array f64 4
+      fa[0] = 2.0; fa[1] = 10.0
+      _ = ffi_call_fp(fn_pow, 0, 0, fa, 2, out)
+      assert_eq (i64_from_f64 out[0]) 1024
+      fa[0] = 3.0; fa[1] = 4.0
+      _ = ffi_call_fp(fn_hypot, 0, 0, fa, 2, out)
+      assert_eq (i64_from_f64 out[0]) 5
+      ia[0] = 4; fa[0] = 1.5
+      _ = ffi_call_fp(fn_ldexp, ia, 1, fa, 1, out)
+      assert_eq (i64_from_f64 out[0]) 24
+      fa[0] = 3.0; fa[1] = 7.0; fa[2] = 5.0
+      _ = ffi_call_fp(fn_fma, 0, 0, fa, 3, out)
+      assert_eq (i64_from_f64 out[0]) 26
+    end
+  end
+end
+
+test r29_ui_sw_rasterizer_png_text_wrap_adversarial
+  fb = ui_fb_new 32 32
+  ui_fb_clear fb 0xFF102030
+  ui_sw_draw_rounded_rect fb (-1000000) (-1000000) 2000000 2000000 99999 0x80FF0000 100 0xFF00FF00 0 0 32 32 0
+  ui_sw_draw_rounded_rect fb 0 0 0 0 5 0xFFFFFFFF 2 0xFFFFFFFF 0 0 32 32 0
+  ui_sw_draw_rounded_rect fb 0 0 (-50) (-50) (-10) 0xFFFFFFFF (-2) 0xFFFFFFFF 0 0 32 32 0
+  ui_sw_draw_line fb (-500) (-500) 500 500 20 0x8000FFFF 0 0 32 32 8
+  ui_sw_draw_arc fb 16 16 100 10 (-720) 720 0x80FFFF00 0 0 32 32 0
+  ui_sw_draw_arc fb 16 16 (-10) 4 0 360 0xFFFFFFFF 0 0 32 32 0
+  ui_sw_draw_triangle fb (-100) (-100) 200 10 10 200 0x80FF00FF 0 0 32 32 4
+  ui_sw_draw_quad_bezier fb (-50) 16 16 (-50) 80 16 4 1 1 0x80FFFFFF 0 0 32 32 0
+
+  png_ok = bytes_new 256
+  assert_eq (ui_png_encode_fb fb png_ok) 1
+  meta = array i64 2
+  dec_px = bytes_new 4096
+  assert_eq (ui_png_decode_rgba png_ok meta dec_px) 1
+  assert_eq meta[0] 32
+  assert_eq meta[1] 32
+  png_ok[(bytes_len png_ok) - 15] = png_ok[(bytes_len png_ok) - 15] ^ 1
+  assert_eq (ui_png_decode_rgba png_ok meta dec_px) 0
+
+  spec = ui_font_spec_default
+  bad_u8 = bytes_new 16
+  bytes_push_u8 bad_u8 0xFF; bytes_push_u8 bad_u8 0x80; bytes_push_u8 bad_u8 'a'
+  bytes_push_u8 bad_u8 0xC0; bytes_push_u8 bad_u8 ' '; bytes_push_u8 bad_u8 0xF5; bytes_push_u8 bad_u8 'b'
+  assert ((ui_text_layout_wrap spec 0 (bytes_as_ptr bad_u8) (bytes_len bad_u8) 0 0) != 0)
+  assert ((ui_text_layout_wrap spec 0 (bytes_as_ptr bad_u8) (bytes_len bad_u8) (-100) (-1)) != 0)
+  el = bytes_new 32
+  _ = ui_text_fit_ellipsis spec 0 (bytes_as_ptr bad_u8) (bytes_len bad_u8) 0 el
+  _ = ui_text_fit_ellipsis spec 0 "hello world" 11 100 el
+end
+
+test r29_optimizer_loop_alias_div_stress
+  assert_eq (r29_opt_alias_loop 5 (-3) 11) (r29_opt_alias_loop 5 (-3) 11)
+  assert_eq (r29_opt_alias_loop (-12) 99 (-7)) (r29_opt_alias_loop (-12) 99 (-7))
+  assert ((r29_opt_alias_loop 5 (-3) 11) != 0)
+end
