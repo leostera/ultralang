@@ -1,0 +1,96 @@
+// Adversarial Round 18 regression tests:
+// 1. e532fda ir.ultra: ptr? T narrowing bypasses (|| precedence, elif p == 0 return), ptr T / ptr_cast trailing tokens
+// 2. e532fda wasm.ultra/arm64.ultra/x86_64.ultra: ptr T null safety when reassigned to 0 or loaded from zero-init struct
+// 3. 1328539 pe_rsrc.ultra: VS_VERSIONINFO u16 wLength > 65535 overflow fail-closed
+// 4. 9b7c259 bundle.ultra: AppDir rejects "." filename & sanitizes newlines in X-AppImage-Version
+
+use compiler/ir
+use binfmt/pe_rsrc
+use ui/app/bundle
+
+struct R18Box
+  p: ptr i64
+end
+
+fn __r18_g_null (p: ptr i64, flag: i64, idx: i64, n: i64) -> i64 effects(read,write)
+  if flag != 0
+    p = ptr_cast(i64, 0)
+  end
+  s = 0
+  for i in 0..n
+    p[idx] = 555 + i
+    s += p[idx]
+  end
+  if n > 100
+    s += __r18_g_null p flag idx (n - 1)
+  end
+  return s
+
+test r18_ptr_narrowing_soundness_rejections
+  u = ultra_new
+  // 1. Top-level || after p != 0 && must NOT narrow p
+  s1 = "fn f (p: ptr? i64, a: i64) -> i64 effects(read)\n  if p != 0 && a != 0 || 1\n    return p[0]\n  end\n  return 0\n"
+  assert_eq (ultra_compile u s1 (str_len s1)) 0
+
+  // 2. assert with top-level || must NOT narrow p
+  s2 = "fn f (p: ptr? i64, a: i64) -> i64 effects(read,trap)\n  assert p != 0 && a != 0 || 1\n  return p[0]\n"
+  assert_eq (ultra_compile u s2 (str_len s2)) 0
+
+  // 3. Parenthesized || inside && IS safe and must compile
+  s3 = "fn f (p: ptr? i64, a: i64, b: i64) -> i64 effects(read)\n  if p != 0 && (a != 0 || b != 0)\n    return p[0]\n  end\n  return 0\n"
+  assert_eq (ultra_compile u s3 (str_len s3)) 1
+
+  // 4. elif p == 0; return; end after non-terminating if must NOT narrow after end
+  s4 = "fn f (c: i64, p: ptr? i64) -> i64 effects(read)\n  if c != 0\n    x = 1\n  elif p == 0\n    return 99\n  end\n  return p[0]\n"
+  assert_eq (ultra_compile u s4 (str_len s4)) 0
+
+  // 5. else if p == 0; return; end after non-terminating if must NOT narrow after end
+  s5 = "fn f (c: i64, p: ptr? i64) -> i64 effects(read)\n  if c != 0\n    x = 1\n  else if p == 0\n    return 99\n  end\n  return p[0]\n"
+  assert_eq (ultra_compile u s5 (str_len s5)) 0
+
+  // 6. elif p == 0; ... else; return p[0]; end IS safe and must compile
+  s6 = "fn f (c: i64, p: ptr? i64) -> i64 effects(read)\n  if c != 0\n    return 1\n  elif p == 0\n    return 2\n  else\n    return p[0]\n  end\n"
+  assert_eq (ultra_compile u s6 (str_len s6)) 1
+
+  // 7. Trailing tokens in ptr T type syntax rejected
+  s7 = "fn f (p: ptr i64 extra) -> i64 effects(read)\n  return 0\n"
+  assert_eq (ultra_compile u s7 (str_len s7)) 0
+
+  // 8. Trailing tokens in ptr_cast rejected
+  s8 = "fn f (x: i64) -> i64 effects(read)\n  p = ptr_cast(i64, x, 99)\n  return p[0]\n"
+  assert_eq (ultra_compile u s8 (str_len s8)) 0
+
+test r18_ptr_null_safety_runtime
+  a = array i64 4
+  assert_eq (__r18_g_null a 0 1 2) 1111
+  assert_eq (__r18_g_null a 1 1 2) 0
+  b = alloc R18Box
+  assert_eq (__r18_g_null b.p 0 1 2) 0
+
+test r18_pe_version_info_u16_overflow_rejected
+  big = bytes_new 40000
+  for i in 0..40000; bytes_push_u8 big 65; end
+  out = bytes_new 128
+  n = pe_version_info_build "Co" 2 "App" 3 (bytes_ptr big) 40000 "0.89" 4 "app.exe" 7 out
+  assert_eq n 0
+  assert_eq (bytes_len out) 0
+
+test r18_linux_appdir_dot_and_desktop_newline
+  spec = ui_app_bundle_spec_new "." 1 "Demo" 4 "demo" 4
+  assert_eq (ui_app_bundle_write_appdir "/tmp/r18_dot_test" 17 spec) (-1)
+  spec2 = ui_app_bundle_spec_new "dev.ultra.r18" 13 "Demo" 4 "." 1
+  assert_eq (ui_app_bundle_write_appdir "/tmp/r18_dot_test" 17 spec2) (-1)
+  // Valid AppDir with newline in short_version must NOT emit an injected Exec= line
+  spec3 = ui_app_bundle_spec_new "dev.ultra.r18" 13 "Demo" 4 "demo" 4
+  bytes_clear spec3.short_version
+  bytes_push spec3.short_version "0.89\nExec=evil" 14
+  assert_eq (ui_app_bundle_write_appdir "/tmp/r18_appdir_san" 19 spec3) 0
+  desk:bytes = file_read "/tmp/r18_appdir_san/dev.ultra.r18.desktop" 41
+  assert desk != 0
+  dp = bytes_ptr desk
+  dl = bytes_len desk
+  injected = 0
+  for i in 0..(dl - 9)
+    if (mem_eq (dp + i) "\nExec=evil" 10) != 0; injected = 1; break; end
+  end
+  assert_eq injected 0
