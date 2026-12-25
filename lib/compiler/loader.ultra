@@ -368,6 +368,21 @@ fn uc_next_non_ws_is_op (p, l, start_i) effects(read)
   return 0
 end
 
+// 1 when the line has a `#` that is not in a string or a `//` comment.
+fn uc_has_hash_comment (p, l) -> i64 effects(read)
+  bp = ptr_cast(u8, p)
+  in_str = 0
+  for i in 0..l
+    ch = bp[i]
+    if ch == '"'; in_str = 1 - in_str
+    elif in_str != 0; continue
+    elif ch == '#'; return 1
+    elif ch == '/' && i + 1 < l && bp[i + 1] == '/'; return 0
+    end
+  end
+  return 0
+end
+
 fn uc_line_has_lparen (p, l, start_i) effects(read)
   _p_u8 = ptr_cast(u8, p)
   i = start_i
@@ -1740,7 +1755,7 @@ end
 //   1. Relative (`./`, `../`, `/`) or quoted: resolve directly against importing `basedir` (jailed to `mod_root` if inside remote pkg).
 //   2. Remote (`first_seg` contains `.` or `ultralang/*`): `replace` -> `vendor/` -> `ultra.lock` cache -> fail closed (`3`/`4`/`5`).
 //   3. Bare package `<pkg>[/<subpath>]` (flags-over-env zero-ceremony discovery):
-//      a. Explicit `--lib-dir` (or `--std-dir` alias) — flags ALWAYS win over env vars
+//      a. Explicit `--lib-dir` — flags ALWAYS win over env vars
 //      b0. Explicit `--vendor` (`./vendor/std/`, h1-verified) — beats ambient env/workspace
 //      b. Silent back-compat `ULTRA_LIB_PATH` / `ULTRA_LIB_DIR` (skipped when explicit `--cache-dir` isolates resolution)
 //      c. Walk ancestor directories from importing file (`basedir`) & CWD looking for `lib/` (skipped with explicit `--cache-dir`)
@@ -1764,7 +1779,7 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     return uc_resolve_remote ld bd_p bd_l sp_p sp_l out_path out_is_std
   end
 
-  // (a) Search explicit `--lib-dir` / `--std-dir` FIRST (flags always beat env vars)
+  // (a) Search explicit `--lib-dir` FIRST (flags always beat env vars)
   sd:bytes = ld.std_dir
   sdl = bytes_len sd
   if sdl > 0
@@ -1773,7 +1788,7 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
       out_is_std[0] = 1
       return 1
     end
-    // Compat: if `--std-dir <path>/std` was passed pointing to `lib/std`, also check its parent `lib/`
+    // If `--lib-dir` points to `lib/std`, also check its parent `lib/`
     if (uc_basename_eq sdp sdl "std" 3) != 0
       pdir = bytes_new 256
       uc_dirname sdp sdl pdir
@@ -2293,26 +2308,28 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
       end
       continue
     end
-    if c0 == '#' || (c0 == '/' && s + 1 < ll && (ptr_cast(u8, lp)[s + 1]) == '/')
+    is_shebang = if c0 == '#' && s == 0 && next_line == unit.merged_line_start + 1 && ll >= 2 && (ptr_cast(u8, lp)[1]) == '!' then 1 else 0 end
+    if is_shebang != 0 || (c0 == '/' && s + 1 < ll && (ptr_cast(u8, lp)[s + 1]) == '/')
       bytes_push_u8 out 10
       if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
       continue
     end
-    // `use`, `export`, and top-level `fn`/`io` directives only occur at column 0 (`s == 0`).
-    if s == 0 && (c0 == 'u' || c0 == 'e' || c0 == 'f' || c0 == 'i')
+    // `use`, `export`, and top-level `fn` directives only occur at column 0 (`s == 0`).
+    if s == 0 && (c0 == 'u' || c0 == 'e' || c0 == 'f')
       we = 0
       while we < ll && (uc_is_ident_ch (ptr_cast(u8, lp)[we])) != 0
         we += 1
       end
       next_op = uc_next_non_ws_is_op lp ll we
       // Skip `use` and `export` directives (already recorded in `#@mod` / `#@alias` / `#@export` headers)
-      if (c0 == 'u' && (uc_parse_use_line lp ll uspec ualias) != 0) || (c0 == 'e' && next_op == 0 && we == 6 && (mem_eq lp "export" 6) != 0)
+      // A line with a removed `#` comment stays, so the compiler reports it.
+      if (uc_has_hash_comment lp ll) == 0 && ((c0 == 'u' && (uc_parse_use_line lp ll uspec ualias) != 0) || (c0 == 'e' && next_op == 0 && we == 6 && (mem_eq lp "export" 6) != 0))
         bytes_push_u8 out 10
         if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
         continue
       end
-      // Count top-level fn (and deprecated io) definitions + pure subset for `ultrac check` reporting
-      if we == 2 && next_op == 0 && ((mem_eq lp "fn" 2) != 0 || (mem_eq lp "io" 2) != 0) && (uc_line_has_lparen lp ll we) != 0
+      // Count top-level fn definitions + pure subset for `ultrac check` reporting
+      if we == 2 && next_op == 0 && (mem_eq lp "fn" 2) != 0 && (uc_line_has_lparen lp ll we) != 0
         ld.fn_n = ld.fn_n + 1
         if (uc_line_has_pure_effect lp ll we) != 0
           ld.pure_fn_n = ld.pure_fn_n + 1
@@ -2547,7 +2564,7 @@ end
 // COI-Sliced BFS Model: RFD0039 `std` Cache Isolation & Integrity State Machine
 // =============================================================================
 // Faithfully models `uc_resolve_module` + `uc_probe_cached_std` precedence:
-//   - `has_lib_dir`     (0..1): explicit `--lib-dir` / `--std-dir` CLI flag
+//   - `has_lib_dir`     (0..1): explicit `--lib-dir` CLI flag
 //   - `has_vendor_flag` (0..1): explicit `--vendor` CLI flag
 //   - `has_cache_dir`   (0..1): explicit `--cache-dir` CLI flag (isolates from ambient env/workspace/prefixes)
 //   - `has_env_lib`     (0..1): ambient `ULTRA_LIB_DIR`/`ULTRA_LIB_PATH`, workspace `./lib/`, `--default-lib-dir`, or OS prefix
