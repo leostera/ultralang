@@ -330,3 +330,164 @@ test typed_ptr_wave1_narrowing_arith_and_tbaa_isolation
   assert_eq tu_v[map_get_i64 tu_u.fn_map "dirty_mix" 9 -1] 1
   assert_eq tu_v[map_get_i64 tu_u.fn_map "trans_in" 8 -1] 1
   assert_eq tu_v[map_get_i64 tu_u.fn_map "driver" 6 -1] 1
+
+// Struct-field null narrowing (modeled on examples/ultragzip/rfc1952.ultra ZlibStream.prev_buf)
+// + inline `if ... then ... elif ... else ... end` expression null narrowing.
+struct _TpZStreamModel
+  win_len: i64
+  head_buf: ptr? u8
+  prev_buf: ptr? u8
+  other: i64
+
+fn _tp_zstream_reset (zs:_TpZStreamModel) effects(read,write)
+  if zs.prev_buf != 0
+    zs.win_len = 0
+    mem_set zs.prev_buf 0 64
+  end
+  if zs.head_buf != 0 && zs.head_buf[0] != 0
+    zs.other = zs.head_buf[0]
+    mem_set zs.head_buf 0 16
+  end
+  return zs.other
+
+fn _tp_field_demorgan_and_nested (zs:_TpZStreamModel, bad) -> i64 effects(read,write)
+  if zs.prev_buf == 0 || zs.head_buf == 0
+    return -1
+  end
+  if bad != 0
+    _ = _tp_zstream_reset zs
+    return -2
+  end
+  zs.other = 7
+  return zs.prev_buf[0] + zs.head_buf[0] + zs.other
+
+fn _tp_field_while_narrow (zs:_TpZStreamModel) -> i64 effects(read,write)
+  acc = 0
+  while zs.prev_buf != 0
+    acc += zs.prev_buf[0]
+    zs.prev_buf = 0
+  end
+  return acc
+
+fn _tp_inline_if_narrow (p: ptr? u8, q: ptr? u8, zs:_TpZStreamModel, idx) -> i64 effects(read)
+  a = if p != 0 then p[idx] else -10 end
+  b = if p == 0 then -20 else p[idx] end
+  c = if p != 0 && idx >= 0 then p[idx] else -30 end
+  d = if p == 0 || q == 0 then -40 else p[0] + q[0] end
+  e = if p == 0 then -1 elif q == 0 then p[0] else p[0] + q[0] end
+  f = if zs.prev_buf != 0 then zs.prev_buf[idx] else -50 end
+  g = if zs.prev_buf == 0 then -60 else zs.prev_buf[idx] end
+  return a + b + c + d + e + f + g
+
+fn _tp_compile_ok (src: bytes) -> i64 effects(read,write,alloc,trap)
+  u:UltraEnv = ultra_new
+  return ultra_compile u (bytes_as_ptr src) (bytes_len src)
+
+test typed_ptr_field_and_inline_if_narrowing
+  // 1. Exact ultragzip ZlibStream.prev_buf model: sibling field write + mem_set on narrowed field.
+  pb = bytes_new 64
+  for i in 0..64; bytes_push_u8 pb 77; end
+  hb = bytes_new 16
+  for i in 0..16; bytes_push_u8 hb 33; end
+  zs:_TpZStreamModel = alloc _TpZStreamModel
+  zs.win_len = 123
+  zs.head_buf = bytes_as_ptr hb
+  zs.prev_buf = bytes_as_ptr pb
+  zs.other = 0
+  assert_eq (_tp_field_demorgan_and_nested zs 0) (77 + 33 + 7)
+  assert_eq (_tp_zstream_reset zs) 33
+  assert_eq zs.win_len 0
+  assert_eq pb[0] 0
+  assert_eq pb[63] 0
+  assert_eq hb[0] 0
+  assert_eq hb[15] 0
+
+  // Null fields safely skipped
+  zs2:_TpZStreamModel = alloc _TpZStreamModel
+  zs2.win_len = 5
+  zs2.head_buf = 0
+  zs2.prev_buf = 0
+  zs2.other = 9
+  assert_eq (_tp_zstream_reset zs2) 9
+  assert_eq zs2.win_len 5
+  assert_eq (_tp_field_demorgan_and_nested zs2 0) -1
+
+  // `while zs.prev_buf != 0` narrowing + mutation inside loop
+  pb[0] = 55
+  zs.prev_buf = bytes_as_ptr pb
+  assert_eq (_tp_field_while_narrow zs) 55
+  assert_eq zs.prev_buf 0
+
+  // 2. Inline `if ... then ... elif ... else ... end` expression narrowing
+  p1 = bytes_new 4
+  bytes_push_u8 p1 10; bytes_push_u8 p1 20
+  q1 = bytes_new 4
+  bytes_push_u8 q1 5; bytes_push_u8 q1 6
+  zs.prev_buf = bytes_as_ptr p1
+  // p!=0, q!=0, zs.prev_buf!=0, idx=1: a=20, b=20, c=20, d=15, e=15, f=20, g=20 -> 130
+  assert_eq (_tp_inline_if_narrow (bytes_as_ptr p1) (bytes_as_ptr q1) zs 1) 130
+  // p!=0, q==0, zs.prev_buf==0, idx=0: a=10, b=10, c=10, d=-40, e=10, f=-50, g=-60 -> -110
+  zs.prev_buf = 0
+  assert_eq (_tp_inline_if_narrow (bytes_as_ptr p1) 0 zs 0) -110
+  // p==0, q!=0, zs.prev_buf==0, idx=0: a=-10, b=-20, c=-30, d=-40, e=-1, f=-50, g=-60 -> -211
+  assert_eq (_tp_inline_if_narrow 0 (bytes_as_ptr q1) zs 0) -211
+
+  // 3. Fail-closed soundness checks (ALL must be rejected by the compiler!)
+  // 3a. Direct call invalidates narrowed struct field
+  s1 = bytes_new 256
+  bytes_push s1 "struct S\n  f: ptr? u8\nfn clobber (s:S) effects(read,write)\n  s.f = 0\n  return 0\nfn bad (s:S) -> i64 effects(read,write)\n  if s.f != 0\n    _ = clobber s\n    return s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s1) 0
+
+  // 3b. mem_set invalidates subsequent deref of narrowed struct field
+  s2 = bytes_new 256
+  bytes_push s2 "struct S\n  f: ptr? u8\nfn bad (s:S) -> i64 effects(read,write)\n  if s.f != 0\n    mem_set s.f 0 8\n    return s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s2) 0
+
+  // 3c. Direct field write invalidates narrowed struct field
+  s3 = bytes_new 256
+  bytes_push s3 "struct S\n  f: ptr? u8\nfn bad (s:S) -> i64 effects(read,write)\n  if s.f != 0\n    s.f = 0\n    return s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s3) 0
+
+  // 3d. Aliasing struct handle write invalidates narrowed struct field
+  s4 = bytes_new 256
+  bytes_push s4 "struct S\n  f: ptr? u8\nfn bad (s:S) -> i64 effects(read,write)\n  if s.f != 0\n    b = s\n    b.f = 0\n    return s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s4) 0
+
+  // 3e. Aliasing array/pointer store invalidates narrowed struct field
+  s5 = bytes_new 256
+  bytes_push s5 "struct S\n  f: ptr? u8\nfn bad (s:S, a:i64[]) -> i64 effects(read,write)\n  if s.f != 0\n    a[0] = 0\n    return s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s5) 0
+
+  // 3f. Reassigning base local invalidates narrowed struct field
+  s6 = bytes_new 256
+  bytes_push s6 "struct S\n  f: ptr? u8\nfn bad (s:S, s2:S) -> i64 effects(read,write)\n  if s.f != 0\n    s = s2\n    return s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s6) 0
+
+  // 3g. Non-terminating inner `if` call invalidates outer narrowed struct field
+  s7 = bytes_new 256
+  bytes_push s7 "struct S\n  f: ptr? u8\nfn clobber (s:S) effects(read,write)\n  s.f = 0\n  return 0\nfn bad (s:S, fl) -> i64 effects(read,write)\n  if s.f != 0\n    if fl != 0\n      _ = clobber s\n    end\n    return s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s7) 0
+
+  // 3h. Call inside `elif` condition invalidates outer narrowed struct field in `else`
+  s8 = bytes_new 256
+  bytes_push s8 "struct S\n  f: ptr? u8\nfn clobber (s:S) effects(read,write)\n  s.f = 0\n  return 0\nfn bad (s:S, fl) -> i64 effects(read,write)\n  if s.f != 0\n    if fl == 1\n      return 1\n    elif (clobber s) != 0\n      return 2\n    else\n      return s.f[0]\n    end\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s8) 0
+
+  // 3i. Loop entry kills outer narrowed struct field (prevents backedge unsoundness)
+  s9 = bytes_new 256
+  bytes_push s9 "struct S\n  f: ptr? u8\nfn clobber (s:S) effects(read,write)\n  s.f = 0\n  return 0\nfn bad (s:S) -> i64 effects(read,write)\n  if s.f != 0\n    k = 0\n    while k < 2\n      v = s.f[0]\n      _ = clobber s\n      k += 1\n    end\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s9) 0
+
+  // 3j. Inline `if` wrong branches must be rejected
+  s10 = bytes_new 256
+  bytes_push s10 "fn bad (p: ptr? u8) -> i64 effects(read)\n  return if p != 0 then 0 else p[0] end\n"
+  assert_eq (_tp_compile_ok s10) 0
+
+  s11 = bytes_new 256
+  bytes_push s11 "fn bad (p: ptr? u8) -> i64 effects(read)\n  return if p == 0 then p[0] else 0 end\n"
+  assert_eq (_tp_compile_ok s11) 0
+
+  // 3k. Call inside inline `if` branch invalidates outer narrowed struct field
+  s12 = bytes_new 256
+  bytes_push s12 "struct S\n  f: ptr? u8\nfn clobber (s:S) effects(read,write)\n  s.f = 0\n  return 0\nfn bad (s:S, fl) -> i64 effects(read,write)\n  if s.f != 0\n    r = if fl != 0 then (clobber s) else 0 end\n    return r + s.f[0]\n  end\n  return 0\n"
+  assert_eq (_tp_compile_ok s12) 0
