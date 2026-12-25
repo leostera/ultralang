@@ -7,12 +7,14 @@
 //   - Preserves bit-exact BLAKE3 output and 0 B/frame warm allocations with raw `ui_kit_*` calls
 
 use ui/core
+use ui/framebuffer
 use ui/ui
 use ui/tokens/theme
 use ui/motion/spring
 use ui/slab/memo
 use ui/text/field
 use ui/kit/kit
+use ui/kit/behavior
 use ui/kit/controls
 use ui/kit/display
 use ui/kit/overlays
@@ -20,6 +22,8 @@ use ui/kit/table
 use ui/kit/tree
 use ui/kit/combobox
 use ui/kit/command
+use ui/inspect/devtools
+use ui/inspect/motion_gate
 use ui/app/scene
 
 // ---- Zero-alloc C-string length helper (null-terminated UltraLang string literals) ----
@@ -542,4 +546,163 @@ end
 fn sc_theme_from_seed_apply (sc: UiScene, bg_rgba: i64, fg_rgba: i64, accent_rgba: i64) -> i64 effects(read,write,alloc)
   th = ui_theme_from_seed bg_rgba fg_rgba accent_rgba
   return ui_scene_set_theme sc th
+end
+
+// Parse a 6-digit hex color string (with optional leading '#') into `ui_rgb r g b`, or -1 on error.
+fn sc_parse_hex_rgb (p: i64, n: i64) -> i64 effects(read)
+  if p == 0 || n <= 0; return -1; end
+  off = if (ptr_read_u8 p 0) == '#' then 1 else 0 end
+  if n - off != 6; return -1; end
+  acc = 0
+  for i in 0..6
+    c = ptr_read_u8 p (off + i)
+    d = -1
+    if c >= '0' && c <= '9'; d = c - '0'
+    elif c >= 'a' && c <= 'f'; d = 10 + c - 'a'
+    elif c >= 'A' && c <= 'F'; d = 10 + c - 'A'
+    end
+    if d < 0; return -1; end
+    acc = (acc << 4) | d
+  end
+  return ui_rgb ((acc >> 16) & 255) ((acc >> 8) & 255) (acc & 255)
+end
+
+// ---- Pure Framebuffer Geometry & Parity Helpers (0 OS FFI, wasm32-safe) ----
+
+// Crisp integer corner-circle rounded rectangle fill into `UiFramebuffer` (RGBA8888).
+fn sc_fb_fill_rrect (fb: UiFramebuffer, x0: i64, y0: i64, w: i64, h: i64, rad: i64, r: i64, g: i64, b: i64) -> i64 effects(read,write)
+  if fb == 0 || w <= 0 || h <= 0; return 0; end
+  rr = rad
+  if rr * 2 > w; rr = w >> 1; end
+  if rr * 2 > h; rr = h >> 1; end
+  rr2 = rr * rr
+  px = ui_rgba r g b 255
+  for dy in 0..h
+    yy = y0 + dy
+    if yy < 0 || yy >= fb.height; continue; end
+    for dx in 0..w
+      xx = x0 + dx
+      if xx < 0 || xx >= fb.width; continue; end
+      inside = 1; cx = 0; cy = 0; ic = 0
+      if dx < rr && dy < rr; cx = rr - dx; cy = rr - dy; ic = 1
+      elif dx >= w - rr && dy < rr; cx = dx - (w - rr - 1); cy = rr - dy; ic = 1
+      elif dx < rr && dy >= h - rr; cx = rr - dx; cy = dy - (h - rr - 1); ic = 1
+      elif dx >= w - rr && dy >= h - rr; cx = dx - (w - rr - 1); cy = dy - (h - rr - 1); ic = 1
+      end
+      if ic != 0 && (cx * cx + cy * cy) > rr2; inside = 0; end
+      if inside != 0; ui_fb_set_pixel fb xx yy px; end
+    end
+  end
+  return 0
+end
+
+fn __sc_fb_blend_px (fb: UiFramebuffer, x: i64, y: i64, sr: i64, sg: i64, sb: i64, cov: f64) -> i64 effects(read,write)
+  if cov <= 0.001; return 0; end
+  if cov >= 0.999
+    ui_fb_set_pixel fb x y (ui_rgba sr sg sb 255)
+    return 0
+  end
+  dst = ui_fb_get_pixel fb x y
+  dr = dst & 255; dg = (dst >> 8) & 255; db = (dst >> 16) & 255
+  inv = 1.0 - cov
+  nr = i64_from_f64 ((f64_from_i64 sr) * cov + (f64_from_i64 dr) * inv + 0.5)
+  ng = i64_from_f64 ((f64_from_i64 sg) * cov + (f64_from_i64 dg) * inv + 0.5)
+  nb = i64_from_f64 ((f64_from_i64 sb) * cov + (f64_from_i64 db) * inv + 0.5)
+  ui_fb_set_pixel fb x y (ui_rgba nr ng nb 255)
+  return 0
+end
+
+fn __sc_fb_rrect_sdf (px: f64, py: f64, hx: f64, hy: f64, r: f64) -> f64 effects(pure)
+  ax = if px < 0.0 then (0.0 - px) else px end
+  ay = if py < 0.0 then (0.0 - py) else py end
+  qx = ax - (hx - r); qy = ay - (hy - r)
+  mx = if qx > 0.0 then qx else 0.0 end
+  my = if qy > 0.0 then qy else 0.0 end
+  outside = f64_sqrt (mx * mx + my * my)
+  inside = if qx > qy then qx else qy end
+  if inside > 0.0; inside = 0.0; end
+  return outside + inside - r
+end
+
+// Smooth SDF anti-aliased rounded rectangle fill into `UiFramebuffer`.
+fn sc_fb_fill_rrect_aa (fb: UiFramebuffer, x0: i64, y0: i64, w: i64, h: i64, rad: i64, sr: i64, sg: i64, sb: i64) -> i64 effects(read,write)
+  if fb == 0 || w <= 0 || h <= 0; return 0; end
+  rr = rad
+  if rr * 2 > w; rr = w >> 1; end
+  if rr * 2 > h; rr = h >> 1; end
+  hx = (f64_from_i64 w) * 0.5; hy = (f64_from_i64 h) * 0.5; rf = f64_from_i64 rr
+  for dy in 0..h
+    yy = y0 + dy
+    if yy < 0 || yy >= fb.height; continue; end
+    py = (f64_from_i64 dy) + 0.5 - hy
+    for dx in 0..w
+      xx = x0 + dx
+      if xx < 0 || xx >= fb.width; continue; end
+      px = (f64_from_i64 dx) + 0.5 - hx
+      d = __sc_fb_rrect_sdf px py hx hy rf
+      if d < 0.75
+        cov = 0.5 - d
+        if cov < 0.0; cov = 0.0; end
+        if cov > 1.0; cov = 1.0; end
+        __sc_fb_blend_px fb xx yy sr sg sb cov
+      end
+    end
+  end
+  return 0
+end
+
+// Smooth SDF anti-aliased vertical-gradient rounded card with border.
+fn sc_fb_draw_card_aa (fb: UiFramebuffer, x0: i64, y0: i64, w: i64, h: i64, rad: i64, bw: f64, top_rgb: i64, bot_rgb: i64, brd_rgb: i64) -> i64 effects(read,write)
+  if fb == 0 || w <= 0 || h <= 0; return 0; end
+  hx = (f64_from_i64 w) * 0.5; hy = (f64_from_i64 h) * 0.5; rf = f64_from_i64 rad
+  inv_h = 1.0 / (f64_from_i64 h)
+  tr = f64_from_i64 (ui_color_r top_rgb); tg = f64_from_i64 (ui_color_g top_rgb); tb = f64_from_i64 (ui_color_b top_rgb)
+  br = f64_from_i64 (ui_color_r bot_rgb); bg = f64_from_i64 (ui_color_g bot_rgb); bb = f64_from_i64 (ui_color_b bot_rgb)
+  dr = f64_from_i64 (ui_color_r brd_rgb); dg = f64_from_i64 (ui_color_g brd_rgb); db = f64_from_i64 (ui_color_b brd_rgb)
+  for dy in 0..h
+    yy = y0 + dy
+    if yy < 0 || yy >= fb.height; continue; end
+    py = (f64_from_i64 dy) + 0.5 - hy
+    t = (f64_from_i64 dy) * inv_h
+    fr = i64_from_f64 (tr * (1.0 - t) + br * t + 0.5)
+    fg = i64_from_f64 (tg * (1.0 - t) + bg * t + 0.5)
+    fc = i64_from_f64 (tb * (1.0 - t) + bb * t + 0.5)
+    for dx in 0..w
+      xx = x0 + dx
+      if xx < 0 || xx >= fb.width; continue; end
+      px = (f64_from_i64 dx) + 0.5 - hx
+      d = __sc_fb_rrect_sdf px py hx hy rf
+      if d >= 0.75; continue; end
+      outer_cov = 0.5 - d
+      if outer_cov < 0.0; outer_cov = 0.0; end
+      if outer_cov > 1.0; outer_cov = 1.0; end
+      b_mix = d + bw + 0.5
+      if b_mix < 0.0; b_mix = 0.0; end
+      if b_mix > 1.0; b_mix = 1.0; end
+      cr = i64_from_f64 ((f64_from_i64 fr) * (1.0 - b_mix) + dr * b_mix + 0.5)
+      cg = i64_from_f64 ((f64_from_i64 fg) * (1.0 - b_mix) + dg * b_mix + 0.5)
+      cb = i64_from_f64 ((f64_from_i64 fc) * (1.0 - b_mix) + db * b_mix + 0.5)
+      __sc_fb_blend_px fb xx yy cr cg cb outer_cov
+    end
+  end
+  return 0
+end
+
+// Count pixels where `fb_a` and `fb_b` agree within `tol` per RGB channel.
+fn sc_fb_parity_within (fb_a: UiFramebuffer, fb_b: UiFramebuffer, tol: i64) -> i64 effects(read)
+  if fb_a == 0 || fb_b == 0; return 0; end
+  w = if fb_a.width < fb_b.width then fb_a.width else fb_b.width end
+  h = if fb_a.height < fb_b.height then fb_a.height else fb_b.height end
+  close = 0
+  for py in 0..h
+    for px in 0..w
+      a = ui_fb_get_pixel fb_a px py
+      b = ui_fb_get_pixel fb_b px py
+      dr = (ui_color_r a) - (ui_color_r b); if dr < 0; dr = 0 - dr; end
+      dg = (ui_color_g a) - (ui_color_g b); if dg < 0; dg = 0 - dg; end
+      db = (ui_color_b a) - (ui_color_b b); if db < 0; db = 0 - db; end
+      if dr <= tol && dg <= tol && db <= tol; close += 1; end
+    end
+  end
+  return close
 end
