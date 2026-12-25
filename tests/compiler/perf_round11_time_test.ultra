@@ -1,0 +1,278 @@
+// Round 11 Time (`T`) optimization & soundness tests:
+// - TP_IDIOM_BYTE_SCAN (`memchr`-style 16B NEON / SSE2 / Wasm v128)
+// - TP_IDIOM_BYTE_LCP (1B fast-reject + 8B SWAR longest common prefix)
+// - TP_IDIOM_MOD_PREFIX_ADD (4x NEON / 2x x86-64 bounded modular prefix-add)
+// - TP_IDIOM_MOD_PROD (3x / 2x paired unsigned-magic modular product + signed fallback)
+// - TP_IDIOM_MOD_LIN_SCAN (2-lane additive modular scan + exact fallback)
+// - OP_DIV `b > 0` fast-path (`0 <= a < b -> 0`, `b <= a < 2*b -> 1`, else sdiv/idiv)
+// - Loop-carried scalar replacement & `inv + iv +/- c` reassociation (`q47` edit DP)
+// - Post-guard stack-array zero-range narrowing (`q42` lis / `q47` edit)
+
+use compiler/ir
+use compiler/arm64
+use compiler/x86_64
+use compiler/wasm
+use binfmt/elf
+use binfmt/wasm
+
+fn _p11_scan_ne (p:ptr u8, lo:i64, hi:i64, ch:i64) -> i64 effects(read)
+  i = lo
+  while i < hi && p[i] != ch
+    i += 1
+  end
+  i
+end
+
+fn _p11_scan_eq (p:ptr u8, lo:i64, hi:i64, ch:i64) -> i64 effects(read)
+  i = lo
+  while i < hi && p[i] == ch
+    i += 1
+  end
+  i
+end
+
+fn _p11_scan_bytes_ne (b:bytes, hi:i64, ch:i64) -> i64 effects(read)
+  i = 0
+  while i < hi && b[i] != ch
+    i += 1
+  end
+  i
+end
+
+fn _p11_lcp (p:ptr u8, oa:i64, la:i64, ob:i64, lb:i64, k0:i64) -> i64 effects(read)
+  k = k0
+  while oa + k < la && ob + k < lb && p[oa + k] == p[ob + k]
+    k += 1
+  end
+  k
+end
+
+fn _p11_mod_prefix (n:i64, step:i64) -> i64 effects(read,write,alloc)
+  dp = stack_array i64 65
+  for i in 0..(n + 1); dp[i] = (i * 1234567) % 1000000007; end
+  for j in step..(n + 1)
+    dp[j] = (dp[j] + dp[j - step]) % 1000000007
+  end
+  acc = 0
+  for i in 0..(n + 1); acc = (acc + dp[i]) % 1000000007; end
+  acc
+end
+
+fn _p11_mod_prod (lo:i64, hi:i64, init:i64) -> i64 effects(pure)
+  acc = init
+  for j in lo..hi
+    acc = (acc * j) % 1000000007
+  end
+  acc
+end
+
+fn _p11_mod_prod_small (lo:i64, hi:i64, init:i64) -> i64 effects(pure)
+  acc = init
+  for j in lo..hi
+    acc = (acc * j) % 10007
+  end
+  acc
+end
+
+fn _p11_mod_lin_scan (a:i64, x0:i64) -> i64 effects(pure)
+  x = x0
+  while x * a % 1009 != 1
+    x += 1
+  end
+  x
+end
+
+fn _p11_div_pos (a:i64, b:i64) -> i64 effects(read,trap)
+  if b <= 0; return -999; end
+  a / b
+end
+
+fn _p11_edit_dp (s:ptr u8, va:i64, vb:i64) -> i64 effects(read,write,alloc)
+  if va <= 0; return vb; end
+  if vb <= 0; return va; end
+  vprev = stack_array i64 65
+  vcur = stack_array i64 65
+  for vj in 0..(vb + 1); vprev[vj] = vj; end
+  for vi in 1..(va + 1)
+    vcur[0] = vi
+    for vj in 1..(vb + 1)
+      vcost = if s[vi - 1] == s[va + 1 + vj - 1] then 0 else 1 end
+      v1 = vprev[vj] + 1
+      v2 = vcur[vj - 1] + 1
+      v3 = vprev[vj - 1] + vcost
+      vm = v1
+      if v2 < vm; vm = v2; end
+      if v3 < vm; vm = v3; end
+      vcur[vj] = vm
+    end
+    for vj in 0..(vb + 1); vprev[vj] = vcur[vj]; end
+  end
+  vprev[vb]
+end
+
+fn _p11_lis_dp (s:ptr u8, vn:i64) -> i64 effects(read,write,alloc)
+  if vn <= 0; return 0; end
+  vdp = stack_array i64 65
+  vbest = 0
+  for vi in 0..vn
+    vv = 1
+    for vj in 0..vi
+      if s[vj] < s[vi] && vdp[vj] + 1 > vv
+        vv = vdp[vj] + 1
+      end
+    end
+    vdp[vi] = vv
+    if vv > vbest; vbest = vv; end
+  end
+  vbest
+end
+
+test perf_round11_byte_scan_boundaries
+  b = bytes_new 128
+  for i in 0..96; bytes_push_u8 b (32 + (i % 64)); end
+  p:ptr u8 = bytes_as_ptr b
+  assert_eq (_p11_scan_ne p 0 0 32) 0
+  assert_eq (_p11_scan_ne p 10 5 32) 10
+  assert_eq (_p11_scan_ne p 0 96 32) 0
+  assert_eq (_p11_scan_ne p 0 96 47) 15
+  assert_eq (_p11_scan_ne p 0 96 48) 16
+  assert_eq (_p11_scan_ne p 0 96 49) 17
+  assert_eq (_p11_scan_ne p 0 96 63) 31
+  assert_eq (_p11_scan_ne p 0 96 64) 32
+  assert_eq (_p11_scan_ne p 0 96 95) 63
+  assert_eq (_p11_scan_ne p 1 96 32) 64
+  assert_eq (_p11_scan_ne p 0 96 200) 96
+  assert_eq (_p11_scan_ne p 0 96 (-1)) 96
+  assert_eq (_p11_scan_ne p 0 96 300) 96
+  assert_eq (_p11_scan_bytes_ne b 96 48) 16
+  assert_eq (_p11_scan_bytes_ne b 96 255) 96
+
+  // scan_eq across 16B/32B/tail boundaries
+  b2 = bytes_new 80
+  for i in 0..37; bytes_push_u8 b2 77; end
+  bytes_push_u8 b2 88
+  for i in 0..10; bytes_push_u8 b2 77; end
+  p2:ptr u8 = bytes_as_ptr b2
+  assert_eq (_p11_scan_eq p2 0 48 77) 37
+  assert_eq (_p11_scan_eq p2 0 37 77) 37
+  assert_eq (_p11_scan_eq p2 16 48 77) 37
+  assert_eq (_p11_scan_eq p2 37 48 77) 37
+  assert_eq (_p11_scan_eq p2 0 48 88) 0
+  assert_eq (_p11_scan_eq p2 0 48 (-5)) 0
+  assert_eq (_p11_scan_eq p2 0 48 512) 0
+end
+
+test perf_round11_byte_lcp_swar_boundaries
+  b = bytes_new 128
+  // Fill 40 identical 'a's, then 'b', then 40 identical 'a's, then 'c'
+  for i in 0..40; bytes_push_u8 b 97; end
+  bytes_push_u8 b 98
+  for i in 0..40; bytes_push_u8 b 97; end
+  bytes_push_u8 b 99
+  p:ptr u8 = bytes_as_ptr b
+  // Full 40B match -> mismatch at byte 40 ('b' vs 'c')
+  assert_eq (_p11_lcp p 0 41 41 82 0) 40
+  // Mismatch at byte 0
+  assert_eq (_p11_lcp p 40 41 81 82 0) 0
+  // Mismatch at byte 7, 8, 9, 15, 16, 17
+  assert_eq (_p11_lcp p 33 41 74 82 0) 7
+  assert_eq (_p11_lcp p 32 41 73 82 0) 8
+  assert_eq (_p11_lcp p 31 41 72 82 0) 9
+  assert_eq (_p11_lcp p 25 41 66 82 0) 15
+  assert_eq (_p11_lcp p 24 41 65 82 0) 16
+  assert_eq (_p11_lcp p 23 41 64 82 0) 17
+  // Non-zero initial k0 and limit clamping
+  assert_eq (_p11_lcp p 0 41 41 82 10) 40
+  assert_eq (_p11_lcp p 0 12 41 82 0) 12
+  assert_eq (_p11_lcp p 0 41 41 50 0) 9
+  assert_eq (_p11_lcp p 41 41 41 82 0) 0
+end
+
+test perf_round11_mod_prefix_prod_and_lin_scan
+  // Reference check for step=1 (overlapping), step=2, 3, 4, 5, 8
+  steps = stack_array i64 6
+  steps[0] = 1; steps[1] = 2; steps[2] = 3; steps[3] = 4; steps[4] = 5; steps[5] = 8
+  for si in 0..6
+    st = steps[si]
+    ref = array i64 65
+    for i in 0..65; ref[i] = (i * 1234567) % 1000000007; end
+    j = st
+    while j <= 64
+      s = ref[j] + ref[j - st]
+      if s >= 1000000007; s -= 1000000007; end
+      ref[j] = s
+      j += 1
+    end
+    exp = 0
+    for i in 0..65; exp = (exp + ref[i]) % 1000000007; end
+    assert_eq (_p11_mod_prefix 64 st) exp
+  end
+
+  // Modular product: 3x path, 2x path, empty range, zero init, and signed fallback (negative init / init >= M)
+  assert_eq (_p11_mod_prod 1 1 1) 1
+  assert_eq (_p11_mod_prod 1 11 1) 3628800
+  assert_eq (_p11_mod_prod 1 25 1) 657629300
+  assert_eq (_p11_mod_prod 1 100 0) 0
+  assert_eq (_p11_mod_prod 1 10 (-1)) (-362880)
+  assert_eq (_p11_mod_prod (-5) (-1) 1) 120
+  // Smaller modulus where cbrt_lim is larger -> exercises 3x paired path cleanly
+  r_sm = 1
+  for k in 1..200; r_sm = (r_sm * k) % 10007; end
+  assert_eq (_p11_mod_prod_small 1 200 1) r_sm
+
+  // Modular linear scan: even hit, odd hit, a > M, x0 = 0
+  assert_eq (_p11_mod_lin_scan 2 1) 505
+  assert_eq (_p11_mod_lin_scan 3 1) 673
+  assert_eq (_p11_mod_lin_scan 7 1) 865
+  assert_eq (_p11_mod_lin_scan 1008 1) 1008
+  assert_eq (_p11_mod_lin_scan 2021 1) 673
+  assert_eq (_p11_mod_lin_scan 2 0) 505
+end
+
+test perf_round11_div_pos_and_dp_carry
+  // OP_DIV fast-path boundary checks
+  assert_eq (_p11_div_pos 0 7) 0
+  assert_eq (_p11_div_pos 6 7) 0
+  assert_eq (_p11_div_pos 7 7) 1
+  assert_eq (_p11_div_pos 13 7) 1
+  assert_eq (_p11_div_pos 14 7) 2
+  assert_eq (_p11_div_pos (-1) 7) 0
+  assert_eq (_p11_div_pos (-7) 7) (-1)
+  assert_eq (_p11_div_pos (-15) 7) (-2)
+  assert_eq (_p11_div_pos 0x7FFFFFFFFFFFFFFF 0x7FFFFFFFFFFFFFFF) 1
+  assert_eq (_p11_div_pos (0 - 0x7FFFFFFFFFFFFFFF - 1) 0x7FFFFFFFFFFFFFFF) (-1)
+  assert_eq (_p11_div_pos 42 1) 42
+
+  // Edit distance DP carry + post-guard stack array zeroing
+  b = bytes_new 32
+  bytes_push b "kitten|sitting"
+  assert_eq (_p11_edit_dp (bytes_as_ptr b) 6 7) 3
+  b2 = bytes_new 32
+  bytes_push b2 "abcdef|abcdef"
+  assert_eq (_p11_edit_dp (bytes_as_ptr b2) 6 6) 0
+  // LIS DP
+  b3 = bytes_new 32
+  bytes_push b3 "abcaefg"
+  assert_eq (_p11_lis_dp (bytes_as_ptr b3) 7) 6
+end
+
+test perf_round11_codegen_invariants_arm64_x64_wasm
+  bs = bytes_new 256
+  bytes_push bs "fn scan (p:ptr u8, n:i64, c:i64) -> i64 effects(read)\n  i = 0\n  while i < n && p[i] != c\n    i += 1\n  end\n  i\nend\nfn main () -> i64 effects(read,write,alloc)\n  b = bytes_new 32\n  for k in 0..32; bytes_push_u8 b (65 + k); end\n  scan (bytes_as_ptr b) 32 80\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr bs) (bytes_len bs)) 1
+
+  // Verify ARM64, x86-64, and Wasm SIMD128 all emit valid binaries with v128 opcode 0xFD in Wasm
+  a64 = ultra_emit_native_arm64_os u 1
+  assert_eq (elf_validate_arm64 (bytes_ptr a64) (bytes_len a64)) 1
+  x64 = ultra_emit_native_x86_64 u
+  assert_eq (elf_validate_x86_64 (bytes_ptr x64) (bytes_len x64)) 1
+  wm:bytes = ultra_emit_native_wasm u
+  wlen = bytes_len wm
+  assert_eq (wasm_validate_basic (bytes_ptr wm) wlen) 1
+  has_v128 = 0
+  for i in 0..wlen
+    if wm[i] == 0xFD; has_v128 = 1; break; end
+  end
+  assert_eq has_v128 1
+end

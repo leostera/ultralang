@@ -13518,7 +13518,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
       const_val[si] = if dop == 1 then cv[dpc + 2] else clen[cv[dpc + 2]] end
     end
   end
-  if nx.enable_loop_idiom_vec != 0 && n_loops > 0 && (scan_flags & 16) != 0
+  if nx.enable_loop_idiom_vec != 0 && n_loops > 0 && (scan_flags & 17) != 0
     target_pass_analyze_loop_idioms_n tp cv start_pc n_insns nl ar n_loops lp_s is_target tgt_min_src tgt_max_src def_cnt use_cnt const_seen const_val skip_const const_def_idx dead_sc 1
   end
   jt_n = 0
@@ -14315,8 +14315,50 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
             x64_cmp_ri32 code (X64_RAX) dp_max_el
             j_dm_oob = x64_jcc_rel32 code (X64_CC_G) 0
 
-            // Compare dp[j] >= vv before adding 1 via flag-preserving lea so MAX_I64 wraps cleanly.
-            dm_flp = bytes_len code
+            // 2x unrolled dual-accumulator branchless loop (`R11` and `RDI`) breaks serial cmov latency!
+            // Exact MAX_I64 wraparound soundness: `add rcx, 1; jo dm_ovf` restores initial state
+            // and falls back to the sequential `dm_slow` loop if any dp[j] == MAX_I64.
+            x64_cmp_ri32 code (X64_RDX) 2
+            j_dm_lt2 = x64_jcc_rel32 code (X64_CC_L) 0
+            x64_movq_xmm_r64 code 2 (X64_R8)
+            x64_movq_xmm_r64 code 3 (X64_RDX)
+            x64_push_r code (X64_RSI)
+            x64_push_r code (X64_RDI)
+            x64_mov_rr code (X64_RDI) (X64_R11)
+            dm_lp2 = bytes_len code
+            // Lane 0 -> R11
+            x64_load_u8 code (X64_RAX) (X64_R9) 0
+            x64_load_i64 code (X64_RCX) (X64_R8) 0
+            x64_add_ri32 code (X64_RCX) 1
+            j_dm_ovf1 = x64_jcc_rel32 code (X64_CC_O) 0
+            x64_cmp_rr code (X64_RCX) (X64_R11)
+            x64_cmovcc code (X64_CC_LE) (X64_RCX) (X64_R11)
+            x64_cmp_rr code (X64_RAX) (X64_R10)
+            x64_cmovcc code cc_s (X64_R11) (X64_RCX)
+            // Lane 1 -> RDI (independent of R11!)
+            x64_load_u8 code (X64_RSI) (X64_R9) 1
+            x64_load_i64 code (X64_RCX) (X64_R8) 8
+            x64_add_ri32 code (X64_RCX) 1
+            j_dm_ovf2 = x64_jcc_rel32 code (X64_CC_O) 0
+            x64_cmp_rr code (X64_RCX) (X64_RDI)
+            x64_cmovcc code (X64_CC_LE) (X64_RCX) (X64_RDI)
+            x64_cmp_rr code (X64_RSI) (X64_R10)
+            x64_cmovcc code cc_s (X64_RDI) (X64_RCX)
+            x64_add_ri32 code (X64_R9) 2
+            x64_add_ri32 code (X64_R8) 16
+            x64_sub_ri32 code (X64_RDX) 2
+            x64_cmp_ri32 code (X64_RDX) 2
+            j_dm_b2 = x64_jcc_rel32 code (X64_CC_GE) 0
+            x64_patch_rel32 code j_dm_b2 dm_lp2
+            x64_cmp_rr code (X64_RDI) (X64_R11)
+            x64_cmovcc code (X64_CC_G) (X64_R11) (X64_RDI)
+            x64_pop_r code (X64_RDI)
+            x64_pop_r code (X64_RSI)
+            x64_patch_rel32 code j_dm_lt2 (bytes_len code)
+
+            // Odd tail element (0 or 1)
+            x64_test_rr code (X64_RDX) (X64_RDX)
+            j_dm_ftz = x64_jcc_rel32 code (X64_CC_E) 0
             x64_load_u8 code (X64_RAX) (X64_R9) 0
             x64_load_i64 code (X64_RCX) (X64_R8) 0
             x64_cmp_rr code (X64_RCX) (X64_R11)
@@ -14324,12 +14366,18 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
             x64_cmovcc code (X64_CC_L) (X64_RCX) (X64_R11)
             x64_cmp_rr code (X64_RAX) (X64_R10)
             x64_cmovcc code cc_s (X64_R11) (X64_RCX)
-            x64_add_ri32 code (X64_R9) 1
-            x64_add_ri32 code (X64_R8) 8
-            x64_sub_ri32 code (X64_RDX) 1
-            j_dm_fb = x64_jcc_rel32 code (X64_CC_NE) 0
-            x64_patch_rel32 code j_dm_fb dm_flp
+            x64_patch_rel32 code j_dm_ftz (bytes_len code)
             j_dm_fdone = x64_jmp_rel32 code 0
+
+            dm_ovf = bytes_len code
+            x64_patch_rel32 code j_dm_ovf1 dm_ovf
+            x64_patch_rel32 code j_dm_ovf2 dm_ovf
+            x64_pop_r code (X64_RDI)
+            x64_pop_r code (X64_RSI)
+            x64_movq_r64_xmm code (X64_R8) 2
+            x64_movq_r64_xmm code (X64_RDX) 3
+            x64_load_i64 code (X64_R9) (X64_RSP) 32
+            x64_movq_r64_xmm code (X64_R11) 1
 
             dm_slow = bytes_len code
             x64_patch_rel32 code j_dm_negj dm_slow
@@ -14537,6 +14585,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
 
           x64_cmp_ri32 code (X64_RCX) 0
           j_s8_tz = x64_jcc_rel32 code (X64_CC_E) 0
+          x64_push_r code (X64_RSI)
           s8_tlp = bytes_len code
           x64_load_u8 code (X64_RSI) (X64_RDX) 0
           x64_add_rr code (X64_RAX) (X64_RSI)
@@ -14544,6 +14593,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
           x64_sub_ri32 code (X64_RCX) 1
           j_s8_tb = x64_jcc_rel32 code (X64_CC_NE) 0
           x64_patch_rel32 code j_s8_tb s8_tlp
+          x64_pop_r code (X64_RSI)
           x64_patch_rel32 code j_s8_tz (bytes_len code)
 
           if reg_of_slot[acc_s] >= 0
@@ -14575,6 +14625,661 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
             pc_offs[idx] = bytes_len code
           end
           did_loop_idiom = 1
+        elif lk == (TP_IDIOM_BYTE_SCAN) && n_fp_alloc == 0
+          // 16B SSE2 memchr-style byte scan: `while j < e && p[j] != ch (or == ch); j += 1; end`
+          arr_s = tp_li_arr[idx]
+          val_s = tp_li_aux[idx]
+          bs_op = tp_li_op[idx] & 255
+          bs_raw = tp_li_op[idx] >> 8
+          if bs_raw == 0 || is_nonnull[arr_s] != 0 || nn_gen[arr_s] == const_gen
+            __nx_load_into nx (X64_RAX) j_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            __nx_load_into nx (X64_RCX) e_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_cmp_rr code (X64_RAX) (X64_RCX)
+            j_bs_done = x64_jcc_rel32 code (X64_CC_GE) 0
+            x64_sub_rr code (X64_RCX) (X64_RAX) // rcx = rem > 0
+
+            __nx_load_into nx (X64_RDX) arr_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_add_rr code (X64_RDX) (X64_RAX) // rdx = p + j
+
+            x64_movq_xmm_r64 code 2 (X64_RAX) // xmm2 = j
+            if (skip_const[val_s] != 0 || (def_cnt[val_s] == 1 && use_cnt[val_s] == 1)) && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
+              __nx_mov_ri code (X64_RAX) cv[start_pc + (const_def_idx[val_s] << 2) + 2]
+            else
+              __nx_load_into nx (X64_RAX) val_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            end
+            x64_push_r code (X64_RSI)
+            x64_push_r code (X64_RDI)
+            x64_mov_rr code (X64_RDI) (X64_RAX) // rdi = ch
+            x64_movq_r64_xmm code (X64_RSI) 2   // rsi = j
+
+            // If target outside [0, 255]: != advances j to e; == stops immediately
+            x64_cmp_ri32 code (X64_RDI) 255
+            j_bs_oor = x64_jcc_rel32 code (X64_CC_A) 0
+
+            // Splat byte into xmm1
+            x64_movq_xmm_r64 code 1 (X64_RDI)
+            x64_punpcklbw code 1 1
+            x64_punpcklwd code 1 1
+            x64_pshufd code 1 1 0
+
+            x64_cmp_ri32 code (X64_RCX) 16
+            j_bs_lt16 = x64_jcc_rel32 code (X64_CC_L) 0
+            bs_lp16 = bytes_len code
+            x64_movdqu_load code 0 (X64_RDX) 0
+            x64_pcmpeqb code 0 1
+            x64_pmovmskb code (X64_RAX) 0
+            if bs_op == 8
+              x64_xor_ri32 code (X64_RAX) 0xFFFF
+            end
+            x64_test_rr code (X64_RAX) (X64_RAX)
+            j_bs_hit16 = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_add_ri32 code (X64_RDX) 16
+            x64_add_ri32 code (X64_RSI) 16
+            x64_sub_ri32 code (X64_RCX) 16
+            x64_cmp_ri32 code (X64_RCX) 16
+            j_bs_b16 = x64_jcc_rel32 code (X64_CC_GE) 0
+            x64_patch_rel32 code j_bs_b16 bs_lp16
+            x64_patch_rel32 code j_bs_lt16 (bytes_len code)
+
+            // Scalar tail
+            x64_test_rr code (X64_RCX) (X64_RCX)
+            j_bs_tz = x64_jcc_rel32 code (X64_CC_E) 0
+            bs_tail = bytes_len code
+            x64_load_u8 code (X64_RAX) (X64_RDX) 0
+            x64_cmp_rr code (X64_RAX) (X64_RDI)
+            j_bs_thit = x64_jcc_rel32 code (if bs_op == 9 then (X64_CC_E) else (X64_CC_NE) end) 0
+            x64_add_ri32 code (X64_RDX) 1
+            x64_add_ri32 code (X64_RSI) 1
+            x64_sub_ri32 code (X64_RCX) 1
+            j_bs_tb = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_patch_rel32 code j_bs_tb bs_tail
+            j_bs_to_st = x64_jmp_rel32 code 0
+
+            // Found stop byte inside 16B SSE2 vector: bsf eax, eax; add rsi, rax
+            x64_patch_rel32 code j_bs_hit16 (bytes_len code)
+            x64_bsf code (X64_RAX) (X64_RAX)
+            x64_add_rr code (X64_RSI) (X64_RAX)
+            j_bs_f16 = x64_jmp_rel32 code 0
+
+            x64_patch_rel32 code j_bs_oor (bytes_len code)
+            if bs_op == 9
+              x64_add_rr code (X64_RSI) (X64_RCX)
+            end
+
+            bs_st = bytes_len code
+            x64_patch_rel32 code j_bs_tz bs_st
+            x64_patch_rel32 code j_bs_thit bs_st
+            x64_patch_rel32 code j_bs_to_st bs_st
+            x64_patch_rel32 code j_bs_f16 bs_st
+            x64_mov_rr code (X64_RAX) (X64_RSI)
+            x64_pop_r code (X64_RDI)
+            x64_pop_r code (X64_RSI)
+            if reg_of_slot[j_s] >= 0
+              __nx_mov_rr code reg_of_slot[j_s] (X64_RAX)
+            else
+              x64_store_i64 code (X64_RBP) slot_off[j_s] (X64_RAX)
+            end
+            x64_patch_rel32 code j_bs_done (bytes_len code)
+            cache_slot = -1
+            __nx_st_clear nx
+            const_gen += 1
+            const_seen[j_s] = 0
+            nn_gen[j_s] = 0
+            while idx < (li_exit - 1)
+              pc += 4; idx += 1
+              pc_offs[idx] = bytes_len code
+            end
+            did_loop_idiom = 1
+          end
+        elif lk == (TP_IDIOM_BYTE_LCP)
+          // 1B fast-reject + 8B SWAR Longest Common Prefix (`mov + xor + bsf >> 3`)
+          p_a_s = tp_li_arr[idx] & 0xFFFF
+          p_b_s = (tp_li_arr[idx] >> 16) & 0xFFFF
+          off_a_s = tp_li_aux[idx] & 0xFFFF
+          lim_a_s = (tp_li_aux[idx] >> 16) & 0xFFFF
+          off_b_s = tp_li_aux2[idx] & 0xFFFF
+          lim_b_s = (tp_li_aux2[idx] >> 16) & 0xFFFF
+          k_s = tp_li_aux3[idx]
+          if is_nonnull[p_a_s] != 0 && is_nonnull[p_b_s] != 0
+            // Ultra-fast 1-byte reject path: ZERO push/pop, ZERO XMM, ~11 pure GPR insns!
+            k_is_zero = if const_seen[k_s] == const_gen && const_val[k_s] == 0 then 1 else 0 end
+            __nx_load_into nx (X64_RAX) off_a_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if k_is_zero == 0
+              rk0 = __nx_load_op_ro nx k_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+              x64_add_rr code (X64_RAX) rk0
+            end
+            rla0 = __nx_load_op_ro nx lim_a_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_cmp_rr code (X64_RAX) rla0
+            j_lcp_d1 = x64_jcc_rel32 code (X64_CC_GE) 0
+            rpa0 = __nx_load_op_ro nx p_a_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_add_rr code (X64_RAX) rpa0
+
+            __nx_load_into nx (X64_RDX) off_b_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if k_is_zero == 0
+              rk1 = __nx_load_op_ro nx k_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+              x64_add_rr code (X64_RDX) rk1
+            end
+            rlb0 = __nx_load_op_ro nx lim_b_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_cmp_rr code (X64_RDX) rlb0
+            j_lcp_d2 = x64_jcc_rel32 code (X64_CC_GE) 0
+            rpb0 = __nx_load_op_ro nx p_b_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_add_rr code (X64_RDX) rpb0
+
+            // Compare byte 0 with ZERO stack/XMM traffic!
+            x64_load_u8 code (X64_RCX) (X64_RAX) 0
+            x64_load_u8 code (X64_RAX) (X64_RDX) 0
+            x64_cmp_rr code (X64_RCX) (X64_RAX)
+            j_lcp_f0 = x64_jcc_rel32 code (X64_CC_NE) 0
+
+            // Matched byte 0 (~10% of pairs)! Now compute rem_a, rem_b, pa, pb cleanly and run 8B SWAR!
+            // Save RSI, RDI, R8 only AFTER loading any slots that might live in them via XMM/stack?
+            // Even cleaner: push RSI/RDI/R8 AFTER computing pa, pb, rem into RAX/RCX/RDX?
+            // We already have pb in RDX! Just compute rem and pa using only RAX/RCX (preserve RDX = pb!):
+            // Step A: push RSI, RDI, R8 ONLY AFTER reading off_a, lim_a, off_b, lim_b, p_a, k!
+            // Use xmm0=pa, xmm1=pb, xmm2=rem, xmm3=k (ONLY runs on 10% byte-0 matches!)
+            x64_movq_xmm_r64 code 1 (X64_RDX) // xmm1 = pb
+            __nx_load_into nx (X64_RAX) k_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_movq_xmm_r64 code 3 (X64_RAX) // xmm3 = k
+            __nx_load_into nx (X64_RDX) off_a_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_add_rr code (X64_RDX) (X64_RAX) // rdx = off_a + k
+            __nx_load_into nx (X64_RCX) lim_a_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_sub_rr code (X64_RCX) (X64_RDX) // rcx = rem_a
+            x64_movq_xmm_r64 code 2 (X64_RCX) // xmm2 = rem_a
+            rpa1 = __nx_load_op_ro nx p_a_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_add_rr code (X64_RDX) rpa1
+            x64_movq_xmm_r64 code 0 (X64_RDX) // xmm0 = pa
+            __nx_load_into nx (X64_RDX) off_b_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_add_rr code (X64_RDX) (X64_RAX) // rdx = off_b + k
+            __nx_load_into nx (X64_RCX) lim_b_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_sub_rr code (X64_RCX) (X64_RDX) // rcx = rem_b
+            x64_movq_r64_xmm code (X64_RAX) 2   // rax = rem_a
+            x64_cmp_rr code (X64_RAX) (X64_RCX)
+            x64_cmovcc code (X64_CC_L) (X64_RCX) (X64_RAX) // rcx = rem = min(rem_a, rem_b)
+
+            x64_push_r code (X64_RSI)
+            x64_push_r code (X64_RDI)
+            x64_push_r code (X64_R8)
+            x64_movq_r64_xmm code (X64_RSI) 0
+            x64_movq_r64_xmm code (X64_RDI) 1
+            x64_movq_r64_xmm code (X64_RDX) 3
+            x64_add_ri32 code (X64_RDX) 1
+            x64_add_ri32 code (X64_RSI) 1
+            x64_add_ri32 code (X64_RDI) 1
+            x64_sub_ri32 code (X64_RCX) 1
+
+            // 8-byte SWAR loop: mov rax,[rsi]; mov r8,[rdi]; xor rax,r8; jnz found8
+            x64_cmp_ri32 code (X64_RCX) 8
+            j_lcp_lt8 = x64_jcc_rel32 code (X64_CC_L) 0
+            lcp_lp8 = bytes_len code
+            x64_load_i64 code (X64_RAX) (X64_RSI) 0
+            x64_load_i64 code (X64_R8) (X64_RDI) 0
+            x64_xor_rr code (X64_RAX) (X64_R8)
+            j_lcp_d8 = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_add_ri32 code (X64_RSI) 8
+            x64_add_ri32 code (X64_RDI) 8
+            x64_add_ri32 code (X64_RDX) 8
+            x64_sub_ri32 code (X64_RCX) 8
+            x64_cmp_ri32 code (X64_RCX) 8
+            j_lcp_b8 = x64_jcc_rel32 code (X64_CC_GE) 0
+            x64_patch_rel32 code j_lcp_b8 lcp_lp8
+            x64_patch_rel32 code j_lcp_lt8 (bytes_len code)
+
+            // 1-byte scalar tail (< 8 bytes remaining)
+            x64_test_rr code (X64_RCX) (X64_RCX)
+            j_lcp_tz = x64_jcc_rel32 code (X64_CC_E) 0
+            lcp_tail = bytes_len code
+            x64_load_u8 code (X64_RAX) (X64_RSI) 0
+            x64_load_u8 code (X64_R8) (X64_RDI) 0
+            x64_cmp_rr code (X64_RAX) (X64_R8)
+            j_lcp_td = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_add_ri32 code (X64_RSI) 1
+            x64_add_ri32 code (X64_RDI) 1
+            x64_add_ri32 code (X64_RDX) 1
+            x64_sub_ri32 code (X64_RCX) 1
+            j_lcp_tb = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_patch_rel32 code j_lcp_tb lcp_tail
+            j_lcp_ts = x64_jmp_rel32 code 0
+
+            // Found mismatch inside 8-byte SWAR word: k += bsf(diff) >> 3
+            x64_patch_rel32 code j_lcp_d8 (bytes_len code)
+            x64_bsf code (X64_RAX) (X64_RAX)
+            x64_shr_imm code (X64_RAX) 3
+            x64_add_rr code (X64_RDX) (X64_RAX)
+
+            lcp_st = bytes_len code
+            x64_patch_rel32 code j_lcp_tz lcp_st
+            x64_patch_rel32 code j_lcp_td lcp_st
+            x64_patch_rel32 code j_lcp_ts lcp_st
+            x64_pop_r code (X64_R8)
+            x64_pop_r code (X64_RDI)
+            x64_pop_r code (X64_RSI)
+            if reg_of_slot[k_s] >= 0
+              __nx_mov_rr code reg_of_slot[k_s] (X64_RDX)
+            else
+              x64_store_i64 code (X64_RBP) slot_off[k_s] (X64_RDX)
+            end
+
+            lcp_done = bytes_len code
+            x64_patch_rel32 code j_lcp_d1 lcp_done
+            x64_patch_rel32 code j_lcp_d2 lcp_done
+            x64_patch_rel32 code j_lcp_f0 lcp_done
+            cache_slot = -1
+            __nx_st_clear nx
+            const_gen += 1
+            const_seen[k_s] = 0
+            nn_gen[k_s] = 0
+            while idx < (li_exit - 1)
+              pc += 4; idx += 1
+              pc_offs[idx] = bytes_len code
+            end
+            did_loop_idiom = 1
+          end
+        elif lk == (TP_IDIOM_MOD_PREFIX_ADD)
+          // 2x unrolled bounded modular prefix-add (`arr[j] = (arr[j] + arr[j - step]) % M`)
+          mp_arr = tp_li_arr[idx]
+          mp_step = tp_li_aux[idx]
+          mp_m = tp_li_aux2[idx]
+          mp_mod_i = tp_li_op[idx]
+          mp_sum_s = cv[start_pc + (mp_mod_i << 2) + 2]
+          mp_ub = if has_mod_or_buf != 0 && mp_sum_s >= 0 && mp_sum_s < nl then slot_ub[mp_sum_s] else (-1) end
+          if mp_ub >= 0 && mp_ub < (mp_m << 1) && is_nonnull[mp_arr] != 0
+            __nx_load_into nx (X64_RAX) j_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            __nx_load_into nx (X64_RCX) e_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_sub_rr code (X64_RCX) (X64_RAX) // rcx = count = e - j
+            x64_cmp_ri32 code (X64_RCX) 0
+            j_mp_done = x64_jcc_rel32 code (X64_CC_LE) 0
+
+            __nx_load_into nx (X64_RDX) mp_arr (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_shl_imm code (X64_RAX) 3
+            x64_add_rr code (X64_RDX) (X64_RAX) // rdx = &arr[j]
+            x64_movq_xmm_r64 code 0 (X64_RDX)
+            __nx_load_into nx (X64_RDX) mp_step (-1) const_seen const_val const_gen reg_of_slot slot_off
+
+            x64_push_r code (X64_RSI)
+            x64_push_r code (X64_RDI)
+            x64_push_r code (X64_R8)
+            x64_push_r code (X64_R9)
+            x64_push_r code (X64_R10)
+            x64_movq_r64_xmm code (X64_RSI) 0   // rsi = &arr[j]
+            x64_mov_rr code (X64_RDI) (X64_RDX)
+            x64_shl_imm code (X64_RDI) 3
+            x64_neg_r code (X64_RDI)
+            x64_add_rr code (X64_RDI) (X64_RSI) // rdi = &arr[j - step]
+            __nx_mov_ri code (X64_R10) mp_m
+
+            // When step >= 2 && count >= 2: 2x unrolled dual-element pointer-induction loop!
+            x64_cmp_ri32 code (X64_RDX) 2
+            j_mp_s1 = x64_jcc_rel32 code (X64_CC_L) 0
+            x64_cmp_ri32 code (X64_RCX) 2
+            j_mp_lt2 = x64_jcc_rel32 code (X64_CC_L) 0
+            mp_lp2 = bytes_len code
+            x64_load_i64 code (X64_RAX) (X64_RSI) 0
+            x64_load_i64 code (X64_R8) (X64_RDI) 0
+            x64_load_i64 code (X64_RDX) (X64_RSI) 8
+            x64_load_i64 code (X64_R9) (X64_RDI) 8
+            x64_add_rr code (X64_RAX) (X64_R8)
+            x64_add_rr code (X64_RDX) (X64_R9)
+            x64_mov_rr code (X64_R8) (X64_RAX)
+            x64_sub_rr code (X64_R8) (X64_R10)
+            x64_cmovcc code (X64_CC_AE) (X64_RAX) (X64_R8)
+            x64_mov_rr code (X64_R9) (X64_RDX)
+            x64_sub_rr code (X64_R9) (X64_R10)
+            x64_cmovcc code (X64_CC_AE) (X64_RDX) (X64_R9)
+            x64_store_i64 code (X64_RSI) 0 (X64_RAX)
+            x64_store_i64 code (X64_RSI) 8 (X64_RDX)
+            x64_add_ri32 code (X64_RSI) 16
+            x64_add_ri32 code (X64_RDI) 16
+            x64_sub_ri32 code (X64_RCX) 2
+            x64_cmp_ri32 code (X64_RCX) 2
+            j_mp_b2 = x64_jcc_rel32 code (X64_CC_GE) 0
+            x64_patch_rel32 code j_mp_b2 mp_lp2
+            x64_patch_rel32 code j_mp_lt2 (bytes_len code)
+            x64_patch_rel32 code j_mp_s1 (bytes_len code)
+
+            // Scalar tail / step < 2 loop
+            x64_test_rr code (X64_RCX) (X64_RCX)
+            j_mp_tz = x64_jcc_rel32 code (X64_CC_E) 0
+            mp_tail = bytes_len code
+            x64_load_i64 code (X64_RAX) (X64_RSI) 0
+            x64_load_i64 code (X64_R8) (X64_RDI) 0
+            x64_add_rr code (X64_RAX) (X64_R8)
+            x64_mov_rr code (X64_R9) (X64_RAX)
+            x64_sub_rr code (X64_R9) (X64_R10)
+            x64_cmovcc code (X64_CC_AE) (X64_RAX) (X64_R9)
+            x64_store_i64 code (X64_RSI) 0 (X64_RAX)
+            x64_add_ri32 code (X64_RSI) 8
+            x64_add_ri32 code (X64_RDI) 8
+            x64_sub_ri32 code (X64_RCX) 1
+            j_mp_tb = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_patch_rel32 code j_mp_tb mp_tail
+            x64_patch_rel32 code j_mp_tz (bytes_len code)
+
+            x64_pop_r code (X64_R10)
+            x64_pop_r code (X64_R9)
+            x64_pop_r code (X64_R8)
+            x64_pop_r code (X64_RDI)
+            x64_pop_r code (X64_RSI)
+
+            re_mp = __nx_load_op_ro nx e_s (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if reg_of_slot[j_s] >= 0
+              __nx_mov_rr code reg_of_slot[j_s] re_mp
+            else
+              x64_store_i64 code (X64_RBP) slot_off[j_s] re_mp
+            end
+            x64_patch_rel32 code j_mp_done (bytes_len code)
+            cache_slot = -1
+            __nx_st_clear nx
+            const_gen += 1
+            const_seen[j_s] = 0
+            nn_gen[j_s] = 0
+            while idx < (li_exit - 1)
+              pc += 4; idx += 1
+              pc_offs[idx] = bytes_len code
+            end
+            did_loop_idiom = 1
+          end
+        elif lk == (TP_IDIOM_MOD_PROD)
+          // 3x / 2x paired unsigned-magic modular product (`for j in lo..e; acc = (acc * j) % M; end`)
+          pr_acc = tp_li_arr[idx]
+          pr_m = tp_li_aux[idx]
+          if pr_m > 1 && (pr_m & (pr_m - 1)) != 0
+            dm_p = divmagic_plan pr_m 0
+            if dm_p.valid != 0
+              qmax = 0x7FFFFFFFFFFFFFFF / pr_m
+              cbrt_lo = 1; cbrt_hi = 2097151
+              while cbrt_lo < cbrt_hi
+                cm = (cbrt_lo + cbrt_hi + 1) >> 1
+                if cm * cm <= qmax / cm; cbrt_lo = cm; else; cbrt_hi = cm - 1; end
+              end
+              cbrt_lim = cbrt_lo
+              sq_lo = 1; sq_hi = 3037000499
+              while sq_lo < sq_hi
+                sm = (sq_lo + sq_hi + 1) >> 1
+                if sm <= qmax / sm; sq_lo = sm; else; sq_hi = sm - 1; end
+              end
+              isqrt_lim = sq_lo
+
+              __nx_load_into nx (X64_RAX) j_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+              __nx_load_into nx (X64_RCX) e_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+              x64_cmp_rr code (X64_RAX) (X64_RCX)
+              j_pr_done = x64_jcc_rel32 code (X64_CC_GE) 0
+              __nx_load_into nx (X64_RDX) pr_acc (-1) const_seen const_val const_gen reg_of_slot slot_off
+
+              x64_push_r code (X64_RSI)
+              x64_push_r code (X64_RDI)
+              x64_push_r code (X64_R8)
+              x64_push_r code (X64_R9)
+              x64_push_r code (X64_R10)
+              x64_push_r code (X64_R11)
+              x64_mov_rr code (X64_RSI) (X64_RDX) // rsi = acc
+              x64_mov_rr code (X64_R8) (X64_RAX)  // r8 = j
+              x64_mov_rr code (X64_R9) (X64_RCX)  // r9 = e
+              __nx_mov_ri code (X64_R10) dm_p.multiplier
+              __nx_mov_ri code (X64_R11) pr_m
+
+              // Guard fast unsigned path: j >= 0 && 0 <= acc < M && e <= isqrt_lim
+              x64_cmp_ri32 code (X64_R8) 0
+              j_pr_sl1 = x64_jcc_rel32 code (X64_CC_L) 0
+              x64_cmp_rr code (X64_RSI) (X64_R11)
+              j_pr_sl2 = x64_jcc_rel32 code (X64_CC_AE) 0
+              __nx_mov_ri code (X64_RAX) isqrt_lim
+              x64_cmp_rr code (X64_R9) (X64_RAX)
+              j_pr_sl3 = x64_jcc_rel32 code (X64_CC_G) 0
+
+              // 3x paired path if e <= cbrt_lim
+              __nx_mov_ri code (X64_RAX) cbrt_lim
+              x64_cmp_rr code (X64_R9) (X64_RAX)
+              j_pr_try2 = x64_jcc_rel32 code (X64_CC_G) 0
+              x64_mov_rr code (X64_RDI) (X64_R9)
+              x64_sub_ri32 code (X64_RDI) 2 // rdi = e - 2
+              x64_cmp_rr code (X64_R8) (X64_RDI)
+              j_pr_t1a = x64_jcc_rel32 code (X64_CC_GE) 0
+              pr_lp3 = bytes_len code
+              __nx_lea_disp8 code (X64_RAX) (X64_R8) 1
+              x64_imul_rr code (X64_RAX) (X64_R8)
+              __nx_lea_disp8 code (X64_RCX) (X64_R8) 2
+              x64_imul_rr code (X64_RAX) (X64_RCX)
+              x64_add_ri32 code (X64_R8) 3
+              x64_imul_rr code (X64_RAX) (X64_RSI)
+              x64_mov_rr code (X64_RCX) (X64_RAX)
+              x64_mul_r code (X64_R10)
+              if dm_p.shift > 0; x64_shr_imm code (X64_RDX) dm_p.shift; end
+              x64_imul_rr code (X64_RDX) (X64_R11)
+              x64_sub_rr code (X64_RCX) (X64_RDX)
+              x64_mov_rr code (X64_RSI) (X64_RCX)
+              x64_cmp_rr code (X64_R8) (X64_RDI)
+              j_pr_b3 = x64_jcc_rel32 code (X64_CC_L) 0
+              x64_patch_rel32 code j_pr_b3 pr_lp3
+              j_pr_to_t = x64_jmp_rel32 code 0
+
+              // 2x paired path (cbrt_lim < e <= isqrt_lim)
+              x64_patch_rel32 code j_pr_try2 (bytes_len code)
+              x64_mov_rr code (X64_RDI) (X64_R9)
+              x64_sub_ri32 code (X64_RDI) 1
+              x64_cmp_rr code (X64_R8) (X64_RDI)
+              j_pr_t1b = x64_jcc_rel32 code (X64_CC_GE) 0
+              pr_lp2 = bytes_len code
+              __nx_lea_disp8 code (X64_RAX) (X64_R8) 1
+              x64_imul_rr code (X64_RAX) (X64_R8)
+              x64_add_ri32 code (X64_R8) 2
+              x64_imul_rr code (X64_RAX) (X64_RSI)
+              x64_mov_rr code (X64_RCX) (X64_RAX)
+              x64_mul_r code (X64_R10)
+              if dm_p.shift > 0; x64_shr_imm code (X64_RDX) dm_p.shift; end
+              x64_imul_rr code (X64_RDX) (X64_R11)
+              x64_sub_rr code (X64_RCX) (X64_RDX)
+              x64_mov_rr code (X64_RSI) (X64_RCX)
+              x64_cmp_rr code (X64_R8) (X64_RDI)
+              j_pr_b2 = x64_jcc_rel32 code (X64_CC_L) 0
+              x64_patch_rel32 code j_pr_b2 pr_lp2
+
+              // Unsigned 1x tail
+              pr_tail1 = bytes_len code
+              x64_patch_rel32 code j_pr_t1a pr_tail1
+              x64_patch_rel32 code j_pr_t1b pr_tail1
+              x64_patch_rel32 code j_pr_to_t pr_tail1
+              x64_cmp_rr code (X64_R8) (X64_R9)
+              j_pr_udone = x64_jcc_rel32 code (X64_CC_GE) 0
+              pr_ut = bytes_len code
+              x64_mov_rr code (X64_RAX) (X64_RSI)
+              x64_imul_rr code (X64_RAX) (X64_R8)
+              x64_mov_rr code (X64_RCX) (X64_RAX)
+              x64_mul_r code (X64_R10)
+              if dm_p.shift > 0; x64_shr_imm code (X64_RDX) dm_p.shift; end
+              x64_imul_rr code (X64_RDX) (X64_R11)
+              x64_sub_rr code (X64_RCX) (X64_RDX)
+              x64_mov_rr code (X64_RSI) (X64_RCX)
+              x64_add_ri32 code (X64_R8) 1
+              x64_cmp_rr code (X64_R8) (X64_R9)
+              j_pr_ub = x64_jcc_rel32 code (X64_CC_L) 0
+              x64_patch_rel32 code j_pr_ub pr_ut
+              j_pr_ust = x64_jmp_rel32 code 0
+
+              // Exact signed slow fallback
+              pr_slow = bytes_len code
+              x64_patch_rel32 code j_pr_sl1 pr_slow
+              x64_patch_rel32 code j_pr_sl2 pr_slow
+              x64_patch_rel32 code j_pr_sl3 pr_slow
+              pr_slp = bytes_len code
+              x64_mov_rr code (X64_RAX) (X64_RSI)
+              x64_imul_rr code (X64_RAX) (X64_R8)
+              x64_mov_rr code (X64_RCX) (X64_RAX)
+              x64_imul_r code (X64_R10)
+              x64_add_rr code (X64_RDX) (X64_RCX)
+              if dm_p.shift > 0; x64_sar_imm code (X64_RDX) dm_p.shift; end
+              x64_mov_rr code (X64_RDI) (X64_RCX)
+              x64_sar_imm code (X64_RDI) 63
+              x64_sub_rr code (X64_RDX) (X64_RDI)
+              x64_imul_rr code (X64_RDX) (X64_R11)
+              x64_sub_rr code (X64_RCX) (X64_RDX)
+              x64_mov_rr code (X64_RSI) (X64_RCX)
+              x64_add_ri32 code (X64_R8) 1
+              x64_cmp_rr code (X64_R8) (X64_R9)
+              j_pr_sb = x64_jcc_rel32 code (X64_CC_L) 0
+              x64_patch_rel32 code j_pr_sb pr_slp
+
+              pr_st = bytes_len code
+              x64_patch_rel32 code j_pr_udone pr_st
+              x64_patch_rel32 code j_pr_ust pr_st
+              x64_mov_rr code (X64_RAX) (X64_R8)
+              x64_mov_rr code (X64_RCX) (X64_RSI)
+              x64_pop_r code (X64_R11)
+              x64_pop_r code (X64_R10)
+              x64_pop_r code (X64_R9)
+              x64_pop_r code (X64_R8)
+              x64_pop_r code (X64_RDI)
+              x64_pop_r code (X64_RSI)
+              if reg_of_slot[pr_acc] >= 0
+                __nx_mov_rr code reg_of_slot[pr_acc] (X64_RCX)
+              else
+                x64_store_i64 code (X64_RBP) slot_off[pr_acc] (X64_RCX)
+              end
+              if reg_of_slot[j_s] >= 0
+                __nx_mov_rr code reg_of_slot[j_s] (X64_RAX)
+              else
+                x64_store_i64 code (X64_RBP) slot_off[j_s] (X64_RAX)
+              end
+              x64_patch_rel32 code j_pr_done (bytes_len code)
+              cache_slot = -1
+              __nx_st_clear nx
+              const_gen += 1
+              const_seen[j_s] = 0
+              const_seen[pr_acc] = 0
+              nn_gen[j_s] = 0
+              nn_gen[pr_acc] = 0
+              while idx < (li_exit - 1)
+                pc += 4; idx += 1
+                pc_offs[idx] = bytes_len code
+              end
+              did_loop_idiom = 1
+            end
+          end
+        elif lk == (TP_IDIOM_MOD_LIN_SCAN)
+          // 2-lane parallel additive modular scan (`while x * a % M != tgt; x += 1; end`)
+          ml_x = tp_li_arr[idx] & 0xFFFF
+          ml_a = (tp_li_arr[idx] >> 16) & 0xFFFF
+          ml_m = tp_li_aux[idx]
+          ml_tgt = tp_li_aux2[idx]
+          ml_op = tp_li_op[idx]
+          if ml_m > 1 && ml_tgt >= 0 && ml_tgt < ml_m
+            __nx_load_into nx (X64_RAX) ml_x (-1) const_seen const_val const_gen reg_of_slot slot_off
+            __nx_load_into nx (X64_RCX) ml_a (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_push_r code (X64_RSI)
+            x64_push_r code (X64_RDI)
+            x64_push_r code (X64_R8)
+            x64_push_r code (X64_R9)
+            x64_push_r code (X64_R10)
+            x64_push_r code (X64_R11)
+            x64_mov_rr code (X64_R8) (X64_RAX)  // r8 = x
+            x64_mov_rr code (X64_R9) (X64_RCX)  // r9 = a (preserved for fallback!)
+            __nx_mov_ri code (X64_R10) ml_m
+            __nx_mov_ri code (X64_R11) ml_tgt
+
+            // Guard fast path: a >= 0 && x >= 0 && x <= M && a <= INT64_MAX / (M + 2)
+            x64_cmp_ri32 code (X64_R9) 0
+            j_ml_s1 = x64_jcc_rel32 code (X64_CC_L) 0
+            x64_cmp_ri32 code (X64_R8) 0
+            j_ml_s2 = x64_jcc_rel32 code (X64_CC_L) 0
+            x64_cmp_rr code (X64_R8) (X64_R10)
+            j_ml_s3 = x64_jcc_rel32 code (X64_CC_G) 0
+            __nx_mov_ri code (X64_RAX) (0x7FFFFFFFFFFFFFFF / (ml_m + 2))
+            x64_cmp_rr code (X64_R9) (X64_RAX)
+            j_ml_s4 = x64_jcc_rel32 code (X64_CC_G) 0
+
+            // step = a % M -> rcx; cur0 = (x * step) % M -> rsi; cur1 = (cur0 + step) % M -> rdi; step2 = (2*step) % M -> rcx
+            x64_mov_rr code (X64_RAX) (X64_R9)
+            __nx_zero_reg code (X64_RDX)
+            x64_div_r code (X64_R10)
+            x64_mov_rr code (X64_RCX) (X64_RDX) // rcx = step
+            x64_mov_rr code (X64_RAX) (X64_R8)
+            x64_imul_rr code (X64_RAX) (X64_RCX)
+            __nx_zero_reg code (X64_RDX)
+            x64_div_r code (X64_R10)
+            x64_mov_rr code (X64_RSI) (X64_RDX) // rsi = cur0
+            x64_mov_rr code (X64_RDI) (X64_RSI)
+            x64_add_rr code (X64_RDI) (X64_RCX)
+            x64_mov_rr code (X64_RAX) (X64_RDI)
+            x64_sub_rr code (X64_RAX) (X64_R10)
+            x64_cmovcc code (X64_CC_AE) (X64_RDI) (X64_RAX) // rdi = cur1
+            x64_add_rr code (X64_RCX) (X64_RCX)
+            x64_mov_rr code (X64_RAX) (X64_RCX)
+            x64_sub_rr code (X64_RAX) (X64_R10)
+            x64_cmovcc code (X64_CC_AE) (X64_RCX) (X64_RAX) // rcx = step2
+
+            // Save original a on stack so r9 holds budget = M + 2
+            x64_push_r code (X64_R9)
+            x64_mov_rr code (X64_R9) (X64_R10)
+            x64_add_ri32 code (X64_R9) 2
+            ml_cc = if ml_op == 9 then (X64_CC_E) else (X64_CC_NE) end
+            ml_flp = bytes_len code
+            x64_cmp_rr code (X64_RSI) (X64_R11)
+            j_ml_h0 = x64_jcc_rel32 code ml_cc 0
+            x64_cmp_rr code (X64_RDI) (X64_R11)
+            j_ml_h1 = x64_jcc_rel32 code ml_cc 0
+            x64_add_rr code (X64_RSI) (X64_RCX)
+            x64_mov_rr code (X64_RAX) (X64_RSI)
+            x64_sub_rr code (X64_RAX) (X64_R10)
+            x64_cmovcc code (X64_CC_AE) (X64_RSI) (X64_RAX)
+            x64_add_rr code (X64_RDI) (X64_RCX)
+            x64_mov_rr code (X64_RDX) (X64_RDI)
+            x64_sub_rr code (X64_RDX) (X64_R10)
+            x64_cmovcc code (X64_CC_AE) (X64_RDI) (X64_RDX)
+            x64_add_ri32 code (X64_R8) 2
+            x64_sub_ri32 code (X64_R9) 2
+            j_ml_fb = x64_jcc_rel32 code (X64_CC_G) 0
+            x64_patch_rel32 code j_ml_fb ml_flp
+            x64_pop_r code (X64_R9) // restore original a -> fall through to exact slow loop!
+            j_ml_to_sl = x64_jmp_rel32 code 0
+
+            x64_patch_rel32 code j_ml_h1 (bytes_len code)
+            x64_add_ri32 code (X64_R8) 1
+            x64_patch_rel32 code j_ml_h0 (bytes_len code)
+            x64_add_ri32 code (X64_RSP) 8 // drop saved a
+            j_ml_fdone = x64_jmp_rel32 code 0
+
+            ml_slow = bytes_len code
+            x64_patch_rel32 code j_ml_s1 ml_slow
+            x64_patch_rel32 code j_ml_s2 ml_slow
+            x64_patch_rel32 code j_ml_s3 ml_slow
+            x64_patch_rel32 code j_ml_s4 ml_slow
+            x64_patch_rel32 code j_ml_to_sl ml_slow
+            ml_slp = bytes_len code
+            x64_mov_rr code (X64_RAX) (X64_R8)
+            x64_imul_rr code (X64_RAX) (X64_R9)
+            x64_cqo code
+            x64_idiv_r code (X64_R10)
+            x64_cmp_rr code (X64_RDX) (X64_R11)
+            j_ml_sh = x64_jcc_rel32 code ml_cc 0
+            x64_add_ri32 code (X64_R8) 1
+            j_ml_sb = x64_jmp_rel32 code 0
+            x64_patch_rel32 code j_ml_sb ml_slp
+
+            ml_done = bytes_len code
+            x64_patch_rel32 code j_ml_fdone ml_done
+            x64_patch_rel32 code j_ml_sh ml_done
+            x64_mov_rr code (X64_RAX) (X64_R8)
+            x64_pop_r code (X64_R11)
+            x64_pop_r code (X64_R10)
+            x64_pop_r code (X64_R9)
+            x64_pop_r code (X64_R8)
+            x64_pop_r code (X64_RDI)
+            x64_pop_r code (X64_RSI)
+            if reg_of_slot[ml_x] >= 0
+              __nx_mov_rr code reg_of_slot[ml_x] (X64_RAX)
+            else
+              x64_store_i64 code (X64_RBP) slot_off[ml_x] (X64_RAX)
+            end
+            cache_slot = -1
+            __nx_st_clear nx
+            const_gen += 1
+            const_seen[ml_x] = 0
+            nn_gen[ml_x] = 0
+            while idx < (li_exit - 1)
+              pc += 4; idx += 1
+              pc_offs[idx] = bytes_len code
+            end
+            did_loop_idiom = 1
+          end
         elif lk == (TP_IDIOM_FILL_U32)
           dst_s = tp_li_arr[idx]
           val_s = tp_li_aux[idx]
@@ -16267,7 +16972,24 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
                 __nx_patch_rel8 code jb_done (bytes_len code)
                 __nx_patch_rel8 code jmp_done (bytes_len code)
               else
+                // Fast-path for 1 <= b <= INT64_MAX: 0 <= a < b -> 0; b <= a < 2*b -> 1; else idiv
+                x64_cmp_rr code (X64_RAX) (X64_RCX)
+                jb_zero = __nx_jcc_rel8 code (X64_CC_B)
+                jl_slow = __nx_jcc_rel8 code (X64_CC_L)
+                x64_mov_rr code (X64_RDX) (X64_RAX)
+                x64_sub_rr code (X64_RDX) (X64_RCX)
+                x64_cmp_rr code (X64_RDX) (X64_RCX)
+                jnb_slow = __nx_jcc_rel8 code (X64_CC_AE)
+                __nx_mov_ri code (X64_RAX) 1
+                jmp_done1 = __nx_jmp_rel8 code
+                __nx_patch_rel8 code jl_slow (bytes_len code)
+                __nx_patch_rel8 code jnb_slow (bytes_len code)
                 x64_cqo code; x64_idiv_r code X64_RCX
+                jmp_done2 = __nx_jmp_rel8 code
+                __nx_patch_rel8 code jb_zero (bytes_len code)
+                __nx_zero_reg code (X64_RAX)
+                __nx_patch_rel8 code jmp_done1 (bytes_len code)
+                __nx_patch_rel8 code jmp_done2 (bytes_len code)
               end
             elif op == 7 && !(b_is_c != 0 && const_val[b] <= 0)
               // General runtime OP_MOD fast-path: `b > 0 && 0 <= a < 2*b` skips idiv!

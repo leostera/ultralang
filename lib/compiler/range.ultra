@@ -5692,6 +5692,411 @@ fn __ur_licm_has_cand_loop (u:UltraEnv, fid) effects(read)
   end
   return if has_load != 0 && has_canon_loop != 0 then 1 else 0 end
 
+// Fast O(n_insns) post-LICM loop-local pass:
+//   1. Index reassociation: `t1 = inv + iv; t2 = t1 +/- c` (single-use t1, loop-invariant inv,
+//      constant c) -> hoist `inv_c = inv +/- c` before loop header, rewrite `t2 = inv_c + iv`.
+//   2. Loop-carried scalar replacement: inside a simple counted loop (`iv` starts at constant `1`,
+//      increments by `+1`, single unconditional store `arr[iv] = val` to a fresh non-escaping local
+//      array `arr` with size >= 8B), load `carry = arr[0]` before the header, replace `arr[iv - 1]`
+//      loaded before the store with `carry`, and update `carry = val` right after the store.
+//      Eliminates 5-6 cycle store-to-load forwarding stalls on 2D/1D DP kernels (`edit`, `coins`).
+fn __ur_loop_carry_reassoc_fn (u:UltraEnv, fid) -> i64 effects(read,write,alloc,trap)
+  if fid < 0 || fid >= u.fn_count; return 0; end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  far:vec = u.fn_arity
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  if n_insns < 8 || n_insns > 4096; return 0; end
+  nl = floc[fid]
+  ar = far[fid]
+  if nl < ar; nl = ar; end
+  if nl <= 0; return 0; end
+
+  // Fast pre-check: must have at least one back-edge and either OP_ARR_SET (38) or OP_SUB (4)
+  has_back = 0
+  has_cand = 0
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 26 && cv[ip + 2] < ip
+      has_back = 1
+    elif op == 38 || op == 4
+      has_cand = 1
+    end
+  end
+  if has_back == 0 || has_cand == 0; return 0; end
+
+  def_cnt = array i64 nl
+  def_idx = array i64 nl
+  use_cnt = array i64 nl
+  c_ok = array i64 nl
+  c_val = array i64 nl
+  for s in 0..nl; def_idx[s] = -1; end
+  for ai in 0..ar; def_cnt[ai] = 1; end
+
+  is_tgt = array i64 (n_insns + 1)
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+    if op == 26 || op == 27
+      ti = (a - s_pc) >> 2
+      if ti >= 0 && ti <= n_insns; is_tgt[ti] = 1; end
+    end
+    if dst >= 0 && dst < nl && ((op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 36 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63 || op == 64 || (op >= 65 && op <= 94))
+      def_cnt[dst] += 1
+      def_idx[dst] = i
+      if op == 1; c_ok[dst] = 1; c_val[dst] = a; end
+    end
+    if (op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58) && dst >= 0 && dst < nl
+      use_cnt[dst] += 1
+    end
+    if ((op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 43) || (op >= 48 && op <= 54) || (op >= 56 && op <= 59) || (op >= 62 && op <= 94)) && a >= 0 && a < nl
+      use_cnt[a] += 1
+    end
+    if ((op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || op == 44 || (op >= 48 && op <= 54) || (op >= 56 && op <= 58) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)) && b >= 0 && b < nl
+      use_cnt[b] += 1
+    end
+  end
+
+  fresh_arr = array i64 nl
+  has_fresh = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    __ur_find_fresh_arrays u fid fresh_arr
+    // Confirm each fresh array has a positive constant element count (so arr[0] is in-bounds!)
+    for s in 0..nl
+      if fresh_arr[s] == 0; continue; end
+      di = def_idx[s]
+      ok_sz = 0
+      if di >= 0 && di < n_insns
+        dp = s_pc + (di << 2)
+        if cv[dp] == 45 && (cv[dp + 2] == 44 || cv[dp + 2] == 247) && cv[dp + 3] == 2
+          // Look back 1..4 insns for `op 28 d=1 a=cnt_slot`
+          cnt_s = -1
+          lb = if di >= 4 then (di - 4) else 0 end
+          k = di - 1
+          while k >= lb
+            kp = s_pc + (k << 2)
+            if cv[kp] == 28 && cv[kp + 1] == 1; cnt_s = cv[kp + 2]; break; end
+            k -= 1
+          end
+          if cnt_s >= 0 && cnt_s < nl && def_cnt[cnt_s] == 1 && c_ok[cnt_s] != 0 && c_val[cnt_s] >= 1
+            ok_sz = 1
+          end
+        end
+      end
+      if ok_sz == 0
+        fresh_arr[s] = 0
+      else
+        has_fresh = 1
+      end
+    end
+  end
+
+  // Per-instruction rewrite tags:
+  //   tag == 1: skip (folded into reassociated op or dead iv-1 sub)
+  //   tag == 2: replace with `op 3 dst = reassoc_slot + iv`
+  //   tag == 3: replace `op 37 dst = arr[iv-1]` with `op 2 dst = carry_slot`
+  //   tag == 4: keep `op 38 arr[iv] = val` AND emit `op 2 carry_slot = val` immediately after
+  rw_tag = array i64 n_insns
+  rw_arg1 = array i64 n_insns
+  rw_arg2 = array i64 n_insns
+  // Pre-header insertions keyed by header index `hdr_i` (at most 1 reassociation + 1 carry per loop)
+  pre_re_op = array i64 n_insns
+  pre_re_dst = array i64 n_insns
+  pre_re_inv = array i64 n_insns
+  pre_re_cval = array i64 n_insns
+  pre_ca_arr = array i64 n_insns
+  pre_ca_slot = array i64 n_insns
+  for i in 0..n_insns
+    pre_ca_arr[i] = -1
+    pre_ca_slot[i] = -1
+  end
+
+  next_slot = nl
+  n_changes = 0
+
+  // Find innermost simple counted loops `[hdr_i .. back_i]`
+  for back_i in 4..n_insns
+    bp = s_pc + (back_i << 2)
+    if cv[bp] != 26; continue; end
+    hdr_i = (cv[bp + 2] - s_pc) >> 2
+    if hdr_i < 1 || hdr_i + 4 > back_i; continue; end
+    exit_i = back_i + 1
+    // Header must be `op 10/11 cond, iv, lim` followed by `op 27 cond, exit_i`
+    hp0 = s_pc + (hdr_i << 2)
+    hp1 = s_pc + ((hdr_i + 1) << 2)
+    hop = cv[hp0]
+    if (hop != 10 && hop != 11) || cv[hp1] != 27; continue; end
+    if cv[hp1 + 1] != cv[hp0 + 1] || ((cv[hp1 + 2] - s_pc) >> 2) != exit_i; continue; end
+    iv = cv[hp0 + 2]
+    lim = cv[hp0 + 3]
+    if iv < ar || iv >= nl || lim < 0 || lim >= nl || iv == lim; continue; end
+
+    // Verify innermost (no nested back-edges, no calls/builtins) and latch `iv = iv + 1` at back_i - 1
+    inner_ok = 1
+    inc_i = back_i - 1
+    incp = s_pc + (inc_i << 2)
+    if cv[incp] != 3 || cv[incp + 1] != iv; continue; end
+    inc_a = cv[incp + 2]; inc_b = cv[incp + 3]
+    inc_c_ok = 0
+    if inc_a == iv && inc_b >= 0 && inc_b < nl && inc_i > hdr_i + 1 && cv[s_pc + ((inc_i - 1) << 2)] == 1 && cv[s_pc + ((inc_i - 1) << 2) + 1] == inc_b && cv[s_pc + ((inc_i - 1) << 2) + 2] == 1; inc_c_ok = 1; end
+    if inc_b == iv && inc_a >= 0 && inc_a < nl && inc_i > hdr_i + 1 && cv[s_pc + ((inc_i - 1) << 2)] == 1 && cv[s_pc + ((inc_i - 1) << 2) + 1] == inc_a && cv[s_pc + ((inc_i - 1) << 2) + 2] == 1; inc_c_ok = 1; end
+    if inc_c_ok == 0; continue; end
+
+    // Check body has no nested back-edge, no calls/builtins, no other def of iv or lim, no jump outside [hdr_i..exit_i]
+    for bi in (hdr_i + 2)..inc_i
+      bip = s_pc + (bi << 2)
+      bop = cv[bip]; bdst = cv[bip + 1]
+      if bop == 29 || bop == 30 || bop == 33 || bop == 44 || bop == 45 || bop == 47 || bop == 55 || bop == 64
+        inner_ok = 0; break
+      end
+      if bop == 26 || bop == 27
+        ti = (cv[bip + 2] - s_pc) >> 2
+        if ti <= bi || ti > exit_i; inner_ok = 0; break; end
+      end
+      if (bdst == iv || bdst == lim) && ((bop >= 1 && bop <= 25) || (bop >= 48 && bop <= 52) || bop == 31 || bop == 34 || bop == 35 || bop == 36 || bop == 37 || bop == 39 || bop == 41 || bop == 43 || bop == 46 || bop == 53 || bop == 56 || bop == 57 || (bop >= 60 && bop <= 94))
+        inner_ok = 0; break
+      end
+    end
+    if inner_ok == 0; continue; end
+
+    // 1. Index reassociation: `t1 = inv + iv` (single-def, single-use) + `t2 = t1 +/- c`
+    for bi in (hdr_i + 2)..(inc_i - 1)
+      if pre_re_op[hdr_i] != 0; break; end
+      if is_tgt[bi] != 0; continue; end
+      p1 = s_pc + (bi << 2)
+      if cv[p1] != 3; continue; end
+      t1 = cv[p1 + 1]; a1 = cv[p1 + 2]; b1 = cv[p1 + 3]
+      if t1 < ar || t1 >= nl || def_cnt[t1] != 1 || use_cnt[t1] != 1; continue; end
+      inv = -1
+      if a1 == iv && b1 >= 0 && b1 < nl && b1 != iv; inv = b1
+      elif b1 == iv && a1 >= 0 && a1 < nl && a1 != iv; inv = a1
+      end
+      if inv < 0 || def_cnt[inv] != 1 || def_idx[inv] >= hdr_i; continue; end
+      // Next 1..2 insns: optional `op 1 c_slot = cval`, then `op 3/4 t2 = t1 +/- c_slot`
+      j2 = bi + 1
+      lc_s = -1; lc_v = 0
+      if j2 < inc_i && is_tgt[j2] == 0 && cv[s_pc + (j2 << 2)] == 1
+        lc_s = cv[s_pc + (j2 << 2) + 1]
+        lc_v = cv[s_pc + (j2 << 2) + 2]
+        j2 += 1
+      end
+      if j2 >= inc_i || is_tgt[j2] != 0; continue; end
+      p2 = s_pc + (j2 << 2)
+      op2 = cv[p2]; a2 = cv[p2 + 2]; b2 = cv[p2 + 3]
+      if (op2 != 3 && op2 != 4) || a2 != t1; continue; end
+      cv_ok = 0; cv_v = 0
+      if lc_s >= 0 && b2 == lc_s && def_cnt[lc_s] == 1 && use_cnt[lc_s] == 1
+        cv_ok = 1; cv_v = lc_v
+      elif b2 >= 0 && b2 < nl && def_cnt[b2] == 1 && c_ok[b2] != 0
+        cv_ok = 1; cv_v = c_val[b2]
+      end
+      if cv_ok == 0; continue; end
+      inv_c = next_slot; next_slot += 1
+      pre_re_op[hdr_i] = op2
+      pre_re_dst[hdr_i] = inv_c
+      pre_re_inv[hdr_i] = inv
+      pre_re_cval[hdr_i] = cv_v
+      rw_tag[bi] = 1
+      if lc_s >= 0 && b2 == lc_s && def_cnt[lc_s] == 1 && use_cnt[lc_s] == 1
+        rw_tag[bi + 1] = 1
+      end
+      rw_tag[j2] = 2
+      rw_arg1[j2] = inv_c
+      rw_arg2[j2] = iv
+      n_changes += 1
+    end
+
+    // 2. Loop-carried `arr[iv - 1]` scalar replacement (requires fresh local i64 array `arr`
+    //    with a single unconditional store `arr[iv] = val` in the loop and `iv == 1` on entry)
+    if has_fresh != 0 && pre_ca_arr[hdr_i] < 0
+      // Check `iv` initialized to constant `1` immediately before `hdr_i` (within 1..12 straight-line insns)
+      iv_init_one = 0
+      lb0 = if hdr_i >= 12 then (hdr_i - 12) else 0 end
+      k0 = hdr_i - 1
+      while k0 >= lb0
+        kp0 = s_pc + (k0 << 2)
+        kop0 = cv[kp0]; kdst0 = cv[kp0 + 1]
+        if kop0 == 1 && kdst0 == iv
+          if cv[kp0 + 2] == 1; iv_init_one = 1; end
+          break
+        elif kop0 == 26 || kop0 == 27 || kdst0 == iv
+          if kop0 == 27 && ((cv[kp0 + 2] - s_pc) >> 2) == exit_i
+            // Peeled loop entry guard `iv < lim; jz exit` before hdr_i is safe to step across!
+            k0 -= 1
+            continue
+          end
+          break
+        end
+        if is_tgt[k0] != 0; break; end
+        k0 -= 1
+      end
+      if iv_init_one != 0
+        // Find candidate single unconditional store `op 38 arr, iv, val` to a fresh array
+        st_i = -1
+        st_arr = -1
+        st_val = -1
+        st_ok = 1
+        for bi in (hdr_i + 2)..inc_i
+          bip = s_pc + (bi << 2)
+          bop = cv[bip]; bdst = cv[bip + 1]; ba = cv[bip + 2]; bb = cv[bip + 3]
+          if bop == 38 && bdst >= 0 && bdst < nl && fresh_arr[bdst] != 0
+            if st_i >= 0 || ba != iv
+              st_ok = 0; break
+            end
+            st_i = bi; st_arr = bdst; st_val = bb
+          elif (bop == 40 || bop == 42) && bdst >= 0 && bdst < nl && fresh_arr[bdst] != 0
+            st_ok = 0; break
+          end
+        end
+        if st_ok != 0 && st_i >= 0
+          // Verify no branch in `[hdr_i+2 .. st_i]` jumps past `st_i` (so store is unconditional)
+          for bi in (hdr_i + 2)..st_i
+            bip = s_pc + (bi << 2)
+            if cv[bip] == 26 || cv[bip] == 27
+              ti = (cv[bip + 2] - s_pc) >> 2
+              if ti > st_i; st_ok = 0; break; end
+            end
+          end
+        end
+        if st_ok != 0 && st_i >= 0
+          // Find `op 37 dst, st_arr, idx` at `ld_i < st_i` where `idx = iv - 1`
+          carry_s = -1
+          for bi in (hdr_i + 2)..st_i
+            bip = s_pc + (bi << 2)
+            if cv[bip] != 37 || cv[bip + 2] != st_arr; continue; end
+            idx_s = cv[bip + 3]
+            if idx_s < ar || idx_s >= nl || bi < hdr_i + 3; continue; end
+            // Check immediately preceding `op 4 idx_s = iv - c1`
+            sub_i = bi - 1
+            if is_tgt[bi] != 0; continue; end
+            sp = s_pc + (sub_i << 2)
+            if cv[sp] != 4 || cv[sp + 1] != idx_s || cv[sp + 2] != iv; continue; end
+            c1_s = cv[sp + 3]
+            c1_ok = 0
+            c1_idx = -1
+            if c1_s >= 0 && c1_s < nl && sub_i > hdr_i + 2 && is_tgt[sub_i] == 0 && cv[s_pc + ((sub_i - 1) << 2)] == 1 && cv[s_pc + ((sub_i - 1) << 2) + 1] == c1_s && cv[s_pc + ((sub_i - 1) << 2) + 2] == 1
+              c1_ok = 1; c1_idx = sub_i - 1
+            elif c1_s >= 0 && c1_s < nl && def_cnt[c1_s] == 1 && c_ok[c1_s] != 0 && c_val[c1_s] == 1
+              c1_ok = 1
+            end
+            if c1_ok == 0; continue; end
+            if carry_s < 0
+              carry_s = next_slot; next_slot += 1
+              pre_ca_arr[hdr_i] = st_arr
+              pre_ca_slot[hdr_i] = carry_s
+              rw_tag[st_i] = 4
+              rw_arg1[st_i] = carry_s
+              rw_arg2[st_i] = st_val
+            end
+            rw_tag[bi] = 3
+            rw_arg1[bi] = carry_s
+            ld_dst = cv[bip + 1]
+            if ld_dst >= ar && ld_dst < nl && def_cnt[ld_dst] == 1 && use_cnt[ld_dst] == 1 && bi + 2 < st_i
+              // Check if immediately next instruction (or +2 after a const load) consumes ld_dst as operand a or b
+              u_i = bi + 1
+              if is_tgt[u_i] == 0 && cv[s_pc + (u_i << 2)] == 1 && u_i + 1 < st_i; u_i += 1; end
+              if is_tgt[u_i] == 0
+                up = s_pc + (u_i << 2)
+                uop = cv[up]
+                if (uop >= 3 && uop <= 13) && (cv[up + 2] == ld_dst || cv[up + 3] == ld_dst)
+                  rw_tag[bi] = 1
+                  rw_tag[u_i] = 5
+                  rw_arg1[u_i] = ld_dst
+                  rw_arg2[u_i] = carry_s
+                end
+              end
+            end
+            if def_cnt[idx_s] == 1 && use_cnt[idx_s] == 1
+              rw_tag[sub_i] = 1
+              if c1_idx >= 0 && def_cnt[c1_s] == 1 && use_cnt[c1_s] == 1
+                rw_tag[c1_idx] = 1
+              end
+            end
+            n_changes += 1
+          end
+        end
+      end
+    end
+  end
+
+  if n_changes == 0; return 0; end
+
+  // Rebuild function IR cleanly with jump target patching
+  new_s_pc = vec_len cv
+  old_to_new = array i64 (n_insns + 1)
+  hdr_pc = array i64 n_insns
+  for i in 0..n_insns; hdr_pc[i] = -1; end
+  patch_pc = vec_new 16
+  patch_tgt = vec_new 16
+  patch_is_back = vec_new 16
+
+  for i in 0..n_insns
+    old_to_new[i] = vec_len cv
+    if pre_re_op[i] != 0
+      tc = next_slot; next_slot += 1
+      __ur_emit4 cv 1 tc pre_re_cval[i] 0
+      __ur_emit4 cv pre_re_op[i] pre_re_dst[i] pre_re_inv[i] tc
+    end
+    if pre_ca_arr[i] >= 0
+      tz = next_slot; next_slot += 1
+      __ur_emit4 cv 1 tz 0 0
+      __ur_emit4 cv 37 pre_ca_slot[i] pre_ca_arr[i] tz
+    end
+    if pre_re_op[i] != 0 || pre_ca_arr[i] >= 0
+      hdr_pc[i] = vec_len cv
+    end
+    tag = rw_tag[i]
+    if tag == 1; continue; end
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+    if tag == 2
+      __ur_emit4 cv 3 dst rw_arg1[i] rw_arg2[i]
+    elif tag == 3
+      __ur_emit4 cv 2 dst rw_arg1[i] 0
+    elif tag == 4
+      __ur_emit4 cv op dst a b
+      __ur_emit4 cv 2 rw_arg1[i] rw_arg2[i] 0
+    elif tag == 5
+      na = if a == rw_arg1[i] then rw_arg2[i] else a end
+      nb = if b == rw_arg1[i] then rw_arg2[i] else b end
+      __ur_emit4 cv op dst na nb
+    elif op == 26 || op == 27
+      ti = (a - s_pc) >> 2
+      jpc = __ur_emit4 cv op dst 0 0
+      vec_push patch_pc jpc
+      vec_push patch_tgt ti
+      vec_push patch_is_back (if ti <= i then 1 else 0 end)
+    else
+      __ur_emit4 cv op dst a b
+    end
+  end
+  new_e_pc = vec_len cv
+  old_to_new[n_insns] = new_e_pc
+
+  n_patch = vec_len patch_pc
+  for pi in 0..n_patch
+    jpc = patch_pc[pi]
+    ti = patch_tgt[pi]
+    if ti >= 0 && ti <= n_insns
+      if patch_is_back[pi] != 0 && ti < n_insns && hdr_pc[ti] >= 0
+        cv[jpc + 2] = hdr_pc[ti]
+      else
+        cv[jpc + 2] = old_to_new[ti]
+      end
+    end
+  end
+
+  fpc[fid] = new_s_pc
+  fepc[fid] = new_e_pc
+  if next_slot > floc[fid]; floc[fid] = next_slot; end
+  return n_changes
+end
+
 fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_fn:vec, done:vec, usc:__UrScratch) effects(read,write,alloc,trap)
   n_hoist_pre = 0
   has_self_call = 0
@@ -5747,7 +6152,11 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       n_hoist_fast = __ur_hoist_frozen_fn u fid effects
       if stats != 0; stats[4] = stats[4] + n_hoist_fast; end
     end
-    return n_hoist_pre + n_rec_fast + n_hoist_fast
+    n_cr_fast = 0
+    if n_rec_fast == 0 && has_back_jmp0 != 0
+      n_cr_fast = __ur_loop_carry_reassoc_fn u fid
+    end
+    return n_hoist_pre + n_rec_fast + n_hoist_fast + n_cr_fast
   end
 
   res:UltraRangeResult = __ur_analyze_fn_sc u fid effects usc
@@ -6143,6 +6552,15 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
+  n_cr = 0
+  if n_rec == 0 && has_back_jmp0 != 0
+    n_cr = __ur_loop_carry_reassoc_fn u fid
+    if n_cr > 0
+      cur_res = 0
+      need_final_verify = 1
+    end
+  end
+
   if verify_mode != 0 && need_final_verify != 0
     res_f:UltraRangeResult = cur_res
     if res_f == 0 || n_bce > 0 || n_pow2 > 0 || n_mod_id > 0
@@ -6158,7 +6576,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  tot_opt = n_hoist_pre + n_bce + n_pow2 + n_mod_id + n_ver + n_hoist + n_rec + n_licm
+  tot_opt = n_hoist_pre + n_bce + n_pow2 + n_mod_id + n_ver + n_hoist + n_rec + n_licm + n_cr
   if tot_opt > 0; u.reclaim_cache = 0; end
   return tot_opt
 
@@ -6319,12 +6737,42 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
 
     z_lo = 0
     pref_sym = -1
+    pref_base = -1
     pref_incl = 0
     pref_es = 0
     pref_end_idx = 0
     pref_wrote_zero = 0
+    mono_ok = 0
+    mono_hdr = -1
+    mono_exit = -1
+    mono_iv = -1
+    mono_lim = -1
+    mono_lim_base = -1
+    mono_es = 0
+    mono_wrote_zero = 0
 
-    if ii < entry_end && def_cnt[arr_slot] == 1
+    // Soundness check: `ii` must not lie inside a loop (no backward branch crossing `ii`)
+    // and no access to `arr_slot` may precede `ii`. This allows arrays allocated after
+    // early-return guards (`if n <= 0; return 0; end`) such as `lis`, `coins`, `edit`!
+    in_loop_ii = 0
+    for ji in ii..n_insns
+      jpc2 = lo_pc + (ji << 2)
+      jop2 = cv[jpc2]
+      if jop2 == 26 || jop2 == 27
+        jti2 = (cv[jpc2 + 2] - lo_pc) >> 2
+        if jti2 <= ii; in_loop_ii = 1; break; end
+      end
+    end
+    if in_loop_ii == 0 && def_cnt[arr_slot] == 1 && struct_ok != 0
+      for j in 0..ii
+        jpc3 = lo_pc + (j << 2)
+        if cv[jpc3 + 1] == arr_slot || cv[jpc3 + 2] == arr_slot || cv[jpc3 + 3] == arr_slot
+          in_loop_ii = 1; break
+        end
+      end
+    end
+
+    if in_loop_ii == 0 && def_cnt[arr_slot] == 1 && struct_ok != 0
       for s in 0..nl
         if gconst_ok[s] != 0 && def_idx[s] < ii
           loc_c_ok[s] = 1
@@ -6363,6 +6811,9 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
           else
             if sa == arr_slot || sb == arr_slot; setup_ok = 0; break; end
           end
+        elif sop == 45 && (sa == 44 || sa == 247) && sdst != arr_slot
+          // Allocating another independent stack/heap array cannot touch `arr_slot`.
+          if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 0; end
         elif sop == 26 || sop == 27 || sop == 29 || sop == 30 || sop == 33 || sop == 35 || sop == 44 || sop == 45 || sop == 47 || sop == 55 || sop == 64
           setup_ok = 0; break
         else
@@ -6483,6 +6934,117 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
                     pref_es = store_es
                     pref_end_idx = exit_idx
                     pref_wrote_zero = wrote_zero
+                    // Unwrap `lim = base + 1` (e.g. `for vj in 0..(vwidth + 1)`) so reads bounded
+                    // by `base` (`<= base`) or another `base + 1` loop limit are also proven covered.
+                    if lop == 10
+                      ls = lim
+                      ldi = def_idx[ls]
+                      if ldi >= 0 && ldi < hdr && cv[lo_pc + (ldi << 2)] == 2
+                        ls2 = cv[lo_pc + (ldi << 2) + 2]
+                        if ls2 >= 0 && ls2 < nl && def_cnt[ls2] == 1 && def_idx[ls2] >= 0 && def_idx[ls2] < hdr
+                          ls = ls2; ldi = def_idx[ls2]
+                        end
+                      end
+                      if ldi >= 0 && ldi < hdr && cv[lo_pc + (ldi << 2)] == 3
+                        la = cv[lo_pc + (ldi << 2) + 2]; lb = cv[lo_pc + (ldi << 2) + 3]
+                        if la >= 0 && la < nl && lb >= 0 && lb < nl
+                          if loc_c_ok[lb] != 0 && loc_c_val[lb] == 1 && def_cnt[la] == 1 && def_idx[la] < hdr
+                            pref_base = la
+                          elif loc_c_ok[la] != 0 && loc_c_val[la] == 1 && def_cnt[lb] == 1 && def_idx[lb] < hdr
+                            pref_base = lb
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+                // Monotonic-prefix definite-init check (e.g. `lis` / `coins`):
+                // Outer loop `for iv in 0..lim` (or `arr[0]=c; for iv in 1..lim`) with a single
+                // unconditional store `arr[iv] = val` before `iv += 1; jmp hdr`, no other stores
+                // to `arr` in the function, and no branch skipping the store.
+                if z_lo < asz && pref_sym < 0 && struct_ok != 0 && def_cnt[lim] == 1 && def_idx[lim] < hdr
+                  // Check latch: `iv = iv + 1` right before `back_idx`, and `arr[iv] = val`
+                  // post-dominates the loop body (no jump in `[hi_i+2 .. store_i]` targets > store_i
+                  // except `exit_idx`, and no other store to `arr_slot` in `[0..n_insns)`).
+                  m_st_idx = -1
+                  m_st_es = 0
+                  m_ok = 1
+                  m_has_inc = 0
+                  for mi in (hi_i + 2)..back_idx
+                    mpc = lo_pc + (mi << 2)
+                    mop = cv[mpc]; mdst = cv[mpc + 1]; ma = cv[mpc + 2]; mb = cv[mpc + 3]
+                    if (mop == 38 || mop == 40 || mop == 42) && mdst == arr_slot
+                      if m_st_idx >= 0 || ma != iv || mb == arr_slot || m_has_inc != 0
+                        m_ok = 0; break
+                      end
+                      m_st_idx = mi
+                      m_st_es = if mop == 38 then 8 elif mop == 42 then 4 else 1 end
+                    elif mop == 3 && mdst == iv
+                      if m_st_idx < 0 || m_has_inc != 0; m_ok = 0; break; end
+                      m_c1 = 0
+                      if ma == iv && mb >= 0 && mb < nl && mi > hi_i + 2 && cv[lo_pc + ((mi - 1) << 2)] == 1 && cv[lo_pc + ((mi - 1) << 2) + 1] == mb && cv[lo_pc + ((mi - 1) << 2) + 2] == 1; m_c1 = 1; end
+                      if mb == iv && ma >= 0 && ma < nl && mi > hi_i + 2 && cv[lo_pc + ((mi - 1) << 2)] == 1 && cv[lo_pc + ((mi - 1) << 2) + 1] == ma && cv[lo_pc + ((mi - 1) << 2) + 2] == 1; m_c1 = 1; end
+                      if m_c1 == 0; m_ok = 0; break; end
+                      m_has_inc = 1
+                    elif mop == 29 || mop == 30 || mop == 33 || mop == 44 || mop == 45 || mop == 47 || mop == 55 || mop == 64
+                      m_ok = 0; break
+                    elif (mop == 1 || mop == 2 || mop == 4 || mop == 5 || mop == 6 || mop == 7) && (mdst == iv || mdst == lim)
+                      m_ok = 0; break
+                    elif mop == 3 && mdst == lim
+                      m_ok = 0; break
+                    end
+                  end
+                  if m_ok != 0 && m_st_idx >= 0 && m_has_inc != 0 && (start_iv == 0 || m_st_es == wrote_zero_es)
+                    // Verify no jump inside loop skips m_st_idx (all jumps in `[hi_i+2..m_st_idx)` target <= m_st_idx)
+                    for mi in (hi_i + 2)..back_idx
+                      mpc = lo_pc + (mi << 2)
+                      mop = cv[mpc]
+                      if mop == 26 || mop == 27
+                        mti = (cv[mpc + 2] - lo_pc) >> 2
+                        if mi < m_st_idx && mti > m_st_idx; m_ok = 0; break; end
+                        if mi >= m_st_idx && (mti < m_st_idx || mti > back_idx); m_ok = 0; break; end
+                      end
+                    end
+                  end
+                  if m_ok != 0 && m_st_idx >= 0 && m_has_inc != 0 && (start_iv == 0 || m_st_es == wrote_zero_es)
+                    // Verify no other store to arr_slot after hdr (outside m_st_idx)
+                    for mj in hdr..n_insns
+                      if mj == m_st_idx; continue; end
+                      mjpc = lo_pc + (mj << 2)
+                      mjop = cv[mjpc]
+                      if (mjop == 38 || mjop == 40 || mjop == 42) && cv[mjpc + 1] == arr_slot
+                        m_ok = 0; break
+                      end
+                    end
+                  end
+                  if m_ok != 0 && m_st_idx >= 0 && m_has_inc != 0 && (start_iv == 0 || m_st_es == wrote_zero_es)
+                    mono_ok = 1
+                    mono_hdr = hdr
+                    mono_exit = exit_idx
+                    mono_iv = iv
+                    mono_lim = lim
+                    mono_es = m_st_es
+                    mono_wrote_zero = wrote_zero
+                    if lop == 10
+                      mls = lim
+                      mldi = def_idx[mls]
+                      if mldi >= 0 && mldi < hdr && cv[lo_pc + (mldi << 2)] == 2
+                        mls2 = cv[lo_pc + (mldi << 2) + 2]
+                        if mls2 >= 0 && mls2 < nl && def_cnt[mls2] == 1 && def_idx[mls2] >= 0 && def_idx[mls2] < hdr
+                          mls = mls2; mldi = def_idx[mls2]
+                        end
+                      end
+                      if mldi >= 0 && mldi < hdr && cv[lo_pc + (mldi << 2)] == 3
+                        mla = cv[lo_pc + (mldi << 2) + 2]; mlb = cv[lo_pc + (mldi << 2) + 3]
+                        if mla >= 0 && mla < nl && mlb >= 0 && mlb < nl
+                          if loc_c_ok[mlb] != 0 && loc_c_val[mlb] == 1 && def_cnt[mla] == 1 && def_idx[mla] < hdr
+                            mono_lim_base = mla
+                          elif loc_c_ok[mla] != 0 && loc_c_val[mla] == 1 && def_cnt[mlb] == 1 && def_idx[mlb] < hdr
+                            mono_lim_base = mlb
+                          end
+                        end
+                      end
+                    end
                   end
                 end
               end
@@ -6550,6 +7112,7 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
 
         max_read_byte = 0
         all_in_sym = if pref_sym >= 0 then 1 else 0 end
+        all_in_mono = mono_ok
         max_rel_off = if pref_incl != 0 then 0 else -1 end
 
         for bb in 0..n_bb
@@ -6613,30 +7176,70 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
                     cov = 0
                     if b == pref_sym && pref_incl != 0
                       cov = 1
+                    elif pref_base >= 0 && b == pref_base
+                      cov = 1
                     elif rel_r != 0
                       rs_c:i64[] = rel_r.s; ro_c:i64[] = rel_r.o
                       if rs_c[b] == pref_sym && ro_c[b] <= max_rel_off
                         cov = 1
+                      elif pref_base >= 0 && rs_c[b] == pref_base && ro_c[b] <= 0
+                        cov = 1
                       end
                     end
                     if cov == 0 && h_idx <= 0
-                      if pref_wrote_zero != 0 || (pref_incl != 0 && lo_r[pref_sym] >= 0) || (pref_incl == 0 && lo_r[pref_sym] >= 1)
+                      if pref_wrote_zero != 0 || (pref_incl != 0 && lo_r[pref_sym] >= 0) || (pref_incl == 0 && lo_r[pref_sym] >= 1) || (pref_base >= 0 && lo_r[pref_base] >= 0)
                         cov = 1
                       end
                     end
                     if cov == 0; all_in_sym = 0; end
                   end
                 end
+                if all_in_mono != 0
+                  if i < mono_hdr || get_es > mono_es
+                    all_in_mono = 0
+                  elif i < mono_exit
+                    // Inside monotonic outer loop: read must be strictly `< mono_iv` (following single-def mov copy!)
+                    mcov = 0
+                    if rel_r != 0
+                      rs_m:i64[] = rel_r.s; ro_m:i64[] = rel_r.o
+                      rs_s = rs_m[b]
+                      if rs_s >= 0 && rs_s < nl && ro_m[b] <= -1 && lo_r[b] >= 0
+                        if rs_s == mono_iv
+                          mcov = 1
+                        elif def_idx[rs_s] >= mono_hdr && def_idx[rs_s] < mono_exit && cv[lo_pc + (def_idx[rs_s] << 2)] == 2 && cv[lo_pc + (def_idx[rs_s] << 2) + 2] == mono_iv
+                          // Single-copy inner loop bound `lim_j = mov mono_iv` (e.g. `for vj in 0..vi` in `lis`)
+                          mcov = 1
+                        end
+                      end
+                    end
+                    if mcov == 0; all_in_mono = 0; end
+                  else
+                    // After monotonic outer loop: read must be `< mono_lim` (or `<= mono_lim_base`)
+                    mcov = 0
+                    if mono_lim_base >= 0 && b == mono_lim_base && (lo_r[b] >= 0 || mono_wrote_zero != 0)
+                      mcov = 1
+                    elif rel_r != 0
+                      rs_m:i64[] = rel_r.s; ro_m:i64[] = rel_r.o
+                      if rs_m[b] == mono_lim && ro_m[b] <= -1 && (lo_r[b] >= 0 || mono_wrote_zero != 0)
+                        mcov = 1
+                      elif mono_lim_base >= 0 && rs_m[b] == mono_lim_base && ro_m[b] <= 0 && (lo_r[b] >= 0 || mono_wrote_zero != 0)
+                        mcov = 1
+                      end
+                    end
+                    if mcov == 0; all_in_mono = 0; end
+                  end
+                end
               else
                 max_read_byte = asz
                 all_in_sym = 0
+                all_in_mono = 0
               end
             end
             __ur_step_insn u 0 op dst a b nl fresh_r lo_r hi_r zm_r sh_r sk_r so_r sl_r arg_r sver_r cvb_r cop_r ca_r cb_r cva_r cvb2_r rel_r
           end
         end
 
-        if all_in_sym != 0
+        if all_in_sym != 0 || all_in_mono != 0
           z_lo = 0
           z_hi = 0
         else
