@@ -1,0 +1,1819 @@
+// UltraLang Pure Standard Library: std/checker_live
+// 100% pure UltraLang (`ext:0`, zero C runtime additions, zero raw pointers).
+// Post-BFS Liveness & Fairness Verification Engine for UltraLang's Model Checker:
+//   - Compressed Sparse Row (CSR) reachable state graph with O(|V|+|E|) counting-sort build
+//   - Iterative (O(1) call-stack) Tarjan SCC decomposition over restricted reachable subgraphs
+//   - Emerson-Lei recursive strong-fairness pruning with weak fairness (`wf tx`, `wf tx(args)`,
+//     `wf *`) and strong fairness (`sf tx`, `sf tx(args)`) under TLA+/spock stuttering semantics
+//   - Properties:
+//       * `eventually P`          (<>P)
+//       * `live P ~> Q`           ([](P => <>Q))
+//       * `always_eventually P`   ([]<>P)
+//   - Concrete shortest-prefix fair lasso counterexample reconstruction + independent lasso verifier
+//   - Honest completeness: refuses to claim LIVE_OK or emit frontier artifacts when BFS was truncated
+//
+// Designed as a standalone, zero-cycle module that `lib/std/checker.ultra` can call via a tiny hook:
+//   1. During BFS: record `(from_id, to_id, tx_idx, args_idx)` with `live_graph_add_edge`
+//   2. After BFS: `live_graph_set_num_states`, `live_graph_set_exhaustive`, `live_graph_seal`
+//   3. Evaluate P/Q predicates over states `0..num_states` into `vec` masks and run `live_checker_run`
+
+use fmt
+
+// =============================================================================
+// 0. Public Constants
+// =============================================================================
+
+const LIVE_ERR = -1
+const LIVE_FAIL = 0
+const LIVE_OK = 1
+const LIVE_INCOMPLETE = 2
+
+const LIVE_PROP_EVENTUALLY = 1
+const LIVE_PROP_LEADS_TO = 2
+const LIVE_PROP_ALWAYS_EVENTUALLY = 3
+
+const LIVE_FAIR_WF_TX = 1
+const LIVE_FAIR_SF_TX = 2
+const LIVE_FAIR_WF_ALL = 3
+
+const LIVE_EDGE_STUTTER = -1
+
+// =============================================================================
+// 1. Data Structures
+// =============================================================================
+
+struct LiveGraph
+  num_states:i64
+  num_edges:i64
+  bfs_exhaustive:i64
+  allow_stutter:i64
+  sealed:i64
+  fair_ready:i64
+
+  // Staging edge tuples (before `live_graph_seal`)
+  raw_from:vec
+  raw_to:vec
+  raw_tx:vec
+  raw_args:vec
+
+  // Sealed CSR representation (length num_states+1 and num_edges)
+  row_off:vec
+  edge_to:vec
+  edge_tx:vec
+  edge_args:vec
+
+  // Initial states & shortest-path BFS tree from `init_states`
+  init_states:vec
+  bfs_dist:vec
+  bfs_parent:vec
+  bfs_edge:vec
+
+  // Optional human-readable tx names (flat buffer + offset/len vectors)
+  tx_name_buf:bytes
+  tx_name_off:vec
+  tx_name_len:vec
+
+  // Fairness obligations
+  fair_kind:vec
+  fair_tx:vec
+  fair_args:vec
+  // Precomputed full-graph enabled matrix: `fair_enabled[u * num_fair + f]` in {0, 1}
+  fair_enabled:vec
+end
+
+struct LiveResult
+  status:i64
+  exhaustive:i64
+  sccs_explored:i64
+  emerson_lei_rounds:i64
+  fair_cycle_size:i64
+  prop_kind:i64
+  prop_name:bytes
+
+  // Concrete lasso counterexample (populated iff status == LIVE_FAIL)
+  stem_states:vec
+  stem_txs:vec
+  stem_args:vec
+  cycle_states:vec
+  cycle_txs:vec
+  cycle_args:vec
+  trace_buf:bytes
+end
+
+struct LiveChecker
+  graph:LiveGraph
+  prop_count:i64
+  prop_kind:vec
+  prop_p_masks:vec
+  prop_q_masks:vec
+  prop_name_buf:bytes
+  prop_name_off:vec
+  prop_name_len:vec
+
+  status:i64
+  exhaustive:i64
+  props_checked:i64
+  total_sccs:i64
+  total_prunes:i64
+  violated_idx:i64
+  violated_name:bytes
+  last_result:LiveResult
+end
+
+// =============================================================================
+// 2. Internal Buffer & Mask Helpers
+// =============================================================================
+
+fn __live_append_bytes (dst:bytes, src:bytes) -> i64 effects(read,write,alloc)
+  n = bytes_len src
+  for i in 0..n
+    bytes_push_u8 dst src[i]
+  end
+  return n
+
+fn __live_append_slice (dst:bytes, src:bytes, off:i64, n:i64) -> i64 effects(read,write,alloc)
+  if off < 0 || n <= 0
+    return 0
+  end
+  src_n = bytes_len src
+  if off >= src_n
+    return 0
+  end
+  end_i = off + n
+  if end_i > src_n
+    end_i = src_n
+  end
+  for i in off..end_i
+    bytes_push_u8 dst src[i]
+  end
+  return end_i - off
+
+fn __live_bytes_eq (a:bytes, b:bytes) -> i64 effects(read)
+  na = bytes_len a
+  nb = bytes_len b
+  if na != nb
+    return 0
+  end
+  for i in 0..na
+    if a[i] != b[i]
+      return 0
+    end
+  end
+  return 1
+
+fn __live_vec_fill (v:vec, n:i64, val:i64) -> i64 effects(read,write,alloc)
+  vec_clear v
+  for _i in 0..n
+    vec_push v val
+  end
+  return n
+
+fn __live_edge_matches_fair (g:LiveGraph, u:i64, e:i64, f:i64) -> i64 effects(read)
+  v = vec_get g.edge_to e
+  // TLA+/spock fairness only counts state-changing steps (u != v)
+  if v == u
+    return 0
+  end
+  fk = vec_get g.fair_kind f
+  if fk == LIVE_FAIR_WF_ALL
+    return 1
+  end
+  ftx = vec_get g.fair_tx f
+  if (vec_get g.edge_tx e) != ftx
+    return 0
+  end
+  fa = vec_get g.fair_args f
+  if fa >= 0 && (vec_get g.edge_args e) != fa
+    return 0
+  end
+  return 1
+
+fn __live_compute_fair_enabled (g:LiveGraph) -> i64 effects(read,write,alloc)
+  n = g.num_states
+  nf = vec_len g.fair_kind
+  vec_clear g.fair_enabled
+  if nf == 0 || n <= 0
+    g.fair_ready = 1
+    return 0
+  end
+  total = n * nf
+  __live_vec_fill g.fair_enabled total 0
+  for u in 0..n
+    e0 = vec_get g.row_off u
+    e1 = vec_get g.row_off (u + 1)
+    base = u * nf
+    for e in e0..e1
+      v = vec_get g.edge_to e
+      if v == u
+        continue
+      end
+      etx = vec_get g.edge_tx e
+      eargs = vec_get g.edge_args e
+      for f in 0..nf
+        if (vec_get g.fair_enabled (base + f)) != 0
+          continue
+        end
+        fk = vec_get g.fair_kind f
+        if fk == LIVE_FAIR_WF_ALL
+          vec_set g.fair_enabled (base + f) 1
+        elif (vec_get g.fair_tx f) == etx
+          fa = vec_get g.fair_args f
+          if fa < 0 || fa == eargs
+            vec_set g.fair_enabled (base + f) 1
+          end
+        end
+      end
+    end
+  end
+  g.fair_ready = 1
+  return 0
+
+// =============================================================================
+// 3. LiveGraph Construction & CSR Sealing
+// =============================================================================
+
+fn live_graph_new (num_states:i64, bfs_exhaustive:i64) -> LiveGraph effects(read,write,alloc)
+  g = alloc LiveGraph
+  if num_states < 0
+    g.num_states = 0
+  else
+    g.num_states = num_states
+  end
+  g.num_edges = 0
+  if bfs_exhaustive != 0
+    g.bfs_exhaustive = 1
+  else
+    g.bfs_exhaustive = 0
+  end
+  g.allow_stutter = 1
+  g.sealed = 0
+  g.fair_ready = 0
+
+  g.raw_from = vec_new 64
+  g.raw_to = vec_new 64
+  g.raw_tx = vec_new 64
+  g.raw_args = vec_new 64
+
+  g.row_off = vec_new 32
+  g.edge_to = vec_new 64
+  g.edge_tx = vec_new 64
+  g.edge_args = vec_new 64
+
+  g.init_states = vec_new 4
+  g.bfs_dist = vec_new 32
+  g.bfs_parent = vec_new 32
+  g.bfs_edge = vec_new 32
+
+  g.tx_name_buf = bytes_new 128
+  g.tx_name_off = vec_new 16
+  g.tx_name_len = vec_new 16
+
+  g.fair_kind = vec_new 8
+  g.fair_tx = vec_new 8
+  g.fair_args = vec_new 8
+  g.fair_enabled = vec_new 64
+  return g
+
+fn live_graph_set_num_states (g:LiveGraph, num_states:i64) -> i64 effects(read,write)
+  if num_states < 0
+    return LIVE_ERR
+  end
+  if num_states > g.num_states
+    g.num_states = num_states
+  end
+  g.sealed = 0
+  g.fair_ready = 0
+  return 0
+
+fn live_graph_set_exhaustive (g:LiveGraph, bfs_exhaustive:i64) -> i64 effects(write)
+  if bfs_exhaustive != 0
+    g.bfs_exhaustive = 1
+  else
+    g.bfs_exhaustive = 0
+  end
+  return 0
+
+fn live_graph_set_stutter (g:LiveGraph, allow_stutter:i64) -> i64 effects(write)
+  if allow_stutter != 0
+    g.allow_stutter = 1
+  else
+    g.allow_stutter = 0
+  end
+  return 0
+
+fn live_graph_add_init (g:LiveGraph, state_id:i64) -> i64 effects(read,write,alloc)
+  if state_id < 0
+    return LIVE_ERR
+  end
+  if state_id >= g.num_states
+    g.num_states = state_id + 1
+  end
+  vec_push g.init_states state_id
+  g.sealed = 0
+  return 0
+
+fn live_graph_add_edge (g:LiveGraph, from:i64, to:i64, tx_idx:i64, args_idx:i64) -> i64 effects(read,write,alloc)
+  if from < 0 || to < 0
+    return LIVE_ERR
+  end
+  if from >= g.num_states
+    g.num_states = from + 1
+  end
+  if to >= g.num_states
+    g.num_states = to + 1
+  end
+  vec_push g.raw_from from
+  vec_push g.raw_to to
+  vec_push g.raw_tx tx_idx
+  vec_push g.raw_args args_idx
+  g.num_edges += 1
+  g.sealed = 0
+  g.fair_ready = 0
+  return 0
+
+fn live_graph_set_tx_name (g:LiveGraph, tx_idx:i64, name:bytes) -> i64 effects(read,write,alloc)
+  if tx_idx < 0
+    return LIVE_ERR
+  end
+  while (vec_len g.tx_name_off) <= tx_idx
+    vec_push g.tx_name_off -1
+    vec_push g.tx_name_len 0
+  end
+  off = bytes_len g.tx_name_buf
+  n = __live_append_bytes g.tx_name_buf name
+  vec_set g.tx_name_off tx_idx off
+  vec_set g.tx_name_len tx_idx n
+  return 0
+
+fn live_graph_add_wf_tx (g:LiveGraph, tx_idx:i64) -> i64 effects(read,write,alloc)
+  if tx_idx < 0
+    return LIVE_ERR
+  end
+  vec_push g.fair_kind LIVE_FAIR_WF_TX
+  vec_push g.fair_tx tx_idx
+  vec_push g.fair_args -1
+  g.fair_ready = 0
+  return 0
+
+fn live_graph_add_wf_tx_args (g:LiveGraph, tx_idx:i64, args_idx:i64) -> i64 effects(read,write,alloc)
+  if tx_idx < 0 || args_idx < 0
+    return LIVE_ERR
+  end
+  vec_push g.fair_kind LIVE_FAIR_WF_TX
+  vec_push g.fair_tx tx_idx
+  vec_push g.fair_args args_idx
+  g.fair_ready = 0
+  return 0
+
+fn live_graph_add_sf_tx (g:LiveGraph, tx_idx:i64) -> i64 effects(read,write,alloc)
+  if tx_idx < 0
+    return LIVE_ERR
+  end
+  vec_push g.fair_kind LIVE_FAIR_SF_TX
+  vec_push g.fair_tx tx_idx
+  vec_push g.fair_args -1
+  g.fair_ready = 0
+  return 0
+
+fn live_graph_add_sf_tx_args (g:LiveGraph, tx_idx:i64, args_idx:i64) -> i64 effects(read,write,alloc)
+  if tx_idx < 0 || args_idx < 0
+    return LIVE_ERR
+  end
+  vec_push g.fair_kind LIVE_FAIR_SF_TX
+  vec_push g.fair_tx tx_idx
+  vec_push g.fair_args args_idx
+  g.fair_ready = 0
+  return 0
+
+fn live_graph_add_wf_all (g:LiveGraph) -> i64 effects(read,write,alloc)
+  vec_push g.fair_kind LIVE_FAIR_WF_ALL
+  vec_push g.fair_tx -1
+  vec_push g.fair_args -1
+  g.fair_ready = 0
+  return 0
+
+fn live_graph_clear_fairness (g:LiveGraph) -> i64 effects(read,write)
+  vec_clear g.fair_kind
+  vec_clear g.fair_tx
+  vec_clear g.fair_args
+  vec_clear g.fair_enabled
+  g.fair_ready = 0
+  return 0
+
+// Seal CSR representation in O(|V| + |E|) counting sort, build BFS shortest-path tree
+// from `init_states`, and precompute full-graph fairness-enabled matrix.
+fn live_graph_seal (g:LiveGraph) -> i64 effects(read,write,alloc)
+  n = g.num_states
+  m = vec_len g.raw_from
+  g.num_edges = m
+
+  if n > 0 && (vec_len g.init_states) == 0
+    vec_push g.init_states 0
+  end
+
+  // 1. Counting-sort edges into CSR `row_off[0..n+1]`
+  __live_vec_fill g.row_off (n + 1) 0
+  for i in 0..m
+    u = vec_get g.raw_from i
+    vec_set g.row_off (u + 1) ((vec_get g.row_off (u + 1)) + 1)
+  end
+  for u in 0..n
+    vec_set g.row_off (u + 1) ((vec_get g.row_off (u + 1)) + (vec_get g.row_off u))
+  end
+
+  fill = vec_new (n + 1)
+  for u in 0..(n + 1)
+    vec_push fill (vec_get g.row_off u)
+  end
+
+  __live_vec_fill g.edge_to m 0
+  __live_vec_fill g.edge_tx m 0
+  __live_vec_fill g.edge_args m -1
+  for i in 0..m
+    u = vec_get g.raw_from i
+    pos = vec_get fill u
+    vec_set fill u (pos + 1)
+    vec_set g.edge_to pos (vec_get g.raw_to i)
+    vec_set g.edge_tx pos (vec_get g.raw_tx i)
+    vec_set g.edge_args pos (vec_get g.raw_args i)
+  end
+
+  // 2. Full-graph shortest-path BFS from `init_states` (for O(|stem|) prefix reconstruction)
+  __live_vec_fill g.bfs_dist n -1
+  __live_vec_fill g.bfs_parent n -1
+  __live_vec_fill g.bfs_edge n -1
+
+  q = vec_new (n + 1)
+  ni = vec_len g.init_states
+  for i in 0..ni
+    s0 = vec_get g.init_states i
+    if s0 >= 0 && s0 < n && (vec_get g.bfs_dist s0) < 0
+      vec_set g.bfs_dist s0 0
+      vec_push q s0
+    end
+  end
+
+  qh = 0
+  while qh < (vec_len q)
+    u = vec_get q qh
+    qh += 1
+    du = vec_get g.bfs_dist u
+    e0 = vec_get g.row_off u
+    e1 = vec_get g.row_off (u + 1)
+    for e in e0..e1
+      v = vec_get g.edge_to e
+      if (vec_get g.bfs_dist v) < 0
+        vec_set g.bfs_dist v (du + 1)
+        vec_set g.bfs_parent v u
+        vec_set g.bfs_edge v e
+        vec_push q v
+      end
+    end
+  end
+
+  // 3. Full-graph fairness-enabled matrix
+  __live_compute_fair_enabled g
+  g.sealed = 1
+  return 0
+
+// =============================================================================
+// 4. Result Constructor & Lasso Formatter
+// =============================================================================
+
+fn __live_result_new (status:i64, exhaustive:i64, prop_kind:i64) -> LiveResult effects(read,write,alloc)
+  r = alloc LiveResult
+  r.status = status
+  r.exhaustive = exhaustive
+  r.sccs_explored = 0
+  r.emerson_lei_rounds = 0
+  r.fair_cycle_size = 0
+  r.prop_kind = prop_kind
+  r.prop_name = bytes_new 32
+  r.stem_states = vec_new 16
+  r.stem_txs = vec_new 16
+  r.stem_args = vec_new 16
+  r.cycle_states = vec_new 16
+  r.cycle_txs = vec_new 16
+  r.cycle_args = vec_new 16
+  r.trace_buf = bytes_new 128
+  return r
+
+fn __live_format_step (g:LiveGraph, out:bytes, tx_idx:i64, args_idx:i64, to_state:i64) -> i64 effects(read,write,alloc)
+  bytes_push out " -> "
+  if tx_idx == LIVE_EDGE_STUTTER
+    bytes_push out "stutter"
+  else
+    has_name = 0
+    if tx_idx >= 0 && tx_idx < (vec_len g.tx_name_off)
+      off = vec_get g.tx_name_off tx_idx
+      nl = vec_get g.tx_name_len tx_idx
+      if off >= 0 && nl > 0
+        __live_append_slice out g.tx_name_buf off nl
+        has_name = 1
+      end
+    end
+    if has_name == 0
+      bytes_push out "tx#"
+      bytes_push_i64 out tx_idx
+    end
+    if args_idx >= 0
+      bytes_push_u8 out '('
+      bytes_push_i64 out args_idx
+      bytes_push_u8 out ')'
+    end
+  end
+  bytes_push out "[s"
+  bytes_push_i64 out to_state
+  bytes_push_u8 out ']'
+  return 0
+
+fn live_result_format_lasso (g:LiveGraph, r:LiveResult, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  if r.status != LIVE_FAIL
+    return 0
+  end
+  sn = vec_len r.stem_states
+  cn = vec_len r.cycle_states
+  if sn <= 0 || cn < 2
+    return 0
+  end
+  bytes_push out "init[s"
+  bytes_push_i64 out (vec_get r.stem_states 0)
+  bytes_push_u8 out ']'
+  for i in 0..(sn - 1)
+    __live_format_step g out (vec_get r.stem_txs i) (vec_get r.stem_args i) (vec_get r.stem_states (i + 1))
+  end
+  bytes_push out " | CYCLE:"
+  for i in 0..(cn - 1)
+    __live_format_step g out (vec_get r.cycle_txs i) (vec_get r.cycle_args i) (vec_get r.cycle_states (i + 1))
+  end
+  return bytes_len out
+
+// =============================================================================
+// 5. Shortest-Path Helper Inside an SCC & Concrete Fair Lasso Construction
+// =============================================================================
+
+fn __live_append_scc_path (g:LiveGraph, src:i64, dst:i64, in_scc:vec, scc_gen:i64, p_vis:vec, p_par:vec, p_edge:vec, pgen:i64, cyc_st:vec, cyc_tx:vec, cyc_args:vec) -> i64 effects(read,write,alloc)
+  if src == dst
+    return 1
+  end
+  q = vec_new 16
+  vec_set p_vis src pgen
+  vec_set p_par src -1
+  vec_set p_edge src -1
+  vec_push q src
+
+  found = 0
+  qh = 0
+  while qh < (vec_len q) && found == 0
+    u = vec_get q qh
+    qh += 1
+    e0 = vec_get g.row_off u
+    e1 = vec_get g.row_off (u + 1)
+    for e in e0..e1
+      v = vec_get g.edge_to e
+      if (vec_get in_scc v) != scc_gen
+        continue
+      end
+      if (vec_get p_vis v) == pgen
+        continue
+      end
+      vec_set p_vis v pgen
+      vec_set p_par v u
+      vec_set p_edge v e
+      if v == dst
+        found = 1
+        break
+      end
+      vec_push q v
+    end
+  end
+
+  if found == 0
+    return 0
+  end
+
+  rev_v = vec_new 16
+  rev_e = vec_new 16
+  cur = dst
+  while cur != src
+    vec_push rev_v cur
+    vec_push rev_e (vec_get p_edge cur)
+    cur = vec_get p_par cur
+  end
+
+  i = (vec_len rev_v) - 1
+  while i >= 0
+    e = vec_get rev_e i
+    vec_push cyc_st (vec_get rev_v i)
+    vec_push cyc_tx (vec_get g.edge_tx e)
+    vec_push cyc_args (vec_get g.edge_args e)
+    i -= 1
+  end
+  return 1
+
+fn __live_build_lasso (g:LiveGraph, prop_kind:i64, scc_nodes:vec, in_scc:vec, scc_gen:i64, sub_dist:vec, sub_parent:vec, sub_edge:vec, seed_of:vec, r:LiveResult) -> i64 effects(read,write,alloc)
+  k = vec_len scc_nodes
+  n = g.num_states
+  nf = vec_len g.fair_kind
+  r.fair_cycle_size = k
+
+  // 1. Pick entry state `c0` in SCC minimizing total stem length from `init`
+  c0 = vec_get scc_nodes 0
+  best_d = 9223372036854775807
+  for i in 0..k
+    u = vec_get scc_nodes i
+    d = vec_get sub_dist u
+    if prop_kind != LIVE_PROP_EVENTUALLY
+      sd = vec_get seed_of u
+      d += vec_get g.bfs_dist sd
+    end
+    if d < best_d
+      best_d = d
+      c0 = u
+    end
+  end
+
+  // 2. Reconstruct stem: (init -> ... -> seed) ++ (seed -> ... -> c0)
+  rev_sub_v = vec_new 16
+  rev_sub_e = vec_new 16
+  cur = c0
+  while (vec_get sub_parent cur) >= 0
+    vec_push rev_sub_v cur
+    vec_push rev_sub_e (vec_get sub_edge cur)
+    cur = vec_get sub_parent cur
+  end
+  seed = cur
+
+  if prop_kind == LIVE_PROP_EVENTUALLY
+    vec_push r.stem_states seed
+  else
+    rev_pre_v = vec_new 16
+    rev_pre_e = vec_new 16
+    pcur = seed
+    while (vec_get g.bfs_parent pcur) >= 0
+      vec_push rev_pre_v pcur
+      vec_push rev_pre_e (vec_get g.bfs_edge pcur)
+      pcur = vec_get g.bfs_parent pcur
+    end
+    vec_push r.stem_states pcur
+    i = (vec_len rev_pre_v) - 1
+    while i >= 0
+      e = vec_get rev_pre_e i
+      vec_push r.stem_states (vec_get rev_pre_v i)
+      vec_push r.stem_txs (vec_get g.edge_tx e)
+      vec_push r.stem_args (vec_get g.edge_args e)
+      i -= 1
+    end
+  end
+
+  j = (vec_len rev_sub_v) - 1
+  while j >= 0
+    e = vec_get rev_sub_e j
+    vec_push r.stem_states (vec_get rev_sub_v j)
+    vec_push r.stem_txs (vec_get g.edge_tx e)
+    vec_push r.stem_args (vec_get g.edge_args e)
+    j -= 1
+  end
+
+  // 3. Reconstruct concrete fair cycle starting & ending at `c0`
+  if k == 1
+    vec_push r.cycle_states c0
+    vec_push r.cycle_states c0
+    // Prefer an explicit self-edge `(c0 -> c0)` if present; else stuttering self-loop
+    self_e = -1
+    e0 = vec_get g.row_off c0
+    e1 = vec_get g.row_off (c0 + 1)
+    for e in e0..e1
+      if (vec_get g.edge_to e) == c0
+        self_e = e
+        break
+      end
+    end
+    if self_e >= 0
+      vec_push r.cycle_txs (vec_get g.edge_tx self_e)
+      vec_push r.cycle_args (vec_get g.edge_args self_e)
+    else
+      vec_push r.cycle_txs LIVE_EDGE_STUTTER
+      vec_push r.cycle_args -1
+    end
+    live_result_format_lasso g r r.trace_buf
+    return 0
+  end
+
+  // Multi-state SCC (k >= 2): visit witness edge or disabled state for every fairness obligation
+  p_vis = vec_new n
+  p_par = vec_new n
+  p_edge = vec_new n
+  __live_vec_fill p_vis n 0
+  __live_vec_fill p_par n -1
+  __live_vec_fill p_edge n -1
+  pgen = 0
+
+  vec_push r.cycle_states c0
+  cur_v = c0
+
+  for f in 0..nf
+    // First look for a state-changing edge inside SCC that takes fairness obligation `f`
+    wit_u = -1
+    wit_e = -1
+    for idx in 0..k
+      u = vec_get scc_nodes idx
+      e0 = vec_get g.row_off u
+      e1 = vec_get g.row_off (u + 1)
+      for e in e0..e1
+        v = vec_get g.edge_to e
+        if (vec_get in_scc v) == scc_gen && (__live_edge_matches_fair g u e f) != 0
+          wit_u = u
+          wit_e = e
+          break
+        end
+      end
+      if wit_e >= 0
+        break
+      end
+    end
+
+    if wit_e >= 0
+      pgen += 1
+      __live_append_scc_path g cur_v wit_u in_scc scc_gen p_vis p_par p_edge pgen r.cycle_states r.cycle_txs r.cycle_args
+      v = vec_get g.edge_to wit_e
+      vec_push r.cycle_states v
+      vec_push r.cycle_txs (vec_get g.edge_tx wit_e)
+      vec_push r.cycle_args (vec_get g.edge_args wit_e)
+      cur_v = v
+    else
+      // Not taken inside SCC => for WF (or WF_ALL), visit a state where `f` is disabled.
+      // (For SF, `f` is disabled at EVERY state of SCC, so already satisfied!)
+      fk = vec_get g.fair_kind f
+      if fk == LIVE_FAIR_WF_TX || fk == LIVE_FAIR_WF_ALL
+        dis_u = -1
+        for idx in 0..k
+          u = vec_get scc_nodes idx
+          if (vec_get g.fair_enabled (u * nf + f)) == 0
+            dis_u = u
+            break
+          end
+        end
+        if dis_u >= 0 && dis_u != cur_v
+          pgen += 1
+          __live_append_scc_path g cur_v dis_u in_scc scc_gen p_vis p_par p_edge pgen r.cycle_states r.cycle_txs r.cycle_args
+          cur_v = dis_u
+        end
+      end
+    end
+  end
+
+  // Ensure at least one real edge was taken in the cycle
+  if (vec_len r.cycle_states) == 1
+    e0 = vec_get g.row_off c0
+    e1 = vec_get g.row_off (c0 + 1)
+    for e in e0..e1
+      v = vec_get g.edge_to e
+      if (vec_get in_scc v) == scc_gen && v != c0
+        vec_push r.cycle_states v
+        vec_push r.cycle_txs (vec_get g.edge_tx e)
+        vec_push r.cycle_args (vec_get g.edge_args e)
+        cur_v = v
+        break
+      end
+    end
+  end
+
+  // Close cycle back to `c0`
+  if cur_v != c0
+    pgen += 1
+    __live_append_scc_path g cur_v c0 in_scc scc_gen p_vis p_par p_edge pgen r.cycle_states r.cycle_txs r.cycle_args
+  end
+
+  live_result_format_lasso g r r.trace_buf
+  return 0
+
+// =============================================================================
+// 6. Core Iterative Tarjan SCC + Emerson-Lei Fair-Cycle Engine
+// =============================================================================
+
+fn __live_run_core (g:LiveGraph, prop_kind:i64, p_mask:vec, q_mask:vec) -> LiveResult effects(read,write,alloc)
+  if g.bfs_exhaustive == 0
+    return __live_result_new LIVE_INCOMPLETE 0 prop_kind
+  end
+  if g.sealed == 0
+    live_graph_seal g
+  elif g.fair_ready == 0
+    __live_compute_fair_enabled g
+  end
+
+  n = g.num_states
+  if n == 0
+    return __live_result_new LIVE_OK 1 prop_kind
+  end
+  if (vec_len p_mask) < n
+    return __live_result_new LIVE_ERR 0 prop_kind
+  end
+  if prop_kind == LIVE_PROP_LEADS_TO && (vec_len q_mask) < n
+    return __live_result_new LIVE_ERR 0 prop_kind
+  end
+
+  res = __live_result_new LIVE_OK 1 prop_kind
+
+  // 1. Build restricted reachable subgraph R:
+  //    - EVENTUALLY P:        seeds = { s0 in init | !P(s0) }, stay inside !P
+  //    - LEADS_TO P ~> Q:     seeds = { u reachable | P(u) && !Q(u) }, stay inside !Q
+  //    - ALWAYS_EVENTUALLY P: seeds = { u reachable | !P(u) }, stay inside !P
+  sub_dist = vec_new n
+  sub_parent = vec_new n
+  sub_edge = vec_new n
+  seed_of = vec_new n
+  __live_vec_fill sub_dist n -1
+  __live_vec_fill sub_parent n -1
+  __live_vec_fill sub_edge n -1
+  __live_vec_fill seed_of n -1
+
+  reach = vec_new (n + 1)
+
+  if prop_kind == LIVE_PROP_EVENTUALLY
+    ni = vec_len g.init_states
+    for i in 0..ni
+      s0 = vec_get g.init_states i
+      if s0 >= 0 && s0 < n && (vec_get p_mask s0) == 0 && (vec_get sub_dist s0) < 0
+        vec_set sub_dist s0 0
+        vec_set seed_of s0 s0
+        vec_push reach s0
+      end
+    end
+  elif prop_kind == LIVE_PROP_LEADS_TO
+    for u in 0..n
+      if (vec_get g.bfs_dist u) >= 0 && (vec_get p_mask u) != 0 && (vec_get q_mask u) == 0
+        vec_set sub_dist u 0
+        vec_set seed_of u u
+        vec_push reach u
+      end
+    end
+  else
+    // LIVE_PROP_ALWAYS_EVENTUALLY: equivalent to `true ~> P`
+    for u in 0..n
+      if (vec_get g.bfs_dist u) >= 0 && (vec_get p_mask u) == 0
+        vec_set sub_dist u 0
+        vec_set seed_of u u
+        vec_push reach u
+      end
+    end
+  end
+
+  if (vec_len reach) == 0
+    return res
+  end
+
+  // BFS inside restricted vertex set (!P or !Q)
+  avoid_mask = p_mask
+  if prop_kind == LIVE_PROP_LEADS_TO
+    avoid_mask = q_mask
+  end
+
+  qh = 0
+  while qh < (vec_len reach)
+    u = vec_get reach qh
+    qh += 1
+    du = vec_get sub_dist u
+    su = vec_get seed_of u
+    e0 = vec_get g.row_off u
+    e1 = vec_get g.row_off (u + 1)
+    for e in e0..e1
+      v = vec_get g.edge_to e
+      if (vec_get avoid_mask v) != 0
+        continue
+      end
+      if (vec_get sub_dist v) < 0
+        vec_set sub_dist v (du + 1)
+        vec_set sub_parent v u
+        vec_set sub_edge v e
+        vec_set seed_of v su
+        vec_push reach v
+      end
+    end
+  end
+
+  // 2. Iterative Tarjan SCC + Emerson-Lei worklist over flat vertex pool
+  //    Worklist stores (start, len) slices inside `wl_pool` so we avoid nested heap vecs.
+  wl_pool = vec_new ((vec_len reach) * 2 + 16)
+  wl_start = vec_new 16
+  wl_len = vec_new 16
+
+  rlen = vec_len reach
+  vec_push wl_start 0
+  vec_push wl_len rlen
+  for i in 0..rlen
+    vec_push wl_pool (vec_get reach i)
+  end
+
+  // Reusable O(N) scratch arrays indexed by generation counter (O(|W|) reset per round)
+  in_sub = vec_new n
+  in_scc = vec_new n
+  disc = vec_new n
+  low = vec_new n
+  on_stk = vec_new n
+  __live_vec_fill in_sub n 0
+  __live_vec_fill in_scc n 0
+  __live_vec_fill disc n 0
+  __live_vec_fill low n 0
+  __live_vec_fill on_stk n 0
+
+  dfs_v = vec_new 64
+  dfs_e = vec_new 64
+  tarjan_stk = vec_new 64
+  scc_nodes = vec_new 64
+
+  nf = vec_len g.fair_kind
+  sf_failed = vec_new (nf + 1)
+  __live_vec_fill sf_failed (nf + 1) 0
+
+  sub_gen = 0
+  scc_gen = 0
+  wl_head = 0
+
+  while wl_head < (vec_len wl_start)
+    wst = vec_get wl_start wl_head
+    wln = vec_get wl_len wl_head
+    wl_head += 1
+
+    sub_gen += 1
+    for i in 0..wln
+      u = vec_get wl_pool (wst + i)
+      vec_set in_sub u sub_gen
+      vec_set disc u 0
+      vec_set on_stk u 0
+    end
+
+    timer = 0
+    vec_clear dfs_v
+    vec_clear dfs_e
+    vec_clear tarjan_stk
+
+    for ri in 0..wln
+      root = vec_get wl_pool (wst + ri)
+      if (vec_get disc root) != 0
+        continue
+      end
+      timer += 1
+      vec_set disc root timer
+      vec_set low root timer
+      vec_push tarjan_stk root
+      vec_set on_stk root 1
+      vec_push dfs_v root
+      vec_push dfs_e (vec_get g.row_off root)
+
+      while (vec_len dfs_v) > 0
+        top = (vec_len dfs_v) - 1
+        u = vec_get dfs_v top
+        e = vec_get dfs_e top
+        e_end = vec_get g.row_off (u + 1)
+
+        if e < e_end
+          vec_set dfs_e top (e + 1)
+          v = vec_get g.edge_to e
+          if (vec_get in_sub v) != sub_gen
+            continue
+          end
+          dv = vec_get disc v
+          if dv == 0
+            timer += 1
+            vec_set disc v timer
+            vec_set low v timer
+            vec_push tarjan_stk v
+            vec_set on_stk v 1
+            vec_push dfs_v v
+            vec_push dfs_e (vec_get g.row_off v)
+          elif (vec_get on_stk v) != 0
+            if dv < (vec_get low u)
+              vec_set low u dv
+            end
+          end
+        else
+          vec_pop dfs_v
+          vec_pop dfs_e
+          lu = vec_get low u
+
+          if lu == (vec_get disc u)
+            // Pop complete SCC rooted at `u`
+            vec_clear scc_nodes
+            scc_gen += 1
+            while 1
+              w = vec_pop tarjan_stk
+              vec_set on_stk w 0
+              vec_set in_scc w scc_gen
+              vec_push scc_nodes w
+              if w == u
+                break
+              end
+            end
+
+            res.sccs_explored += 1
+            k = vec_len scc_nodes
+
+            // Cycle capability check
+            has_cycle = 1
+            if k == 1 && g.allow_stutter == 0
+              has_cycle = 0
+              u0 = vec_get scc_nodes 0
+              se0 = vec_get g.row_off u0
+              se1 = vec_get g.row_off (u0 + 1)
+              for se in se0..se1
+                if (vec_get g.edge_to se) == u0
+                  has_cycle = 1
+                  break
+                end
+              end
+            end
+
+            if has_cycle != 0
+              // Check all fairness obligations on this SCC
+              wf_failed = 0
+              any_sf_failed = 0
+              for f in 0..nf
+                vec_set sf_failed f 0
+                any_taken = 0
+                all_en = 1
+                any_en = 0
+
+                for idx in 0..k
+                  su = vec_get scc_nodes idx
+                  en = vec_get g.fair_enabled (su * nf + f)
+                  if en == 0
+                    all_en = 0
+                  else
+                    any_en = 1
+                  end
+                  if any_taken == 0
+                    se0 = vec_get g.row_off su
+                    se1 = vec_get g.row_off (su + 1)
+                    for se in se0..se1
+                      sv = vec_get g.edge_to se
+                      if (vec_get in_scc sv) == scc_gen && (__live_edge_matches_fair g su se f) != 0
+                        any_taken = 1
+                        break
+                      end
+                    end
+                  end
+                end
+
+                fk = vec_get g.fair_kind f
+                if fk == LIVE_FAIR_WF_TX || fk == LIVE_FAIR_WF_ALL
+                  if any_taken == 0 && all_en != 0
+                    // WF failed on every vertex of SCC => impossible in any sub-SCC
+                    wf_failed = 1
+                    break
+                  end
+                else
+                  // SF: failed iff not taken AND enabled at some state in SCC
+                  if any_taken == 0 && any_en != 0
+                    vec_set sf_failed f 1
+                    any_sf_failed = 1
+                  end
+                end
+              end
+
+              if wf_failed == 0
+                if any_sf_failed == 0
+                  // Found a genuine fair violating SCC! Build lasso & return FAIL.
+                  res.status = LIVE_FAIL
+                  __live_build_lasso g prop_kind scc_nodes in_scc scc_gen sub_dist sub_parent sub_edge seed_of res
+                  return res
+                else
+                  // Emerson-Lei pruning: remove all states where any failing SF action is enabled
+                  new_st = vec_len wl_pool
+                  new_cnt = 0
+                  for idx in 0..k
+                    su = vec_get scc_nodes idx
+                    keep = 1
+                    for f in 0..nf
+                      if (vec_get sf_failed f) != 0 && (vec_get g.fair_enabled (su * nf + f)) != 0
+                        keep = 0
+                        break
+                      end
+                    end
+                    if keep != 0
+                      vec_push wl_pool su
+                      new_cnt += 1
+                    end
+                  end
+                  if new_cnt > 0
+                    vec_push wl_start new_st
+                    vec_push wl_len new_cnt
+                    res.emerson_lei_rounds += 1
+                  end
+                end
+              end
+            end
+          end
+
+          // Propagate lowlink to DFS parent
+          if (vec_len dfs_v) > 0
+            p = vec_get dfs_v ((vec_len dfs_v) - 1)
+            if lu < (vec_get low p)
+              vec_set low p lu
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return res
+
+// =============================================================================
+// 7. Public Property Checkers & Result Queries
+// =============================================================================
+
+fn live_check_eventually (g:LiveGraph, p_mask:vec) -> LiveResult effects(read,write,alloc)
+  return __live_run_core g LIVE_PROP_EVENTUALLY p_mask p_mask
+
+fn live_check_leads_to (g:LiveGraph, p_mask:vec, q_mask:vec) -> LiveResult effects(read,write,alloc)
+  return __live_run_core g LIVE_PROP_LEADS_TO p_mask q_mask
+
+fn live_check_always_eventually (g:LiveGraph, p_mask:vec) -> LiveResult effects(read,write,alloc)
+  return __live_run_core g LIVE_PROP_ALWAYS_EVENTUALLY p_mask p_mask
+
+fn live_result_status (r:LiveResult) -> i64 effects(read)
+  return r.status
+
+fn live_result_exhaustive (r:LiveResult) -> i64 effects(read)
+  return r.exhaustive
+
+fn live_result_sccs (r:LiveResult) -> i64 effects(read)
+  return r.sccs_explored
+
+fn live_result_prunes (r:LiveResult) -> i64 effects(read)
+  return r.emerson_lei_rounds
+
+fn live_result_stem_len (r:LiveResult) -> i64 effects(read)
+  return vec_len r.stem_states
+
+fn live_result_cycle_len (r:LiveResult) -> i64 effects(read)
+  return vec_len r.cycle_states
+
+// =============================================================================
+// 8. Independent Lasso Soundness Verifier
+// =============================================================================
+
+fn __live_has_edge (g:LiveGraph, u:i64, v:i64, tx_idx:i64, args_idx:i64) -> i64 effects(read)
+  if u < 0 || u >= g.num_states || v < 0 || v >= g.num_states
+    return 0
+  end
+  e0 = vec_get g.row_off u
+  e1 = vec_get g.row_off (u + 1)
+  for e in e0..e1
+    if (vec_get g.edge_to e) == v && (vec_get g.edge_tx e) == tx_idx && (vec_get g.edge_args e) == args_idx
+      return 1
+    end
+  end
+  return 0
+
+// Independently certifies that `r` is a 100% valid fair counterexample lasso for `(g, prop_kind, p_mask, q_mask)`.
+fn live_verify_lasso (g:LiveGraph, prop_kind:i64, p_mask:vec, q_mask:vec, r:LiveResult) -> i64 effects(read)
+  if r.status != LIVE_FAIL
+    return 0
+  end
+  sn = vec_len r.stem_states
+  cn = vec_len r.cycle_states
+  if sn < 1 || cn < 2
+    return 0
+  end
+  if (vec_len r.stem_txs) != sn - 1 || (vec_len r.stem_args) != sn - 1
+    return 0
+  end
+  if (vec_len r.cycle_txs) != cn - 1 || (vec_len r.cycle_args) != cn - 1
+    return 0
+  end
+
+  // 1. Stem starts at a declared initial state
+  s0 = vec_get r.stem_states 0
+  is_init = 0
+  ni = vec_len g.init_states
+  for i in 0..ni
+    if (vec_get g.init_states i) == s0
+      is_init = 1
+      break
+    end
+  end
+  if is_init == 0
+    return 0
+  end
+
+  // 2. Every stem transition is a real edge in `g`
+  for i in 0..(sn - 1)
+    u = vec_get r.stem_states i
+    v = vec_get r.stem_states (i + 1)
+    if (__live_has_edge g u v (vec_get r.stem_txs i) (vec_get r.stem_args i)) == 0
+      return 0
+    end
+  end
+
+  // 3. Cycle connects to stem end and closes back to its start
+  c0 = vec_get r.cycle_states 0
+  if c0 != (vec_get r.stem_states (sn - 1))
+    return 0
+  end
+  if (vec_get r.cycle_states (cn - 1)) != c0
+    return 0
+  end
+
+  // 4. Every cycle step is a real edge in `g` or an allowed stutter
+  for i in 0..(cn - 1)
+    u = vec_get r.cycle_states i
+    v = vec_get r.cycle_states (i + 1)
+    tx = vec_get r.cycle_txs i
+    ar = vec_get r.cycle_args i
+    if tx == LIVE_EDGE_STUTTER
+      if u != v || g.allow_stutter == 0
+        return 0
+      end
+    else
+      if (__live_has_edge g u v tx ar) == 0
+        return 0
+      end
+    end
+  end
+
+  // 5. Property violation condition along stem + cycle
+  if prop_kind == LIVE_PROP_EVENTUALLY
+    for i in 0..sn
+      if (vec_get p_mask (vec_get r.stem_states i)) != 0
+        return 0
+      end
+    end
+    for i in 0..cn
+      if (vec_get p_mask (vec_get r.cycle_states i)) != 0
+        return 0
+      end
+    end
+  elif prop_kind == LIVE_PROP_LEADS_TO
+    // Walk backwards from end of stem: there must be a trigger state `i` with P(stem[i])==1
+    // such that Q(stem[j])==0 for ALL j in i..sn (handles re-triggered P -> Q -> P -> !Q).
+    trig = -1
+    i = sn - 1
+    while i >= 0
+      if (vec_get q_mask (vec_get r.stem_states i)) != 0
+        break
+      end
+      if (vec_get p_mask (vec_get r.stem_states i)) != 0
+        trig = i
+        break
+      end
+      i -= 1
+    end
+    if trig < 0
+      return 0
+    end
+    for k in 0..cn
+      if (vec_get q_mask (vec_get r.cycle_states k)) != 0
+        return 0
+      end
+    end
+  else
+    // ALWAYS_EVENTUALLY P: P must be 0 on every state of the cycle
+    for i in 0..cn
+      if (vec_get p_mask (vec_get r.cycle_states i)) != 0
+        return 0
+      end
+    end
+  end
+
+  // 6. Every fairness obligation must be satisfied along the cycle
+  nf = vec_len g.fair_kind
+  for f in 0..nf
+    taken = 0
+    all_en = 1
+    any_en = 0
+    fk = vec_get g.fair_kind f
+    ftx = vec_get g.fair_tx f
+    fa = vec_get g.fair_args f
+
+    for i in 0..(cn - 1)
+      u = vec_get r.cycle_states i
+      v = vec_get r.cycle_states (i + 1)
+      tx = vec_get r.cycle_txs i
+      ar = vec_get r.cycle_args i
+      en = vec_get g.fair_enabled (u * nf + f)
+      if en == 0
+        all_en = 0
+      else
+        any_en = 1
+      end
+      if v != u && tx != LIVE_EDGE_STUTTER
+        if fk == LIVE_FAIR_WF_ALL
+          taken = 1
+        elif tx == ftx && (fa < 0 || ar == fa)
+          taken = 1
+        end
+      end
+    end
+
+    if fk == LIVE_FAIR_WF_TX || fk == LIVE_FAIR_WF_ALL
+      if taken == 0 && all_en != 0
+        return 0
+      end
+    else
+      if taken == 0 && any_en != 0
+        return 0
+      end
+    end
+  end
+
+  return 1
+
+// =============================================================================
+// 9. Batch LiveChecker (Multi-Property Runner)
+// =============================================================================
+
+fn live_checker_new (g:LiveGraph) -> LiveChecker effects(read,write,alloc)
+  lc = alloc LiveChecker
+  lc.graph = g
+  lc.prop_count = 0
+  lc.prop_kind = vec_new 8
+  lc.prop_p_masks = vec_new 8
+  lc.prop_q_masks = vec_new 8
+  lc.prop_name_buf = bytes_new 128
+  lc.prop_name_off = vec_new 8
+  lc.prop_name_len = vec_new 8
+  lc.status = LIVE_OK
+  lc.exhaustive = g.bfs_exhaustive
+  lc.props_checked = 0
+  lc.total_sccs = 0
+  lc.total_prunes = 0
+  lc.violated_idx = -1
+  lc.violated_name = bytes_new 64
+  lc.last_result = __live_result_new LIVE_OK g.bfs_exhaustive LIVE_PROP_EVENTUALLY
+  return lc
+
+fn __live_checker_add_prop (lc:LiveChecker, kind:i64, name:bytes, p_mask:vec, q_mask:vec) -> i64 effects(read,write,alloc)
+  off = bytes_len lc.prop_name_buf
+  nl = __live_append_bytes lc.prop_name_buf name
+  vec_push lc.prop_kind kind
+  vec_push lc.prop_p_masks p_mask
+  vec_push lc.prop_q_masks q_mask
+  vec_push lc.prop_name_off off
+  vec_push lc.prop_name_len nl
+  idx = lc.prop_count
+  lc.prop_count += 1
+  return idx
+
+fn live_checker_add_eventually (lc:LiveChecker, name:bytes, p_mask:vec) -> i64 effects(read,write,alloc)
+  return __live_checker_add_prop lc LIVE_PROP_EVENTUALLY name p_mask p_mask
+
+fn live_checker_add_leads_to (lc:LiveChecker, name:bytes, p_mask:vec, q_mask:vec) -> i64 effects(read,write,alloc)
+  return __live_checker_add_prop lc LIVE_PROP_LEADS_TO name p_mask q_mask
+
+fn live_checker_add_always_eventually (lc:LiveChecker, name:bytes, p_mask:vec) -> i64 effects(read,write,alloc)
+  return __live_checker_add_prop lc LIVE_PROP_ALWAYS_EVENTUALLY name p_mask p_mask
+
+fn live_checker_run (lc:LiveChecker) -> i64 effects(read,write,alloc)
+  g = lc.graph
+  lc.props_checked = 0
+  lc.total_sccs = 0
+  lc.total_prunes = 0
+  lc.violated_idx = -1
+  bytes_clear lc.violated_name
+
+  if g.bfs_exhaustive == 0
+    lc.status = LIVE_INCOMPLETE
+    lc.exhaustive = 0
+    return LIVE_INCOMPLETE
+  end
+  if g.sealed == 0
+    live_graph_seal g
+  elif g.fair_ready == 0
+    __live_compute_fair_enabled g
+  end
+
+  lc.status = LIVE_OK
+  lc.exhaustive = 1
+  for i in 0..(lc.prop_count)
+    pk = vec_get lc.prop_kind i
+    pm:vec = vec_get lc.prop_p_masks i
+    qm:vec = vec_get lc.prop_q_masks i
+    r = __live_run_core g pk pm qm
+    lc.props_checked += 1
+    lc.total_sccs += r.sccs_explored
+    lc.total_prunes += r.emerson_lei_rounds
+    lc.last_result = r
+    if r.status != LIVE_OK
+      lc.status = r.status
+      if r.status == LIVE_INCOMPLETE || r.status == LIVE_ERR
+        lc.exhaustive = 0
+      end
+      lc.violated_idx = i
+      off = vec_get lc.prop_name_off i
+      nl = vec_get lc.prop_name_len i
+      __live_append_slice lc.violated_name lc.prop_name_buf off nl
+      __live_append_slice r.prop_name lc.prop_name_buf off nl
+      return r.status
+    end
+  end
+  return LIVE_OK
+
+// =============================================================================
+// 10. Built-in COI-Checked State Machine Model of Emerson-Lei Worklist Invariants
+// =============================================================================
+// Honest bounded state model proving worklist termination, strict component shrink
+// on every Emerson-Lei prune, and zero false-OK when BFS is incomplete.
+
+state EmersonLeiWorklist
+reg bfs_exh 0..1 1
+reg active_nodes 0..4 4
+reg scc_size 0..4 0
+reg pruned 0..4 0
+reg wl_depth 0..4 1
+reg status 0..3 0
+
+inv el_incomplete_never_ok expr bfs_exh == 1 || status != 1
+inv el_prune_conservation expr (active_nodes + pruned) <= 4
+inv el_scc_within_active expr scc_size <= active_nodes
+inv el_ok_only_when_empty expr status != 1 || wl_depth == 0
+inv el_fail_has_nonempty_scc expr status != 2 || scc_size >= 1
+
+tx ABORT_INCOMPLETE () effects(state)
+  guard status == 0 && bfs_exh == 0
+  status = 3
+  wl_depth = 0
+
+tx MARK_TRUNCATED () effects(state)
+  guard status == 0 && wl_depth == 1 && pruned == 0 && scc_size == 0
+  bfs_exh = 0
+
+tx POP_SCC (k:1..4) effects(state)
+  guard status == 0 && bfs_exh == 1 && wl_depth > 0 && k <= active_nodes
+  scc_size = k
+
+tx ACCEPT_FAIR_SCC () effects(state)
+  guard status == 0 && bfs_exh == 1 && scc_size >= 1
+  status = 2
+
+tx DISCARD_WF_SCC () effects(state)
+  guard status == 0 && bfs_exh == 1 && scc_size >= 1
+  active_nodes = active_nodes - scc_size
+  pruned = pruned + scc_size
+  scc_size = 0
+  if active_nodes == 0
+    wl_depth = 0
+  end
+
+tx EMERSON_LEI_PRUNE (rem:1..3) effects(state)
+  guard status == 0 && bfs_exh == 1 && scc_size >= 2 && rem < scc_size && wl_depth < 4
+  dropped = scc_size - rem
+  active_nodes = active_nodes - dropped
+  pruned = pruned + dropped
+  scc_size = 0
+  wl_depth += 1
+
+tx FINISH_WORKLIST () effects(state)
+  guard status == 0 && bfs_exh == 1 && active_nodes == 0 && scc_size == 0
+  wl_depth = 0
+  status = 1
+
+// =============================================================================
+// 11. Standalone Unit Tests (Synthetic + Real Protocol State Machines)
+// =============================================================================
+
+test live_eventually_and_stuttering_semantics
+  // Simple 2-state machine: s0 --WORK(tx=0)--> s1 (goal: s1)
+  // Without fairness: stuttering at s0 forever violates `eventually(s1)`.
+  // With `wf WORK`: stuttering at s0 is unfair, so `eventually(s1)` HOLDS!
+  g = live_graph_new 2 1
+  n0 = bytes_new 8; bytes_push n0 "WORK"
+  live_graph_set_tx_name g 0 n0
+  live_graph_add_edge g 0 1 0 -1
+  live_graph_seal g
+
+  p = vec_new 2
+  vec_push p 0
+  vec_push p 1
+
+  // 1. No fairness => FAIL via stutter lasso at s0
+  r1 = live_check_eventually g p
+  assert_eq (live_result_status r1) LIVE_FAIL
+  assert_eq (live_result_exhaustive r1) 1
+  assert_eq (live_result_stem_len r1) 1
+  assert_eq (live_result_cycle_len r1) 2
+  assert_eq (vec_get r1.cycle_txs 0) LIVE_EDGE_STUTTER
+  assert_eq (live_verify_lasso g LIVE_PROP_EVENTUALLY p p r1) 1
+
+  // 2. Add `wf WORK` => OK!
+  live_graph_add_wf_tx g 0
+  r2 = live_check_eventually g p
+  assert_eq (live_result_status r2) LIVE_OK
+  assert_eq (live_result_exhaustive r2) 1
+
+  // 3. Replace with `wf *` => also OK!
+  live_graph_clear_fairness g
+  live_graph_add_wf_all g
+  r3 = live_check_eventually g p
+  assert_eq (live_result_status r3) LIVE_OK
+
+  // 4. Truncated BFS => must honestly return LIVE_INCOMPLETE (never LIVE_OK!)
+  live_graph_set_exhaustive g 0
+  r4 = live_check_eventually g p
+  assert_eq (live_result_status r4) LIVE_INCOMPLETE
+  assert_eq (live_result_exhaustive r4) 0
+end
+
+test live_weak_vs_strong_fairness_scheduler
+  // Classic 2-fiber lock-contention scheduler (distinguishes WF from SF!):
+  //   States:
+  //     s0: unlocked, B waiting (P=1, Q=0)
+  //     s1: locked by A, B waiting (P=1, Q=0)
+  //     s2: B ran! (P=0, Q=1)
+  //   Transitions:
+  //     tx 0 (LOCK_A):   s0 -> s1
+  //     tx 1 (UNLOCK_A): s1 -> s0
+  //     tx 2 (RUN_B):    s0 -> s2
+  //
+  // Cycle s0 <-> s1 keeps enabling & disabling RUN_B:
+  //   - Under `wf RUN_B`: RUN_B is disabled at s1, so s0 <-> s1 IS weakly fair => FAIL!
+  //   - Under `sf RUN_B`: RUN_B is enabled at s0 (infinitely often on s0 <-> s1) and never
+  //     taken => Emerson-Lei prunes s0, leaving {s1}; s1 has `wf UNLOCK_A` (or if `sf RUN_B`
+  //     + `wf UNLOCK_A`, s1 cannot stutter either) => `P ~> Q` HOLDS!
+  g = live_graph_new 3 1
+  t0 = bytes_new 8; bytes_push t0 "LOCK_A"
+  t1 = bytes_new 8; bytes_push t1 "UNLOCK_A"
+  t2 = bytes_new 8; bytes_push t2 "RUN_B"
+  live_graph_set_tx_name g 0 t0
+  live_graph_set_tx_name g 1 t1
+  live_graph_set_tx_name g 2 t2
+
+  live_graph_add_edge g 0 1 0 -1
+  live_graph_add_edge g 1 0 1 -1
+  live_graph_add_edge g 0 2 2 -1
+  live_graph_seal g
+
+  p = vec_new 3; vec_push p 1; vec_push p 1; vec_push p 0
+  q = vec_new 3; vec_push q 0; vec_push q 0; vec_push q 1
+
+  // 1. Weak fairness on all txs (`wf RUN_B` + `wf UNLOCK_A`) STILL FAILS via s0 <-> s1!
+  live_graph_add_wf_tx g 1
+  live_graph_add_wf_tx g 2
+  r_wf = live_check_leads_to g p q
+  assert_eq (live_result_status r_wf) LIVE_FAIL
+  assert_eq r_wf.fair_cycle_size 2
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO p q r_wf) 1
+
+  // 2. Upgrade RUN_B to Strong Fairness (`wf UNLOCK_A` + `sf RUN_B`) => HOLDS via Emerson-Lei!
+  live_graph_clear_fairness g
+  live_graph_add_wf_tx g 1
+  live_graph_add_sf_tx g 2
+  r_sf = live_check_leads_to g p q
+  assert_eq (live_result_status r_sf) LIVE_OK
+  assert ((live_result_prunes r_sf) >= 1)
+  assert ((live_result_sccs r_sf) >= 2)
+end
+
+test live_tls13_handshake_progress_and_livelock_bug
+  // Realistic TLS 1.3 handshake state machine:
+  //   0=INIT, 1=CLIENT_HELLO, 2=SERVER_HELLO, 3=ENC_EXT, 4=FINISHED, 5=APP_DATA, 6=ALERT
+  //   tx 0: SEND_CH (0->1)
+  //   tx 1: RECV_SH (1->2)
+  //   tx 2: RECV_EE (2->3)
+  //   tx 3: RECV_FIN (3->4)
+  //   tx 4: HANDSHAKE_DONE (4->5)
+  //   tx 5: SEND_ALERT (1->6, 2->6, 3->6, 4->6)
+  //   tx 6: HRR_RETRY (2->1)  <-- HelloRetryRequest loop bug (uncapped retries!)
+  //
+  // Property: `eventually (APP_DATA || ALERT)` AND `live (CLIENT_HELLO) ~> (APP_DATA || ALERT)`
+  g_ok = live_graph_new 7 1
+  live_graph_add_edge g_ok 0 1 0 -1
+  live_graph_add_edge g_ok 1 2 1 -1
+  live_graph_add_edge g_ok 2 3 2 -1
+  live_graph_add_edge g_ok 3 4 3 -1
+  live_graph_add_edge g_ok 4 5 4 -1
+  live_graph_add_edge g_ok 1 6 5 -1
+  live_graph_add_edge g_ok 2 6 5 -1
+  live_graph_add_edge g_ok 3 6 5 -1
+  live_graph_add_edge g_ok 4 6 5 -1
+  // Weak fairness on all forward handshake steps
+  live_graph_add_wf_tx g_ok 0
+  live_graph_add_wf_tx g_ok 1
+  live_graph_add_wf_tx g_ok 2
+  live_graph_add_wf_tx g_ok 3
+  live_graph_add_wf_tx g_ok 4
+  live_graph_seal g_ok
+
+  done = vec_new 7
+  for i in 0..7
+    if i == 5 || i == 6; vec_push done 1; else; vec_push done 0; end
+  end
+  ch_sent = vec_new 7
+  for i in 0..7
+    if i == 1; vec_push ch_sent 1; else; vec_push ch_sent 0; end
+  end
+
+  lc = live_checker_new g_ok
+  n_ev = bytes_new 32; bytes_push n_ev "tls_eventually_done"
+  n_lt = bytes_new 32; bytes_push n_lt "tls_ch_leads_to_done"
+  live_checker_add_eventually lc n_ev done
+  live_checker_add_leads_to lc n_lt ch_sent done
+  assert_eq (live_checker_run lc) LIVE_OK
+  assert_eq lc.props_checked 2
+  assert_eq lc.exhaustive 1
+
+  // Now inject an uncapped HelloRetryRequest bug (2 -> 1 via tx 6):
+  // Even with weak fairness on forward progress (`wf RECV_SH`, `wf RECV_EE`),
+  // `RECV_EE` is disabled at state 1 so `1 <-> 2` is a weakly-fair livelock!
+  g_bug = live_graph_new 7 1
+  tn6 = bytes_new 16; bytes_push tn6 "HRR_RETRY"
+  tn1 = bytes_new 16; bytes_push tn1 "RECV_SH"
+  live_graph_set_tx_name g_bug 1 tn1
+  live_graph_set_tx_name g_bug 6 tn6
+  live_graph_add_edge g_bug 0 1 0 -1
+  live_graph_add_edge g_bug 1 2 1 -1
+  live_graph_add_edge g_bug 2 3 2 -1
+  live_graph_add_edge g_bug 3 4 3 -1
+  live_graph_add_edge g_bug 4 5 4 -1
+  live_graph_add_edge g_bug 2 1 6 -1
+  live_graph_add_wf_tx g_bug 0
+  live_graph_add_wf_tx g_bug 1
+  live_graph_add_wf_tx g_bug 2
+  live_graph_add_wf_tx g_bug 3
+  live_graph_add_wf_tx g_bug 4
+  live_graph_seal g_bug
+
+  r_bug = live_check_leads_to g_bug ch_sent done
+  assert_eq (live_result_status r_bug) LIVE_FAIL
+  assert_eq (live_verify_lasso g_bug LIVE_PROP_LEADS_TO ch_sent done r_bug) 1
+  assert ((bytes_len r_bug.trace_buf) > 10)
+end
+
+test live_http1_parser_and_actor_mailbox_drain
+  // 1. HTTP/1.1 parser with bounded header limit (0..2 headers) vs unbounded header loop:
+  //    States: 0=IDLE, 1=REQ_LINE, 2=HDR0, 3=HDR1, 4=BODY, 5=DONE, 6=ERR
+  g_http = live_graph_new 7 1
+  live_graph_add_edge g_http 0 1 0 -1
+  live_graph_add_edge g_http 1 2 1 -1
+  live_graph_add_edge g_http 1 6 5 -1
+  live_graph_add_edge g_http 2 3 2 -1
+  live_graph_add_edge g_http 2 4 3 -1
+  live_graph_add_edge g_http 3 4 3 -1
+  live_graph_add_edge g_http 3 6 5 -1
+  live_graph_add_edge g_http 4 5 4 -1
+  live_graph_add_edge g_http 4 6 5 -1
+  // After DONE/ERR, connection can reset back to IDLE (keep-alive)
+  live_graph_add_edge g_http 5 0 6 -1
+  live_graph_add_wf_all g_http
+  live_graph_seal g_http
+
+  in_req = vec_new 7
+  for i in 0..7
+    if i == 1; vec_push in_req 1; else; vec_push in_req 0; end
+  end
+  done_or_err = vec_new 7
+  for i in 0..7
+    if i == 5 || i == 6; vec_push done_or_err 1; else; vec_push done_or_err 0; end
+  end
+  r_http = live_check_leads_to g_http in_req done_or_err
+  assert_eq (live_result_status r_http) LIVE_OK
+
+  // 2. Per-actor fairness (`wf tx(args)`) on 2-actor mailbox drain:
+  //    State encoding: s = q0 * 2 + q1 (q0, q1 in {0, 1}; 4 states: 0..3)
+  //    tx 0 = RECV(actor_id: 0 or 1), tx 1 = RESET(0 -> 3)
+  g_act = live_graph_new 4 1
+  live_graph_add_edge g_act 3 1 0 0  // RECV(0): (1,1) -> (0,1)
+  live_graph_add_edge g_act 3 2 0 1  // RECV(1): (1,1) -> (1,0)
+  live_graph_add_edge g_act 2 0 0 0  // RECV(0): (1,0) -> (0,0)
+  live_graph_add_edge g_act 1 0 0 1  // RECV(1): (0,1) -> (0,0)
+  // Actor 0 can also re-enqueue itself while actor 1 waits: (0,1) -> (1,1) via tx 2
+  live_graph_add_edge g_act 1 3 2 0
+  // Start at (1,1) = state 3
+  live_graph_add_init g_act 3
+  live_graph_seal g_act
+
+  q1_nonempty = vec_new 4; vec_push q1_nonempty 0; vec_push q1_nonempty 1; vec_push q1_nonempty 0; vec_push q1_nonempty 1
+  q1_empty = vec_new 4; vec_push q1_empty 1; vec_push q1_empty 0; vec_push q1_empty 1; vec_push q1_empty 0
+
+  // With only tx-wide `wf RECV` (no per-actor args): actor 0 looping 3 <-> 1 takes RECV(0),
+  // satisfying tx-wide `wf RECV` while starving actor 1 => FAIL!
+  live_graph_add_wf_tx g_act 0
+  r_starve = live_check_leads_to g_act q1_nonempty q1_empty
+  assert_eq (live_result_status r_starve) LIVE_FAIL
+  assert_eq (live_verify_lasso g_act LIVE_PROP_LEADS_TO q1_nonempty q1_empty r_starve) 1
+
+  // With per-actor `wf RECV(1)`: RECV(1) is continuously enabled on 3 <-> 1 and never taken => HOLDS!
+  live_graph_clear_fairness g_act
+  live_graph_add_wf_tx_args g_act 0 1
+  r_fair = live_check_leads_to g_act q1_nonempty q1_empty
+  assert_eq (live_result_status r_fair) LIVE_OK
+end
+
+test live_always_eventually_and_unreachable_seeds
+  // Ring 0 -> 1 -> 2 -> 0, plus unreachable isolated state 3 (where P=0).
+  // `always_eventually (s == 2)` MUST HOLD under `wf *` (and ignore unreachable state 3!).
+  g = live_graph_new 4 1
+  live_graph_add_edge g 0 1 0 -1
+  live_graph_add_edge g 1 2 0 -1
+  live_graph_add_edge g 2 0 0 -1
+  // Unreachable self-loop on state 3: must NOT cause a false counterexample!
+  live_graph_add_edge g 3 3 0 -1
+  live_graph_add_init g 0
+  live_graph_add_wf_all g
+  live_graph_seal g
+
+  hit2 = vec_new 4; vec_push hit2 0; vec_push hit2 0; vec_push hit2 1; vec_push hit2 0
+  r_ok = live_check_always_eventually g hit2
+  assert_eq (live_result_status r_ok) LIVE_OK
+
+  // Add shortcut 1 -> 0 (allowing 0 <-> 1 loop avoiding state 2): now `[]<>(s == 2)` FAILS!
+  live_graph_add_edge g 1 0 1 -1
+  live_graph_seal g
+  r_fail = live_check_always_eventually g hit2
+  assert_eq (live_result_status r_fail) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_ALWAYS_EVENTUALLY hit2 hit2 r_fail) 1
+end
+
+test live_emerson_lei_multi_round_cascade
+  // Adversarial 2-round Emerson-Lei cascade:
+  //   SCC C0 = {s0, s1, s2}, Goal = {s3}:
+  //     s0 --tx0(sf)--> s1    (tx0 is taken in C0!)
+  //     s1 --tx1------> s2
+  //     s2 --tx2------> s1
+  //     s2 --tx3------> s0
+  //     s0 --tx4(sf)--> s3    (tx4 enabled at s0, NOT taken in C0!)
+  //     s1 --tx0(sf)--> s3    (tx0 also enabled at s1!)
+  //     s2 --tx2(wf)--> s1    (wf on tx2 prevents stutter at s2)
+  //
+  //   Round 1 on {s0,s1,s2}: tx0 IS taken (s0->s1), tx4 fails SF => prune s0 => {s1, s2}.
+  //   Round 2 on {s1,s2}: tx0 is NO LONGER taken inside {s1,s2} yet enabled at s1 => prune s1 => {s2}.
+  //   Round 3 on {s2}: tx2 is WF-enabled at s2 and not taken inside {s2} => discard {s2} => OK!
+  g = live_graph_new 4 1
+  live_graph_add_edge g 0 1 0 -1
+  live_graph_add_edge g 1 2 1 -1
+  live_graph_add_edge g 2 1 2 -1
+  live_graph_add_edge g 2 0 3 -1
+  live_graph_add_edge g 0 3 4 -1
+  live_graph_add_edge g 1 3 0 -1
+  live_graph_add_sf_tx g 0
+  live_graph_add_sf_tx g 4
+  live_graph_add_wf_tx g 2
+  live_graph_seal g
+
+  p = vec_new 4; vec_push p 1; vec_push p 1; vec_push p 1; vec_push p 0
+  q = vec_new 4; vec_push q 0; vec_push q 0; vec_push q 0; vec_push q 1
+  r = live_check_leads_to g p q
+  assert_eq (live_result_status r) LIVE_OK
+  assert_eq (live_result_prunes r) 2
+  assert ((live_result_sccs r) >= 3)
+end
+
+test live_retriggered_leads_to_and_non_stuttering_mode
+  // 1. Re-triggered `P ~> Q`: init(s0, P=1, Q=0) -> s1(P=0, Q=1) -> s2(P=1, Q=0) <-> s3(P=0, Q=0)
+  //    First trigger s0 IS resolved by s1, but second trigger s2 enters fair cycle s2 <-> s3!
+  g = live_graph_new 4 1
+  live_graph_add_edge g 0 1 0 -1
+  live_graph_add_edge g 1 2 1 -1
+  live_graph_add_edge g 2 3 2 -1
+  live_graph_add_edge g 3 2 3 -1
+  live_graph_add_wf_all g
+  live_graph_seal g
+
+  p = vec_new 4; vec_push p 1; vec_push p 0; vec_push p 1; vec_push p 0
+  q = vec_new 4; vec_push q 0; vec_push q 1; vec_push q 0; vec_push q 0
+  r = live_check_leads_to g p q
+  assert_eq (live_result_status r) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO p q r) 1
+
+  // 2. Non-stuttering mode (`allow_stutter = 0`):
+  //    Single deadlocked state s0 with no self-loop has NO infinite non-stuttering cycle => OK.
+  //    Adding an explicit self-loop (s0 -> s0, tx=0) creates a non-stuttering cycle => FAIL.
+  g2 = live_graph_new 1 1
+  live_graph_set_stutter g2 0
+  live_graph_seal g2
+  p2 = vec_new 1; vec_push p2 0
+  r2_ok = live_check_eventually g2 p2
+  assert_eq (live_result_status r2_ok) LIVE_OK
+
+  live_graph_add_edge g2 0 0 0 -1
+  live_graph_seal g2
+  r2_fail = live_check_eventually g2 p2
+  assert_eq (live_result_status r2_fail) LIVE_FAIL
+  assert_eq (vec_get r2_fail.cycle_txs 0) 0
+  assert_eq (live_verify_lasso g2 LIVE_PROP_EVENTUALLY p2 p2 r2_fail) 1
+end
+
+test live_deep_chain_iterative_tarjan_2000_states
+  // Stress-test iterative (O(1) stack) Tarjan on a 2000-state chain ending in a 2-state cycle
+  n = 2000
+  g = live_graph_new n 1
+  for i in 0..(n - 1)
+    live_graph_add_edge g i (i + 1) 0 -1
+  end
+  // Close 2-cycle at the tail: 1999 -> 1998
+  live_graph_add_edge g (n - 1) (n - 2) 1 -1
+  live_graph_add_wf_all g
+  live_graph_seal g
+
+  p = vec_new n
+  for _i in 0..n
+    vec_push p 0
+  end
+  r = live_check_eventually g p
+  assert_eq (live_result_status r) LIVE_FAIL
+  assert_eq (live_result_stem_len r) (n - 1)
+  assert_eq (live_result_cycle_len r) 3
+  assert_eq (live_verify_lasso g LIVE_PROP_EVENTUALLY p p r) 1
+end
