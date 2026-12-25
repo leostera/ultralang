@@ -16669,6 +16669,516 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
             end
             did_loop_idiom = 1
           end
+        elif lk == (TP_IDIOM_EDIT_MYERS) && em_phase == 0
+          // Myers' 64-bit bit-parallel edit distance fast-path (`q47`, 1 <= va <= 64, 1 <= vb < dp_sz):
+          // Reuses freshly-zeroed `stack_array` `dp[0..255]` as `peq[256]`, 100% in-register inner loop,
+          // exact null-ptr `|va - vb|` fast-path, and falls straight through to exact DP (`TP_IDIOM_EDIT_ROW`)
+          // when `va <= 0 || va > 64 || vb <= 0 || vb >= dp_sz` or single-side null!
+          my_dp = tp_li_arr[idx] & 0xFFFF
+          my_pa = (tp_li_arr[idx] >> 16) & 0xFFFF
+          my_pb = tp_li_aux[idx] & 0xFFFF
+          my_bb = (tp_li_aux[idx] >> 16) & 0xFFFF
+          my_va = tp_li_aux2[idx] & 0xFFFF
+          my_vb = (tp_li_aux2[idx] >> 16) & 0xFFFF
+          my_dp_sz = 0
+          my_sai = -1
+          if n_stack_arr > 0 && def_cnt[my_dp] == 1
+            for sai in 0..idx
+              if stack_arr_sz[sai] >= 256
+                if cv[start_pc + (sai << 2) + 1] == my_dp
+                  my_dp_sz = stack_arr_sz[sai]
+                  my_sai = sai
+                end
+              end
+            end
+          end
+          my_fresh = 0
+          if my_dp_sz >= 256 && my_sai >= 0
+            my_fresh = 1
+            for ti in (my_sai + 1)..idx
+              if is_target[ti] != 0; my_fresh = 0; break; end
+              tp_ti = start_pc + (ti << 2)
+              top_ti = cv[tp_ti]
+              if cv[tp_ti + 1] == my_dp || cv[tp_ti + 2] == my_dp || cv[tp_ti + 3] == my_dp || top_ti == 29 || top_ti == 43 || top_ti == 44 || top_ti == 64
+                my_fresh = 0; break
+              end
+            end
+          end
+          if my_fresh != 0
+            r_va = __na_load_op na my_va 9 (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_va != 9; __na_mov_reg code 9 r_va; end
+            r_vb = __na_load_op na my_vb 10 (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_vb != 10; __na_mov_reg code 10 r_vb; end
+            // Guard: 1 <= va <= 64 && 1 <= vb < my_dp_sz
+            arm64_sub_imm code 0 9 1
+            arm64_cmp_imm code 0 63
+            j_my_fb1 = bytes_len code
+            arm64_b_cond code 8 0 // b.hi fallback (catches va <= 0 and va > 64!)
+            arm64_cmp_imm code 10 1
+            j_my_fb2 = bytes_len code
+            arm64_b_cond code 11 0 // b.lt fallback
+            arm64_mov_imm64 code 0 my_dp_sz
+            arm64_cmp code 10 0
+            j_my_fb3 = bytes_len code
+            arm64_b_cond code 10 0 // b.ge fallback
+
+            // Stash va -> d3, vb -> d4, dp -> d0, p_a -> d1, p_b_raw -> d5, p_b + base_b -> d2
+            arm64_fmov_d_x code 3 9
+            arm64_fmov_d_x code 4 10
+            r_dp_m = __na_load_op na my_dp 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+            arm64_fmov_d_x code 0 r_dp_m
+            r_pa_m = __na_load_op na my_pa 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+            arm64_fmov_d_x code 1 r_pa_m
+            r_pb_m = __na_load_op na my_pb 11 (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_pb_m != 11; __na_mov_reg code 11 r_pb_m; end
+            arm64_fmov_d_x code 5 11
+            r_bb_m = __na_load_op na my_bb 12 (-1) const_seen const_val const_gen reg_of_slot slot_off
+            arm64_add code 12 11 r_bb_m
+            arm64_fmov_d_x code 2 12
+
+            // Null checks: if both null -> |va - vb|; if single-side null -> fallback exact DP
+            j_my_pan = bytes_len code
+            arm64_cbz code r_pa_m 0
+            j_my_pbn = bytes_len code
+            arm64_cbz code 11 0
+
+            // Save x1..x6 and run Myers' 64-bit bit-parallel edit distance!
+            arm64_stp_pre code 1 2 31 (-16)
+            arm64_stp_pre code 3 4 31 (-16)
+            arm64_stp_pre code 5 6 31 (-16)
+            arm64_fmov_x_d code 10 0 // x10 = dp (peq[0..255], freshly zeroed!)
+            arm64_fmov_x_d code 9 1  // x9 = p_a
+            arm64_fmov_x_d code 4 3  // x4 = score = va
+            __na_mov_reg code 11 4   // x11 = va (loop counter)
+
+            // Step 1: Build peq[p_a[i]] |= (1 << i) for i in 0..va-1
+            arm64_movz code 5 1 0    // x5 = bit = 1
+            my_peq_lp = bytes_len code
+            _na_ldrb_post1 code 0 9
+            arm64_emit code (0xF8607800 | (0 << 16) | (10 << 5) | 6) // ldr x6, [x10, x0, lsl #3]
+            arm64_orr code 6 6 5
+            arm64_emit code (0xF8207800 | (0 << 16) | (10 << 5) | 6) // str x6, [x10, x0, lsl #3]
+            arm64_lsl_imm code 5 5 1
+            arm64_sub_imm code 11 11 1
+            arm64_cbnz code 11 (my_peq_lp - (bytes_len code))
+
+            // Step 2: hib = 1 << (va - 1), pv = -1, mv = 0, x9 = p_b + base_b, x11 = vb
+            arm64_sub_imm code 0 4 1
+            arm64_movz code 3 1 0
+            arm64_lsl code 3 3 0      // x3 = hib = 1 << (va - 1)
+            arm64_mov_imm64 code 1 (-1) // x1 = pv = ~0
+            arm64_movz code 2 0 0     // x2 = mv = 0
+            arm64_fmov_x_d code 9 2   // x9 = p_b + base_b
+            arm64_fmov_x_d code 11 4  // x11 = vb
+
+            my_lp = bytes_len code
+            _na_ldrb_post1 code 0 9                                  // w0 = *p_b++
+            arm64_emit code (0xF8607800 | (0 << 16) | (10 << 5) | 5) // x5 = eq = peq[c]
+            arm64_orr code 6 5 2                                     // x6 = xv = eq | mv
+            arm64_and code 0 5 1                                     // x0 = eq & pv
+            arm64_add code 0 0 1                                     // x0 = (eq & pv) + pv
+            arm64_eor code 0 0 1                                     // x0 = ((eq & pv) + pv) ^ pv
+            arm64_orr code 5 0 5                                     // x5 = xh = ... | eq
+            arm64_orr code 0 5 1                                     // x0 = xh | pv
+            arm64_emit code (0xAA200000 | (0 << 16) | (2 << 5) | 12) // x12 = ph = mv | ~(xh | pv)
+            arm64_and code 5 1 5                                     // x5 = mh = pv & xh
+            arm64_tst code 12 3                                      // ph & hib
+            __na_csinc code 4 4 4 0                                  // cinc x4, x4, ne (if ph & hib: score += 1)
+            arm64_tst code 5 3                                       // mh & hib
+            arm64_sub_imm code 0 4 1
+            arm64_csel code 4 0 4 1                                  // csel x4, x0, x4, ne (if mh & hib: score -= 1)
+            arm64_lsl_imm code 12 12 1
+            arm64_add_imm code 12 12 1                               // ph = (ph << 1) | 1
+            arm64_lsl_imm code 5 5 1                                 // mh = mh << 1
+            arm64_orr code 0 6 12                                    // xv | ph
+            arm64_emit code (0xAA200000 | (0 << 16) | (5 << 5) | 1)  // pv = mh | ~(xv | ph)
+            arm64_and code 2 12 6                                    // mv = ph & xv
+            arm64_sub_imm code 11 11 1
+            arm64_cbnz code 11 (my_lp - (bytes_len code))
+
+            // Write dp[vb] = score, restore x1..x6, jump directly to li_exit (LD64 res = dp[vb]; RET)
+            arm64_fmov_x_d code 11 4
+            arm64_emit code (0xF8207800 | (11 << 16) | (10 << 5) | 4) // str x4, [x10, x11, lsl #3]
+            arm64_ldp_post code 5 6 31 16
+            arm64_ldp_post code 3 4 31 16
+            arm64_ldp_post code 1 2 31 16
+            vec_push fix_off (bytes_len code)
+            vec_push fix_tgt li_exit
+            vec_push fix_kind 0
+            vec_push fix_reg 0
+            arm64_b code 0
+
+            // Null p_a path: if p_b == 0 too -> dp[vb] = |va - vb| -> jump li_exit; else fallback
+            arm64_patch_cbz code j_my_pan r_pa_m (bytes_len code)
+            arm64_fmov_x_d code 11 5
+            j_my_one_n = bytes_len code
+            arm64_cbnz code 11 0 // single-side null -> fallback exact DP
+            arm64_fmov_x_d code 9 3
+            arm64_fmov_x_d code 10 4
+            arm64_subs code 0 9 10
+            arm64_sub code 11 10 9
+            arm64_csel code 0 11 0 11 // x0 = |va - vb|
+            arm64_fmov_x_d code 11 0  // x11 = dp
+            arm64_emit code (0xF8207800 | (10 << 16) | (11 << 5) | 0) // str x0, [dp, vb, lsl #3]
+            vec_push fix_off (bytes_len code)
+            vec_push fix_tgt li_exit
+            vec_push fix_kind 0
+            vec_push fix_reg 0
+            arm64_b code 0
+
+            // Fallback label -> update pc_offs[idx] so init loop backedge lands here (NOT Myers!)
+            my_fb = bytes_len code
+            arm64_patch_b_cond code j_my_fb1 8 my_fb
+            arm64_patch_b_cond code j_my_fb2 11 my_fb
+            arm64_patch_b_cond code j_my_fb3 10 my_fb
+            arm64_patch_cbz code j_my_pbn 11 my_fb
+            arm64_patch_cbnz code j_my_one_n 11 my_fb
+            pc_offs[idx] = my_fb
+            cache_slot = (-1)
+            __na_st_clear na
+          end
+        elif lk == (TP_IDIOM_LCP_SCAN_MAX)
+          // 16B NEON first-byte filter + 8B SWAR LCP max scan (`q41 common`), 100% null-safe!
+          lsm_best = tp_li_op[idx] & 0xFFFF
+          lsm_pa = tp_li_arr[idx] & 0xFFFF
+          lsm_pb = (tp_li_arr[idx] >> 16) & 0xFFFF
+          lsm_oa = tp_li_aux[idx] & 0xFFFF
+          lsm_la = (tp_li_aux[idx] >> 16) & 0xFFFF
+          lsm_lb = tp_li_aux2[idx] & 0xFFFF
+          lsm_same_p = if lsm_pa == lsm_pb then 1 else 0 end
+
+          r_vj = __na_load_op na j_s 9 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_vj != 9; __na_mov_reg code 9 r_vj; end
+          r_ej = __na_load_op na e_s 10 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_ej != 10; __na_mov_reg code 10 r_ej; end
+          arm64_cmp code 9 10
+          j_lsm_done = bytes_len code
+          arm64_b_cond code 10 0 // b.ge done (0 iterations -> nothing changes)
+
+          // Load best -> x12, ensure best = max(best, 0) since vk=0 runs on every iter
+          r_bst = __na_load_op na lsm_best 12 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_bst != 12; __na_mov_reg code 12 r_bst; end
+          arm64_cmp_imm code 12 0
+          arm64_csel code 12 31 12 11 // csel x12, xzr, x12, lt -> x12 = max(best, 0)
+
+          // Compute rem_a = lim_a - off_a; if rem_a <= best -> skip entire vj loop!
+          r_oa = __na_load_op na lsm_oa 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          r_la = __na_load_op na lsm_la 11 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          arm64_sub code 11 r_la r_oa // x11 = rem_a
+          arm64_cmp code 11 12
+          j_lsm_skip_all = bytes_len code
+          arm64_b_cond code 13 0 // b.le store_res
+
+          // Compute scan_end = min(e_s, lim_b); if vj >= scan_end -> store_res
+          r_lb = __na_load_op na lsm_lb 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          arm64_fmov_d_x code 6 r_lb // d6 = lim_b
+          arm64_cmp code r_lb 10
+          arm64_csel code 10 r_lb 10 11 // x10 = scan_end = min(e_s, lim_b)
+          arm64_cmp code 9 10
+          j_lsm_skip_se = bytes_len code
+          arm64_b_cond code 10 0 // b.ge store_res
+
+          // Stash vj -> d4, scan_end -> d5, rem_a -> d3, p_a -> d0, off_a -> d2, p_b -> d1
+          arm64_fmov_d_x code 4 9
+          arm64_fmov_d_x code 5 10
+          arm64_fmov_d_x code 3 11
+          r_oa2 = __na_load_op na lsm_oa 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          arm64_fmov_d_x code 2 r_oa2
+          r_pa = __na_load_op na lsm_pa 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          arm64_fmov_d_x code 0 r_pa
+          r_pb = if lsm_same_p != 0 then r_pa else (__na_load_op na lsm_pb 0 (-1) const_seen const_val const_gen reg_of_slot slot_off) end
+          arm64_fmov_d_x code 1 r_pb
+
+          arm64_stp_pre code 1 2 31 (-16)
+          arm64_stp_pre code 3 4 31 (-16)
+          arm64_stp_pre code 5 6 31 (-16)
+          arm64_fmov_x_d code 1 0 // x1 = p_a
+          arm64_fmov_x_d code 2 1 // x2 = p_b
+          arm64_fmov_x_d code 3 3 // x3 = rem_a
+          arm64_fmov_x_d code 4 4 // x4 = vj
+          arm64_fmov_x_d code 5 5 // x5 = scan_end
+          arm64_fmov_x_d code 6 6 // x6 = lim_b
+          arm64_fmov_x_d code 0 2 // x0 = off_a
+
+          // Null pointer checks:
+          j_lsm_na = bytes_len code
+          arm64_cbz code 1 0
+          j_lsm_nb = (-1)
+          if lsm_same_p == 0
+            j_lsm_nb = bytes_len code
+            arm64_cbz code 2 0
+          end
+          arm64_add code 1 1 0 // x1 = p_a + off_a (non-null!)
+
+          // Hoist c0 = p_a[off_a] -> v25.16b, cb = p_a[off_a + best] -> v27.16b,
+          // and tighten simd_end (x5) = min(scan_end, lim_b - best)!
+          // Soundness: rem_a > best guarantees off_a + best < lim_a, and any vj >= lim_b - best
+          // has LCP <= lim_b - vj <= best so it can never strictly improve best!
+          arm64_ldrb code 0 1 0
+          arm64_emit code (0x4E010C00 | (0 << 5) | 25) // dup v25.16b, w0
+          arm64_emit code (0x38606800 | (12 << 16) | (1 << 5) | 0) // ldrb w0, [x1, x12]
+          arm64_emit code 0x4E010C1B                   // dup v27.16b, w0
+          arm64_sub code 0 6 12                        // lim_b - best
+          arm64_cmp code 0 5
+          arm64_csel code 5 0 5 11                     // x5 = simd_end = min(scan_end, lim_b - best)
+
+          // 16B NEON 2-byte (`0` and `best`) SIMD filter loop while (simd_end - vj) >= 16
+          arm64_sub code 0 5 4
+          arm64_cmp_imm code 0 16
+          j_lsm_lt16 = bytes_len code
+          arm64_b_cond code 11 0 // b.lt tail
+
+          lsm_lp16 = bytes_len code
+          arm64_add code 9 2 4             // x9 = p_b + vj
+          arm64_emit code 0x3DC00138       // ldr q24, [x9]
+          arm64_add code 9 9 12            // x9 = p_b + vj + best
+          arm64_emit code 0x3DC0013C       // ldr q28, [x9]
+          arm64_emit code 0x6E398F18       // cmeq v24.16b, v24.16b, v25.16b
+          arm64_emit code 0x6E3B8F9C       // cmeq v28.16b, v28.16b, v27.16b
+          arm64_emit code 0x4E3C1F18       // and  v24.16b, v24.16b, v28.16b
+          arm64_emit code 0x0F0C8718       // shrn v24.8b, v24.8h, #4
+          arm64_emit code 0x9E66030B       // fmov x11, d24
+          j_lsm_next16 = bytes_len code
+          arm64_cbz code 11 0
+
+          // Iterate set 4-bit nibbles in x11
+          lsm_hit_lp = bytes_len code
+          arm64_emit code 0xDAC00160       // rbit x0, x11
+          arm64_emit code 0xDAC01000       // clz  x0, x0 (x0 = lane * 4)
+          arm64_lsr_imm code 9 0 2         // x9 = lane (0..15)
+          arm64_movz code 10 15 0
+          arm64_lsl code 10 10 0
+          arm64_emit code (0x8A200000 | (10 << 16) | (11 << 5) | 11) // bic x11, x11, x10
+          arm64_add code 9 4 9             // x9 = cand_j = vj + lane
+          arm64_sub code 10 6 9            // x10 = lim_b - cand_j
+          arm64_cmp code 3 10
+          arm64_csel code 10 3 10 11       // x10 = rem = min(rem_a, lim_b - cand_j)
+          arm64_cmp code 10 12
+          j_lsm_hskip = bytes_len code
+          arm64_b_cond code 13 0           // b.le hit_next (rem <= best!)
+
+          // Save mask (x11) -> d0, rem_orig (x10) -> d1; advance past matched byte 0
+          arm64_fmov_d_x code 0 11
+          arm64_fmov_d_x code 1 10
+          arm64_add code 9 2 9
+          arm64_add_imm code 9 9 1         // x9 = p_b + cand_j + 1
+          arm64_add_imm code 11 1 1        // x11 = p_a + off_a + 1
+          arm64_sub_imm code 10 10 1       // x10 = rem - 1
+          // 8-byte SWAR LCP
+          arm64_cmp_imm code 10 8
+          j_lsm_hlt8 = bytes_len code
+          arm64_b_cond code 11 0
+          lsm_hlp8 = bytes_len code
+          arm64_emit code 0xFC408538       // ldr d24, [x9], #8
+          arm64_emit code 0xFC40857A       // ldr d26, [x11], #8
+          arm64_emit code 0x2E3A1F18       // eor v24.8b, v24.8b, v26.8b
+          arm64_emit code 0x9E660300       // fmov x0, d24
+          j_lsm_hd8 = bytes_len code
+          arm64_cbnz code 0 0
+          arm64_sub_imm code 10 10 8
+          arm64_cmp_imm code 10 8
+          arm64_b_cond code 10 (lsm_hlp8 - (bytes_len code))
+          arm64_patch_b_cond code j_lsm_hlt8 11 (bytes_len code)
+          // 1-byte tail
+          j_lsm_htz = bytes_len code
+          arm64_cbz code 10 0
+          arm64_fmov_d_x code 2 12
+          lsm_htlp = bytes_len code
+          _na_ldrb_post1 code 0 9
+          _na_ldrb_post1 code 12 11
+          arm64_cmp code 0 12
+          j_lsm_htne = bytes_len code
+          arm64_b_cond code 1 0
+          arm64_sub_imm code 10 10 1
+          arm64_cbnz code 10 (lsm_htlp - (bytes_len code))
+          arm64_patch_b_cond code j_lsm_htne 1 (bytes_len code)
+          arm64_fmov_x_d code 12 2
+          j_lsm_h_end = bytes_len code
+          arm64_b code 0
+
+          // 8B diff found in x0 -> matching bytes = (rbit+clz) >> 3
+          arm64_patch_cbnz code j_lsm_hd8 0 (bytes_len code)
+          arm64_emit code 0xDAC00000       // rbit x0, x0
+          arm64_emit code 0xDAC01000       // clz  x0, x0
+          arm64_lsr_imm code 0 0 3         // x0 = matched bytes (0..7)
+          arm64_sub code 10 10 0           // rem_left -= matched bytes
+
+          lsm_hcommit = bytes_len code
+          arm64_patch_cbz code j_lsm_htz 10 lsm_hcommit
+          arm64_patch_b code j_lsm_h_end lsm_hcommit
+          arm64_fmov_x_d code 0 1          // x0 = rem_orig
+          arm64_sub code 0 0 10            // x0 = k = rem_orig - rem_left
+          arm64_cmp code 0 12
+          j_lsm_no_upd = bytes_len code
+          arm64_b_cond code 13 0           // b.le no_upd
+          __na_mov_reg code 12 0           // best = k (strictly increased!)
+          arm64_cmp code 12 3
+          j_lsm_hit_max = bytes_len code
+          arm64_b_cond code 10 0           // b.ge hot_done (reached rem_a!)
+          arm64_emit code (0x38606800 | (12 << 16) | (1 << 5) | 0) // ldrb w0, [x1, x12]
+          arm64_emit code 0x4E010C1B       // dup v27.16b, w0
+          arm64_sub code 0 6 12            // lim_b - best
+          arm64_cmp code 0 5
+          arm64_csel code 5 0 5 11         // simd_end = min(simd_end, lim_b - best)
+          arm64_patch_b_cond code j_lsm_no_upd 13 (bytes_len code)
+          arm64_fmov_x_d code 11 0         // restore mask -> x11
+
+          arm64_patch_b_cond code j_lsm_hskip 13 (bytes_len code)
+          arm64_cbnz code 11 (lsm_hit_lp - (bytes_len code))
+
+          arm64_patch_cbz code j_lsm_next16 11 (bytes_len code)
+          arm64_add_imm code 4 4 16
+          arm64_sub code 0 5 4
+          arm64_cmp_imm code 0 16
+          arm64_b_cond code 10 (lsm_lp16 - (bytes_len code))
+          arm64_patch_b_cond code j_lsm_lt16 11 (bytes_len code)
+
+          // Scalar tail for remaining < 16 vj positions
+          arm64_cmp code 4 5
+          j_lsm_tdone = bytes_len code
+          arm64_b_cond code 10 0
+          arm64_ldrb code 11 1 0           // x11 = c0 = p_a[off_a]
+          lsm_tlp = bytes_len code
+          arm64_emit code (0x38606800 | (4 << 16) | (2 << 5) | 0) // ldrb w0, [x2, x4]
+          arm64_cmp code 0 11
+          j_lsm_tskip = bytes_len code
+          arm64_b_cond code 1 0
+          arm64_sub code 10 6 4            // lim_b - vj
+          arm64_cmp code 3 10
+          arm64_csel code 10 3 10 11       // rem = min(rem_a, lim_b - vj)
+          arm64_cmp code 10 12
+          j_lsm_tskip2 = bytes_len code
+          arm64_b_cond code 13 0
+          arm64_movz code 9 1 0            // k = 1
+          arm64_fmov_d_x code 2 12         // save best -> d2
+          lsm_t_in = bytes_len code
+          arm64_cmp code 9 10
+          j_lsm_tin_d = bytes_len code
+          arm64_b_cond code 10 0
+          arm64_add code 0 4 9             // vj + k
+          arm64_emit code (0x38606800 | (0 << 16) | (2 << 5) | 0)   // ldrb w0, [x2, x0]
+          arm64_emit code (0x38606800 | (9 << 16) | (1 << 5) | 12)  // ldrb w12, [x1, x9]
+          arm64_cmp code 0 12
+          j_lsm_tin_ne = bytes_len code
+          arm64_b_cond code 1 0
+          arm64_add_imm code 9 9 1
+          arm64_b code (lsm_t_in - (bytes_len code))
+
+          arm64_patch_b_cond code j_lsm_tin_d 10 (bytes_len code)
+          arm64_patch_b_cond code j_lsm_tin_ne 1 (bytes_len code)
+          arm64_fmov_x_d code 12 2         // restore best
+          arm64_cmp code 9 12
+          arm64_csel code 12 9 12 12
+          arm64_patch_b_cond code j_lsm_tskip 1 (bytes_len code)
+          arm64_patch_b_cond code j_lsm_tskip2 13 (bytes_len code)
+          arm64_add_imm code 4 4 1
+          arm64_cmp code 4 5
+          arm64_b_cond code 11 (lsm_tlp - (bytes_len code))
+          arm64_patch_b_cond code j_lsm_tdone 10 (bytes_len code)
+          j_lsm_hot_done = bytes_len code
+          arm64_b code 0
+
+          // Null fallback inside x1..x6 frame:
+          arm64_patch_cbz code j_lsm_na 1 (bytes_len code)
+          j_lsm_na_nz = (-1)
+          if lsm_same_p == 0
+            j_lsm_na_nz = bytes_len code
+            arm64_cbnz code 2 0
+          end
+          // Both null: max LCP is min(rem_a, lim_b - vj_init)
+          arm64_sub code 0 6 4
+          arm64_cmp code 3 0
+          arm64_csel code 0 3 0 11
+          arm64_cmp code 0 12
+          arm64_csel code 12 0 12 12
+          j_lsm_nboth_d = bytes_len code
+          arm64_b code 0
+
+          if lsm_same_p == 0
+            // One side null: scan non-null side for runs of 0 bytes
+            arm64_patch_cbnz code j_lsm_na_nz 2 (bytes_len code)
+            // p_a == 0, p_b != 0: for each vj in vj..scan_end, count leading 0s in p_b[vj..] up to min(rem_a, lim_b - vj)
+            lsm_n_pa0 = bytes_len code
+            arm64_sub code 10 6 4
+            arm64_cmp code 3 10
+            arm64_csel code 10 3 10 11
+            arm64_movz code 9 0 0
+            arm64_add code 11 2 4
+            lsm_n_pa0_in = bytes_len code
+            arm64_cmp code 9 10
+            j_lsm_npa0_d = bytes_len code
+            arm64_b_cond code 10 0
+            _na_ldrb_post1 code 0 11
+            j_lsm_npa0_nz = bytes_len code
+            arm64_cbnz code 0 0
+            arm64_add_imm code 9 9 1
+            arm64_b code (lsm_n_pa0_in - (bytes_len code))
+            arm64_patch_b_cond code j_lsm_npa0_d 10 (bytes_len code)
+            arm64_patch_cbnz code j_lsm_npa0_nz 0 (bytes_len code)
+            arm64_cmp code 9 12
+            arm64_csel code 12 9 12 12
+            arm64_add_imm code 4 4 1
+            arm64_cmp code 4 5
+            arm64_b_cond code 11 (lsm_n_pa0 - (bytes_len code))
+            j_lsm_npa0_done = bytes_len code
+            arm64_b code 0
+
+            arm64_patch_cbz code j_lsm_nb 2 (bytes_len code)
+            // p_a != 0, p_b == 0: leading 0s of p_a[off_a..] capped by min(rem_a, lim_b - vj_init)
+            arm64_add code 11 1 0
+            arm64_sub code 10 6 4
+            arm64_cmp code 3 10
+            arm64_csel code 10 3 10 11
+            arm64_movz code 9 0 0
+            lsm_n_pb0_in = bytes_len code
+            arm64_cmp code 9 10
+            j_lsm_npb0_d = bytes_len code
+            arm64_b_cond code 10 0
+            _na_ldrb_post1 code 0 11
+            j_lsm_npb0_nz = bytes_len code
+            arm64_cbnz code 0 0
+            arm64_add_imm code 9 9 1
+            arm64_b code (lsm_n_pb0_in - (bytes_len code))
+            arm64_patch_b_cond code j_lsm_npb0_d 10 (bytes_len code)
+            arm64_patch_cbnz code j_lsm_npb0_nz 0 (bytes_len code)
+            arm64_cmp code 9 12
+            arm64_csel code 12 9 12 12
+            arm64_patch_b code j_lsm_npa0_done (bytes_len code)
+          end
+
+          arm64_patch_b code j_lsm_hot_done (bytes_len code)
+          arm64_patch_b_cond code j_lsm_hit_max 10 (bytes_len code)
+          arm64_patch_b code j_lsm_nboth_d (bytes_len code)
+          arm64_ldp_post code 5 6 31 16
+          arm64_ldp_post code 3 4 31 16
+          arm64_ldp_post code 1 2 31 16
+
+          lsm_store = bytes_len code
+          arm64_patch_b_cond code j_lsm_skip_all 13 lsm_store
+          arm64_patch_b_cond code j_lsm_skip_se 10 lsm_store
+          if reg_of_slot[lsm_best] >= 0
+            __na_mov_reg code reg_of_slot[lsm_best] 12
+          else
+            __na_store_sp code 12 slot_off[lsm_best]
+          end
+          r_e2_lsm = __na_load_op na e_s 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if reg_of_slot[j_s] >= 0
+            __na_mov_reg code reg_of_slot[j_s] r_e2_lsm
+          else
+            __na_store_sp code r_e2_lsm slot_off[j_s]
+          end
+          arm64_patch_b_cond code j_lsm_done 10 (bytes_len code)
+          cache_slot = (-1)
+          __na_st_clear na
+          const_gen += 1
+          const_seen[j_s] = 0; const_seen[lsm_best] = 0
+          u32_gen[j_s] = 0; u32_gen[lsm_best] = 0
+          nn_gen[j_s] = 0; nn_gen[lsm_best] = 0
+          while idx < (li_exit - 1)
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+          did_loop_idiom = 1
         elif lk == (TP_IDIOM_FILL_U32)
           dst_s = tp_li_arr[idx]
           val_s = tp_li_aux[idx]

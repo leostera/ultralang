@@ -15442,6 +15442,55 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
             x64_add_rr code (X64_RDI) (X64_RSI) // rdi = &arr[j - step]
             __nx_mov_ri code (X64_R10) mp_m
 
+            // When mp_m <= 0x3FFFFFFF && step >= 4 && count >= 4: 4x SSE2 (2 x 2 i64) branchless
+            // `(a + b) % M` using baseline SSE2 `paddq + pcmpgtd + pand + psubq`!
+            // Soundness: divmagic proved 0 <= arr[j], arr[j-step] < mp_m <= 0x3FFFFFFF,
+            // so upper 32 bits are 0 and 0 <= s <= 0x7FFFFFFC fits in signed i32!
+            if mp_m > 0 && mp_m <= 0x3FFFFFFF
+              x64_cmp_ri32 code (X64_RDX) 4
+              j_mp_s4 = x64_jcc_rel32 code (X64_CC_L) 0
+              x64_cmp_ri32 code (X64_RCX) 4
+              j_mp_lt4 = x64_jcc_rel32 code (X64_CC_L) 0
+              x64_mov_rr code (X64_RAX) (X64_R10)
+              x64_sub_ri32 code (X64_RAX) 1
+              x64_movq_xmm_r64 code 5 (X64_RAX)
+              // punpcklqdq xmm5, xmm5 (66 0F 6C ED) -> [M-1, 0, M-1, 0]
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0x6C; bytes_push_u8 code 0xED
+              x64_movq_xmm_r64 code 6 (X64_R10)
+              // punpcklqdq xmm6, xmm6 (66 0F 6C F6) -> [M, 0, M, 0]
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0x6C; bytes_push_u8 code 0xF6
+              mp_lp4 = bytes_len code
+              x64_movdqu_load code 0 (X64_RSI) 0
+              x64_movdqu_load code 2 (X64_RSI) 16
+              x64_movdqu_load code 1 (X64_RDI) 0
+              x64_movdqu_load code 3 (X64_RDI) 16
+              // paddq xmm0, xmm1; paddq xmm2, xmm3
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0xD4; bytes_push_u8 code 0xC1
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0xD4; bytes_push_u8 code 0xD3
+              // movdqa xmm4, xmm0; movdqa xmm7, xmm2
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0x6F; bytes_push_u8 code 0xE0
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0x6F; bytes_push_u8 code 0xFA
+              // pcmpgtd xmm4, xmm5; pcmpgtd xmm7, xmm5
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0x66; bytes_push_u8 code 0xE5
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0x66; bytes_push_u8 code 0xFD
+              // pand xmm4, xmm6; pand xmm7, xmm6
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0xDB; bytes_push_u8 code 0xE6
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0xDB; bytes_push_u8 code 0xFE
+              // psubq xmm0, xmm4; psubq xmm2, xmm7
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0xFB; bytes_push_u8 code 0xC4
+              bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0xFB; bytes_push_u8 code 0xD7
+              x64_movdqu_store code (X64_RSI) 0 0
+              x64_movdqu_store code (X64_RSI) 16 2
+              x64_add_ri32 code (X64_RSI) 32
+              x64_add_ri32 code (X64_RDI) 32
+              x64_sub_ri32 code (X64_RCX) 4
+              x64_cmp_ri32 code (X64_RCX) 4
+              j_mp_b4 = x64_jcc_rel32 code (X64_CC_GE) 0
+              x64_patch_rel32 code j_mp_b4 mp_lp4
+              x64_patch_rel32 code j_mp_lt4 (bytes_len code)
+              x64_patch_rel32 code j_mp_s4 (bytes_len code)
+            end
+
             // When step >= 2 && count >= 2: 2x unrolled dual-element pointer-induction loop!
             x64_cmp_ri32 code (X64_RDX) 2
             j_mp_s1 = x64_jcc_rel32 code (X64_CC_L) 0
@@ -16351,6 +16400,583 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
             end
             did_loop_idiom = 1
           end
+        elif lk == (TP_IDIOM_EDIT_MYERS) && em_phase == 0
+          // Myers' 64-bit bit-parallel edit distance fast-path (`q47`, 1 <= va <= 64, 1 <= vb < dp_sz):
+          // Reuses freshly-zeroed `stack_array` `dp[0..255]` as `peq[256]`, 100% in-register inner loop,
+          // exact null-ptr `|va - vb|` fast-path, and falls straight through to exact DP (`TP_IDIOM_EDIT_ROW`)
+          // when `va <= 0 || va > 64 || vb <= 0 || vb >= dp_sz` or single-side null!
+          my_dp = tp_li_arr[idx] & 0xFFFF
+          my_pa = (tp_li_arr[idx] >> 16) & 0xFFFF
+          my_pb = tp_li_aux[idx] & 0xFFFF
+          my_bb = (tp_li_aux[idx] >> 16) & 0xFFFF
+          my_va = tp_li_aux2[idx] & 0xFFFF
+          my_vb = (tp_li_aux2[idx] >> 16) & 0xFFFF
+          my_dp_sz = 0
+          my_sai = -1
+          if n_stack_arr > 0 && def_cnt[my_dp] == 1
+            for sai in 0..idx
+              if stack_arr_sz[sai] >= 256
+                if cv[start_pc + (sai << 2) + 1] == my_dp
+                  my_dp_sz = stack_arr_sz[sai]
+                  my_sai = sai
+                end
+              end
+            end
+          end
+          my_fresh = 0
+          if my_dp_sz >= 256 && my_sai >= 0
+            my_fresh = 1
+            for ti in (my_sai + 1)..idx
+              if is_target[ti] != 0; my_fresh = 0; break; end
+              tp_ti = start_pc + (ti << 2)
+              top_ti = cv[tp_ti]
+              if cv[tp_ti + 1] == my_dp || cv[tp_ti + 2] == my_dp || cv[tp_ti + 3] == my_dp || top_ti == 29 || top_ti == 43 || top_ti == 44 || top_ti == 64
+                my_fresh = 0; break
+              end
+            end
+          end
+          if my_fresh != 0
+            // Load all operands using only RAX/RCX/RDX before pushing RSI/RDI/R8..R11/RBX!
+            r_mva = __nx_load_op_ro nx my_va (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_mva != (X64_RAX); x64_mov_rr code (X64_RAX) r_mva; end
+            r_mvb = __nx_load_op_ro nx my_vb (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_mvb != (X64_RCX); x64_mov_rr code (X64_RCX) r_mvb; end
+            // Guard: 1 <= va <= 64 && 1 <= vb < my_dp_sz
+            x64_mov_rr code (X64_RDX) (X64_RAX)
+            x64_sub_ri32 code (X64_RDX) 1
+            x64_cmp_ri32 code (X64_RDX) 63
+            j_my_fb1 = x64_jcc_rel32 code (X64_CC_A) 0
+            x64_cmp_ri32 code (X64_RCX) 1
+            j_my_fb2 = x64_jcc_rel32 code (X64_CC_L) 0
+            x64_cmp_ri32 code (X64_RCX) my_dp_sz
+            j_my_fb3 = x64_jcc_rel32 code (X64_CC_GE) 0
+
+            // Stash va->xmm3, vb->xmm4, dp->xmm0, p_a->xmm1, p_b_raw->xmm5, p_b+base_b->xmm2
+            x64_movq_xmm_r64 code 3 (X64_RAX)
+            x64_movq_xmm_r64 code 4 (X64_RCX)
+            r_mdp = __nx_load_op_ro nx my_dp (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_movq_xmm_r64 code 0 r_mdp
+            r_mpa = __nx_load_op_ro nx my_pa (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_mpa != (X64_RAX); x64_mov_rr code (X64_RAX) r_mpa; end
+            x64_movq_xmm_r64 code 1 (X64_RAX)
+            r_mpb = __nx_load_op_ro nx my_pb (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_mpb != (X64_RCX); x64_mov_rr code (X64_RCX) r_mpb; end
+            x64_movq_xmm_r64 code 5 (X64_RCX)
+            r_mbb = __nx_load_op_ro nx my_bb (X64_RDX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if r_mbb != (X64_RDX); x64_mov_rr code (X64_RDX) r_mbb; end
+            x64_add_rr code (X64_RDX) (X64_RCX)
+            x64_movq_xmm_r64 code 2 (X64_RDX)
+
+            // Null checks: p_a in RAX, p_b in RCX
+            x64_test_rr code (X64_RAX) (X64_RAX)
+            j_my_pan = x64_jcc_rel32 code (X64_CC_E) 0
+            x64_test_rr code (X64_RCX) (X64_RCX)
+            j_my_pbn = x64_jcc_rel32 code (X64_CC_E) 0
+
+            // Save RSI, RDI, R8, R9, R10, R11, RBX
+            x64_push_r code (X64_RSI)
+            x64_push_r code (X64_RDI)
+            x64_push_r code (X64_R8)
+            x64_push_r code (X64_R9)
+            x64_push_r code (X64_R10)
+            x64_push_r code (X64_R11)
+            x64_push_r code (X64_RBX)
+
+            x64_movq_r64_xmm code (X64_RDI) 0 // rdi = dp (peq[0..255], freshly zeroed!)
+            x64_movq_r64_xmm code (X64_RSI) 1 // rsi = p_a
+            x64_movq_r64_xmm code (X64_R11) 3 // r11 = score = va
+            x64_mov_rr code (X64_RDX) (X64_R11) // rdx = va (counter)
+
+            // Step 1: Build peq[p_a[i]] |= (1 << i)
+            x64_mov_ri32 code (X64_RCX) 1     // rcx = bit = 1
+            my_peq_lp = bytes_len code
+            x64_load_u8 code (X64_RAX) (X64_RSI) 0
+            x64_load_i64_idx8 code (X64_RBX) (X64_RDI) (X64_RAX)
+            x64_or_rr code (X64_RBX) (X64_RCX)
+            x64_store_i64_idx8 code (X64_RDI) (X64_RAX) (X64_RBX)
+            x64_shl_imm code (X64_RCX) 1
+            x64_add_ri32 code (X64_RSI) 1
+            x64_sub_ri32 code (X64_RDX) 1
+            j_my_plp = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_patch_rel32 code j_my_plp my_peq_lp
+
+            // Step 2: r10 = hib = 1 << (va - 1), r8 = pv = -1, r9 = mv = 0, rsi = p_b + base_b, rdx = vb
+            x64_mov_rr code (X64_RCX) (X64_R11)
+            x64_sub_ri32 code (X64_RCX) 1
+            x64_mov_ri32 code (X64_R10) 1
+            x64_shl_cl code (X64_R10)          // r10 = hib = 1 << (va - 1)
+            x64_mov_ri64 code (X64_R8) (-1)    // r8 = pv = ~0
+            x64_xor_rr code (X64_R9) (X64_R9)  // r9 = mv = 0
+            x64_movq_r64_xmm code (X64_RSI) 2  // rsi = p_b + base_b
+            x64_movq_r64_xmm code (X64_RDX) 4  // rdx = vb
+
+            my_lp = bytes_len code
+            x64_load_u8 code (X64_RAX) (X64_RSI) 0                // eax = *p_b
+            x64_load_i64_idx8 code (X64_RAX) (X64_RDI) (X64_RAX)  // rax = eq = peq[c]
+            x64_mov_rr code (X64_RBX) (X64_RAX)
+            x64_or_rr code (X64_RBX) (X64_R9)                     // rbx = xv = eq | mv
+            x64_mov_rr code (X64_RCX) (X64_RAX)
+            x64_and_rr code (X64_RCX) (X64_R8)                    // rcx = eq & pv
+            x64_add_rr code (X64_RCX) (X64_R8)                    // rcx = (eq & pv) + pv
+            x64_xor_rr code (X64_RCX) (X64_R8)                    // rcx = ((eq & pv) + pv) ^ pv
+            x64_or_rr code (X64_RCX) (X64_RAX)                    // rcx = xh = ... | eq
+            x64_mov_rr code (X64_RAX) (X64_RCX)
+            x64_or_rr code (X64_RAX) (X64_R8)                     // rax = xh | pv
+            x64_not_r code (X64_RAX)                              // rax = ~(xh | pv)
+            x64_or_rr code (X64_RAX) (X64_R9)                     // rax = ph = mv | ~(xh | pv)
+            x64_and_rr code (X64_RCX) (X64_R8)                    // rcx = mh = pv & xh (r9 is now dead!)
+            x64_test_rr code (X64_RAX) (X64_R10)                  // ph & hib
+            x64_setcc code (X64_CC_NE) (X64_R9)
+            x64_movzx_r8 code (X64_R9) (X64_R9)
+            x64_add_rr code (X64_R11) (X64_R9)                    // if (ph & hib) score += 1
+            x64_test_rr code (X64_RCX) (X64_R10)                  // mh & hib
+            x64_setcc code (X64_CC_NE) (X64_R9)
+            x64_movzx_r8 code (X64_R9) (X64_R9)
+            x64_sub_rr code (X64_R11) (X64_R9)                    // if (mh & hib) score -= 1
+            x64_shl_imm code (X64_RAX) 1
+            x64_or_ri32 code (X64_RAX) 1                          // rax = ph = (ph << 1) | 1
+            x64_shl_imm code (X64_RCX) 1                          // rcx = mh = mh << 1
+            x64_mov_rr code (X64_R8) (X64_RBX)
+            x64_or_rr code (X64_R8) (X64_RAX)
+            x64_not_r code (X64_R8)
+            x64_or_rr code (X64_R8) (X64_RCX)                     // r8 = pv = mh | ~(xv | ph)
+            x64_mov_rr code (X64_R9) (X64_RAX)
+            x64_and_rr code (X64_R9) (X64_RBX)                    // r9 = mv = ph & xv
+            x64_add_ri32 code (X64_RSI) 1
+            x64_sub_ri32 code (X64_RDX) 1
+            j_my_b = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_patch_rel32 code j_my_b my_lp
+
+            // Store dp[vb] = score, restore regs, jump directly to li_exit
+            x64_movq_r64_xmm code (X64_RDX) 4
+            x64_store_i64_idx8 code (X64_RDI) (X64_RDX) (X64_R11)
+            x64_pop_r code (X64_RBX)
+            x64_pop_r code (X64_R11)
+            x64_pop_r code (X64_R10)
+            x64_pop_r code (X64_R9)
+            x64_pop_r code (X64_R8)
+            x64_pop_r code (X64_RDI)
+            x64_pop_r code (X64_RSI)
+            j_my_done = x64_jmp_rel32 code 0
+            vec_push fix_disp j_my_done
+            vec_push fix_tgt li_exit
+            vec_push fix_src idx
+
+            // Null p_a path: if p_b == 0 too -> dp[vb] = |va - vb| -> jump li_exit; else fallback
+            x64_patch_rel32 code j_my_pan (bytes_len code)
+            x64_movq_r64_xmm code (X64_RCX) 5
+            x64_test_rr code (X64_RCX) (X64_RCX)
+            j_my_one_n = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_movq_r64_xmm code (X64_RAX) 3 // va
+            x64_movq_r64_xmm code (X64_RCX) 4 // vb
+            x64_sub_rr code (X64_RAX) (X64_RCX)
+            x64_mov_rr code (X64_RDX) (X64_RAX)
+            x64_neg_r code (X64_RDX)
+            x64_cmp_ri32 code (X64_RAX) 0
+            x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RDX) // rax = |va - vb|
+            x64_movq_r64_xmm code (X64_RDX) 0 // dp
+            x64_store_i64_idx8 code (X64_RDX) (X64_RCX) (X64_RAX)
+            j_my_ndone = x64_jmp_rel32 code 0
+            vec_push fix_disp j_my_ndone
+            vec_push fix_tgt li_exit
+            vec_push fix_src idx
+
+            // Fallback -> update pc_offs[idx] so init loop backedge lands here (NOT Myers!)
+            my_fb = bytes_len code
+            x64_patch_rel32 code j_my_fb1 my_fb
+            x64_patch_rel32 code j_my_fb2 my_fb
+            x64_patch_rel32 code j_my_fb3 my_fb
+            x64_patch_rel32 code j_my_pbn my_fb
+            x64_patch_rel32 code j_my_one_n my_fb
+            pc_offs[idx] = my_fb
+            cache_slot = (-1)
+            cache_reg = (-1)
+            __nx_st_clear nx
+          end
+        elif lk == (TP_IDIOM_LCP_SCAN_MAX)
+          // 16B SSE2 first-byte filter (`pcmpeqb + pmovmskb + bsf`) + 8B SWAR LCP max scan (`q41`), 100% null-safe!
+          lsm_best = tp_li_op[idx] & 0xFFFF
+          lsm_pa = tp_li_arr[idx] & 0xFFFF
+          lsm_pb = (tp_li_arr[idx] >> 16) & 0xFFFF
+          lsm_oa = tp_li_aux[idx] & 0xFFFF
+          lsm_la = (tp_li_aux[idx] >> 16) & 0xFFFF
+          lsm_lb = tp_li_aux2[idx] & 0xFFFF
+          lsm_same_p = if lsm_pa == lsm_pb then 1 else 0 end
+
+          // Load all operands using only RAX/RCX/RDX before pushing RSI/RDI/R8..R11/RBX!
+          r_lvj = __nx_load_op_ro nx j_s (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_lvj != (X64_RAX); x64_mov_rr code (X64_RAX) r_lvj; end
+          r_lej = __nx_load_op_ro nx e_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_lej != (X64_RCX); x64_mov_rr code (X64_RCX) r_lej; end
+          x64_cmp_rr code (X64_RAX) (X64_RCX)
+          j_lsm_done = x64_jcc_rel32 code (X64_CC_GE) 0
+          x64_movq_xmm_r64 code 4 (X64_RAX) // xmm4 = vj
+
+          // best = max(best, 0) -> xmm7
+          r_lbst = __nx_load_op_ro nx lsm_best (X64_RDX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_lbst != (X64_RDX); x64_mov_rr code (X64_RDX) r_lbst; end
+          x64_xor_rr code (X64_RAX) (X64_RAX)
+          x64_cmp_ri32 code (X64_RDX) 0
+          x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RAX)
+          x64_movq_xmm_r64 code 7 (X64_RDX) // xmm7 = best
+
+          // rem_a = lim_a - off_a; if rem_a <= best -> store_res
+          r_loa = __nx_load_op_ro nx lsm_oa (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          x64_movq_xmm_r64 code 2 r_loa // xmm2 = off_a
+          r_lla = __nx_load_op_ro nx lsm_la (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_lla != (X64_RAX); x64_mov_rr code (X64_RAX) r_lla; end
+          x64_movq_r64_xmm code (X64_RDX) 2
+          x64_sub_rr code (X64_RAX) (X64_RDX) // rax = rem_a
+          x64_movq_r64_xmm code (X64_RDX) 7   // rdx = best
+          x64_cmp_rr code (X64_RAX) (X64_RDX)
+          j_lsm_skip_all = x64_jcc_rel32 code (X64_CC_LE) 0
+          x64_movq_xmm_r64 code 3 (X64_RAX) // xmm3 = rem_a
+
+          // scan_end = min(e_s, lim_b); if vj >= scan_end -> store_res
+          r_llb = __nx_load_op_ro nx lsm_lb (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_llb != (X64_RAX); x64_mov_rr code (X64_RAX) r_llb; end
+          x64_movq_xmm_r64 code 6 (X64_RAX) // xmm6 = lim_b
+          x64_cmp_rr code (X64_RAX) (X64_RCX)
+          x64_cmovcc code (X64_CC_G) (X64_RAX) (X64_RCX) // rax = scan_end = min(e_s, lim_b)
+          x64_movq_r64_xmm code (X64_RCX) 4 // rcx = vj
+          x64_cmp_rr code (X64_RCX) (X64_RAX)
+          j_lsm_skip_se = x64_jcc_rel32 code (X64_CC_GE) 0
+          x64_movq_xmm_r64 code 5 (X64_RAX) // xmm5 = scan_end
+
+          r_lpa = __nx_load_op_ro nx lsm_pa (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          x64_movq_xmm_r64 code 0 r_lpa // xmm0 = p_a
+          if lsm_same_p != 0
+            x64_movq_xmm_r64 code 1 r_lpa
+          else
+            r_lpb = __nx_load_op_ro nx lsm_pb (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_movq_xmm_r64 code 1 r_lpb
+          end
+
+          x64_push_r code (X64_RSI)
+          x64_push_r code (X64_RDI)
+          x64_push_r code (X64_R8)
+          x64_push_r code (X64_R9)
+          x64_push_r code (X64_R10)
+          x64_push_r code (X64_R11)
+          x64_push_r code (X64_RBX)
+
+          x64_movq_r64_xmm code (X64_R8) 0  // r8 = p_a
+          x64_movq_r64_xmm code (X64_R9) 1  // r9 = p_b
+          x64_movq_r64_xmm code (X64_R10) 4 // r10 = vj
+          x64_movq_r64_xmm code (X64_R11) 7 // r11 = best
+          x64_movq_r64_xmm code (X64_RBX) 3 // rbx = rem_a
+          x64_movq_r64_xmm code (X64_RDX) 2 // rdx = off_a
+
+          x64_test_rr code (X64_R8) (X64_R8)
+          j_lsm_na = x64_jcc_rel32 code (X64_CC_E) 0
+          j_lsm_nb = (-1)
+          if lsm_same_p == 0
+            x64_test_rr code (X64_R9) (X64_R9)
+            j_lsm_nb = x64_jcc_rel32 code (X64_CC_E) 0
+          end
+          x64_add_rr code (X64_R8) (X64_RDX) // r8 = p_a + off_a
+
+          // Hoist c0 = p_a[off_a] -> xmm1, cb = p_a[off_a + best] -> xmm4,
+          // and tighten simd_end (xmm5) = min(scan_end, lim_b - best)!
+          x64_load_u8 code (X64_RAX) (X64_R8) 0
+          x64_movd_xmm_r32 code 1 (X64_RAX)
+          x64_punpcklbw code 1 1
+          x64_punpcklwd code 1 1
+          x64_pshufd code 1 1 0
+          x64_mov_rr code (X64_RSI) (X64_R8)
+          x64_add_rr code (X64_RSI) (X64_R11)
+          x64_load_u8 code (X64_RAX) (X64_RSI) 0
+          x64_movd_xmm_r32 code 4 (X64_RAX)
+          x64_punpcklbw code 4 4
+          x64_punpcklwd code 4 4
+          x64_pshufd code 4 4 0
+          x64_movq_r64_xmm code (X64_RAX) 6 // lim_b
+          x64_sub_rr code (X64_RAX) (X64_R11) // lim_b - best
+          x64_movq_r64_xmm code (X64_RDX) 5 // scan_end
+          x64_cmp_rr code (X64_RAX) (X64_RDX)
+          x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RAX)
+          x64_movq_xmm_r64 code 5 (X64_RDX) // xmm5 = simd_end
+
+          // 16B SSE2 2-byte (`0` and `best`) SIMD filter loop while (simd_end - vj) >= 16
+          x64_sub_rr code (X64_RDX) (X64_R10)
+          x64_cmp_ri32 code (X64_RDX) 16
+          j_lsm_lt16 = x64_jcc_rel32 code (X64_CC_L) 0
+
+          lsm_lp16 = bytes_len code
+          x64_mov_rr code (X64_RSI) (X64_R9)
+          x64_add_rr code (X64_RSI) (X64_R10) // rsi = p_b + vj
+          x64_movdqu_load code 0 (X64_RSI) 0
+          x64_add_rr code (X64_RSI) (X64_R11) // rsi = p_b + vj + best
+          x64_movdqu_load code 3 (X64_RSI) 0
+          x64_pcmpeqb code 0 1
+          x64_pcmpeqb code 3 4
+          // pand xmm0, xmm3 (66 0F DB C3)
+          bytes_push_u8 code 0x66; bytes_push_u8 code 0x0F; bytes_push_u8 code 0xDB; bytes_push_u8 code 0xC3
+          x64_pmovmskb code (X64_RAX) 0
+          x64_test_rr code (X64_RAX) (X64_RAX)
+          j_lsm_next16 = x64_jcc_rel32 code (X64_CC_E) 0
+
+          // Iterate set bits in eax
+          lsm_hit_lp = bytes_len code
+          x64_bsf code (X64_RCX) (X64_RAX)     // rcx = lane (0..15)
+          x64_mov_rr code (X64_RDX) (X64_RAX)
+          x64_sub_ri32 code (X64_RDX) 1
+          x64_and_rr code (X64_RAX) (X64_RDX)  // mask &= mask - 1
+          x64_add_rr code (X64_RCX) (X64_R10)  // rcx = cand_j = vj + lane
+          x64_movq_r64_xmm code (X64_RDX) 6    // rdx = lim_b
+          x64_sub_rr code (X64_RDX) (X64_RCX)  // rdx = lim_b - cand_j
+          x64_cmp_rr code (X64_RBX) (X64_RDX)
+          x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RBX) // rdx = rem = min(rem_a, lim_b - cand_j)
+          x64_cmp_rr code (X64_RDX) (X64_R11)
+          j_lsm_hskip = x64_jcc_rel32 code (X64_CC_LE) 0
+
+          // Save mask -> xmm0, rem_orig -> xmm2; run 8B SWAR LCP from byte 1
+          x64_movq_xmm_r64 code 0 (X64_RAX)
+          x64_movq_xmm_r64 code 2 (X64_RDX)
+          x64_mov_rr code (X64_RSI) (X64_R9)
+          x64_add_rr code (X64_RSI) (X64_RCX)
+          x64_add_ri32 code (X64_RSI) 1        // rsi = p_b + cand_j + 1
+          x64_mov_rr code (X64_RDI) (X64_R8)
+          x64_add_ri32 code (X64_RDI) 1        // rdi = p_a + off_a + 1
+          x64_sub_ri32 code (X64_RDX) 1        // rdx = rem - 1
+          x64_cmp_ri32 code (X64_RDX) 8
+          j_lsm_hlt8 = x64_jcc_rel32 code (X64_CC_L) 0
+          lsm_hlp8 = bytes_len code
+          x64_load_i64 code (X64_RAX) (X64_RSI) 0
+          x64_load_i64 code (X64_RCX) (X64_RDI) 0
+          x64_xor_rr code (X64_RAX) (X64_RCX)
+          j_lsm_hd8 = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_add_ri32 code (X64_RSI) 8
+          x64_add_ri32 code (X64_RDI) 8
+          x64_sub_ri32 code (X64_RDX) 8
+          x64_cmp_ri32 code (X64_RDX) 8
+          j_lsm_hlp8_b = x64_jcc_rel32 code (X64_CC_GE) 0
+          x64_patch_rel32 code j_lsm_hlp8_b lsm_hlp8
+          x64_patch_rel32 code j_lsm_hlt8 (bytes_len code)
+          // 1B tail
+          x64_test_rr code (X64_RDX) (X64_RDX)
+          j_lsm_htz = x64_jcc_rel32 code (X64_CC_E) 0
+          lsm_htlp = bytes_len code
+          x64_load_u8 code (X64_RAX) (X64_RSI) 0
+          x64_load_u8 code (X64_RCX) (X64_RDI) 0
+          x64_cmp_rr code (X64_RAX) (X64_RCX)
+          j_lsm_htne = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_add_ri32 code (X64_RSI) 1
+          x64_add_ri32 code (X64_RDI) 1
+          x64_sub_ri32 code (X64_RDX) 1
+          j_lsm_htb = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_patch_rel32 code j_lsm_htb lsm_htlp
+          j_lsm_hend = x64_jmp_rel32 code 0
+
+          // 8B diff -> bsf >> 3
+          x64_patch_rel32 code j_lsm_hd8 (bytes_len code)
+          x64_bsf code (X64_RAX) (X64_RAX)
+          x64_shr_imm code (X64_RAX) 3
+          x64_sub_rr code (X64_RDX) (X64_RAX)
+
+          lsm_hcommit = bytes_len code
+          x64_patch_rel32 code j_lsm_htz lsm_hcommit
+          x64_patch_rel32 code j_lsm_htne lsm_hcommit
+          x64_patch_rel32 code j_lsm_hend lsm_hcommit
+          x64_movq_r64_xmm code (X64_RCX) 2    // rem_orig
+          x64_sub_rr code (X64_RCX) (X64_RDX)  // k = rem_orig - rem_left
+          x64_cmp_rr code (X64_RCX) (X64_R11)
+          j_lsm_no_upd = x64_jcc_rel32 code (X64_CC_LE) 0
+          x64_mov_rr code (X64_R11) (X64_RCX)  // best = k
+          x64_cmp_rr code (X64_R11) (X64_RBX)
+          j_lsm_hit_max = x64_jcc_rel32 code (X64_CC_GE) 0
+          x64_mov_rr code (X64_RSI) (X64_R8)
+          x64_add_rr code (X64_RSI) (X64_R11)
+          x64_load_u8 code (X64_RCX) (X64_RSI) 0
+          x64_movd_xmm_r32 code 4 (X64_RCX)
+          x64_punpcklbw code 4 4
+          x64_punpcklwd code 4 4
+          x64_pshufd code 4 4 0
+          x64_movq_r64_xmm code (X64_RCX) 6
+          x64_sub_rr code (X64_RCX) (X64_R11)
+          x64_movq_r64_xmm code (X64_RDX) 5
+          x64_cmp_rr code (X64_RCX) (X64_RDX)
+          x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RCX)
+          x64_movq_xmm_r64 code 5 (X64_RDX)
+          x64_patch_rel32 code j_lsm_no_upd (bytes_len code)
+          x64_movq_r64_xmm code (X64_RAX) 0    // restore mask
+
+          x64_patch_rel32 code j_lsm_hskip (bytes_len code)
+          x64_test_rr code (X64_RAX) (X64_RAX)
+          j_lsm_hb = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_patch_rel32 code j_lsm_hb lsm_hit_lp
+
+          x64_patch_rel32 code j_lsm_next16 (bytes_len code)
+          x64_add_ri32 code (X64_R10) 16
+          x64_movq_r64_xmm code (X64_RDX) 5
+          x64_sub_rr code (X64_RDX) (X64_R10)
+          x64_cmp_ri32 code (X64_RDX) 16
+          j_lsm_b16 = x64_jcc_rel32 code (X64_CC_GE) 0
+          x64_patch_rel32 code j_lsm_b16 lsm_lp16
+          x64_patch_rel32 code j_lsm_lt16 (bytes_len code)
+
+          // Scalar tail for remaining < 16 vj positions
+          x64_movq_r64_xmm code (X64_RDX) 5
+          x64_cmp_rr code (X64_R10) (X64_RDX)
+          j_lsm_tdone = x64_jcc_rel32 code (X64_CC_GE) 0
+          lsm_tlp = bytes_len code
+          x64_mov_rr code (X64_RSI) (X64_R9)
+          x64_add_rr code (X64_RSI) (X64_R10)
+          x64_load_u8 code (X64_RAX) (X64_RSI) 0
+          x64_load_u8 code (X64_RCX) (X64_R8) 0
+          x64_cmp_rr code (X64_RAX) (X64_RCX)
+          j_lsm_tskip = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_movq_r64_xmm code (X64_RDX) 6
+          x64_sub_rr code (X64_RDX) (X64_R10)
+          x64_cmp_rr code (X64_RBX) (X64_RDX)
+          x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RBX)
+          x64_cmp_rr code (X64_RDX) (X64_R11)
+          j_lsm_tskip2 = x64_jcc_rel32 code (X64_CC_LE) 0
+          x64_mov_rr code (X64_RDI) (X64_R8)
+          x64_add_ri32 code (X64_RSI) 1
+          x64_add_ri32 code (X64_RDI) 1
+          x64_mov_ri32 code (X64_RCX) 1 // k = 1
+          lsm_tin = bytes_len code
+          x64_cmp_rr code (X64_RCX) (X64_RDX)
+          j_lsm_tin_d = x64_jcc_rel32 code (X64_CC_GE) 0
+          x64_load_u8 code (X64_RAX) (X64_RSI) 0
+          x64_push_r code (X64_RDX)
+          x64_load_u8 code (X64_RDX) (X64_RDI) 0
+          x64_cmp_rr code (X64_RAX) (X64_RDX)
+          x64_pop_r code (X64_RDX)
+          j_lsm_tin_ne = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_add_ri32 code (X64_RSI) 1
+          x64_add_ri32 code (X64_RDI) 1
+          x64_add_ri32 code (X64_RCX) 1
+          j_lsm_tin_b = x64_jmp_rel32 code 0
+          x64_patch_rel32 code j_lsm_tin_b lsm_tin
+          x64_patch_rel32 code j_lsm_tin_d (bytes_len code)
+          x64_patch_rel32 code j_lsm_tin_ne (bytes_len code)
+          x64_cmp_rr code (X64_RCX) (X64_R11)
+          x64_cmovcc code (X64_CC_G) (X64_R11) (X64_RCX)
+          x64_patch_rel32 code j_lsm_tskip (bytes_len code)
+          x64_patch_rel32 code j_lsm_tskip2 (bytes_len code)
+          x64_add_ri32 code (X64_R10) 1
+          x64_movq_r64_xmm code (X64_RDX) 5
+          x64_cmp_rr code (X64_R10) (X64_RDX)
+          j_lsm_tb = x64_jcc_rel32 code (X64_CC_L) 0
+          x64_patch_rel32 code j_lsm_tb lsm_tlp
+          x64_patch_rel32 code j_lsm_tdone (bytes_len code)
+          j_lsm_hot_done = x64_jmp_rel32 code 0
+
+          // Null fallbacks
+          x64_patch_rel32 code j_lsm_na (bytes_len code)
+          j_lsm_na_nz = (-1)
+          if lsm_same_p == 0
+            x64_test_rr code (X64_R9) (X64_R9)
+            j_lsm_na_nz = x64_jcc_rel32 code (X64_CC_NE) 0
+          end
+          // Both null: k = min(rem_a, lim_b - vj_init)
+          x64_movq_r64_xmm code (X64_RDX) 6
+          x64_sub_rr code (X64_RDX) (X64_R10)
+          x64_cmp_rr code (X64_RBX) (X64_RDX)
+          x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RBX)
+          x64_cmp_rr code (X64_RDX) (X64_R11)
+          x64_cmovcc code (X64_CC_G) (X64_R11) (X64_RDX)
+          j_lsm_nboth_d = x64_jmp_rel32 code 0
+
+          if lsm_same_p == 0
+            x64_patch_rel32 code j_lsm_na_nz (bytes_len code)
+            // p_a == 0, p_b != 0
+            lsm_n_pa0 = bytes_len code
+            x64_movq_r64_xmm code (X64_RDX) 6
+            x64_sub_rr code (X64_RDX) (X64_R10)
+            x64_cmp_rr code (X64_RBX) (X64_RDX)
+            x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RBX)
+            x64_mov_rr code (X64_RSI) (X64_R9)
+            x64_add_rr code (X64_RSI) (X64_R10)
+            x64_xor_rr code (X64_RCX) (X64_RCX)
+            lsm_npa0_in = bytes_len code
+            x64_cmp_rr code (X64_RCX) (X64_RDX)
+            j_lsm_npa0_d = x64_jcc_rel32 code (X64_CC_GE) 0
+            x64_load_u8 code (X64_RAX) (X64_RSI) 0
+            x64_test_rr code (X64_RAX) (X64_RAX)
+            j_lsm_npa0_nz = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_add_ri32 code (X64_RSI) 1
+            x64_add_ri32 code (X64_RCX) 1
+            j_lsm_npa0_b = x64_jmp_rel32 code 0
+            x64_patch_rel32 code j_lsm_npa0_b lsm_npa0_in
+            x64_patch_rel32 code j_lsm_npa0_d (bytes_len code)
+            x64_patch_rel32 code j_lsm_npa0_nz (bytes_len code)
+            x64_cmp_rr code (X64_RCX) (X64_R11)
+            x64_cmovcc code (X64_CC_G) (X64_R11) (X64_RCX)
+            x64_add_ri32 code (X64_R10) 1
+            x64_movq_r64_xmm code (X64_RDX) 5
+            x64_cmp_rr code (X64_R10) (X64_RDX)
+            j_lsm_npa0_ob = x64_jcc_rel32 code (X64_CC_L) 0
+            x64_patch_rel32 code j_lsm_npa0_ob lsm_n_pa0
+            j_lsm_npa0_done = x64_jmp_rel32 code 0
+
+            x64_patch_rel32 code j_lsm_nb (bytes_len code)
+            // p_a != 0, p_b == 0
+            x64_mov_rr code (X64_RSI) (X64_R8)
+            x64_add_rr code (X64_RSI) (X64_RDX)
+            x64_movq_r64_xmm code (X64_RDX) 6
+            x64_sub_rr code (X64_RDX) (X64_R10)
+            x64_cmp_rr code (X64_RBX) (X64_RDX)
+            x64_cmovcc code (X64_CC_L) (X64_RDX) (X64_RBX)
+            x64_xor_rr code (X64_RCX) (X64_RCX)
+            lsm_npb0_in = bytes_len code
+            x64_cmp_rr code (X64_RCX) (X64_RDX)
+            j_lsm_npb0_d = x64_jcc_rel32 code (X64_CC_GE) 0
+            x64_load_u8 code (X64_RAX) (X64_RSI) 0
+            x64_test_rr code (X64_RAX) (X64_RAX)
+            j_lsm_npb0_nz = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_add_ri32 code (X64_RSI) 1
+            x64_add_ri32 code (X64_RCX) 1
+            j_lsm_npb0_b = x64_jmp_rel32 code 0
+            x64_patch_rel32 code j_lsm_npb0_b lsm_npb0_in
+            x64_patch_rel32 code j_lsm_npb0_d (bytes_len code)
+            x64_patch_rel32 code j_lsm_npb0_nz (bytes_len code)
+            x64_cmp_rr code (X64_RCX) (X64_R11)
+            x64_cmovcc code (X64_CC_G) (X64_R11) (X64_RCX)
+            x64_patch_rel32 code j_lsm_npa0_done (bytes_len code)
+          end
+
+          x64_patch_rel32 code j_lsm_hot_done (bytes_len code)
+          x64_patch_rel32 code j_lsm_hit_max (bytes_len code)
+          x64_patch_rel32 code j_lsm_nboth_d (bytes_len code)
+          x64_movq_xmm_r64 code 7 (X64_R11) // save final best -> xmm7 before popping!
+          x64_pop_r code (X64_RBX)
+          x64_pop_r code (X64_R11)
+          x64_pop_r code (X64_R10)
+          x64_pop_r code (X64_R9)
+          x64_pop_r code (X64_R8)
+          x64_pop_r code (X64_RDI)
+          x64_pop_r code (X64_RSI)
+
+          lsm_store = bytes_len code
+          x64_patch_rel32 code j_lsm_skip_all lsm_store
+          x64_patch_rel32 code j_lsm_skip_se lsm_store
+          x64_movq_r64_xmm code (X64_RAX) 7
+          if reg_of_slot[lsm_best] >= 0
+            x64_mov_rr code reg_of_slot[lsm_best] (X64_RAX)
+          else
+            x64_store_i64 code (X64_RBP) slot_off[lsm_best] (X64_RAX)
+          end
+          r_le2 = __nx_load_op_ro nx e_s (X64_RCX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if reg_of_slot[j_s] >= 0
+            x64_mov_rr code reg_of_slot[j_s] r_le2
+          else
+            x64_store_i64 code (X64_RBP) slot_off[j_s] r_le2
+          end
+          x64_patch_rel32 code j_lsm_done (bytes_len code)
+          cache_slot = (-1)
+          cache_reg = (-1)
+          __nx_st_clear nx
+          const_gen += 1
+          const_seen[j_s] = 0; const_seen[lsm_best] = 0
+          nn_gen[j_s] = 0; nn_gen[lsm_best] = 0
+          while idx < (li_exit - 1)
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+          did_loop_idiom = 1
         elif lk == (TP_IDIOM_FILL_U32)
           dst_s = tp_li_arr[idx]
           val_s = tp_li_aux[idx]

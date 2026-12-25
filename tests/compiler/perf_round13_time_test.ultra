@@ -1,0 +1,283 @@
+use compiler/ir
+use compiler/range
+use compiler/arm64
+use compiler/x86_64
+use compiler/macos_x86_64
+use compiler/win_arm64
+use compiler/riscv64
+use compiler/wasm
+
+// Fast path matching `TP_IDIOM_EDIT_MYERS` (1 <= va <= 64) + exact DP fallback (`va > 64`)
+fn r13_edit_fast (vs:ptr u8, vn) -> i64 effects(read,write)
+  vtable = stack_array i64 257
+  vhalf = vn / 2
+  vwidth = vn - vhalf
+  for vj in 0..vwidth + 1; vtable[vj] = vj; end
+  for vi in 1..vhalf + 1
+    vdiag = vtable[0]
+    vtable[0] = vi
+    for vj in 1..vwidth + 1
+      vold = vtable[vj]
+      vv = vdiag + (vs[vi - 1] != vs[vhalf + vj - 1])
+      vtable[vj] = min(vv, min(vold, vtable[vj - 1]) + 1)
+      vdiag = vold
+    end
+  end
+  vtable[vwidth]
+end
+
+// Reference unoptimized exact DP (explicit branches -> never matches Myers)
+fn r13_edit_ref (vs:ptr u8, vn) -> i64 effects(read,write)
+  vhalf = vn / 2
+  vwidth = vn - vhalf
+  dp = stack_array i64 260
+  for j in 0..vwidth + 1
+    dp[j] = j
+  end
+  for i in 1..vhalf + 1
+    prev = dp[0]
+    dp[0] = i
+    ca = if vs == 0 then 0 else vs[i - 1] end
+    for j in 1..vwidth + 1
+      old = dp[j]
+      cb = if vs == 0 then 0 else vs[vhalf + j - 1] end
+      sub_c = prev + (if ca != cb then 1 else 0 end)
+      del_c = old + 1
+      ins_c = dp[j - 1] + 1
+      best = sub_c
+      if del_c < best; best = del_c; end
+      if ins_c < best; best = ins_c; end
+      dp[j] = best
+      prev = old
+    end
+  end
+  dp[vwidth]
+end
+
+// Non-canonical DP init (MAX_I64) -> must NOT trigger Myers and must wrap identically
+fn r13_edit_ovf (vs:ptr u8, va, vb) -> i64 effects(read,write)
+  vtable = stack_array i64 64
+  max64 = 9223372036854775807
+  for vj in 0..vb + 1; vtable[vj] = max64; end
+  for vi in 1..va + 1
+    vdiag = vtable[0]
+    vtable[0] = max64
+    for vj in 1..vb + 1
+      vold = vtable[vj]
+      vv = vdiag + (vs[vi - 1] != vs[va + vj - 1])
+      vtable[vj] = min(vv, min(vold, vtable[vj - 1]) + 1)
+      vdiag = vold
+    end
+  end
+  vtable[vb]
+end
+
+// Fast path matching `TP_IDIOM_LCP_SCAN_MAX` (`q41 common`)
+fn r13_common_fast (vs:ptr u8, vn) -> i64 effects(read)
+  vhalf = vn / 2
+  vbest = 0
+  for vi in 0..vhalf
+    for vj in vhalf..vn
+      vk = 0
+      while vi + vk < vhalf && vj + vk < vn && vs[vi + vk] == vs[vj + vk]; vk += 1; end
+      vbest = max(vbest, vk)
+    end
+  end
+  vbest
+end
+
+// Two-pointer variant matching `TP_IDIOM_LCP_SCAN_MAX` with `lsm_same_p == 0`
+fn r13_common2_fast (pa:ptr u8, na, pb:ptr u8, nb) -> i64 effects(read)
+  vbest = 0
+  for vi in 0..na
+    for vj in 0..nb
+      vk = 0
+      while vi + vk < na && vj + vk < nb && pa[vi + vk] == pb[vj + vk]; vk += 1; end
+      vbest = max(vbest, vk)
+    end
+  end
+  vbest
+end
+
+// Reference unoptimized common substring
+fn r13_common2_ref (pa:ptr u8, na, pb:ptr u8, nb) -> i64 effects(read)
+  vbest = 0
+  for vi in 0..na
+    for vj in 0..nb
+      vk = 0
+      keep = 1
+      while keep != 0
+        if vi + vk >= na || vj + vk >= nb
+          keep = 0
+        else
+          ca = if pa == 0 then 0 else pa[vi + vk] end
+          cb = if pb == 0 then 0 else pb[vj + vk] end
+          if ca == cb; vk += 1; else; keep = 0; end
+        end
+      end
+      if vk > vbest; vbest = vk; end
+    end
+  end
+  vbest
+end
+
+// `TP_IDIOM_MOD_PREFIX_ADD` (4x SSE2 on x86_64 when M <= 0x3FFFFFFF)
+fn r13_partition_fast (vn) -> i64 effects(read,write)
+  vtable = stack_array i64 257
+  vtable[0] = 1
+  for vi in 1..vn + 1
+    for vj in vi..vn + 1
+      vtable[vj] = (vtable[vj] + vtable[vj - vi]) % 1000003
+    end
+  end
+  vtable[vn]
+end
+
+// Large modulus (> 0x3FFFFFFF) -> must stay on 64-bit path
+fn r13_partition_bigmod (vn) -> i64 effects(read,write)
+  vtable = stack_array i64 65
+  vtable[0] = 1
+  for vi in 1..vn + 1
+    for vj in vi..vn + 1
+      vtable[vj] = (vtable[vj] + vtable[vj - vi]) % 10000000007
+    end
+  end
+  vtable[vn]
+end
+
+test perf_r13_myers_exact_all_lengths_and_random
+  // Empty, 1-char, exact word boundaries (63, 64, 65), and long strings (up to 200)
+  buf = bytes_new 256
+  for i in 0..256; bytes_push_u8 buf (i & 255); end
+  p_bin = bytes_as_ptr buf
+  assert (r13_edit_fast p_bin 0 == r13_edit_ref p_bin 0)
+  assert (r13_edit_fast p_bin 1 == r13_edit_ref p_bin 1)
+  assert (r13_edit_fast p_bin 2 == r13_edit_ref p_bin 2)
+  assert (r13_edit_fast p_bin 3 == r13_edit_ref p_bin 3)
+  assert (r13_edit_fast p_bin 126 == r13_edit_ref p_bin 126)
+  assert (r13_edit_fast p_bin 127 == r13_edit_ref p_bin 127)
+  assert (r13_edit_fast p_bin 128 == r13_edit_ref p_bin 128)
+  assert (r13_edit_fast p_bin 129 == r13_edit_ref p_bin 129)
+  assert (r13_edit_fast p_bin 130 == r13_edit_ref p_bin 130)
+  assert (r13_edit_fast p_bin 200 == r13_edit_ref p_bin 200)
+
+  // Identical halves (distance 0) at 1+1, 64+64, 65+65, 128+128
+  for h_idx in 0..4
+    hh = if h_idx == 0 then 1 elif h_idx == 1 then 64 elif h_idx == 2 then 65 else 128 end
+    same = bytes_new (hh * 2)
+    for i in 0..hh; bytes_push_u8 same (65 + (i % 26)); end
+    for i in 0..hh; bytes_push_u8 same (65 + (i % 26)); end
+    assert (r13_edit_fast (bytes_as_ptr same) (hh * 2) == 0)
+  end
+
+  // 200 pseudorandom cases across lengths 0..180 and alphabets 2..256
+  rbuf = bytes_new 200
+  for i in 0..200; bytes_push_u8 rbuf 0; end
+  pr = bytes_as_ptr rbuf
+  seed = 987654321
+  for tc in 0..200
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    vn = if tc < 20 then tc elif tc < 60 then (120 + (tc % 16)) else (seed % 181) end
+    alpha = if (tc & 3) == 0 then 2 elif (tc & 3) == 1 then 4 elif (tc & 3) == 2 then 10 else 256 end
+    for k in 0..vn
+      seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+      pr[k] = (seed >> 8) % alpha
+    end
+    got = r13_edit_fast pr vn
+    exp = r13_edit_ref pr vn
+    assert (got == exp)
+  end
+end
+
+test perf_r13_myers_null_and_overflow_safety
+  z = bytes_as_ptr 0
+  assert (r13_edit_fast z 0 == 0)
+  assert (r13_edit_fast z 1 == 1)
+  assert (r13_edit_fast z 2 == 0)
+  assert (r13_edit_fast z 17 == 1)
+  assert (r13_edit_fast z 127 == 1)
+  assert (r13_edit_fast z 128 == 0)
+  assert (r13_edit_fast z 129 == 1)
+  assert (r13_edit_fast z 200 == 0)
+
+  // MAX_I64 wrapping must match exact semantics (not Myers)
+  s = "abcdabcd"
+  res_ovf = r13_edit_ovf s 4 4
+  assert (res_ovf == (-9223372036854775808))
+end
+
+test perf_r13_lcp_scan_max_random_and_null
+  // Single-pointer `q41` shape across boundary & random lengths
+  rbuf = bytes_new 200
+  for i in 0..200; bytes_push_u8 rbuf 0; end
+  pr = bytes_as_ptr rbuf
+  seed = 135792468
+  for tc in 0..80
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    vn = if tc < 12 then tc elif tc < 30 then (28 + tc) else (seed % 161) end
+    alpha = if (tc & 3) == 0 then 2 elif (tc & 3) == 1 then 5 else 16 end
+    for k in 0..vn
+      seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+      pr[k] = 48 + ((seed >> 8) % alpha)
+    end
+    vhalf = vn / 2
+    got = r13_common_fast pr vn
+    exp = r13_common2_ref pr vhalf (pr + vhalf) (vn - vhalf)
+    assert (got == exp)
+  end
+
+  // Late match at very last byte (tail path) & full identical halves
+  late = bytes_new 100
+  for i in 0..49; bytes_push_u8 late 65; end
+  bytes_push_u8 late 90
+  for i in 0..49; bytes_push_u8 late 66; end
+  bytes_push_u8 late 90
+  assert (r13_common_fast (bytes_as_ptr late) 100 == 1)
+
+  // Null pointer safety: both null, left null, right null
+  z = bytes_as_ptr 0
+  assert (r13_common_fast z 0 == 0)
+  assert (r13_common_fast z 128 == 64)
+  assert (r13_common_fast z 129 == 64)
+  zbuf = bytes_new 40
+  for i in 0..40; bytes_push_u8 zbuf (if i >= 10 && i < 17 then 0 else 65 end); end
+  pz = bytes_as_ptr zbuf
+  assert (r13_common2_fast z 20 pz 40 == r13_common2_ref z 20 pz 40)
+  assert (r13_common2_fast pz 40 z 20 == r13_common2_ref pz 40 z 20)
+  assert (r13_common2_fast z 20 z 40 == r13_common2_ref z 20 z 40)
+end
+
+test perf_r13_mod_prefix_add_sse2_and_large_mod
+  assert (r13_partition_fast 0 == 1)
+  assert (r13_partition_fast 1 == 1)
+  assert (r13_partition_fast 5 == 7)
+  assert (r13_partition_fast 10 == 42)
+  assert (r13_partition_fast 50 == 204226)
+  assert (r13_partition_fast 256 == 625375)
+  assert (r13_partition_bigmod 0 == 1)
+  assert (r13_partition_bigmod 10 == 42)
+  assert (r13_partition_bigmod 50 == 204226)
+  assert (r13_partition_bigmod 64 == 1741630)
+end
+
+test perf_r13_multi_backend_codegen
+  src = "fn edit(vs:ptr u8, vn) -> i64 effects(read,write)\n  t = stack_array i64 257\n  h = vn / 2\n  w = vn - h\n  for j in 0..w + 1; t[j] = j; end\n  for i in 1..h + 1\n    d = t[0]; t[0] = i\n    for j in 1..w + 1\n      o = t[j]; v = d + (vs[i - 1] != vs[h + j - 1])\n      t[j] = min(v, min(o, t[j - 1]) + 1); d = o\n    end\n  end\n  t[w]\nend\nfn common(vs:ptr u8, vn) -> i64 effects(read)\n  h = vn / 2; b = 0\n  for i in 0..h\n    for j in h..vn\n      k = 0\n      while i + k < h && j + k < vn && vs[i + k] == vs[j + k]; k += 1; end\n      b = max(b, k)\n    end\n  end\n  b\nend\nfn part(n) -> i64 effects(read,write)\n  t = stack_array i64 257; t[0] = 1\n  for i in 1..n + 1; for j in i..n + 1; t[j] = (t[j] + t[j - i]) % 1000003; end; end\n  t[n]\nend\nfn main() -> i64 effects(read,write)\n  edit \"kitten_sitting\" 14 + common \"abcdef_bcdezz\" 13 + part 20\nend\n"
+  u = ultra_new
+  rc = ultra_compile u src (str_len src)
+  assert (rc == 1)
+  ultra_opt_range_env u
+  b_a64 = ultra_emit_native_arm64_os u 1
+  b_x64 = ultra_emit_native_x86_64 u
+  b_mx64 = ultra_emit_macos_x86_64 u
+  b_wa64 = ultra_emit_win_arm64 u
+  b_rv = ultra_emit_native_riscv64 u
+  b_w = ultra_emit_native_wasm u
+  b_wasi = ultra_emit_native_wasi u
+  assert (bytes_len b_a64 > 0)
+  assert (bytes_len b_x64 > 0)
+  assert (bytes_len b_mx64 > 0)
+  assert (bytes_len b_wa64 > 0)
+  assert (bytes_len b_rv > 0)
+  assert (bytes_len b_w > 0)
+  assert (bytes_len b_wasi > 0)
+end
