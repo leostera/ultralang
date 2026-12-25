@@ -711,3 +711,73 @@ test peephole_wave3_arm64_x64_riscv64_and_signed_ovf
   assert_eq has_slt 1
   assert_eq has_sltu 1
 end
+
+fn _ps_fwd_sink (a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 effects(pure)
+  return (a * 3) + (b * 5) + (c * 7) + (d * 11) + (e * 13) + (f * 17)
+end
+
+// Regression for x86_64 stale fwd_slot on spilled constant overwrite before call (__nx_load_call_args)
+// and ALU LEA base (ra_fixed): forces high register pressure so `x`/`y` spill & forward into dead
+// caller-saved regs, then overwrites them with i32/i64 constants before call and LEA arithmetic.
+fn _ps_fwd_const_overwrite_call_and_lea (p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, p6: i64, p7: i64) -> i64 effects(pure)
+  t0 = p0 + p1; t1 = p1 + p2; t2 = p2 + p3; t3 = p3 + p4
+  t4 = p4 + p5; t5 = p5 + p6; t6 = p6 + p7; t7 = p7 + p0
+  x = _ps_fwd_sink p0 p1 p2 p3 p4 p5
+  y = _ps_fwd_sink p2 p3 p4 p5 p6 p7
+  z = x + y
+  // Overwrite spilled forwarded slots with constants (i32 imm, 64-bit imm, const-folded)
+  x = 42
+  y = 0x100000007
+  c1 = _ps_fwd_sink x y t0 t1 t2 t3
+  lea_sum = (x + t4) + (y + t5) + (x * 3)
+  x = 10 + 15
+  y = x
+  c2 = _ps_fwd_sink x y t4 t5 t6 t7
+  return z + c1 + c2 + lea_sum
+end
+
+// Regression for x86_64 bid 234..237 (checked vec<u16>/vec<u32> get/set) OOB trap line-number load:
+// exercises checked u16/u32 get & set live and verifies x86_64 `--verify-opt` emission with
+// `arg_slots[2|3]` loaded with `cache_slot = (-1)` (never copying clobbered RAX into RCX).
+fn _ps_vec_u16_u32_checked (idx: i64) -> i64 effects(read,write,alloc,trap)
+  v16:vec<u16> = vec_new 4
+  vec_push v16 0x1234
+  vec_push v16 0x5678
+  v32:vec<u32> = vec_new 4
+  vec_push v32 0x11223344
+  vec_push v32 0x55667788
+  vec_set v16 idx 0xBEEF
+  vec_set v32 idx 0xCAFEBABE
+  a = vec_get v16 idx
+  b = vec_get v32 idx
+  return a + b
+end
+
+test x64_oob_trap_cache_slot_and_fwd_const_overwrite
+  // 1. Live spilled-forwarding + constant-overwrite -> call + LEA base exact check
+  // p0..p7 = 1..8 -> t0..t7 = 3,5,7,9,11,13,15,9
+  // x0 = sink(1,2,3,4,5,6) = 3+10+21+44+65+102 = 245
+  // y0 = sink(3,4,5,6,7,8) = 9+20+35+66+91+136 = 357; z = 602
+  // x=42, y=0x100000007 (4294967303)
+  // c1 = 42*3 + 4294967303*5 + 3*7 + 5*11 + 7*13 + 9*17 = 126 + 21474836515 + 21 + 55 + 91 + 153 = 21474836961
+  // lea_sum = (42+11) + (4294967303+13) + 126 = 53 + 4294967316 + 126 = 4294967495
+  // x=25, y=25 -> c2 = 25*3 + 25*5 + 11*7 + 13*11 + 15*13 + 9*17 = 75 + 125 + 77 + 143 + 195 + 153 = 768
+  // total = 602 + 21474836961 + 768 + 4294967495 = 25769805826
+  assert_eq (_ps_fwd_const_overwrite_call_and_lea 1 2 3 4 5 6 7 8) 25769805826
+
+  // 2. Checked vec<u16>/vec<u32> (bid 234..237) live execution & x86_64 --verify-opt ELF emit
+  assert_eq (_ps_vec_u16_u32_checked 1) (0xBEEF + 0xCAFEBABE)
+  assert_eq (_ps_vec_u16_u32_checked 0) (0xBEEF + 0xCAFEBABE)
+
+  src = bytes_new 512
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src "  v16:vec<u16> = vec_new 2\n  vec_push v16 7\n  vec_set v16 0 9\n  a = vec_get v16 0\n"
+  bytes_push src "  v32:vec<u32> = vec_new 2\n  vec_push v32 11\n  vec_set v32 0 13\n  b = vec_get v32 0\n"
+  bytes_push src "  return a + b\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+  u.verify_opt = 1
+  x64_bin:bytes = ultra_emit_native_x86_64 u
+  assert (x64_bin != 0 && (bytes_len x64_bin) > 128)
+  assert_eq x64_bin[0] 127; assert_eq x64_bin[1] 69; assert_eq x64_bin[2] 76; assert_eq x64_bin[3] 70
+end
