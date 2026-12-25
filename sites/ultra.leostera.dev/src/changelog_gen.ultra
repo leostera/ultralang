@@ -1,0 +1,607 @@
+// Pure-UltraLang changelog generator for https://ultra.leostera.dev/changelog/
+// Reads human-facing release markdown files under src/changelog/v*.md and emits:
+//   - <out_dir>/index.html          (/changelog)
+//   - <out_dir>/<version>/index.html (/changelog/v0.89, ...)
+// Dropping a new src/changelog/vX.Y.md file automatically adds its page and index entry.
+
+use web/html
+use ./shell
+use ./metrics_io
+
+struct ClMeta
+  title:bytes
+  version:bytes
+  date:bytes
+  summary:bytes
+  body_off:i64
+end
+
+fn _cl_is_alnum (c:i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57; return 1; end
+  if c >= 65 && c <= 90; return 1; end
+  if c >= 97 && c <= 122; return 1; end
+  return 0
+end
+
+fn _cl_lower (c:i64) -> i64 effects(pure)
+  if c >= 65 && c <= 90; return c + 32; end
+  return c
+end
+
+fn _cl_push_slice (out:bytes, p:ptr u8, start:i64, len:i64) -> i64 effects(read,write,alloc,trap)
+  for i in 0..len
+    bytes_push_u8 out (p[start + i] & 255)
+  end
+  return len
+end
+
+fn _cl_push_bytes (out:bytes, src:bytes) -> i64 effects(read,write,alloc,trap)
+  return _cl_push_slice out (bytes_as_ptr src) 0 (bytes_len src)
+end
+
+fn _cl_trim_line_end (p:ptr u8, start:i64, end_pos:i64) -> i64 effects(read)
+  e = end_pos
+  while e > start
+    c = p[e - 1] & 255
+    if c == 13 || c == 32 || c == 9
+      e = e - 1
+    else
+      break
+    end
+  end
+  return e
+end
+
+fn _cl_skip_ws (p:ptr u8, pos:i64, end_pos:i64) -> i64 effects(read)
+  i = pos
+  while i < end_pos
+    c = p[i] & 255
+    if c == 32 || c == 9
+      i = i + 1
+    else
+      break
+    end
+  end
+  return i
+end
+
+fn _cl_starts_with (p:ptr u8, pos:i64, end_pos:i64, lit:ptr u8, lit_len:i64) -> i64 effects(read)
+  if end_pos - pos < lit_len; return 0; end
+  for i in 0..lit_len
+    if (p[pos + i] & 255) != (lit[i] & 255); return 0; end
+  end
+  return 1
+end
+
+fn _cl_next_nl (p:ptr u8, pos:i64, n:i64) -> i64 effects(read)
+  i = pos
+  while i < n
+    if (p[i] & 255) == 10; return i; end
+    i = i + 1
+  end
+  return n
+end
+
+// Generate a clean URL anchor slug from a Markdown heading line.
+// Strips backticks, quotes, dots, commas, parens; turns spaces/dashes into single '-'.
+fn _cl_slugify (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effects(read,write,alloc,trap)
+  need_dash = 0
+  has_any = 0
+  i = start
+  while i < end_pos
+    c = p[i] & 255
+    if (_cl_is_alnum c) == 1
+      if need_dash == 1 && has_any == 1
+        bytes_push_u8 out 45
+      end
+      bytes_push_u8 out (_cl_lower c)
+      need_dash = 0
+      has_any = 1
+    elif c == 96 || c == 39 || c == 46 || c == 44 || c == 40 || c == 41 || c == 34 || c == 58
+      // Ignore punctuation inside words (v0.89 -> v089, What's -> whats, `code` -> code)
+      need_dash = need_dash
+    elif c == 45 || c == 32 || c == 9 || c == 47 || c == 95
+      need_dash = 1
+    elif c >= 128
+      // Treat multi-byte UTF-8 punctuation (em-dash, ellipsis, curly apostrophe) as separator
+      // except U+2019 right single quote (E2 80 99) which behaves like ASCII apostrophe
+      if i + 2 < end_pos && c == 0xE2 && (p[i + 1] & 255) == 0x80 && (p[i + 2] & 255) == 0x99
+        i = i + 2
+      else
+        need_dash = 1
+        while i + 1 < end_pos && (p[i + 1] & 255) >= 128 && (p[i + 1] & 255) < 192
+          i = i + 1
+        end
+      end
+    end
+    i = i + 1
+  end
+  return bytes_len out
+end
+
+// Parse frontmatter lines (`key: value` until `---`) into ClMeta.
+fn _cl_parse_meta (raw:bytes) -> ClMeta effects(read,write,alloc,trap)
+  m = alloc ClMeta
+  m.title = bytes_new 128
+  m.version = bytes_new 32
+  m.date = bytes_new 64
+  m.summary = bytes_new 256
+  m.body_off = 0
+
+  p:ptr u8 = bytes_as_ptr raw
+  n = bytes_len raw
+  pos = 0
+  while pos < n
+    nl = _cl_next_nl p pos n
+    le = _cl_trim_line_end p pos nl
+    if le - pos == 3 && (_cl_starts_with p pos le "---" 3) == 1
+      m.body_off = if nl < n then nl + 1 else n end
+      return m
+    end
+    if (_cl_starts_with p pos le "title:" 6) == 1
+      vs = _cl_skip_ws p (pos + 6) le
+      _cl_push_slice m.title p vs (le - vs)
+    elif (_cl_starts_with p pos le "version:" 8) == 1
+      vs = _cl_skip_ws p (pos + 8) le
+      _cl_push_slice m.version p vs (le - vs)
+    elif (_cl_starts_with p pos le "date:" 5) == 1
+      vs = _cl_skip_ws p (pos + 5) le
+      _cl_push_slice m.date p vs (le - vs)
+    elif (_cl_starts_with p pos le "summary:" 8) == 1
+      vs = _cl_skip_ws p (pos + 8) le
+      _cl_push_slice m.summary p vs (le - vs)
+    end
+    pos = if nl < n then nl + 1 else n end
+  end
+  return m
+end
+
+// Render inline Markdown: `code`, **bold**, *italic*, [label](href), with full HTML escaping.
+fn _cl_render_inline (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effects(read,write,alloc,trap)
+  i = start
+  while i < end_pos
+    c = p[i] & 255
+    // Inline code: `...`
+    if c == 96
+      j = i + 1
+      while j < end_pos && (p[j] & 255) != 96
+        j = j + 1
+      end
+      if j < end_pos
+        html_push out "<code>"
+        html_escape_ptr out (p + i + 1) (j - i - 1)
+        html_push out "</code>"
+        i = j + 1
+        continue
+      end
+    end
+
+    // Bold: **...**
+    if c == 42 && i + 1 < end_pos && (p[i + 1] & 255) == 42
+      j = i + 2
+      found = -1
+      while j + 1 < end_pos
+        if (p[j] & 255) == 42 && (p[j + 1] & 255) == 42
+          found = j
+          break
+        end
+        j = j + 1
+      end
+      if found >= 0
+        html_push out "<strong>"
+        _cl_render_inline out p (i + 2) found
+        html_push out "</strong>"
+        i = found + 2
+        continue
+      end
+    end
+
+    // Italic: *...*
+    if c == 42 && i + 1 < end_pos && (p[i + 1] & 255) != 32
+      j = i + 1
+      found = -1
+      while j < end_pos
+        if (p[j] & 255) == 42
+          found = j
+          break
+        end
+        j = j + 1
+      end
+      if found > i + 1
+        html_push out "<em>"
+        _cl_render_inline out p (i + 1) found
+        html_push out "</em>"
+        i = found + 1
+        continue
+      end
+    end
+
+    // Link: [label](href)
+    if c == 91
+      j = i + 1
+      rb = -1
+      while j < end_pos
+        if (p[j] & 255) == 93
+          rb = j
+          break
+        end
+        j = j + 1
+      end
+      if rb > i + 1 && rb + 1 < end_pos && (p[rb + 1] & 255) == 40
+        k = rb + 2
+        rp = -1
+        while k < end_pos
+          if (p[k] & 255) == 41
+            rp = k
+            break
+          end
+          k = k + 1
+        end
+        if rp > rb + 2
+          html_push out "<a href=\""
+          html_escape_ptr out (p + rb + 2) (rp - rb - 2)
+          html_push out "\">"
+          _cl_render_inline out p (i + 1) rb
+          html_push out "</a>"
+          i = rp + 1
+          continue
+        end
+      end
+    end
+
+    // Regular character (escape HTML special chars)
+    html_escape_ptr out (p + i) 1
+    i = i + 1
+  end
+  return 0
+end
+
+// Render block-level Markdown body into HTML inside <div class="cl-body">.
+fn _cl_render_markdown (out:bytes, p:ptr u8, start:i64, n:i64) -> i64 effects(read,write,alloc,trap)
+  pos = start
+  in_list = 0
+  in_para = 0
+  in_code = 0
+
+  while pos < n
+    nl = _cl_next_nl p pos n
+    le = _cl_trim_line_end p pos nl
+    next_pos = if nl < n then nl + 1 else n end
+
+    // Inside fenced code block
+    if in_code == 1
+      if le - pos >= 3 && (_cl_starts_with p pos le "```" 3) == 1
+        html_push out "</code></pre></div>"
+        in_code = 0
+      else
+        // Keep exact line (strip only trailing \r)
+        raw_end = nl
+        if raw_end > pos && (p[raw_end - 1] & 255) == 13
+          raw_end = raw_end - 1
+        end
+        html_escape_ptr out (p + pos) (raw_end - pos)
+        bytes_push_u8 out 10
+      end
+      pos = next_pos
+      continue
+    end
+
+    // Blank line closes open paragraph or list
+    if le == pos
+      if in_para == 1; html_push out "</p>"; in_para = 0; end
+      if in_list == 1; html_push out "</ul>"; in_list = 0; end
+      pos = next_pos
+      continue
+    end
+
+    // Opening fenced code block: ```[lang]
+    if le - pos >= 3 && (_cl_starts_with p pos le "```" 3) == 1
+      if in_para == 1; html_push out "</p>"; in_para = 0; end
+      if in_list == 1; html_push out "</ul>"; in_list = 0; end
+      html_push out "<div class=\"cl-code-wrap\">"
+      lang_s = _cl_skip_ws p (pos + 3) le
+      if lang_s < le
+        html_push out "<span class=\"cl-code-lang\" aria-hidden=\"true\">"
+        html_escape_ptr out (p + lang_s) (le - lang_s)
+        html_push out "</span>"
+      end
+      html_push out "<pre><code>"
+      in_code = 1
+      pos = next_pos
+      continue
+    end
+
+    // H2 heading: ## ...
+    if (_cl_starts_with p pos le "## " 3) == 1
+      if in_para == 1; html_push out "</p>"; in_para = 0; end
+      if in_list == 1; html_push out "</ul>"; in_list = 0; end
+      slug = bytes_new 128
+      _cl_slugify slug p (pos + 3) le
+      html_push out "<h2 id=\""
+      html_escape out slug
+      html_push out "\">"
+      _cl_render_inline out p (pos + 3) le
+      html_push out "</h2>"
+      pos = next_pos
+      continue
+    end
+
+    // H3 heading: ### ...
+    if (_cl_starts_with p pos le "### " 4) == 1
+      if in_para == 1; html_push out "</p>"; in_para = 0; end
+      if in_list == 1; html_push out "</ul>"; in_list = 0; end
+      html_push out "<h3>"
+      _cl_render_inline out p (pos + 4) le
+      html_push out "</h3>"
+      pos = next_pos
+      continue
+    end
+
+    // Unordered list item: - ...
+    if (_cl_starts_with p pos le "- " 2) == 1
+      if in_para == 1; html_push out "</p>"; in_para = 0; end
+      if in_list == 0
+        html_push out "<ul>"
+        in_list = 1
+      end
+      html_push out "<li>"
+      _cl_render_inline out p (pos + 2) le
+      html_push out "</li>"
+      pos = next_pos
+      continue
+    end
+
+    // Paragraph text (supports multi-line paragraphs)
+    if in_list == 1; html_push out "</ul>"; in_list = 0; end
+    if in_para == 0
+      html_push out "<p>"
+      in_para = 1
+    else
+      bytes_push_u8 out 32
+    end
+    _cl_render_inline out p pos le
+    pos = next_pos
+  end
+
+  if in_code == 1; html_push out "</code></pre></div>"; end
+  if in_para == 1; html_push out "</p>"; end
+  if in_list == 1; html_push out "</ul>"; end
+  return 0
+end
+
+// Build a complete release page HTML (/changelog/<version>/index.html) from markdown source.
+fn build_release_page_html (out:bytes, raw:bytes) -> i64 effects(read,write,alloc,trap)
+  m = _cl_parse_meta raw
+  if (bytes_len m.version) == 0 || (bytes_len m.title) == 0
+    return -1
+  end
+
+  title = bytes_new 192
+  html_push title "UltraLang "
+  _cl_push_bytes title m.version
+  html_push title " — "
+  _cl_push_bytes title m.title
+
+  head = bytes_new 768
+  site_head head
+  html_void_s head "link" "rel=\"stylesheet\" href=\"/changelog.css\""
+  html_push head "<meta name=\"description\" content=\""
+  html_escape head m.summary
+  html_push head "\">"
+
+  body = bytes_new 65536
+  site_nav body 3
+  html_push body "<main class=\"container cl-main\" id=\"top\"><article class=\"cl-wrap\">"
+  html_push body "<a class=\"cl-back\" href=\"/changelog/\">← All releases</a>"
+  html_push body "<header class=\"cl-header\">"
+  html_push body "<p class=\"cl-eyebrow\">"
+  html_escape body m.date
+  html_push body " · UltraLang "
+  html_escape body m.version
+  html_push body "</p><h1>"
+  html_escape body m.title
+  html_push body "</h1>"
+  if (bytes_len m.summary) > 0
+    html_push body "<p class=\"cl-lead\">"
+    html_escape body m.summary
+    html_push body "</p>"
+  end
+  html_push body "</header>"
+
+  html_push body "<div class=\"cl-body\">"
+  p:ptr u8 = bytes_as_ptr raw
+  _cl_render_markdown body p m.body_off (bytes_len raw)
+  html_push body "</div>"
+
+  html_push body "<nav class=\"cl-foot-links\" aria-label=\"Release links\">"
+  html_push body "<a href=\"/changelog/\">← All releases</a>"
+  html_push body "<a href=\"/benchmark/\">Live benchmarks →</a>"
+  html_push body "<a href=\"/#install\">Install UltraLang →</a>"
+  html_push body "<a href=\"https://github.com/leostera/ultralang/releases/tag/"
+  html_escape body m.version
+  html_push body "\">GitHub release "
+  html_escape body m.version
+  html_push body " ↗</a></nav>"
+
+  html_push body "</article></main>"
+  site_footer body
+  return html_doc out title head body
+end
+
+// Build the /changelog/index.html page given a Vec of ClMeta entries (newest first).
+fn build_changelog_index_html (out:bytes, metas:vec, count:i64) -> i64 effects(read,write,alloc,trap)
+  title = bytes_new 64
+  html_push title "Changelog · UltraLang"
+  head = bytes_new 512
+  site_head head
+  html_void_s head "link" "rel=\"stylesheet\" href=\"/changelog.css\""
+  html_void_s head "meta" "name=\"description\" content=\"UltraLang release notes — what changed for you, why it matters, and how to upgrade.\""
+
+  body = bytes_new 32768
+  site_nav body 3
+  html_push body "<main class=\"container cl-main\" id=\"top\"><div class=\"cl-wrap\">"
+  html_push body "<header class=\"cl-header\"><p class=\"cl-eyebrow\">Releases</p><h1>Changelog</h1>"
+  html_push body "<p class=\"cl-lead\">What shipped in each UltraLang release, why it matters, and how to upgrade.</p></header>"
+  html_push body "<div class=\"cl-list\">"
+
+  for i in 0..count
+    m:ClMeta = metas[i]
+    html_push body "<a class=\"cl-card\" href=\"/changelog/"
+    html_escape body m.version
+    html_push body "/\"><div class=\"cl-card-meta\"><span class=\"cl-pill\">"
+    html_escape body m.version
+    html_push body "</span><span class=\"cl-date\">"
+    html_escape body m.date
+    html_push body "</span></div><h2>"
+    html_escape body m.title
+    html_push body "</h2><p>"
+    html_escape body m.summary
+    html_push body "</p><span class=\"cl-card-cta\">Read release notes →</span></a>"
+  end
+
+  html_push body "</div>"
+  html_push body "<nav class=\"cl-foot-links\" aria-label=\"More links\">"
+  html_push body "<a href=\"/benchmark/\">Live benchmarks →</a>"
+  html_push body "<a href=\"/#install\">Install UltraLang →</a>"
+  html_push body "<a href=\"https://github.com/leostera/ultralang/releases\">All GitHub releases ↗</a></nav>"
+  html_push body "</div></main>"
+  site_footer body
+  return html_doc out title head body
+end
+
+fn _cl_has_substr (hay:bytes, needle) -> i64 effects(read)
+  hlen = bytes_len hay
+  nlen = str_len needle
+  if nlen <= 0; return 1; end
+  if hlen < nlen; return 0; end
+  hp:ptr u8 = bytes_as_ptr hay
+  np:ptr u8 = ptr_cast(u8, needle)
+  limit = hlen - nlen + 1
+  for i in 0..limit
+    ok = 1
+    for j in 0..nlen
+      if (hp[i + j] & 255) != (np[j] & 255)
+        ok = 0
+        break
+      end
+    end
+    if ok == 1; return 1; end
+  end
+  return 0
+end
+
+// CLI: changelog_gen <out_changelog_dir> <src1.md> [<src2.md> ...]
+// Expects <out_changelog_dir> and <out_changelog_dir>/<version> directories to exist (or creates them via dir_create).
+fn main () -> i64 effects(read,write,alloc,io,trap)
+  argc = arg_count
+  if argc < 2
+    io_write 2 "usage: changelog_gen <out_dir> <release1.md> [<release2.md> ...]\n"
+    exit 1
+  end
+
+  out_dir = bytes_new 256
+  _cl_push_slice out_dir (ptr_cast(u8, (arg_ptr 0))) 0 (arg_len 0)
+
+  metas = vec_new 16
+  count = 0
+
+  for i in 1..argc
+    raw = metrics_read_file (arg_ptr i) (arg_len i)
+    if raw == 0
+      io_write 2 "changelog_gen: failed to read release markdown\n"
+      exit 1
+    end
+    m = _cl_parse_meta raw
+    if (bytes_len m.version) == 0 || (bytes_len m.title) == 0
+      io_write 2 "changelog_gen: missing version/title frontmatter\n"
+      exit 1
+    end
+
+    page_html = bytes_new 131072
+    pn = build_release_page_html page_html raw
+    if pn <= 0
+      io_write 2 "changelog_gen: failed to render release page\n"
+      exit 1
+    end
+
+    // Write <out_dir>/<version>/index.html (build.sh pre-creates <out_dir>/<version>)
+    vdir = bytes_new 256
+    _cl_push_bytes vdir out_dir
+    html_push vdir "/"
+    _cl_push_bytes vdir m.version
+
+    vpath = bytes_new 280
+    _cl_push_bytes vpath vdir
+    html_push vpath "/index.html"
+    rc = file_write (bytes_as_ptr vpath) (bytes_len vpath) (bytes_as_ptr page_html) pn
+    if rc != 0
+      io_write 2 "changelog_gen: failed to write release page\n"
+      exit 1
+    end
+
+    vec_push metas m
+    count = count + 1
+  end
+
+  idx_html = bytes_new 65536
+  in_len = build_changelog_index_html idx_html metas count
+  if in_len <= 0
+    io_write 2 "changelog_gen: failed to render changelog index\n"
+    exit 1
+  end
+
+  ipath = bytes_new 280
+  _cl_push_bytes ipath out_dir
+  html_push ipath "/index.html"
+  rc2 = file_write (bytes_as_ptr ipath) (bytes_len ipath) (bytes_as_ptr idx_html) in_len
+  if rc2 != 0
+    io_write 2 "changelog_gen: failed to write changelog index\n"
+    exit 1
+  end
+
+  return 0
+
+test changelog_gen_parses_markdown_and_escapes_xss
+  raw = bytes_new 1024
+  html_push raw "title: Test <Release>\nversion: v0.89\ndate: Dec. 25, 2026\nsummary: Fast & clean.\n---\nHello **world** with `code` and [docs](/benchmark/).\n\n## What's in v0.89\n\n- First item with <script>alert(1)</script>\n- Second item\n\n```sh\necho \"hi\" && true\n```\n"
+
+  out = bytes_new 16384
+  n = build_release_page_html out raw
+  assert (n > 500)
+  assert ((_cl_has_substr out "UltraLang v0.89") == 1)
+  assert ((_cl_has_substr out "Test &lt;Release&gt;") == 1)
+  assert ((_cl_has_substr out "<strong>world</strong>") == 1)
+  assert ((_cl_has_substr out "<code>code</code>") == 1)
+  assert ((_cl_has_substr out "<a href=\"/benchmark/\">docs</a>") == 1)
+  assert ((_cl_has_substr out "<h2 id=\"whats-in-v089\">") == 1)
+  assert ((_cl_has_substr out "&lt;script&gt;alert(1)&lt;/script&gt;") == 1)
+  assert ((_cl_has_substr out "<script>alert(1)</script>") == 0)
+  assert ((_cl_has_substr out "cl-code-lang") == 1)
+  assert ((_cl_has_substr out "href=\"/changelog.css\"") == 1)
+end
+
+test changelog_gen_emits_index_with_multiple_releases
+  r1 = bytes_new 256
+  html_push r1 "title: Newer Release\nversion: v0.90\ndate: Jan. 5, 2027\nsummary: Second.\n---\nBody.\n"
+  r2 = bytes_new 256
+  html_push r2 "title: First Release\nversion: v0.89\ndate: Dec. 25, 2026\nsummary: First.\n---\nBody.\n"
+  metas = vec_new 4
+  vec_push metas (_cl_parse_meta r1)
+  vec_push metas (_cl_parse_meta r2)
+
+  out = bytes_new 16384
+  n = build_changelog_index_html out metas 2
+  assert (n > 500)
+  assert ((_cl_has_substr out "href=\"/changelog/v0.90/\"") == 1)
+  assert ((_cl_has_substr out "href=\"/changelog/v0.89/\"") == 1)
+  assert ((_cl_has_substr out "Newer Release") == 1)
+  assert ((_cl_has_substr out "First Release") == 1)
+end
+
+test changelog_slugify_matches_v089_headings
+  s = bytes_new 128
+  p:ptr u8 = ptr_cast(u8, "Simpler two-part releases (`v0.89`, `v0.90`, …)")
+  _cl_slugify s p 0 (str_len "Simpler two-part releases (`v0.89`, `v0.90`, …)")
+  assert ((_cl_has_substr s "simpler-two-part-releases-v089-v090") == 1)
+  assert ((bytes_len s) == 35)
+end
