@@ -1,0 +1,183 @@
+// Regression tests for runtime prelude audit across arm64, x86_64, riscv64, wasm:
+// 1. Implicit zero-fill elimination in `map_new`, `map_rehash`, `map_upsert`, `__rt_cstr`
+//    under a non-zeroing (0x58-filled) custom allocator.
+// 2. Custom-allocator `size + 15` overflow guard in `__rt_alloc` and OOM fail-closed
+//    handling in `__rt_cstr` + FS wrappers (`dir_create`, `file_write`, `file_read`,
+//    `file_append`, `path_stat`, `path_remove`, `path_rename`, `dir_list`, `fd_open`).
+// 3. Cross-backend emission sanity (Wasm module validation of dirty-allocator map & alloc).
+
+use std/alloc
+use std/fmt
+use compiler/ir
+use compiler/wasm
+use binfmt/wasm
+
+struct _AuditDirtyCtx
+  calls: i64
+  last_sz: i64
+  fail_oom: i64
+
+fn _audit_dirty_alloc (ctx, size, align) -> i64 effects(read,write,alloc)
+  c:_AuditDirtyCtx = ctx
+  c.calls += 1
+  c.last_sz = size
+  if c.fail_oom != 0
+    return 0
+  end
+  if size <= 0 || size > 67108864
+    return 0
+  end
+  p = buf_alloc size
+  if p == 0
+    return 0
+  end
+  // Poison every byte with 'X' (0x58) so any helper relying on implicit zero-fill
+  // (map header, bucket array, C-string NUL terminator) fails immediately.
+  mem_set p 0x58 size
+  return p
+
+test rt_prelude_map_new_and_rehash_under_dirty_allocator
+  ctx:_AuditDirtyCtx = alloc _AuditDirtyCtx
+  ctx.calls = 0; ctx.last_sz = 0; ctx.fail_oom = 0
+  ca:Alloc = alloc Alloc
+  ca.alloc_fn = fn_ref _audit_dirty_alloc
+  ca.free_fn = 0; ca.mark_fn = 0; ca.reset_fn = 0; ca.ctx = ctx
+
+  prev = alloc_set ca
+  m = map_new
+  assert (m != 0)
+  // Insert 48 keys to force map_rehash (32 -> 64 -> 128 buckets) under dirty memory.
+  kbuf = bytes_new 32
+  for i in 0..48
+    bytes_clear kbuf
+    fmt_into kbuf "key_{}" i
+    map_set_i64 m (bytes_as_ptr kbuf) (bytes_len kbuf) (i * 17 + 3)
+  end
+  ok = 1
+  for i in 0..48
+    bytes_clear kbuf
+    fmt_into kbuf "key_{}" i
+    got = map_get_i64 m (bytes_as_ptr kbuf) (bytes_len kbuf) (-1)
+    if got != i * 17 + 3; ok = 0; end
+  end
+  // Also test missing key (must terminate open-addressing probe cleanly!).
+  miss = map_get_i64 m "missing_key" 11 (-99)
+  _ = alloc_set prev
+
+  assert (ctx.calls > 0)
+  assert_eq ok 1
+  assert_eq miss (-99)
+end
+
+test rt_prelude_alloc_overflow_and_cstr_oom_fail_closed
+  ctx:_AuditDirtyCtx = alloc _AuditDirtyCtx
+  ctx.calls = 0; ctx.last_sz = 0; ctx.fail_oom = 0
+  ca:Alloc = alloc Alloc
+  ca.alloc_fn = fn_ref _audit_dirty_alloc
+  ca.free_fn = 0; ca.mark_fn = 0; ca.reset_fn = 0; ca.ctx = ctx
+
+  prev = alloc_set ca
+  // Size near i64::MAX must NOT wrap negative in (size + 15) & -16 and invoke alloc_fn!
+  p_ovf = buf_alloc 0x7FFFFFFFFFFFFFF8
+  ovf_calls = ctx.calls
+  // Now force OOM in custom allocator: __rt_cstr returns 0, and every FS wrapper
+  // must return its error code cleanly without NULL-deref SIGSEGV!
+  ctx.fail_oom = 1
+  rc_dc = dir_create "/tmp/ultra_oom_never_created/sub"
+  rc_fw = file_write "/tmp/ultra_oom_never_created/f" "abc"
+  rc_fa = file_append "/tmp/ultra_oom_never_created/f" "abc"
+  rc_fr = file_read "/tmp/ultra_oom_never_created/f"
+  rc_ps = path_stat "/tmp/ultra_oom_never_created/f"
+  rc_pr = path_remove "/tmp/ultra_oom_never_created/f"
+  rc_rn = path_rename "/tmp/ultra_oom_never_created/a" "/tmp/ultra_oom_never_created/b"
+  rc_dl = dir_list "/tmp/ultra_oom_never_created"
+  rc_dt = dir_list_typed "/tmp/ultra_oom_never_created"
+  rc_fo = fd_open "/tmp/ultra_oom_never_created/f" 0
+  _ = alloc_set prev
+
+  assert_eq p_ovf 0
+  assert_eq ovf_calls 0
+  assert_eq rc_dc (-1)
+  assert_eq rc_fw (-1)
+  assert_eq rc_fa (-1)
+  assert_eq rc_fr 0
+  assert_eq rc_ps (-1)
+  assert_eq rc_pr (-1)
+  assert_eq rc_rn (-1)
+  assert_eq rc_dl 0
+  assert_eq rc_dt 0
+  assert_eq rc_fo (-1)
+end
+
+test rt_prelude_fs_and_dir_list_under_dirty_allocator
+  root = bytes_new 128
+  tmp_env = env_get "TMPDIR"
+  if tmp_env != 0 && (bytes_len tmp_env) > 0
+    fmt_into2 root "{b}/ultra_rt_audit_{}" tmp_env ((clock_ns) & 0x7fffffff)
+  else
+    fmt_into root "/tmp/ultra_rt_audit_{}" ((clock_ns) & 0x7fffffff)
+  end
+  sub = bytes_new 160
+  fmt_into sub "{b}/d1/d2" root
+  f1 = bytes_new 160
+  fmt_into f1 "{b}/a.txt" sub
+  f2 = bytes_new 160
+  fmt_into f2 "{b}/b.txt" sub
+
+  ctx:_AuditDirtyCtx = alloc _AuditDirtyCtx
+  ctx.calls = 0; ctx.last_sz = 0; ctx.fail_oom = 0
+  ca:Alloc = alloc Alloc
+  ca.alloc_fn = fn_ref _audit_dirty_alloc
+  ca.free_fn = 0; ca.mark_fn = 0; ca.reset_fn = 0; ca.ctx = ctx
+
+  prev = alloc_set ca
+  rc_dc = dir_create sub
+  rc_fw = file_write f1 "hello"
+  rc_fa = file_append f1 "-world"
+  fd = fd_open f1 0
+  rd = file_read f1
+  dl = dir_list sub
+  dt = dir_list_typed sub
+  rc_rn = path_rename f1 f2
+  st2 = path_stat f2
+  rc_rm2 = path_remove f2
+  rc_rm_d2 = path_remove sub
+  d1 = bytes_new 160
+  fmt_into d1 "{b}/d1" root
+  rc_rm_d1 = path_remove d1
+  rc_rm_r = path_remove root
+  _ = alloc_set prev
+
+  if fd >= 0; _ = tcp_close fd; end
+  assert (ctx.calls > 0)
+  assert_eq rc_dc 0
+  assert_eq rc_fw 0
+  assert_eq rc_fa 0
+  assert (fd >= 0)
+  assert (rd != 0)
+  assert_eq (bytes_len rd) 11
+  assert_eq (mem_eq (bytes_as_ptr rd) "hello-world" 11) 1
+  assert (dl != 0)
+  assert (bytes_len dl > 0)
+  assert (dt != 0)
+  assert (bytes_len dt > 0)
+  assert_eq rc_rn 0
+  assert_eq st2 11
+  assert_eq rc_rm2 0
+  assert_eq rc_rm_d2 0
+  assert_eq rc_rm_d1 0
+  assert_eq rc_rm_r 0
+end
+
+test rt_prelude_wasm_dirty_map_and_overflow_validates
+  src = bytes_new 512
+  bytes_push src "struct A\n  af: i64\n  ff: i64\n  mf: i64\n  rf: i64\n  ctx: i64\nend\n"
+  bytes_push src "fn dirty (ctx, sz, al) -> i64 effects(read,write,alloc)\n  p = buf_alloc sz\n  if p == 0; return 0; end\n  mem_set p 0x58 sz\n  return p\nend\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc)\n  a = alloc A\n  a.af = fn_ref dirty\n  prev = alloc_set a\n  m = map_new\n  map_set_i64 m \"k\" 1 42\n  p = buf_alloc 0x7FFFFFFFFFFFFFF8\n  _ = alloc_set prev\n  if p != 0; return 99; end\n  return map_get_i64 m \"k\" 1 (-1)\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+  wb = ultra_emit_native_wasm u
+  assert (wb != 0)
+  assert ((bytes_len wb) > 8)
+  assert_eq (wasm_validate_basic (bytes_as_ptr wb) (bytes_len wb)) 1
+end
