@@ -208,6 +208,7 @@ struct UiMetalRenderer
   // Attached CAMetalLayer (optional live window presentation)
   metal_layer:      i64
   // Reusable FFI scratch buffers & zero-alloc radix-pack scratch arrays
+  is_x64:           i64
   iargs:            i64[]
   fargs:            i64[]
   fout:             i64[]
@@ -353,8 +354,9 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.h_qc = dl_open "/System/Library/Frameworks/QuartzCore.framework/QuartzCore"
   mr.lib  = lib
   mr.last_err = bytes_new 256
+  mr.is_x64 = if mc.h_objc != 0 && (dl_sym mc.h_objc "objc_msgSend_stret") != 0 then 1 else 0 end
   mr.iargs = array i64 8
-  mr.fargs = array i64 4
+  mr.fargs = array i64 8
   mr.fout  = array i64 4
   mr.rad_cur    = array i64 512
   mr.rad_active = array i64 512
@@ -536,15 +538,65 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.atlas_row_h = 0
   if mr.atlas_tex != 0
     zrow = buf_alloc (_MTL_ATLAS_DIM * 4)
-    reg = alloc MetalRegion
-    reg.ox = 0; reg.oz = 0; reg.w = _MTL_ATLAS_DIM; reg.h = 1; reg.d = 1
     for ry in 0.._MTL_ATLAS_DIM
-      reg.oy = ry
-      ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, zrow, (_MTL_ATLAS_DIM * 4))
+      __uimtl_replace_region mr mr.atlas_tex 0 ry _MTL_ATLAS_DIM 1 0 zrow (_MTL_ATLAS_DIM * 4)
     end
   end
 
   return mr
+end
+
+// Cross-arch Metal >16B struct-by-value helpers:
+//   - arm64 (AAPCS64): >16B structs passed via indirect pointer in integer register.
+//   - x86_64 (SysV AMD64): >16B structs (`MTLRegion` 48B, `MTLScissorRect` 32B, `MTLClearColor` 32B)
+//     are MEMORY-class and passed by value on the stack via `ffi_call_fp(..., n_stack << 8, 0)`.
+fn __uimtl_replace_region (mr:UiMetalRenderer, tex:i64, ox:i64, oy:i64, w:i64, h:i64, mip:i64, data_p:i64, stride:i64) -> i64 effects(read,write,alloc,io)
+  mc:MetalCtx = mr.mctx
+  if mr.is_x64 != 0
+    ia = mr.iargs; sa = mr.fargs
+    ia[0] = tex; ia[1] = mr.sel_replace_reg; ia[2] = mip; ia[3] = data_p; ia[4] = stride
+    sa[0] = ox; sa[1] = oy; sa[2] = 0; sa[3] = w; sa[4] = h; sa[5] = 1
+    ffi_call_fp(mc.fn_msg_send, ia, 5, sa, (6 << 8), 0)
+    return 0
+  end
+  reg:MetalRegion = mr.off_reg
+  reg.ox = ox; reg.oy = oy; reg.oz = 0; reg.w = w; reg.h = h; reg.d = 1
+  ffi_call(mc.fn_msg_send, tex, mr.sel_replace_reg, reg, mip, data_p, stride)
+  return 0
+end
+
+fn ui_metal_replace_region (mr:UiMetalRenderer, tex:i64, ox:i64, oy:i64, w:i64, h:i64, mip:i64, data_p:i64, stride:i64) -> i64 effects(read,write,alloc,io)
+  return __uimtl_replace_region mr tex ox oy w h mip data_p stride
+end
+
+fn __uimtl_get_bytes (mr:UiMetalRenderer, tex:i64, dst_p:i64, stride:i64, w:i64, h:i64, mip:i64) -> i64 effects(read,write,alloc,io)
+  mc:MetalCtx = mr.mctx
+  if mr.is_x64 != 0
+    ia = mr.iargs; sa = mr.fargs
+    ia[0] = tex; ia[1] = mr.sel_get_bytes; ia[2] = dst_p; ia[3] = stride; ia[4] = mip
+    sa[0] = 0; sa[1] = 0; sa[2] = 0; sa[3] = w; sa[4] = h; sa[5] = 1
+    ffi_call_fp(mc.fn_msg_send, ia, 5, sa, (6 << 8), 0)
+    return 0
+  end
+  reg:MetalRegion = mr.off_reg
+  reg.ox = 0; reg.oy = 0; reg.oz = 0; reg.w = w; reg.h = h; reg.d = 1
+  ffi_call(mc.fn_msg_send, tex, mr.sel_get_bytes, dst_p, stride, reg, mip)
+  return 0
+end
+
+fn __uimtl_set_scissor (mr:UiMetalRenderer, enc:i64, x:i64, y:i64, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+  mc:MetalCtx = mr.mctx
+  if mr.is_x64 != 0
+    ia = mr.iargs; sa = mr.fargs
+    ia[0] = enc; ia[1] = mr.sel_set_scissor
+    sa[0] = x; sa[1] = y; sa[2] = w; sa[3] = h
+    ffi_call_fp(mc.fn_msg_send, ia, 2, sa, (4 << 8), 0)
+    return 0
+  end
+  sr:MetalScissorRect = mr.scissor_rect
+  sr.x = x; sr.y = y; sr.w = w; sr.h = h
+  ffi_call(mc.fn_msg_send, enc, mr.sel_set_scissor, sr)
+  return 0
 end
 
 fn __uimtl_release_pipes (mc:MetalCtx, ps:UiMetalPipelines) -> i64 effects(read,write,alloc,io)
@@ -670,11 +722,7 @@ fn ui_metal_atlas_upload_rgba (mr:UiMetalRenderer, fl:UiFrameBuffers, rgba_p:i64
   mr.atlas_x = ax + bw + 1
   if bh > mr.atlas_row_h; mr.atlas_row_h = bh; end
 
-  reg = alloc MetalRegion
-  reg.ox = ax; reg.oy = ay; reg.oz = 0
-  reg.w  = bw; reg.h  = bh; reg.d  = 1
-  mc:MetalCtx = mr.mctx
-  ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, rgba_p, stride)
+  __uimtl_replace_region mr mr.atlas_tex ax ay bw bh 0 rgba_p stride
 
   inv = 1.0f32 / (f32_from_i64 _MTL_ATLAS_DIM)
   u0 = (f32_from_i64 ax) * inv
@@ -701,11 +749,7 @@ fn ui_metal_atlas_upload_rgba_scaled (mr:UiMetalRenderer, fl:UiFrameBuffers, rgb
   mr.atlas_x = ax + bw + 1
   if bh > mr.atlas_row_h; mr.atlas_row_h = bh; end
 
-  reg = alloc MetalRegion
-  reg.ox = ax; reg.oy = ay; reg.oz = 0
-  reg.w  = bw; reg.h  = bh; reg.d  = 1
-  mc:MetalCtx = mr.mctx
-  ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, rgba_p, stride)
+  __uimtl_replace_region mr mr.atlas_tex ax ay bw bh 0 rgba_p stride
 
   inv = 1.0f32 / (f32_from_i64 _MTL_ATLAS_DIM)
   u0 = (f32_from_i64 ax) * inv
@@ -764,11 +808,7 @@ fn ui_metal_image_upload (mr:UiMetalRenderer, fb:UiFramebuffer) -> i64 effects(r
   if mr == 0 || fb == 0; return 0; end
   tex = __uimtl_create_tex_rgba mr fb.width fb.height
   if tex == 0; return 0; end
-  reg = alloc MetalRegion
-  reg.ox = 0; reg.oy = 0; reg.oz = 0
-  reg.w = fb.width; reg.h = fb.height; reg.d = 1
-  mc:MetalCtx = mr.mctx
-  ffi_call(mc.fn_msg_send, tex, mr.sel_replace_reg, reg, 0, (bytes_as_ptr fb.pixels), fb.stride)
+  __uimtl_replace_region mr tex 0 0 fb.width fb.height 0 (bytes_as_ptr fb.pixels) fb.stride
   vec_push mr.img_textures tex
   return vec_len mr.img_textures
 end
@@ -1247,7 +1287,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     fa[1] = f64_bits (f64_from_f32 fl.clear_g)
     fa[2] = f64_bits (f64_from_f32 fl.clear_b)
     fa[3] = f64_bits (f64_from_f32 fl.clear_a)
-    ffi_call_fp(ms, ia, 2, fa, 4, 0)
+    ffi_call_fp(ms, ia, 2, fa, (if mr.is_x64 != 0 then (4 << 8) else 4 end), 0)
     mr.last_rpd_cr = cr_b; mr.last_rpd_cg = cg_b; mr.last_rpd_cb = cb_b; mr.last_rpd_ca = ca_b
   end
 
@@ -1299,9 +1339,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     enc_h = ffi_call(ms, cb, mr.sel_render_enc, rpd_h)
     if enc_h != 0
       if use_blur_sc != 0
-        sr_h:MetalScissorRect = mr.scissor_rect
-        sr_h.x = sv_x0; sr_h.y = sh_y0; sr_h.w = sv_x1 - sv_x0; sr_h.h = sh_y1 - sh_y0
-        ffi_call(ms, enc_h, mr.sel_set_scissor, sr_h)
+        __uimtl_set_scissor mr enc_h sv_x0 sh_y0 (sv_x1 - sv_x0) (sh_y1 - sh_y0)
       end
       ffi_call(ms, enc_h, mr.sel_set_rps, pipes.pso_blur_h)
       ffi_call(ms, enc_h, mr.sel_set_fbuf, u_buf, 0, 0)
@@ -1319,9 +1357,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     enc_v = ffi_call(ms, cb, mr.sel_render_enc, rpd_v)
     if enc_v != 0
       if use_blur_sc != 0
-        sr_v:MetalScissorRect = mr.scissor_rect
-        sr_v.x = sv_x0; sr_v.y = sv_y0; sr_v.w = sv_x1 - sv_x0; sr_v.h = sv_y1 - sv_y0
-        ffi_call(ms, enc_v, mr.sel_set_scissor, sr_v)
+        __uimtl_set_scissor mr enc_v sv_x0 sv_y0 (sv_x1 - sv_x0) (sv_y1 - sv_y0)
       end
       ffi_call(ms, enc_v, mr.sel_set_rps, pipes.pso_blur_v)
       ffi_call(ms, enc_v, mr.sel_set_fbuf, u_buf, 0, 0)
@@ -1455,11 +1491,7 @@ fn ui_metal_render_offscreen (mr:UiMetalRenderer, fl:UiFrameBuffers, out_fb:UiFr
   if out_fb.width != pw || out_fb.height != ph
     ui_fb_resize out_fb pw ph
   end
-  reg:MetalRegion = mr.off_reg
-  reg.ox = 0; reg.oy = 0; reg.oz = 0
-  reg.w = pw; reg.h = ph; reg.d = 1
-  mc:MetalCtx = mr.mctx
-  ffi_call(mc.fn_msg_send, tex, mr.sel_get_bytes, (bytes_as_ptr out_fb.pixels), out_fb.stride, reg, 0)
+  __uimtl_get_bytes mr tex (bytes_as_ptr out_fb.pixels) out_fb.stride pw ph 0
   return UI_OK
 end
 
@@ -1551,10 +1583,7 @@ fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_
 
   if rc == UI_OK && opt_readback_fb != 0
     ui_fb_resize opt_readback_fb pw ph
-    reg:MetalRegion = mr.off_reg
-    reg.ox = 0; reg.oy = 0; reg.oz = 0
-    reg.w = pw; reg.h = ph; reg.d = 1
-    ffi_call(ms, tex, mr.sel_get_bytes, (bytes_as_ptr opt_readback_fb.pixels), opt_readback_fb.stride, reg, 0)
+    __uimtl_get_bytes mr tex (bytes_as_ptr opt_readback_fb.pixels) opt_readback_fb.stride pw ph 0
     // Swizzle BGRA8 -> RGBA8 in place so `opt_readback_fb` honors UiFramebuffer RGBA8888 contract!
     px:bytes = opt_readback_fb.pixels
     tot = opt_readback_fb.stride * opt_readback_fb.height
