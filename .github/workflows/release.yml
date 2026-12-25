@@ -204,57 +204,99 @@ jobs:
         run: |
           set -euo pipefail
           ULTRAC="$RUNNER_TEMP/proof/work/proof/bootstrap/targets/ultrac-linux-${ARCH}"
+          TARBALL="$RUNNER_TEMP/proof/work/proof/bootstrap/packages/ultralang-linux-${ARCH}.tar.gz"
           chmod +x "$ULTRAC"
           RAW_VER="$("$ULTRAC" --version | awk '{print $2}' | sed 's/^v//')"
           VER="${RELEASE_TAG#v}"
           if [[ -z "$VER" ]]; then VER="$RAW_VER"; fi
-          echo "Building Linux-${ARCH} native installers for version ${VER} using $ULTRAC"
+          echo "Building Linux-${ARCH} full-toolchain native installers for version ${VER} using $ULTRAC"
 
           OUT="$RUNNER_TEMP/installers-out"
           WORK="$RUNNER_TEMP/installers-verify"
-          mkdir -p "$OUT" "$WORK"
+          PREFIX="$WORK/prefix"
+          mkdir -p "$OUT" "$WORK" "$PREFIX"
+
+          tar -xzf "$TARBALL" -C "$PREFIX"
+          rm -f "$PREFIX/bin/ultraboot"
+          test -x "$PREFIX/bin/ultra"
+          test -x "$PREFIX/bin/ultrac"
+          test -f "$PREFIX/share/ultralang/lib/std/lib.ultra"
+          test -f "$PREFIX/share/ultralang/manifest.json"
+
+          # Clean hello-world program importing stdlib outside any repo
+          SMOKE_DIR="$WORK/smoke"
+          mkdir -p "$SMOKE_DIR"
+          cat > "$SMOKE_DIR/hello.ultra" << 'EOF'
+          use std/math
+          fn main () -> i64 effects(read,write,alloc,io)
+            v = abs_i64 (-42)
+            io_write 1 "SMOKE_OK:" 9
+            if v == 42; io_write 1 "42\n" 3; else; io_write 1 "BAD\n" 4; end
+            return 0
+          end
+          EOF
 
           DEB="$OUT/ultralang-linux-${ARCH}.deb"
           RPM="$OUT/ultralang-linux-${ARCH}.rpm"
           APPIMG="$OUT/ultralang-linux-${ARCH}.AppImage"
 
-          "$ULTRAC" bundle --format deb --binary "$ULTRAC" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" --arch "$ARCH" --description "UltraLang native compiler" -o "$DEB"
-          "$ULTRAC" bundle --format rpm --binary "$ULTRAC" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" --arch "$ARCH" --description "UltraLang native compiler" -o "$RPM"
-          "$ULTRAC" bundle --format appimage --binary "$ULTRAC" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" --arch "$ARCH" --description "UltraLang native compiler" -o "$APPIMG"
+          "$ULTRAC" bundle --format deb --prefix "$PREFIX" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version "$VER" --arch "$ARCH" --description "UltraLang compiler and toolchain" -o "$DEB"
+          "$ULTRAC" bundle --format rpm --prefix "$PREFIX" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version "$VER" --arch "$ARCH" --description "UltraLang compiler and toolchain" -o "$RPM"
+          "$ULTRAC" bundle --format appimage --prefix "$PREFIX" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version "$VER" --arch "$ARCH" --description "UltraLang compiler and toolchain" -o "$APPIMG"
           chmod +x "$APPIMG"
 
-          echo "=== Validate .deb ==="
+          echo "=== Validate .deb (install + smoke + upgrade + uninstall) ==="
           file "$DEB"
           dpkg-deb -I "$DEB"
-          dpkg-deb -c "$DEB"
           mkdir -p "$WORK/dpkg-root" "$WORK/dpkg-admin/updates" "$WORK/dpkg-admin/info" "$WORK/dpkg-admin/triggers"
           touch "$WORK/dpkg-admin/status"
           dpkg --admindir="$WORK/dpkg-admin" --instdir="$WORK/dpkg-root" --force-not-root --force-script-chrootless -i "$DEB"
           desktop-file-validate "$WORK/dpkg-root/usr/share/applications/dev.ultralang.UltraLang.desktop"
-          DEB_EXEC="$("$WORK/dpkg-root/usr/bin/ultrac" --version)"
-          echo "PROOF_DEB_${ARCH}: size=$(stat -c%s "$DEB")B arch=${DEB_ARCH} exec=${DEB_EXEC}"
+          test -x "$WORK/dpkg-root/usr/bin/ultra"
+          test -x "$WORK/dpkg-root/usr/bin/ultrac"
+          test -f "$WORK/dpkg-root/usr/share/ultralang/lib/std/lib.ultra"
+          DEB_VER="$(env -i PATH=/usr/bin:/bin "$WORK/dpkg-root/usr/bin/ultra" --version)"
+          DEB_SMOKE="$(cd "$SMOKE_DIR" && env -i PATH="$WORK/dpkg-root/usr/bin:/usr/bin:/bin" ULTRA_LIB_PATH="$WORK/dpkg-root/usr/share/ultralang/lib" ultra run "$SMOKE_DIR/hello.ultra")"
+          test "$DEB_SMOKE" = "SMOKE_OK:42"
+          # Upgrade (re-install over existing) and uninstall checks
+          dpkg --admindir="$WORK/dpkg-admin" --instdir="$WORK/dpkg-root" --force-not-root --force-script-chrootless -i "$DEB"
+          dpkg --admindir="$WORK/dpkg-admin" --instdir="$WORK/dpkg-root" --force-not-root --force-script-chrootless -r ultralang
+          test ! -e "$WORK/dpkg-root/usr/bin/ultra"
+          test ! -e "$WORK/dpkg-root/usr/bin/ultrac"
+          test ! -e "$WORK/dpkg-root/usr/share/ultralang/lib/std/lib.ultra"
+          echo "PROOF_DEB_${ARCH}: size=$(stat -c%s "$DEB")B arch=${DEB_ARCH} ver=${DEB_VER} smoke=${DEB_SMOKE} upgrade=OK uninstall=OK"
 
-          echo "=== Validate .rpm ==="
+          echo "=== Validate .rpm (extract + smoke) ==="
           RPM_FILE="$(file "$RPM")"
           echo "$RPM_FILE"
           GZ_OFF="$(LC_ALL=C grep -aob $'\x1f\x8b\x08' "$RPM" | awk -F: '$1 >= 96 { print $1; exit }')"
           test -n "$GZ_OFF"
           mkdir -p "$WORK/rpm-root"
-          dd if="$RPM" bs=1 skip="$GZ_OFF" status=none | gzip -dc | (cd "$WORK/rpm-root" && cpio -idmv)
+          dd if="$RPM" bs=1 skip="$GZ_OFF" status=none | gzip -dc | (cd "$WORK/rpm-root" && cpio -idm --quiet)
           desktop-file-validate "$WORK/rpm-root/usr/share/applications/dev.ultralang.UltraLang.desktop"
-          RPM_EXEC="$("$WORK/rpm-root/usr/bin/ultrac" --version)"
-          echo "PROOF_RPM_${ARCH}: size=$(stat -c%s "$RPM")B gzip_off=${GZ_OFF} exec=${RPM_EXEC}"
+          test -x "$WORK/rpm-root/usr/bin/ultra"
+          test -x "$WORK/rpm-root/usr/bin/ultrac"
+          test -f "$WORK/rpm-root/usr/share/ultralang/lib/std/lib.ultra"
+          RPM_VER="$(env -i PATH=/usr/bin:/bin "$WORK/rpm-root/usr/bin/ultra" --version)"
+          RPM_SMOKE="$(cd "$SMOKE_DIR" && env -i PATH="$WORK/rpm-root/usr/bin:/usr/bin:/bin" ULTRA_LIB_PATH="$WORK/rpm-root/usr/share/ultralang/lib" ultra run "$SMOKE_DIR/hello.ultra")"
+          test "$RPM_SMOKE" = "SMOKE_OK:42"
+          echo "PROOF_RPM_${ARCH}: size=$(stat -c%s "$RPM")B gzip_off=${GZ_OFF} ver=${RPM_VER} smoke=${RPM_SMOKE}"
 
-          echo "=== Validate AppImage ==="
+          echo "=== Validate AppImage (extract + AppRun + direct smoke without ULTRA_LIB_PATH) ==="
           file "$APPIMG"
           mkdir -p "$WORK/appimg-test"
           (
             cd "$WORK/appimg-test"
-            "$APPIMG" --appimage-extract
+            "$APPIMG" --appimage-extract >/dev/null
             desktop-file-validate squashfs-root/dev.ultralang.UltraLang.desktop
-            AR_EXEC="$(./squashfs-root/AppRun --version)"
-            DIR_EXEC="$("$APPIMG" --version)"
-            echo "PROOF_APPIMAGE_${ARCH}: size=$(stat -c%s "$APPIMG")B apprun=${AR_EXEC} direct=${DIR_EXEC}"
+            test -x squashfs-root/usr/bin/ultra
+            test -x squashfs-root/usr/bin/ultrac
+            test -f squashfs-root/usr/share/ultralang/lib/std/lib.ultra
+            AR_SMOKE="$(env -i PATH=/usr/bin:/bin ./squashfs-root/AppRun run "$SMOKE_DIR/hello.ultra")"
+            test "$AR_SMOKE" = "SMOKE_OK:42"
+            DIR_SMOKE="$(env -i PATH=/usr/bin:/bin "$APPIMG" run "$SMOKE_DIR/hello.ultra")"
+            test "$DIR_SMOKE" = "SMOKE_OK:42"
+            echo "PROOF_APPIMAGE_${ARCH}: size=$(stat -c%s "$APPIMG")B apprun=${AR_SMOKE} direct=${DIR_SMOKE}"
           )
           ls -lh "$OUT"
 
@@ -293,15 +335,37 @@ jobs:
           set -euo pipefail
           ULTRAC_A64="$RUNNER_TEMP/proof/proof/bootstrap/targets/ultrac-macos-arm64"
           ULTRAC_X64="$RUNNER_TEMP/proof/proof/bootstrap/targets/ultrac-macos-x86_64"
-          chmod +x "$ULTRAC_A64" "$ULTRAC_X64"
+          ULTRA_A64="$RUNNER_TEMP/proof/proof/bootstrap/cli-targets/ultra-macos-arm64"
+          ULTRA_X64="$RUNNER_TEMP/proof/proof/bootstrap/cli-targets/ultra-macos-x86_64"
+          TARBALL_UNI="$RUNNER_TEMP/proof/proof/bootstrap/packages/ultralang-macos-universal.tar.gz"
+          chmod +x "$ULTRAC_A64" "$ULTRAC_X64" "$ULTRA_A64" "$ULTRA_X64"
           RAW_VER="$("$ULTRAC_A64" --version | awk '{print $2}' | sed 's/^v//')"
           VER="${RELEASE_TAG#v}"
           if [[ -z "$VER" ]]; then VER="$RAW_VER"; fi
-          echo "Building macOS universal .app + .dmg + .pkg for version ${VER}"
+          echo "Building macOS universal full-toolchain .app + .dmg + .pkg for version ${VER}"
 
           OUT="$RUNNER_TEMP/installers-out"
           WORK="$RUNNER_TEMP/installers-verify"
-          mkdir -p "$OUT" "$WORK"
+          PREFIX="$WORK/prefix"
+          SMOKE_DIR="$WORK/smoke"
+          mkdir -p "$OUT" "$WORK" "$PREFIX" "$SMOKE_DIR"
+
+          tar -xzf "$TARBALL_UNI" -C "$PREFIX"
+          rm -f "$PREFIX/bin/ultraboot"
+          test -x "$PREFIX/bin/ultra"
+          test -x "$PREFIX/bin/ultrac"
+          test -f "$PREFIX/share/ultralang/lib/std/lib.ultra"
+          test -f "$PREFIX/share/ultralang/manifest.json"
+
+          cat > "$SMOKE_DIR/hello.ultra" << 'EOF'
+          use std/math
+          fn main () -> i64 effects(read,write,alloc,io)
+            v = abs_i64 (-42)
+            io_write 1 "SMOKE_OK:" 9
+            if v == 42; io_write 1 "42\n" 3; else; io_write 1 "BAD\n" 4; end
+            return 0
+          end
+          EOF
 
           APP_DIR="$WORK/UltraLang.app"
           cat > "$WORK/mk_app.ultra" << 'EOF'
@@ -313,13 +377,13 @@ jobs:
             x64_p = arg_ptr 2; x64_l = arg_len 2
             out_p = arg_ptr 3; out_l = arg_len 3
             out_b = bytes_new (out_l + 1); bytes_push out_b out_p out_l
-            spec:UiAppBundleSpec = ui_app_bundle_spec_new "dev.ultralang.UltraLang" 23 "UltraLang" 9 "ultrac" 6
+            spec:UiAppBundleSpec = ui_app_bundle_spec_new "dev.ultralang.UltraLang" 23 "UltraLang" 9 "ultra" 5
             bytes_clear spec.version; bytes_push spec.version ver_p ver_l
             bytes_clear spec.short_version; bytes_push spec.short_version ver_p ver_l
             bytes_clear spec.binary_path; bytes_push spec.binary_path a64_p a64_l
             bytes_clear spec.binary_path_x64; bytes_push spec.binary_path_x64 x64_p x64_l
-            spec.ad_hoc_sign = 1
-            spec.hardened_runtime = 1
+            spec.ad_hoc_sign = 0
+            spec.hardened_runtime = 0
             log = bytes_new 256
             rc = ui_app_bundle_write (bytes_as_ptr out_b) (bytes_len out_b) spec log
             if rc != 0; io_write 2 (bytes_as_ptr log) (bytes_len log); return 1; end
@@ -328,33 +392,51 @@ jobs:
           EOF
 
           "$ULTRAC_A64" build --native --lib-dir "$GITHUB_WORKSPACE/lib" "$WORK/mk_app.ultra" -o "$WORK/mk_app"
-          "$WORK/mk_app" "$VER" "$ULTRAC_A64" "$ULTRAC_X64" "$APP_DIR"
-          LIPO_INFO="$(lipo -info "$APP_DIR/Contents/MacOS/ultrac")"
-          echo "$LIPO_INFO"
+          "$WORK/mk_app" "$VER" "$ULTRA_A64" "$ULTRA_X64" "$APP_DIR"
+          # Include universal ultrac + stdlib share/ultralang/ inside UltraLang.app and seal with codesign
+          cp "$PREFIX/bin/ultrac" "$APP_DIR/Contents/MacOS/ultrac"
+          chmod +x "$APP_DIR/Contents/MacOS/ultrac"
+          mkdir -p "$APP_DIR/Contents/Resources/share"
+          cp -R "$PREFIX/share/ultralang" "$APP_DIR/Contents/Resources/share/ultralang"
+          codesign --force --deep --sign - --options runtime "$APP_DIR"
+          LIPO_ULTRA="$(lipo -info "$APP_DIR/Contents/MacOS/ultra")"
+          LIPO_ULTRAC="$(lipo -info "$APP_DIR/Contents/MacOS/ultrac")"
+          echo "$LIPO_ULTRA"
+          echo "$LIPO_ULTRAC"
           codesign --verify --deep --strict "$APP_DIR"
 
           DMG="$OUT/ultralang-macos-universal.dmg"
           PKG="$OUT/ultralang-macos-universal.pkg"
-          "$ULTRAC_A64" bundle --format dmg --app "$APP_DIR" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" -o "$DMG"
-          "$ULTRAC_A64" bundle --format pkg --app "$APP_DIR" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" -o "$PKG"
+          "$ULTRAC_A64" bundle --format dmg --app "$APP_DIR" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --version "$VER" -o "$DMG"
+          "$ULTRAC_A64" bundle --format pkg --app "$APP_DIR" --prefix "$PREFIX" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --version "$VER" -o "$PKG"
 
-          echo "=== Validate .dmg ==="
+          echo "=== Validate .dmg (codesign + lipo + ultra run stdlib smoke) ==="
           MNT="$WORK/dmg_mnt"
           mkdir -p "$MNT"
           hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
           test "$(readlink "$MNT/Applications")" = "/Applications"
           codesign --verify --deep --strict "$MNT/UltraLang.app"
-          DMG_EXEC="$("$MNT/UltraLang.app/Contents/MacOS/ultrac" --version)"
+          test -x "$MNT/UltraLang.app/Contents/MacOS/ultra"
+          test -x "$MNT/UltraLang.app/Contents/MacOS/ultrac"
+          test -f "$MNT/UltraLang.app/Contents/Resources/share/ultralang/lib/std/lib.ultra"
+          DMG_SMOKE="$(cd "$SMOKE_DIR" && env -i PATH=/usr/bin:/bin ULTRA_LIB_PATH="$MNT/UltraLang.app/Contents/Resources/share/ultralang/lib" "$MNT/UltraLang.app/Contents/MacOS/ultra" run "$SMOKE_DIR/hello.ultra")"
+          test "$DMG_SMOKE" = "SMOKE_OK:42"
           hdiutil detach "$MNT" >/dev/null
-          echo "PROOF_DMG_UNIVERSAL: size=$(stat -f%z "$DMG")B lipo=[$LIPO_INFO] exec=${DMG_EXEC}"
+          echo "PROOF_DMG_UNIVERSAL: size=$(stat -f%z "$DMG")B lipo=[$LIPO_ULTRA] smoke=${DMG_SMOKE}"
 
-          echo "=== Validate .pkg ==="
+          echo "=== Validate .pkg (Distribution + app.pkg + cli.pkg + ultra run stdlib smoke) ==="
           pkgutil --expand "$PKG" "$WORK/pkg_expanded"
           find "$WORK/pkg_expanded" -maxdepth 3 | sort
           test -f "$WORK/pkg_expanded/Distribution"
-          lsbom "$WORK/pkg_expanded/"*.pkg/Bom | head -n 15
+          lsbom "$WORK/pkg_expanded/"*cli*.pkg/Bom | awk '{print $1}' | grep -Eq 'bin/ultra$'
+          lsbom "$WORK/pkg_expanded/"*cli*.pkg/Bom | awk '{print $1}' | grep -Eq 'bin/ultrac$'
+          lsbom "$WORK/pkg_expanded/"*cli*.pkg/Bom | awk '{print $1}' | grep -Eq 'share/ultralang/lib/std/lib.ultra$'
+          mkdir -p "$WORK/pkg_cli_root"
+          (cd "$WORK/pkg_cli_root" && gzip -dc "$WORK/pkg_expanded/"*cli*.pkg/Payload | cpio -id --quiet)
+          PKG_SMOKE="$(cd "$SMOKE_DIR" && env -i PATH=/usr/bin:/bin ULTRA_LIB_PATH="$WORK/pkg_cli_root/share/ultralang/lib" "$WORK/pkg_cli_root/bin/ultra" run "$SMOKE_DIR/hello.ultra")"
+          test "$PKG_SMOKE" = "SMOKE_OK:42"
           installer -pkginfo -pkg "$PKG"
-          echo "PROOF_PKG_UNIVERSAL: size=$(stat -f%z "$PKG")B expanded=Distribution+Bom+Payload+Scripts"
+          echo "PROOF_PKG_UNIVERSAL: size=$(stat -f%z "$PKG")B smoke=${PKG_SMOKE} components=app+cli"
           ls -lh "$OUT"
 
       - name: Upload verified macOS native installers
@@ -384,12 +466,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $ultracX64 = Join-Path $env:RUNNER_TEMP 'proof\work\proof\bootstrap\targets\ultrac-windows-x86_64.exe'
-          $ultracA64 = Join-Path $env:RUNNER_TEMP 'proof\work\proof\bootstrap\targets\ultrac-windows-arm64.exe'
+          $tarX64 = Join-Path $env:RUNNER_TEMP 'proof\work\proof\bootstrap\packages\ultralang-windows-x86_64.tar.gz'
+          $tarA64 = Join-Path $env:RUNNER_TEMP 'proof\work\proof\bootstrap\packages\ultralang-windows-arm64.tar.gz'
           if (-not (Test-Path $ultracX64)) { throw "missing $ultracX64" }
-          if (-not (Test-Path $ultracA64)) { throw "missing $ultracA64" }
+          if (-not (Test-Path $tarX64)) { throw "missing $tarX64" }
+          if (-not (Test-Path $tarA64)) { throw "missing $tarA64" }
           $rawVer = (& $ultracX64 --version).Trim().Split(' ')[-1].TrimStart('v')
           $ver = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart('v') } else { $rawVer }
-          Write-Host "Building Windows x86_64 + arm64 native installers for version $ver"
+          Write-Host "Building Windows x86_64 + arm64 full-toolchain native installers for version $ver"
 
           function Assert-PEMachine($path, $expected) {
             $b = [IO.File]::ReadAllBytes((Resolve-Path $path))
@@ -402,7 +486,28 @@ jobs:
 
           $outDir = Join-Path $env:RUNNER_TEMP 'installers-out'
           $workDir = Join-Path $env:RUNNER_TEMP 'installers-verify'
-          New-Item -ItemType Directory -Force $outDir, $workDir | Out-Null
+          $pfxX64 = Join-Path $workDir 'prefix-x64'
+          $pfxA64 = Join-Path $workDir 'prefix-arm64'
+          $smokeDir = Join-Path $workDir 'smoke'
+          New-Item -ItemType Directory -Force $outDir, $workDir, $pfxX64, $pfxA64, $smokeDir | Out-Null
+
+          & tar -xzf $tarX64 -C $pfxX64
+          if ($LASTEXITCODE -ne 0) { throw "tar extract x64 failed" }
+          & tar -xzf $tarA64 -C $pfxA64
+          if ($LASTEXITCODE -ne 0) { throw "tar extract arm64 failed" }
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $pfxX64 'bin\ultraboot.exe'), (Join-Path $pfxA64 'bin\ultraboot.exe')
+
+          $helloSrc = @"
+          use std/math
+          fn main () -> i64 effects(read,write,alloc,io)
+            v = abs_i64 (-42)
+            io_write 1 "SMOKE_OK:" 9
+            if v == 42; io_write 1 "42\n" 3; else; io_write 1 "BAD\n" 4; end
+            return 0
+          end
+          "@
+          $helloPath = Join-Path $smokeDir 'hello.ultra'
+          [IO.File]::WriteAllText($helloPath, $helloSrc)
 
           $makeappx = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' | Sort-Object FullName -Descending | Select-Object -First 1).FullName
           if (-not $makeappx) { throw "Windows SDK makeappx.exe not found" }
@@ -412,66 +517,86 @@ jobs:
           $msix = Join-Path $outDir 'ultralang-windows-x86_64.msix'
           $zip = Join-Path $outDir 'ultralang-windows-x86_64.zip'
 
-          & $ultracX64 bundle --format msi --binary $ultracX64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch x86_64 --description "UltraLang native compiler" -o $msi
+          & $ultracX64 bundle --format msi --prefix $pfxX64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version $ver --arch x86_64 --description "UltraLang compiler and toolchain" -o $msi
           if ($LASTEXITCODE -ne 0) { throw "x64 msi bundle failed ($LASTEXITCODE)" }
-          & $ultracX64 bundle --format msix --binary $ultracX64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch x86_64 --description "UltraLang native compiler" -o $msix
+          & $ultracX64 bundle --format msix --prefix $pfxX64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version $ver --arch x86_64 --description "UltraLang compiler and toolchain" -o $msix
           if ($LASTEXITCODE -ne 0) { throw "x64 msix bundle failed ($LASTEXITCODE)" }
-          & $ultracX64 bundle --format zip --binary $ultracX64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch x86_64 --description "UltraLang native compiler" -o $zip
+          & $ultracX64 bundle --format zip --prefix $pfxX64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version $ver --arch x86_64 --description "UltraLang compiler and toolchain" -o $zip
           if ($LASTEXITCODE -ne 0) { throw "x64 zip bundle failed ($LASTEXITCODE)" }
 
-          Write-Host "=== Validate windows-x86_64 .msi / .msix / .zip ==="
+          Write-Host "=== Validate windows-x86_64 .msi / .msix / .zip (full toolchain + ultra run stdlib smoke) ==="
+          $env:ULTRA_LIB_PATH = ''
+          $env:ULTRA_LIB_DIR = ''
+
           $msiOut = Join-Path $workDir 'msi-x64-out'
           $msiLog = Join-Path $workDir 'msi-x64.log'
           $p = Start-Process -FilePath msiexec.exe -ArgumentList '/a', $msi, "TARGETDIR=$msiOut", '/qn', '/l*v', $msiLog -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "x64 msiexec /a failed ($($p.ExitCode))" }
-          $msiExec = (& (Join-Path $msiOut 'UltraApp\ultrac.exe') --version).Trim()
-          Write-Host "PROOF_MSI_X86_64: size=$((Get-Item $msi).Length)B msiexec_rc=0 exec=$msiExec"
+          if (-not (Test-Path (Join-Path $msiOut 'UltraApp\bin\ultra.exe'))) { throw "missing bin\ultra.exe in x64 msi" }
+          if (-not (Test-Path (Join-Path $msiOut 'UltraApp\bin\ultrac.exe'))) { throw "missing bin\ultrac.exe in x64 msi" }
+          if (-not (Test-Path (Join-Path $msiOut 'UltraApp\share\ultralang\lib\std\lib.ultra'))) { throw "missing stdlib in x64 msi" }
+          $msiSmoke = (& cmd /c "`"$(Join-Path $msiOut 'UltraApp\ultra.cmd')`" run `"$helloPath`"").Trim()
+          if ($msiSmoke -ne 'SMOKE_OK:42') { throw "x64 msi ultra run smoke failed: '$msiSmoke'" }
+          Write-Host "PROOF_MSI_X86_64: size=$((Get-Item $msi).Length)B msiexec_rc=0 smoke=$msiSmoke"
 
           $msixOut = Join-Path $workDir 'msix-x64-out'
           & $makeappx unpack /p $msix /d $msixOut /o | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "x64 makeappx unpack failed ($LASTEXITCODE)" }
-          $msixExec = (& (Join-Path $msixOut 'ultrac.exe') --version).Trim()
-          Write-Host "PROOF_MSIX_X86_64: size=$((Get-Item $msix).Length)B unpack=OK exec=$msixExec"
+          if (-not (Test-Path (Join-Path $msixOut 'bin\ultra.exe'))) { throw "missing bin\ultra.exe in x64 msix" }
+          if (-not (Test-Path (Join-Path $msixOut 'bin\ultrac.exe'))) { throw "missing bin\ultrac.exe in x64 msix" }
+          if (-not (Test-Path (Join-Path $msixOut 'share\ultralang\lib\std\lib.ultra'))) { throw "missing stdlib in x64 msix" }
+          $msixSmoke = (& cmd /c "`"$(Join-Path $msixOut 'ultra.cmd')`" run `"$helloPath`"").Trim()
+          if ($msixSmoke -ne 'SMOKE_OK:42') { throw "x64 msix ultra run smoke failed: '$msixSmoke'" }
+          Write-Host "PROOF_MSIX_X86_64: size=$((Get-Item $msix).Length)B unpack=OK smoke=$msixSmoke"
 
           $zipOut = Join-Path $workDir 'zip-x64-out'
           Expand-Archive -Path $zip -DestinationPath $zipOut
-          if (-not (Test-Path (Join-Path $zipOut 'ultrac.exe.manifest'))) { throw "missing ultrac.exe.manifest in x64 zip" }
-          $zipExec = (& (Join-Path $zipOut 'ultrac.exe') --version).Trim()
-          Write-Host "PROOF_ZIP_X86_64: size=$((Get-Item $zip).Length)B manifest=OK exec=$zipExec"
+          if (-not (Test-Path (Join-Path $zipOut 'bin\ultra.exe.manifest'))) { throw "missing bin\ultra.exe.manifest in x64 zip" }
+          if (-not (Test-Path (Join-Path $zipOut 'bin\ultrac.exe.manifest'))) { throw "missing bin\ultrac.exe.manifest in x64 zip" }
+          if (-not (Test-Path (Join-Path $zipOut 'share\ultralang\lib\std\lib.ultra'))) { throw "missing stdlib in x64 zip" }
+          $zipSmoke = (& cmd /c "`"$(Join-Path $zipOut 'ultra.cmd')`" run `"$helloPath`"").Trim()
+          if ($zipSmoke -ne 'SMOKE_OK:42') { throw "x64 zip ultra run smoke failed: '$zipSmoke'" }
+          Write-Host "PROOF_ZIP_X86_64: size=$((Get-Item $zip).Length)B manifest=OK smoke=$zipSmoke"
 
           # --- 2. windows-arm64 (cross-packaged on x64 host; validated via msiexec /a, makeappx unpack, Expand-Archive & PE 0xAA64) ---
           $msiA = Join-Path $outDir 'ultralang-windows-arm64.msi'
           $msixA = Join-Path $outDir 'ultralang-windows-arm64.msix'
           $zipA = Join-Path $outDir 'ultralang-windows-arm64.zip'
 
-          & $ultracX64 bundle --format msi --binary $ultracA64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch arm64 --description "UltraLang native compiler" -o $msiA
+          & $ultracX64 bundle --format msi --prefix $pfxA64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version $ver --arch arm64 --description "UltraLang compiler and toolchain" -o $msiA
           if ($LASTEXITCODE -ne 0) { throw "arm64 msi bundle failed ($LASTEXITCODE)" }
-          & $ultracX64 bundle --format msix --binary $ultracA64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch arm64 --description "UltraLang native compiler" -o $msixA
+          & $ultracX64 bundle --format msix --prefix $pfxA64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version $ver --arch arm64 --description "UltraLang compiler and toolchain" -o $msixA
           if ($LASTEXITCODE -ne 0) { throw "arm64 msix bundle failed ($LASTEXITCODE)" }
-          & $ultracX64 bundle --format zip --binary $ultracA64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch arm64 --description "UltraLang native compiler" -o $zipA
+          & $ultracX64 bundle --format zip --prefix $pfxA64 --id dev.ultralang.UltraLang --name "UltraLang" --exec ultra --pkg-name ultralang --version $ver --arch arm64 --description "UltraLang compiler and toolchain" -o $zipA
           if ($LASTEXITCODE -ne 0) { throw "arm64 zip bundle failed ($LASTEXITCODE)" }
 
-          Write-Host "=== Validate windows-arm64 .msi / .msix / .zip ==="
+          Write-Host "=== Validate windows-arm64 .msi / .msix / .zip (full toolchain + PE 0xAA64) ==="
           $msiAOut = Join-Path $workDir 'msi-arm64-out'
           $msiALog = Join-Path $workDir 'msi-arm64.log'
           $pA = Start-Process -FilePath msiexec.exe -ArgumentList '/a', $msiA, "TARGETDIR=$msiAOut", '/qn', '/l*v', $msiALog -Wait -PassThru
           if ($pA.ExitCode -ne 0) { throw "arm64 msiexec /a failed ($($pA.ExitCode))" }
-          $mMsi = Assert-PEMachine (Join-Path $msiAOut 'UltraApp\ultrac.exe') 0xAA64
-          Write-Host "PROOF_MSI_ARM64: size=$((Get-Item $msiA).Length)B msiexec_rc=0 pe=$mMsi"
+          $mMsiU = Assert-PEMachine (Join-Path $msiAOut 'UltraApp\bin\ultra.exe') 0xAA64
+          $mMsiC = Assert-PEMachine (Join-Path $msiAOut 'UltraApp\bin\ultrac.exe') 0xAA64
+          if (-not (Test-Path (Join-Path $msiAOut 'UltraApp\share\ultralang\lib\std\lib.ultra'))) { throw "missing stdlib in arm64 msi" }
+          Write-Host "PROOF_MSI_ARM64: size=$((Get-Item $msiA).Length)B msiexec_rc=0 pe_ultra=$mMsiU pe_ultrac=$mMsiC stdlib=OK"
 
           $msixAOut = Join-Path $workDir 'msix-arm64-out'
           & $makeappx unpack /p $msixA /d $msixAOut /o | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "arm64 makeappx unpack failed ($LASTEXITCODE)" }
           $xmlA = Get-Content (Join-Path $msixAOut 'AppxManifest.xml') -Raw
           if ($xmlA -notmatch 'ProcessorArchitecture="arm64"') { throw "arm64 msix manifest missing ProcessorArchitecture=arm64" }
-          $mMsix = Assert-PEMachine (Join-Path $msixAOut 'ultrac.exe') 0xAA64
-          Write-Host "PROOF_MSIX_ARM64: size=$((Get-Item $msixA).Length)B unpack=OK arch=arm64 pe=$mMsix"
+          $mMsixU = Assert-PEMachine (Join-Path $msixAOut 'bin\ultra.exe') 0xAA64
+          $mMsixC = Assert-PEMachine (Join-Path $msixAOut 'bin\ultrac.exe') 0xAA64
+          if (-not (Test-Path (Join-Path $msixAOut 'share\ultralang\lib\std\lib.ultra'))) { throw "missing stdlib in arm64 msix" }
+          Write-Host "PROOF_MSIX_ARM64: size=$((Get-Item $msixA).Length)B unpack=OK arch=arm64 pe_ultra=$mMsixU pe_ultrac=$mMsixC stdlib=OK"
 
           $zipAOut = Join-Path $workDir 'zip-arm64-out'
           Expand-Archive -Path $zipA -DestinationPath $zipAOut
-          if (-not (Test-Path (Join-Path $zipAOut 'ultrac.exe.manifest'))) { throw "missing ultrac.exe.manifest in arm64 zip" }
-          $mZip = Assert-PEMachine (Join-Path $zipAOut 'ultrac.exe') 0xAA64
-          Write-Host "PROOF_ZIP_ARM64: size=$((Get-Item $zipA).Length)B manifest=OK pe=$mZip"
+          if (-not (Test-Path (Join-Path $zipAOut 'bin\ultra.exe.manifest'))) { throw "missing bin\ultra.exe.manifest in arm64 zip" }
+          $mZipU = Assert-PEMachine (Join-Path $zipAOut 'bin\ultra.exe') 0xAA64
+          $mZipC = Assert-PEMachine (Join-Path $zipAOut 'bin\ultrac.exe') 0xAA64
+          if (-not (Test-Path (Join-Path $zipAOut 'share\ultralang\lib\std\lib.ultra'))) { throw "missing stdlib in arm64 zip" }
+          Write-Host "PROOF_ZIP_ARM64: size=$((Get-Item $zipA).Length)B manifest=OK pe_ultra=$mZipU pe_ultrac=$mZipC stdlib=OK"
 
           Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
 

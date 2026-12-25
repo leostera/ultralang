@@ -170,7 +170,29 @@ if [ "$WITH_INSTALLERS" -eq 1 ]; then
   for inst in $NATIVE_INSTALLERS; do
     verify_sum "${PROOF_DIR}/${inst}" "$inst" "$inst"
   done
-  printf 'packaging: 46/46 release assets verified (32 base + 14 native OS installers)\n'
+  if command -v dpkg-deb >/dev/null 2>&1; then
+    for deb_inst in ultralang-linux-x86_64.deb ultralang-linux-arm64.deb; do
+      deb_list="$(dpkg-deb -c "${PROOF_DIR}/${deb_inst}")"
+      for req in "./usr/bin/ultra" "./usr/bin/ultrac" "./usr/share/ultralang/lib/std/lib.ultra"; do
+        case "$deb_list" in
+          *"$req"*) ;;
+          *) printf 'error: %s missing required full-toolchain entry %s\n' "$deb_inst" "$req" >&2; exit 1 ;;
+        esac
+      done
+    done
+  fi
+  if command -v unzip >/dev/null 2>&1; then
+    for zip_inst in ultralang-windows-x86_64.zip ultralang-windows-arm64.zip; do
+      zip_list="$(unzip -Z1 "${PROOF_DIR}/${zip_inst}")"
+      for req in "bin/ultra.exe" "bin/ultrac.exe" "share/ultralang/lib/std/lib.ultra" "ultra.cmd"; do
+        case "$zip_list" in
+          *"$req"*) ;;
+          *) printf 'error: %s missing required full-toolchain entry %s\n' "$zip_inst" "$req" >&2; exit 1 ;;
+        esac
+      done
+    done
+  fi
+  printf 'packaging: 46/46 release assets verified (32 base + 14 full-toolchain native OS installers)\n'
 else
   printf 'packaging: 32/32 release assets verified (10 tarballs + 10 ultrac-* + 10 ultra-* + SHA256SUMS + manifest.json)\n'
 fi
