@@ -1,0 +1,1274 @@
+// UltraLang UI Toolkit — Windows UI Automation (UIA) COM Accessibility Bridge
+// (`lib/ui/platform/windows_uia.ultra`, G10b / RFD0035)
+//
+// 100% pure UltraLang (`extern=0`, zero C/C++/header glue, wasm32-safe for all protocol,
+// COM layout, property, navigation, and mock paths):
+//   - `comptime`-verified Win64 COM ABI structs (`UiaGuid`, `UiaVariant`, `UiaRect`,
+//     `UiaSimpleVtbl`, `UiaFragmentVtbl`, `UiaProviderObj`)
+//   - Complete 18-role `UI_ROLE_*` -> `UIA_*ControlTypeId`, canonical name, and pattern bitmask
+//   - Real Win64 dual-interface COM provider implementing `IRawElementProviderSimple` and
+//     `IRawElementProviderFragment` / `IRawElementProviderFragmentRoot` via `ffi_callback_ref`
+//   - Dynamic `uiautomationcore.dll` + `oleaut32.dll` binding (`UiaReturnRawElementProvider`,
+//     `UiaHostProviderFromHwnd`, `UiaRaiseAutomationEvent`,
+//     `UiaRaiseAutomationPropertyChangedEvent`, `UiaRaiseStructureChangedEvent`,
+//     `UiaClientsAreListening`, `UiaDisconnectProvider`, `SysAllocStringLen`,
+//     `SafeArrayCreateVector`, `SafeArrayPutElement`)
+//   - `WM_GETOBJECT` (`UiaRootObjectId = -25`) integration with `UiWinWindow`
+//   - Stateful `UiWinUiaBridge` syncing `UiSemTree` / `UiScene` incremental `UiTreeUpdate`
+//     diffs and live-region announcements via either live `uiautomationcore.dll` or
+//     deterministic headless mock transport.
+
+use ui/core
+use ui/a11y
+use ui/app/scene
+use ui/app/a11y_bridge
+use ui/platform/windows
+
+const UI_UIA_OK              = 0
+const UI_UIA_ERR_UNAVAILABLE = -1
+const UI_UIA_ERR_INVALID_ARG = -2
+const UI_UIA_ERR_CALL_FAILED = -3
+
+// ---- COM HRESULTs ----
+const UIA_S_OK           = 0
+const UIA_E_NOINTERFACE  = 0x80004002
+const UIA_E_INVALIDARG   = 0x80070057
+const UIA_E_POINTER      = 0x80004003
+
+// ---- Win32 / UIA Root Object & Provider Options ----
+const UIA_WM_GETOBJECT                     = 0x003D
+const UIA_ROOT_OBJECT_ID_U32               = 0xFFFFFFE7 // (DWORD)(-25)
+const UIA_APPEND_RUNTIME_ID                = 3
+const UIA_PROVIDER_SERVER_SIDE             = 2
+const UIA_PROVIDER_USE_COM_THREADING       = 32
+
+// ---- UIA ControlType IDs (`UIAutomationClient.h`) ----
+const UIA_CTRL_BUTTON       = 50000
+const UIA_CTRL_CHECKBOX     = 50002
+const UIA_CTRL_EDIT         = 50004
+const UIA_CTRL_LIST_ITEM    = 50007
+const UIA_CTRL_LIST         = 50008
+const UIA_CTRL_MENU         = 50009
+const UIA_CTRL_MENU_ITEM    = 50011
+const UIA_CTRL_PROGRESS_BAR = 50012
+const UIA_CTRL_RADIO_BUTTON = 50013
+const UIA_CTRL_SLIDER       = 50015
+const UIA_CTRL_TAB          = 50018
+const UIA_CTRL_TAB_ITEM     = 50019
+const UIA_CTRL_TEXT         = 50020
+const UIA_CTRL_CUSTOM       = 50025
+const UIA_CTRL_GROUP        = 50026
+const UIA_CTRL_WINDOW       = 50032
+
+// ---- UIA Property IDs (`UIAutomationClient.h`) ----
+const UIA_PROP_RUNTIME_ID              = 30000
+const UIA_PROP_BOUNDING_RECTANGLE      = 30001
+const UIA_PROP_CONTROL_TYPE            = 30003
+const UIA_PROP_LOCALIZED_CONTROL_TYPE  = 30004
+const UIA_PROP_NAME                    = 30005
+const UIA_PROP_HAS_KEYBOARD_FOCUS      = 30008
+const UIA_PROP_IS_KEYBOARD_FOCUSABLE   = 30009
+const UIA_PROP_IS_ENABLED              = 30010
+const UIA_PROP_AUTOMATION_ID           = 30011
+const UIA_PROP_IS_CONTROL_ELEMENT      = 30016
+const UIA_PROP_IS_CONTENT_ELEMENT      = 30017
+const UIA_PROP_IS_OFFSCREEN            = 30022
+const UIA_PROP_FRAMEWORK_ID            = 30024
+const UIA_PROP_EXPAND_COLLAPSE_STATE   = 30070
+const UIA_PROP_WINDOW_IS_MODAL         = 30077
+const UIA_PROP_SELECTION_IS_SELECTED   = 30079
+const UIA_PROP_TOGGLE_STATE            = 30086
+const UIA_PROP_LIVE_SETTING            = 30135
+const UIA_PROP_HEADING_LEVEL           = 30173
+
+const UIA_HEADING_LEVEL_NONE           = 80050
+const UIA_HEADING_LEVEL_1              = 80051
+
+// ---- UIA Pattern IDs & Support Bitmask ----
+const UIA_PATTERN_INVOKE          = 10000
+const UIA_PATTERN_VALUE           = 10002
+const UIA_PATTERN_RANGE_VALUE     = 10003
+const UIA_PATTERN_EXPAND_COLLAPSE = 10005
+const UIA_PATTERN_WINDOW          = 10009
+const UIA_PATTERN_SELECTION_ITEM  = 10010
+const UIA_PATTERN_TOGGLE          = 10015
+
+const UIA_PAT_BIT_INVOKE          = 1
+const UIA_PAT_BIT_VALUE           = 2
+const UIA_PAT_BIT_RANGE_VALUE     = 4
+const UIA_PAT_BIT_EXPAND_COLLAPSE = 8
+const UIA_PAT_BIT_WINDOW          = 16
+const UIA_PAT_BIT_SELECTION_ITEM  = 32
+const UIA_PAT_BIT_TOGGLE          = 64
+
+// ---- UIA Event IDs & StructureChangeType ----
+const UIA_EVENT_STRUCTURE_CHANGED     = 20002
+const UIA_EVENT_PROPERTY_CHANGED      = 20004
+const UIA_EVENT_FOCUS_CHANGED         = 20005
+const UIA_EVENT_LIVE_REGION_CHANGED   = 20024
+
+const UIA_STRUCT_CHILD_ADDED          = 0
+const UIA_STRUCT_CHILD_REMOVED        = 1
+const UIA_STRUCT_CHILDREN_INVALIDATED = 2
+
+// ---- UIA NavigateDirection ----
+const UIA_NAV_PARENT           = 0
+const UIA_NAV_NEXT_SIBLING     = 1
+const UIA_NAV_PREVIOUS_SIBLING = 2
+const UIA_NAV_FIRST_CHILD      = 3
+const UIA_NAV_LAST_CHILD       = 4
+
+// ---- OLE Automation VARIANT Types ----
+const UIA_VT_EMPTY = 0
+const UIA_VT_I4    = 3
+const UIA_VT_BSTR  = 8
+const UIA_VT_BOOL  = 11
+const UIA_VARIANT_TRUE  = 0xFFFF
+const UIA_VARIANT_FALSE = 0
+
+// ---- Normalized UIA State Bitmask (for headless inspection & tests) ----
+const UIA_STATE_ENABLED   = 1
+const UIA_STATE_FOCUSABLE = 2
+const UIA_STATE_FOCUSED   = 4
+const UIA_STATE_CHECKED   = 8
+const UIA_STATE_EXPANDED  = 16
+const UIA_STATE_SELECTED  = 32
+const UIA_STATE_MODAL     = 64
+const UIA_STATE_OFFSCREEN = 128
+
+// ---- Mock Event Sink Kinds ----
+const UIA_MOCK_EV_STRUCTURE = 1
+const UIA_MOCK_EV_PROPERTY  = 2
+const UIA_MOCK_EV_FOCUS     = 3
+const UIA_MOCK_EV_LIVE      = 4
+
+// ---- `comptime`-verified Win64 COM ABI Structs ----
+struct C UiaGuid
+  data1: u32
+  data2: u16
+  data3: u16
+  b0:    u8
+  b1:    u8
+  b2:    u8
+  b3:    u8
+  b4:    u8
+  b5:    u8
+  b6:    u8
+  b7:    u8
+end
+
+comptime assert size_of(UiaGuid) == 16 && align_of(UiaGuid) == 4
+comptime assert offset_of(UiaGuid, data2) == 4 && offset_of(UiaGuid, b0) == 8
+
+struct C UiaVariant
+  vt:   u16
+  res1: u16
+  res2: u16
+  res3: u16
+  val0: u64
+  val1: u64
+end
+
+comptime assert size_of(UiaVariant) == 24 && align_of(UiaVariant) == 8
+comptime assert offset_of(UiaVariant, vt) == 0 && offset_of(UiaVariant, val0) == 8 && offset_of(UiaVariant, val1) == 16
+
+struct C UiaRect
+  left:   f64
+  top:    f64
+  width:  f64
+  height: f64
+end
+
+comptime assert size_of(UiaRect) == 32 && align_of(UiaRect) == 8
+comptime assert offset_of(UiaRect, top) == 8 && offset_of(UiaRect, width) == 16 && offset_of(UiaRect, height) == 24
+
+struct C UiaSimpleVtbl
+  fn_QueryInterface:          i64
+  fn_AddRef:                  i64
+  fn_Release:                 i64
+  fn_get_ProviderOptions:     i64
+  fn_GetPatternProvider:      i64
+  fn_GetPropertyValue:        i64
+  fn_get_HostRawElementProv:  i64
+end
+
+comptime assert size_of(UiaSimpleVtbl) == 56 && align_of(UiaSimpleVtbl) == 8
+comptime assert offset_of(UiaSimpleVtbl, fn_GetPropertyValue) == 40 && offset_of(UiaSimpleVtbl, fn_get_HostRawElementProv) == 48
+
+struct C UiaFragmentVtbl
+  fn_QueryInterface:          i64
+  fn_AddRef:                  i64
+  fn_Release:                 i64
+  fn_Navigate:                i64
+  fn_GetRuntimeId:            i64
+  fn_get_BoundingRectangle:   i64
+  fn_GetEmbeddedFragmentRoots: i64
+  fn_SetFocus:                i64
+  fn_get_FragmentRoot:        i64
+end
+
+comptime assert size_of(UiaFragmentVtbl) == 72 && align_of(UiaFragmentVtbl) == 8
+comptime assert offset_of(UiaFragmentVtbl, fn_Navigate) == 24 && offset_of(UiaFragmentVtbl, fn_get_FragmentRoot) == 64
+
+struct C UiaProviderObj
+  simple_vtbl:   i64
+  fragment_vtbl: i64
+  ref_count:     i64
+  bridge:        i64
+  node_id:       i64
+end
+
+comptime assert size_of(UiaProviderObj) == 40 && align_of(UiaProviderObj) == 8
+comptime assert offset_of(UiaProviderObj, fragment_vtbl) == 8 && offset_of(UiaProviderObj, bridge) == 24 && offset_of(UiaProviderObj, node_id) == 32
+
+// ---- Role / State / Pattern Mapping (100% Pure, Headless & Wasm32-Safe) ----
+
+// Map `UI_ROLE_*` -> Windows UI Automation `UIA_*ControlTypeId`.
+fn ui_a11y_role_to_uia_control_type (role: i64) -> i64 effects(read)
+  if role == UI_ROLE_WINDOW;      return UIA_CTRL_WINDOW; end
+  if role == UI_ROLE_GROUP;       return UIA_CTRL_GROUP; end
+  if role == UI_ROLE_BUTTON;      return UIA_CTRL_BUTTON; end
+  if role == UI_ROLE_CHECKBOX;    return UIA_CTRL_CHECKBOX; end
+  if role == UI_ROLE_RADIO;       return UIA_CTRL_RADIO_BUTTON; end
+  if role == UI_ROLE_SWITCH;      return UIA_CTRL_CHECKBOX; end
+  if role == UI_ROLE_SLIDER;      return UIA_CTRL_SLIDER; end
+  if role == UI_ROLE_TEXT_FIELD;  return UIA_CTRL_EDIT; end
+  if role == UI_ROLE_STATIC_TEXT; return UIA_CTRL_TEXT; end
+  if role == UI_ROLE_HEADING;     return UIA_CTRL_TEXT; end
+  if role == UI_ROLE_LIST;        return UIA_CTRL_LIST; end
+  if role == UI_ROLE_LIST_ITEM;   return UIA_CTRL_LIST_ITEM; end
+  if role == UI_ROLE_TAB_LIST;    return UIA_CTRL_TAB; end
+  if role == UI_ROLE_TAB;         return UIA_CTRL_TAB_ITEM; end
+  if role == UI_ROLE_DIALOG;      return UIA_CTRL_WINDOW; end
+  if role == UI_ROLE_MENU;        return UIA_CTRL_MENU; end
+  if role == UI_ROLE_MENU_ITEM;   return UIA_CTRL_MENU_ITEM; end
+  if role == UI_ROLE_PROGRESS;    return UIA_CTRL_PROGRESS_BAR; end
+  return UIA_CTRL_CUSTOM
+end
+
+// Map `UI_ROLE_*` -> canonical UIA control type name.
+fn ui_a11y_role_to_uia_name (role: i64) -> ptr effects(read)
+  if role == UI_ROLE_WINDOW;      return "Window"; end
+  if role == UI_ROLE_GROUP;       return "Group"; end
+  if role == UI_ROLE_BUTTON;      return "Button"; end
+  if role == UI_ROLE_CHECKBOX;    return "CheckBox"; end
+  if role == UI_ROLE_RADIO;       return "RadioButton"; end
+  if role == UI_ROLE_SWITCH;      return "Switch"; end
+  if role == UI_ROLE_SLIDER;      return "Slider"; end
+  if role == UI_ROLE_TEXT_FIELD;  return "Edit"; end
+  if role == UI_ROLE_STATIC_TEXT; return "Text"; end
+  if role == UI_ROLE_HEADING;     return "Heading"; end
+  if role == UI_ROLE_LIST;        return "List"; end
+  if role == UI_ROLE_LIST_ITEM;   return "ListItem"; end
+  if role == UI_ROLE_TAB_LIST;    return "Tab"; end
+  if role == UI_ROLE_TAB;         return "TabItem"; end
+  if role == UI_ROLE_DIALOG;      return "Dialog"; end
+  if role == UI_ROLE_MENU;        return "Menu"; end
+  if role == UI_ROLE_MENU_ITEM;   return "MenuItem"; end
+  if role == UI_ROLE_PROGRESS;    return "ProgressBar"; end
+  return "Custom"
+end
+
+// Map `UI_ROLE_*` -> bitmask of `UIA_PAT_BIT_*` patterns applicable to the role.
+fn ui_a11y_role_to_uia_patterns (role: i64) -> i64 effects(read)
+  if role == UI_ROLE_WINDOW;     return UIA_PAT_BIT_WINDOW; end
+  if role == UI_ROLE_DIALOG;     return UIA_PAT_BIT_WINDOW; end
+  if role == UI_ROLE_BUTTON;     return UIA_PAT_BIT_INVOKE; end
+  if role == UI_ROLE_MENU_ITEM;  return UIA_PAT_BIT_INVOKE; end
+  if role == UI_ROLE_CHECKBOX;   return UIA_PAT_BIT_TOGGLE; end
+  if role == UI_ROLE_SWITCH;     return UIA_PAT_BIT_TOGGLE; end
+  if role == UI_ROLE_RADIO;      return UIA_PAT_BIT_SELECTION_ITEM; end
+  if role == UI_ROLE_LIST_ITEM;  return UIA_PAT_BIT_SELECTION_ITEM; end
+  if role == UI_ROLE_TAB;        return UIA_PAT_BIT_SELECTION_ITEM; end
+  if role == UI_ROLE_SLIDER;     return UIA_PAT_BIT_RANGE_VALUE; end
+  if role == UI_ROLE_PROGRESS;   return UIA_PAT_BIT_RANGE_VALUE; end
+  if role == UI_ROLE_TEXT_FIELD; return UIA_PAT_BIT_VALUE; end
+  if role == UI_ROLE_MENU;       return UIA_PAT_BIT_EXPAND_COLLAPSE; end
+  return 0
+end
+
+// Whether a `UI_ROLE_*` is interactive / keyboard-focusable when enabled.
+fn __uia_role_is_focusable (role: i64) -> i64 effects(read)
+  if role == UI_ROLE_BUTTON || role == UI_ROLE_CHECKBOX || role == UI_ROLE_RADIO || role == UI_ROLE_SWITCH
+    return 1
+  end
+  if role == UI_ROLE_SLIDER || role == UI_ROLE_TEXT_FIELD || role == UI_ROLE_LIST_ITEM || role == UI_ROLE_TAB || role == UI_ROLE_MENU_ITEM
+    return 1
+  end
+  return 0
+end
+
+// Map `UI_ROLE_*` + `UI_A11Y_*` flags -> normalized `UIA_STATE_*` bitmask.
+fn ui_a11y_flags_to_uia_states (role: i64, flags: i64) -> i64 effects(read)
+  st = 0
+  if (flags & UI_A11Y_DISABLED) == 0
+    st = st | UIA_STATE_ENABLED
+    if (__uia_role_is_focusable role) != 0
+      st = st | UIA_STATE_FOCUSABLE
+    end
+  end
+  if (flags & UI_A11Y_FOCUSED)  != 0; st = st | UIA_STATE_FOCUSED | UIA_STATE_FOCUSABLE; end
+  if (flags & UI_A11Y_CHECKED)  != 0; st = st | UIA_STATE_CHECKED; end
+  if (flags & UI_A11Y_EXPANDED) != 0; st = st | UIA_STATE_EXPANDED; end
+  if (flags & UI_A11Y_SELECTED) != 0; st = st | UIA_STATE_SELECTED; end
+  if (flags & UI_A11Y_MODAL)    != 0 || role == UI_ROLE_DIALOG; st = st | UIA_STATE_MODAL; end
+  return st
+end
+
+// ---- Pure COM GUID Helpers ----
+
+fn __uia_write_guid (p: i64, d1: i64, d2: i64, d3: i64, b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, b5: i64, b6: i64, b7: i64) -> i64 effects(write)
+  ptr_write_u32 p 0 d1
+  ptr_write_u16 p 4 d2
+  ptr_write_u16 p 6 d3
+  ptr_write_u8 p 8 b0
+  ptr_write_u8 p 9 b1
+  ptr_write_u8 p 10 b2
+  ptr_write_u8 p 11 b3
+  ptr_write_u8 p 12 b4
+  ptr_write_u8 p 13 b5
+  ptr_write_u8 p 14 b6
+  ptr_write_u8 p 15 b7
+  return 16
+end
+
+fn ui_uia_guid_iunknown (out: bytes) -> i64 effects(read,write,alloc)
+  // {00000000-0000-0000-C000-000000000046}
+  for i in 0..16; bytes_push_u8 out 0; end
+  return __uia_write_guid ((bytes_ptr out) + (bytes_len out) - 16) 0 0 0 0xC0 0 0 0 0 0 0 0x46
+end
+
+fn ui_uia_guid_simple (out: bytes) -> i64 effects(read,write,alloc)
+  // {D6DD68D1-86FD-4332-8666-9ABEDEA2D24C}
+  for i in 0..16; bytes_push_u8 out 0; end
+  return __uia_write_guid ((bytes_ptr out) + (bytes_len out) - 16) 0xD6DD68D1 0x86FD 0x4332 0x86 0x66 0x9A 0xBE 0xDE 0xA2 0xD2 0x4C
+end
+
+fn ui_uia_guid_fragment (out: bytes) -> i64 effects(read,write,alloc)
+  // {F7063DA8-8359-439C-9297-BBC5299A7D87}
+  for i in 0..16; bytes_push_u8 out 0; end
+  return __uia_write_guid ((bytes_ptr out) + (bytes_len out) - 16) 0xF7063DA8 0x8359 0x439C 0x92 0x97 0xBB 0xC5 0x29 0x9A 0x7D 0x87
+end
+
+fn ui_uia_guid_fragment_root (out: bytes) -> i64 effects(read,write,alloc)
+  // {620CE2A5-AB8F-40A9-86CB-DE3C75599B58}
+  for i in 0..16; bytes_push_u8 out 0; end
+  return __uia_write_guid ((bytes_ptr out) + (bytes_len out) - 16) 0x620CE2A5 0xAB8F 0x40A9 0x86 0xCB 0xDE 0x3C 0x75 0x59 0x9B 0x58
+end
+
+fn __uia_guid_eq (p: i64, d1: i64, d2: i64, d3: i64, b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, b5: i64, b6: i64, b7: i64) -> i64 effects(read)
+  if p == 0; return 0; end
+  if (ptr_read_u32 p 0) != (d1 & 0xFFFFFFFF); return 0; end
+  if (ptr_read_u16 p 4) != (d2 & 0xFFFF); return 0; end
+  if (ptr_read_u16 p 6) != (d3 & 0xFFFF); return 0; end
+  if (ptr_read_u8 p 8) != b0 || (ptr_read_u8 p 9) != b1 || (ptr_read_u8 p 10) != b2 || (ptr_read_u8 p 11) != b3; return 0; end
+  if (ptr_read_u8 p 12) != b4 || (ptr_read_u8 p 13) != b5 || (ptr_read_u8 p 14) != b6 || (ptr_read_u8 p 15) != b7; return 0; end
+  return 1
+end
+
+// ---- Pure Win64 VARIANT & UTF-16LE Helpers ----
+
+fn ui_uia_variant_empty (vp: i64) -> i64 effects(write)
+  if vp == 0; return -1; end
+  ptr_write_i64 vp 0 0
+  ptr_write_i64 vp 8 0
+  ptr_write_i64 vp 16 0
+  return 0
+end
+
+fn ui_uia_variant_i4 (vp: i64, v: i64) -> i64 effects(write)
+  if vp == 0; return -1; end
+  ptr_write_i64 vp 0 UIA_VT_I4
+  ptr_write_i64 vp 8 (v & 0xFFFFFFFF)
+  ptr_write_i64 vp 16 0
+  return 0
+end
+
+fn ui_uia_variant_bool (vp: i64, b: i64) -> i64 effects(write)
+  if vp == 0; return -1; end
+  ptr_write_i64 vp 0 UIA_VT_BOOL
+  ptr_write_i64 vp 8 (if b != 0 then UIA_VARIANT_TRUE else UIA_VARIANT_FALSE end)
+  ptr_write_i64 vp 16 0
+  return 0
+end
+
+fn ui_uia_variant_bstr (vp: i64, bstr_ptr: i64) -> i64 effects(write)
+  if vp == 0; return -1; end
+  ptr_write_i64 vp 0 UIA_VT_BSTR
+  ptr_write_i64 vp 8 bstr_ptr
+  ptr_write_i64 vp 16 0
+  return 0
+end
+
+// Encode UTF-8 into NUL-terminated UTF-16LE bytes; returns number of UTF-16 code units (excluding NUL).
+fn ui_uia_utf8_to_utf16_bytes (src_p: i64, src_l: i64, out: bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  units = 0
+  i = 0
+  while i < src_l && src_p != 0
+    b0 = ptr_read_u8 src_p i
+    cp = 0xFFFD
+    if b0 < 0x80
+      cp = b0; i += 1
+    elif (b0 & 0xE0) == 0xC0 && i + 1 < src_l
+      b1 = ptr_read_u8 src_p (i + 1)
+      if (b1 & 0xC0) == 0x80
+        cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        if cp < 0x80; cp = 0xFFFD; end
+        i += 2
+      else
+        i += 1
+      end
+    elif (b0 & 0xF0) == 0xE0 && i + 2 < src_l
+      b1 = ptr_read_u8 src_p (i + 1)
+      b2 = ptr_read_u8 src_p (i + 2)
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80
+        cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF); cp = 0xFFFD; end
+        i += 3
+      else
+        i += 1
+      end
+    elif (b0 & 0xF8) == 0xF0 && i + 3 < src_l
+      b1 = ptr_read_u8 src_p (i + 1)
+      b2 = ptr_read_u8 src_p (i + 2)
+      b3 = ptr_read_u8 src_p (i + 3)
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80
+        cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        if cp < 0x10000 || cp > 0x10FFFF; cp = 0xFFFD; end
+        i += 4
+      else
+        i += 1
+      end
+    else
+      i += 1
+    end
+    if cp <= 0xFFFF
+      bytes_push_u8 out (cp & 0xFF)
+      bytes_push_u8 out ((cp >> 8) & 0xFF)
+      units += 1
+    else
+      u = cp - 0x10000
+      hi = 0xD800 + (u >> 10)
+      lo = 0xDC00 + (u & 0x3FF)
+      bytes_push_u8 out (hi & 0xFF)
+      bytes_push_u8 out ((hi >> 8) & 0xFF)
+      bytes_push_u8 out (lo & 0xFF)
+      bytes_push_u8 out ((lo >> 8) & 0xFF)
+      units += 2
+    end
+  end
+  bytes_push_u8 out 0
+  bytes_push_u8 out 0
+  return units
+end
+
+fn __uia_cstr_len (p: i64) -> i64 effects(read)
+  if p == 0; return 0; end
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+fn __uia_push_u64_dec (out: bytes, v: i64) -> i64 effects(read,write,alloc)
+  x = if v < 0 then (0 - v) else v end
+  if x == 0; bytes_push_u8 out 48; return 1; end
+  start = bytes_len out
+  while x > 0
+    q = x / 10
+    bytes_push_u8 out (48 + (x - q * 10))
+    x = q
+  end
+  bp = bytes_ptr out
+  lo = start
+  hi = (bytes_len out) - 1
+  while lo < hi
+    a = ptr_read_u8 bp lo
+    b = ptr_read_u8 bp hi
+    ptr_write_u8 bp lo b
+    ptr_write_u8 bp hi a
+    lo += 1; hi -= 1
+  end
+  return (bytes_len out) - start
+end
+
+// ---- Bridge State & Process-Scoped COM Vtables ----
+
+reg _uia_simple_vtbl   = 0
+reg _uia_fragment_vtbl = 0
+
+struct UiWinUiaBridge
+  hwnd:           i64
+  origin_x:       f64
+  origin_y:       f64
+  dpi_scale:      f64
+  h_uia:          i64
+  h_oleaut:       i64
+  fn_UiaReturnRawElementProvider:       i64
+  fn_UiaHostProviderFromHwnd:           i64
+  fn_UiaRaiseAutomationEvent:           i64
+  fn_UiaRaiseAutomationPropertyChanged: i64
+  fn_UiaRaiseStructureChangedEvent:     i64
+  fn_UiaClientsAreListening:            i64
+  fn_UiaDisconnectProvider:             i64
+  fn_SysAllocStringLen:                 i64
+  fn_SysFreeString:                     i64
+  fn_SafeArrayCreateVector:             i64
+  fn_SafeArrayPutElement:               i64
+  // Mock sink: fn(ctx:i64, kind:i64, node_id:i64, detail_id:i64) -> i64
+  mock_sink_fn:   i64
+  mock_sink_ctx:  i64
+  is_mock:        i64
+  force_raise:    i64
+  // Current & previous semantic snapshots
+  prev_tree:      UiSemTree
+  cur_tree:       UiSemTree
+  // Cached COM provider pool (parallel vecs: provider_ids[i] <-> providers[i])
+  provider_ids:   vec
+  providers:      vec
+  root_provider:  i64
+  // Reusable scratch buffers
+  utf16_scratch:  bytes
+  id_scratch:     bytes
+  announce_buf:   bytes
+  announce_assertive: i64
+  // Telemetry & pending focus request from AT
+  focus_request_id: i64
+  emitted_events:   i64
+  last_added:       i64
+  last_changed:     i64
+  last_removed:     i64
+  last_focus_ev:    i64
+  last_hr:          i64
+end
+
+// Allocate a BSTR (live `SysAllocStringLen` when loaded, else persistent mock UTF-16LE buffer).
+fn __uia_alloc_bstr (br: UiWinUiaBridge, src_p: i64, src_l: i64) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  units = ui_uia_utf8_to_utf16_bytes src_p src_l br.utf16_scratch
+  if br.fn_SysAllocStringLen != 0 && br.is_mock == 0
+    return ffi_call(br.fn_SysAllocStringLen, (bytes_ptr br.utf16_scratch), units)
+  end
+  // Mock BSTR layout: [byte_len:u32][utf16le...][0x0000], pointer points to UTF-16LE payload!
+  buf = bytes_new (4 + (units + 1) * 2)
+  blen = units * 2
+  bytes_push_u8 buf (blen & 0xFF)
+  bytes_push_u8 buf ((blen >> 8) & 0xFF)
+  bytes_push_u8 buf ((blen >> 16) & 0xFF)
+  bytes_push_u8 buf ((blen >> 24) & 0xFF)
+  sp = bytes_ptr br.utf16_scratch
+  for i in 0..((units + 1) * 2)
+    bytes_push_u8 buf (ptr_read_u8 sp i)
+  end
+  return (bytes_ptr buf) + 4
+end
+
+fn __uia_free_bstr (br: UiWinUiaBridge, bstr: i64) -> i64 effects(read,write,alloc,io)
+  if br != 0 && bstr != 0 && br.fn_SysFreeString != 0 && br.is_mock == 0
+    ffi_call(br.fn_SysFreeString, bstr)
+  end
+  return 0
+end
+
+// Look up or allocate a `UiaProviderObj` for `node_id` in `br`.
+fn ui_win_uia_get_provider (br: UiWinUiaBridge, node_id: i64) -> i64 effects(read,write,alloc,state)
+  if br == 0 || node_id == 0; return 0; end
+  n = vec_len br.provider_ids
+  for i in 0..n
+    if br.provider_ids[i] == node_id
+      return br.providers[i]
+    end
+  end
+  obj = alloc UiaProviderObj
+  obj.simple_vtbl   = _uia_simple_vtbl
+  obj.fragment_vtbl = _uia_fragment_vtbl
+  obj.ref_count     = 1
+  obj.bridge        = br
+  obj.node_id       = node_id
+  vec_push br.provider_ids node_id
+  vec_push br.providers obj
+  return obj
+end
+
+// ---- Core COM Method Implementations (Callable Directly in Tests OR via COM Vtable) ----
+
+fn ui_uia_provider_qi (obj_ptr: i64, riid: i64, ppv: i64) -> i64 effects(read,write)
+  if ppv == 0; return UIA_E_POINTER; end
+  ptr_write_i64 ppv 0 0
+  if obj_ptr == 0 || riid == 0; return UIA_E_INVALIDARG; end
+  obj:UiaProviderObj = obj_ptr
+  // IUnknown or IRawElementProviderSimple -> return simple interface (offset 0)
+  if (__uia_guid_eq riid 0 0 0 0xC0 0 0 0 0 0 0 0x46) != 0 || (__uia_guid_eq riid 0xD6DD68D1 0x86FD 0x4332 0x86 0x66 0x9A 0xBE 0xDE 0xA2 0xD2 0x4C) != 0
+    obj.ref_count = obj.ref_count + 1
+    ptr_write_i64 ppv 0 obj_ptr
+    return UIA_S_OK
+  end
+  // IRawElementProviderFragment -> return fragment interface (offset 8)
+  if (__uia_guid_eq riid 0xF7063DA8 0x8359 0x439C 0x92 0x97 0xBB 0xC5 0x29 0x9A 0x7D 0x87) != 0
+    obj.ref_count = obj.ref_count + 1
+    ptr_write_i64 ppv 0 (obj_ptr + 8)
+    return UIA_S_OK
+  end
+  // IRawElementProviderFragmentRoot -> root node only
+  if (__uia_guid_eq riid 0x620CE2A5 0xAB8F 0x40A9 0x86 0xCB 0xDE 0x3C 0x75 0x59 0x9B 0x58) != 0
+    br:UiWinUiaBridge = obj.bridge
+    rid = if br != 0 && br.cur_tree != 0 then br.cur_tree.root_id else ui_id_root end
+    if obj.node_id == rid
+      obj.ref_count = obj.ref_count + 1
+      ptr_write_i64 ppv 0 (obj_ptr + 8)
+      return UIA_S_OK
+    end
+  end
+  return UIA_E_NOINTERFACE
+end
+
+fn ui_uia_provider_addref (obj_ptr: i64) -> i64 effects(read,write)
+  if obj_ptr == 0; return 0; end
+  obj:UiaProviderObj = obj_ptr
+  obj.ref_count = obj.ref_count + 1
+  return obj.ref_count
+end
+
+fn ui_uia_provider_release (obj_ptr: i64) -> i64 effects(read,write)
+  if obj_ptr == 0; return 0; end
+  obj:UiaProviderObj = obj_ptr
+  if obj.ref_count > 1
+    obj.ref_count = obj.ref_count - 1
+  end
+  return obj.ref_count
+end
+
+fn ui_uia_provider_get_options (obj_ptr: i64, pret: i64) -> i64 effects(write)
+  if pret == 0; return UIA_E_POINTER; end
+  ptr_write_u32 pret 0 (UIA_PROVIDER_SERVER_SIDE | UIA_PROVIDER_USE_COM_THREADING)
+  return UIA_S_OK
+end
+
+fn ui_uia_provider_get_pattern (obj_ptr: i64, pat_id: i64, pret: i64) -> i64 effects(write)
+  if pret == 0; return UIA_E_POINTER; end
+  ptr_write_i64 pret 0 0
+  return UIA_S_OK
+end
+
+fn ui_uia_provider_get_property (obj_ptr: i64, prop_id: i64, pvar: i64) -> i64 effects(read,write,alloc,io)
+  if pvar == 0; return UIA_E_POINTER; end
+  ui_uia_variant_empty pvar
+  if obj_ptr == 0; return UIA_S_OK; end
+  obj:UiaProviderObj = obj_ptr
+  br:UiWinUiaBridge = obj.bridge
+  if br == 0; return UIA_S_OK; end
+
+  pid = prop_id & 0xFFFFFFFF
+  // Look up current node metadata in `br.cur_tree` (defaulting to Window root if not yet synced)
+  t = br.cur_tree
+  ni = if t != 0 then (ui_sem_tree_find t obj.node_id) else (-1) end
+  role  = if ni >= 0 then t.roles[ni] else UI_ROLE_WINDOW end
+  flags = if ni >= 0 then t.flags[ni] else 0 end
+  lp = 0; ll = 0
+  if ni >= 0 && t.label_lens[ni] > 0
+    lp = (bytes_ptr t.strings) + t.label_offs[ni]
+    ll = t.label_lens[ni]
+  elif ni < 0
+    lp = "Window"; ll = 6
+  end
+
+  if pid == UIA_PROP_CONTROL_TYPE
+    ui_uia_variant_i4 pvar (ui_a11y_role_to_uia_control_type role)
+    return UIA_S_OK
+  elif pid == UIA_PROP_NAME
+    if ll > 0
+      bstr = __uia_alloc_bstr br lp ll
+      if bstr != 0; ui_uia_variant_bstr pvar bstr; end
+    end
+    return UIA_S_OK
+  elif pid == UIA_PROP_FRAMEWORK_ID
+    bstr = __uia_alloc_bstr br "UltraLang" 9
+    if bstr != 0; ui_uia_variant_bstr pvar bstr; end
+    return UIA_S_OK
+  elif pid == UIA_PROP_LOCALIZED_CONTROL_TYPE
+    nm = ui_a11y_role_to_uia_name role
+    bstr = __uia_alloc_bstr br nm (__uia_cstr_len nm)
+    if bstr != 0; ui_uia_variant_bstr pvar bstr; end
+    return UIA_S_OK
+  elif pid == UIA_PROP_AUTOMATION_ID
+    bytes_clear br.id_scratch
+    bytes_push br.id_scratch "ul_" 3
+    __uia_push_u64_dec br.id_scratch obj.node_id
+    bstr = __uia_alloc_bstr br (bytes_ptr br.id_scratch) (bytes_len br.id_scratch)
+    if bstr != 0; ui_uia_variant_bstr pvar bstr; end
+    return UIA_S_OK
+  elif pid == UIA_PROP_IS_ENABLED
+    ui_uia_variant_bool pvar (if (flags & UI_A11Y_DISABLED) == 0 then 1 else 0 end)
+    return UIA_S_OK
+  elif pid == UIA_PROP_IS_KEYBOARD_FOCUSABLE
+    fok = if (flags & UI_A11Y_DISABLED) == 0 && ((__uia_role_is_focusable role) != 0 || (flags & UI_A11Y_FOCUSED) != 0) then 1 else 0 end
+    ui_uia_variant_bool pvar fok
+    return UIA_S_OK
+  elif pid == UIA_PROP_HAS_KEYBOARD_FOCUS
+    has_f = if (flags & UI_A11Y_FOCUSED) != 0 || (t != 0 && t.focus_id == obj.node_id) then 1 else 0 end
+    ui_uia_variant_bool pvar has_f
+    return UIA_S_OK
+  elif pid == UIA_PROP_IS_CONTROL_ELEMENT || pid == UIA_PROP_IS_CONTENT_ELEMENT
+    ui_uia_variant_bool pvar 1
+    return UIA_S_OK
+  elif pid == UIA_PROP_IS_OFFSCREEN
+    off = 0
+    if ni >= 0
+      wf = f64_from_f32 (f32_from_bits t.ws[ni])
+      hf = f64_from_f32 (f32_from_bits t.hs[ni])
+      if wf <= 0.0 || hf <= 0.0; off = 1; end
+    end
+    ui_uia_variant_bool pvar off
+    return UIA_S_OK
+  elif pid == UIA_PROP_WINDOW_IS_MODAL
+    ui_uia_variant_bool pvar (if (flags & UI_A11Y_MODAL) != 0 || role == UI_ROLE_DIALOG then 1 else 0 end)
+    return UIA_S_OK
+  elif pid == UIA_PROP_TOGGLE_STATE
+    ui_uia_variant_i4 pvar (if (flags & UI_A11Y_CHECKED) != 0 then 1 else 0 end)
+    return UIA_S_OK
+  elif pid == UIA_PROP_EXPAND_COLLAPSE_STATE
+    ui_uia_variant_i4 pvar (if (flags & UI_A11Y_EXPANDED) != 0 then 1 else 0 end)
+    return UIA_S_OK
+  elif pid == UIA_PROP_SELECTION_IS_SELECTED
+    ui_uia_variant_bool pvar (if (flags & UI_A11Y_SELECTED) != 0 then 1 else 0 end)
+    return UIA_S_OK
+  elif pid == UIA_PROP_HEADING_LEVEL
+    ui_uia_variant_i4 pvar (if role == UI_ROLE_HEADING then UIA_HEADING_LEVEL_1 else UIA_HEADING_LEVEL_NONE end)
+    return UIA_S_OK
+  elif pid == UIA_PROP_LIVE_SETTING
+    ls = if (bytes_len br.announce_buf) > 0 then (if br.announce_assertive != 0 then 2 else 1 end) else 0 end
+    ui_uia_variant_i4 pvar ls
+    return UIA_S_OK
+  end
+  return UIA_S_OK
+end
+
+fn ui_uia_provider_host (obj_ptr: i64, pret: i64) -> i64 effects(read,write,alloc,io)
+  if pret == 0; return UIA_E_POINTER; end
+  ptr_write_i64 pret 0 0
+  if obj_ptr == 0; return UIA_S_OK; end
+  obj:UiaProviderObj = obj_ptr
+  br:UiWinUiaBridge = obj.bridge
+  if br == 0 || br.is_mock != 0 || br.hwnd == 0 || br.fn_UiaHostProviderFromHwnd == 0
+    return UIA_S_OK
+  end
+  rid = if br.cur_tree != 0 then br.cur_tree.root_id else ui_id_root end
+  if obj.node_id == rid
+    return (ffi_call(br.fn_UiaHostProviderFromHwnd, br.hwnd, pret)) & 0xFFFFFFFF
+  end
+  return UIA_S_OK
+end
+
+// Navigate `IRawElementProviderFragment` along `Parent`/`NextSibling`/`PreviousSibling`/`FirstChild`/`LastChild`.
+fn ui_uia_fragment_navigate (obj_ptr: i64, dir: i64, pret: i64) -> i64 effects(read,write,alloc,state)
+  if pret == 0; return UIA_E_POINTER; end
+  ptr_write_i64 pret 0 0
+  if obj_ptr == 0; return UIA_S_OK; end
+  obj:UiaProviderObj = obj_ptr
+  br:UiWinUiaBridge = obj.bridge
+  if br == 0 || br.cur_tree == 0; return UIA_S_OK; end
+  t = br.cur_tree
+  ni = ui_sem_tree_find t obj.node_id
+  if ni < 0; return UIA_S_OK; end
+  d = dir & 0xFFFFFFFF
+  target_id = 0
+
+  if d == UIA_NAV_PARENT
+    target_id = t.parents[ni]
+  elif d == UIA_NAV_FIRST_CHILD
+    for i in 0..(t.count)
+      if t.parents[i] == obj.node_id
+        target_id = t.ids[i]; break
+      end
+    end
+  elif d == UIA_NAV_LAST_CHILD
+    for i in 0..(t.count)
+      if t.parents[i] == obj.node_id
+        target_id = t.ids[i]
+      end
+    end
+  elif d == UIA_NAV_NEXT_SIBLING
+    par = t.parents[ni]
+    if par != 0
+      i = ni + 1
+      while i < t.count
+        if t.parents[i] == par
+          target_id = t.ids[i]; break
+        end
+        i += 1
+      end
+    end
+  elif d == UIA_NAV_PREVIOUS_SIBLING
+    par = t.parents[ni]
+    if par != 0
+      i = ni - 1
+      while i >= 0
+        if t.parents[i] == par
+          target_id = t.ids[i]; break
+        end
+        i -= 1
+      end
+    end
+  end
+
+  if target_id != 0
+    tobj = ui_win_uia_get_provider br target_id
+    if tobj != 0
+      ui_uia_provider_addref tobj
+      ptr_write_i64 pret 0 (tobj + 8) // IRawElementProviderFragment*
+    end
+  end
+  return UIA_S_OK
+end
+
+fn ui_uia_fragment_runtime_id (obj_ptr: i64, pret: i64) -> i64 effects(read,write,alloc,io)
+  if pret == 0; return UIA_E_POINTER; end
+  ptr_write_i64 pret 0 0
+  if obj_ptr == 0; return UIA_S_OK; end
+  obj:UiaProviderObj = obj_ptr
+  br:UiWinUiaBridge = obj.bridge
+  if br == 0 || br.is_mock != 0 || br.fn_SafeArrayCreateVector == 0 || br.fn_SafeArrayPutElement == 0
+    return UIA_S_OK
+  end
+  rid = if br.cur_tree != 0 then br.cur_tree.root_id else ui_id_root end
+  if obj.node_id == rid
+    // Root fragment delegates runtime ID to host HWND provider per Microsoft UIA specification.
+    return UIA_S_OK
+  end
+  psa = ffi_call(br.fn_SafeArrayCreateVector, UIA_VT_I4, 0, 2)
+  if psa == 0; return UIA_S_OK; end
+  // Stack-safe 16-byte scratch: [0..3]=idx, [4..7]=val
+  sc = bytes_new 16
+  for i in 0..16; bytes_push_u8 sc 0; end
+  sp = bytes_ptr sc
+  ptr_write_u32 sp 0 0
+  ptr_write_u32 sp 4 UIA_APPEND_RUNTIME_ID
+  ffi_call(br.fn_SafeArrayPutElement, psa, sp, (sp + 4))
+  ptr_write_u32 sp 0 1
+  ptr_write_u32 sp 4 (obj.node_id & 0x7FFFFFFF)
+  ffi_call(br.fn_SafeArrayPutElement, psa, sp, (sp + 4))
+  ptr_write_i64 pret 0 psa
+  return UIA_S_OK
+end
+
+fn ui_uia_fragment_bounding_rect (obj_ptr: i64, prect: i64) -> i64 effects(read,write)
+  if prect == 0; return UIA_E_POINTER; end
+  ptr_write_i64 prect 0 0
+  ptr_write_i64 prect 8 0
+  ptr_write_i64 prect 16 0
+  ptr_write_i64 prect 24 0
+  if obj_ptr == 0; return UIA_S_OK; end
+  obj:UiaProviderObj = obj_ptr
+  br:UiWinUiaBridge = obj.bridge
+  if br == 0 || br.cur_tree == 0; return UIA_S_OK; end
+  t = br.cur_tree
+  ni = ui_sem_tree_find t obj.node_id
+  if ni < 0; return UIA_S_OK; end
+  sc = if br.dpi_scale > 0.0 then br.dpi_scale else 1.0 end
+  lx = br.origin_x + (f64_from_f32 (f32_from_bits t.xs[ni])) * sc
+  ty = br.origin_y + (f64_from_f32 (f32_from_bits t.ys[ni])) * sc
+  wd = (f64_from_f32 (f32_from_bits t.ws[ni])) * sc
+  ht = (f64_from_f32 (f32_from_bits t.hs[ni])) * sc
+  ptr_write_i64 prect 0  (f64_bits lx)
+  ptr_write_i64 prect 8  (f64_bits ty)
+  ptr_write_i64 prect 16 (f64_bits wd)
+  ptr_write_i64 prect 24 (f64_bits ht)
+  return UIA_S_OK
+end
+
+fn ui_uia_fragment_set_focus (obj_ptr: i64) -> i64 effects(read,write)
+  if obj_ptr == 0; return UIA_S_OK; end
+  obj:UiaProviderObj = obj_ptr
+  br:UiWinUiaBridge = obj.bridge
+  if br != 0; br.focus_request_id = obj.node_id; end
+  return UIA_S_OK
+end
+
+fn ui_uia_fragment_root (obj_ptr: i64, pret: i64) -> i64 effects(read,write)
+  if pret == 0; return UIA_E_POINTER; end
+  ptr_write_i64 pret 0 0
+  if obj_ptr == 0; return UIA_S_OK; end
+  obj:UiaProviderObj = obj_ptr
+  br:UiWinUiaBridge = obj.bridge
+  if br != 0 && br.root_provider != 0
+    ui_uia_provider_addref br.root_provider
+    ptr_write_i64 pret 0 (br.root_provider + 8)
+  end
+  return UIA_S_OK
+end
+
+// ---- Win64 COM Vtable Thunks (`ffi_callback_ref`) ----
+// `IRawElementProviderSimple` (`this = obj_ptr`)
+fn __uia_cb_simple_qi (this: i64, riid: i64, ppv: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_qi this riid ppv
+end
+fn __uia_cb_simple_addref (this: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_addref this
+end
+fn __uia_cb_simple_release (this: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_release this
+end
+fn __uia_cb_simple_options (this: i64, pret: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_get_options this pret
+end
+fn __uia_cb_simple_pattern (this: i64, pat_id: i64, pret: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_get_pattern this pat_id pret
+end
+fn __uia_cb_simple_property (this: i64, prop_id: i64, pvar: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_get_property this prop_id pvar
+end
+fn __uia_cb_simple_host (this: i64, pret: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_host this pret
+end
+
+// `IRawElementProviderFragment` (`this = obj_ptr + 8` -> adjust `this - 8`)
+fn __uia_cb_frag_qi (this: i64, riid: i64, ppv: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_qi (if this != 0 then (this - 8) else 0 end) riid ppv
+end
+fn __uia_cb_frag_addref (this: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_addref (if this != 0 then (this - 8) else 0 end)
+end
+fn __uia_cb_frag_release (this: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_provider_release (if this != 0 then (this - 8) else 0 end)
+end
+fn __uia_cb_frag_navigate (this: i64, dir: i64, pret: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_fragment_navigate (if this != 0 then (this - 8) else 0 end) dir pret
+end
+fn __uia_cb_frag_runtime_id (this: i64, pret: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_fragment_runtime_id (if this != 0 then (this - 8) else 0 end) pret
+end
+fn __uia_cb_frag_bounds (this: i64, prect: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_fragment_bounding_rect (if this != 0 then (this - 8) else 0 end) prect
+end
+fn __uia_cb_frag_embedded (this: i64, pret: i64) -> i64 effects(read,write,alloc,io,state)
+  if pret != 0; ptr_write_i64 pret 0 0; end
+  return UIA_S_OK
+end
+fn __uia_cb_frag_set_focus (this: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_fragment_set_focus (if this != 0 then (this - 8) else 0 end)
+end
+fn __uia_cb_frag_root (this: i64, pret: i64) -> i64 effects(read,write,alloc,io,state)
+  return ui_uia_fragment_root (if this != 0 then (this - 8) else 0 end) pret
+end
+
+fn __uia_ensure_vtables () -> i64 effects(read,write,alloc,io,state)
+  if _uia_simple_vtbl == 0
+    sv = alloc UiaSimpleVtbl
+    sv.fn_QueryInterface         = ffi_callback_ref(__uia_cb_simple_qi)
+    sv.fn_AddRef                 = ffi_callback_ref(__uia_cb_simple_addref)
+    sv.fn_Release                = ffi_callback_ref(__uia_cb_simple_release)
+    sv.fn_get_ProviderOptions    = ffi_callback_ref(__uia_cb_simple_options)
+    sv.fn_GetPatternProvider     = ffi_callback_ref(__uia_cb_simple_pattern)
+    sv.fn_GetPropertyValue       = ffi_callback_ref(__uia_cb_simple_property)
+    sv.fn_get_HostRawElementProv = ffi_callback_ref(__uia_cb_simple_host)
+    _uia_simple_vtbl = sv
+  end
+  if _uia_fragment_vtbl == 0
+    fv = alloc UiaFragmentVtbl
+    fv.fn_QueryInterface          = ffi_callback_ref(__uia_cb_frag_qi)
+    fv.fn_AddRef                  = ffi_callback_ref(__uia_cb_frag_addref)
+    fv.fn_Release                 = ffi_callback_ref(__uia_cb_frag_release)
+    fv.fn_Navigate                = ffi_callback_ref(__uia_cb_frag_navigate)
+    fv.fn_GetRuntimeId            = ffi_callback_ref(__uia_cb_frag_runtime_id)
+    fv.fn_get_BoundingRectangle   = ffi_callback_ref(__uia_cb_frag_bounds)
+    fv.fn_GetEmbeddedFragmentRoots = ffi_callback_ref(__uia_cb_frag_embedded)
+    fv.fn_SetFocus                = ffi_callback_ref(__uia_cb_frag_set_focus)
+    fv.fn_get_FragmentRoot        = ffi_callback_ref(__uia_cb_frag_root)
+    _uia_fragment_vtbl = fv
+  end
+  return 1
+end
+
+// ---- Dynamic `uiautomationcore.dll` Lifecycle & Bridge Operations ----
+
+// Probe whether Windows `uiautomationcore.dll` is loadable at runtime (fail-closed `0` elsewhere).
+fn ui_win_uia_available () -> i64 effects(read,write,alloc,io)
+  h = dl_open("uiautomationcore.dll")
+  if h == 0; return 0; end
+  fp = dl_sym(h, "UiaReturnRawElementProvider")
+  dl_close(h)
+  return if fp != 0 then 1 else 0 end
+end
+
+fn __uia_alloc_bridge (hwnd: i64) -> UiWinUiaBridge effects(read,write,alloc,io,state)
+  __uia_ensure_vtables
+  br = alloc UiWinUiaBridge
+  br.hwnd         = hwnd
+  br.origin_x     = 0.0
+  br.origin_y     = 0.0
+  br.dpi_scale    = 1.0
+  br.h_uia        = 0
+  br.h_oleaut     = 0
+  br.fn_UiaReturnRawElementProvider       = 0
+  br.fn_UiaHostProviderFromHwnd           = 0
+  br.fn_UiaRaiseAutomationEvent           = 0
+  br.fn_UiaRaiseAutomationPropertyChanged = 0
+  br.fn_UiaRaiseStructureChangedEvent     = 0
+  br.fn_UiaClientsAreListening            = 0
+  br.fn_UiaDisconnectProvider             = 0
+  br.fn_SysAllocStringLen                 = 0
+  br.fn_SysFreeString                     = 0
+  br.fn_SafeArrayCreateVector             = 0
+  br.fn_SafeArrayPutElement               = 0
+  br.mock_sink_fn       = 0
+  br.mock_sink_ctx      = 0
+  br.is_mock            = 0
+  br.force_raise        = 0
+  br.prev_tree          = 0
+  br.cur_tree           = 0
+  br.provider_ids       = vec_new 32
+  br.providers          = vec_new 32
+  br.utf16_scratch      = bytes_new 512
+  br.id_scratch         = bytes_new 64
+  br.announce_buf       = bytes_new 256
+  br.announce_assertive = 0
+  br.focus_request_id   = 0
+  br.emitted_events     = 0
+  br.last_added         = 0
+  br.last_changed       = 0
+  br.last_removed       = 0
+  br.last_focus_ev      = 0
+  br.last_hr            = 0
+  br.root_provider      = ui_win_uia_get_provider br ui_id_root
+  return br
+end
+
+// Open a live Windows UI Automation bridge bound to `uiautomationcore.dll` + `oleaut32.dll`.
+// Fails closed with `0` on macOS/Linux/Wasm or if `uiautomationcore.dll` is absent.
+fn ui_win_uia_open (hwnd: i64) -> UiWinUiaBridge effects(read,write,alloc,io,state)
+  h_uia = dl_open("uiautomationcore.dll")
+  if h_uia == 0; return 0; end
+  f_ret = dl_sym(h_uia, "UiaReturnRawElementProvider")
+  if f_ret == 0
+    dl_close(h_uia)
+    return 0
+  end
+  br = __uia_alloc_bridge hwnd
+  br.h_uia = h_uia
+  br.fn_UiaReturnRawElementProvider       = f_ret
+  br.fn_UiaHostProviderFromHwnd           = dl_sym(h_uia, "UiaHostProviderFromHwnd")
+  br.fn_UiaRaiseAutomationEvent           = dl_sym(h_uia, "UiaRaiseAutomationEvent")
+  br.fn_UiaRaiseAutomationPropertyChanged = dl_sym(h_uia, "UiaRaiseAutomationPropertyChangedEvent")
+  br.fn_UiaRaiseStructureChangedEvent     = dl_sym(h_uia, "UiaRaiseStructureChangedEvent")
+  br.fn_UiaClientsAreListening            = dl_sym(h_uia, "UiaClientsAreListening")
+  br.fn_UiaDisconnectProvider             = dl_sym(h_uia, "UiaDisconnectProvider")
+
+  h_ole = dl_open("oleaut32.dll")
+  if h_ole != 0
+    br.h_oleaut                 = h_ole
+    br.fn_SysAllocStringLen     = dl_sym(h_ole, "SysAllocStringLen")
+    br.fn_SysFreeString         = dl_sym(h_ole, "SysFreeString")
+    br.fn_SafeArrayCreateVector = dl_sym(h_ole, "SafeArrayCreateVector")
+    br.fn_SafeArrayPutElement   = dl_sym(h_ole, "SafeArrayPutElement")
+  end
+  return br
+end
+
+// Open a headless deterministic mock UIA bridge for cross-platform CI & Wasm32 tests.
+fn ui_win_uia_open_mock (hwnd: i64, sink_fn: i64, sink_ctx: i64) -> UiWinUiaBridge effects(read,write,alloc,io,state)
+  br = __uia_alloc_bridge hwnd
+  br.is_mock       = 1
+  br.mock_sink_fn  = sink_fn
+  br.mock_sink_ctx = sink_ctx
+  return br
+end
+
+// Attach `br` to a live `UiWinWindow` so `WM_GETOBJECT` returns the root COM UIA provider.
+fn ui_win_uia_attach_window (br: UiWinUiaBridge, win: UiWinWindow) -> i64 effects(read,write)
+  if br == 0 || win == 0; return UI_UIA_ERR_INVALID_ARG; end
+  br.hwnd = win.hwnd
+  if win.scale > 0.0; br.dpi_scale = win.scale; end
+  win.uia_provider  = br.root_provider
+  win.uia_return_fn = br.fn_UiaReturnRawElementProvider
+  return UI_UIA_OK
+end
+
+// Query whether any Windows UI Automation client (Narrator/NVDA/JAWS/test) is listening.
+fn ui_win_uia_clients_listening (br: UiWinUiaBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  if br.is_mock != 0; return 1; end
+  if br.fn_UiaClientsAreListening == 0; return 0; end
+  r = (ffi_call(br.fn_UiaClientsAreListening)) & 0xFFFFFFFF
+  return if r != 0 then 1 else 0 end
+end
+
+fn __uia_should_raise (br: UiWinUiaBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  if br.is_mock != 0; return 1; end
+  if br.force_raise != 0; return 1; end
+  return ui_win_uia_clients_listening br
+end
+
+fn __uia_emit_mock (br: UiWinUiaBridge, kind: i64, nid: i64, detail_id: i64) -> i64 effects(read,write,alloc)
+  if br.mock_sink_fn != 0
+    _ = call_ind br.mock_sink_fn br.mock_sink_ctx kind nid detail_id
+  end
+  br.emitted_events = br.emitted_events + 1
+  return 0
+end
+
+// Raise a UIA event for `node_id` (`UIA_EVENT_FOCUS_CHANGED`, `UIA_EVENT_LIVE_REGION_CHANGED`, ...).
+fn ui_win_uia_raise_event (br: UiWinUiaBridge, node_id: i64, event_id: i64) -> i64 effects(read,write,alloc,io,state)
+  if br == 0 || node_id == 0; return UI_UIA_ERR_INVALID_ARG; end
+  prov = ui_win_uia_get_provider br node_id
+  if prov == 0; return UI_UIA_ERR_INVALID_ARG; end
+  if br.is_mock != 0
+    kind = if event_id == UIA_EVENT_LIVE_REGION_CHANGED then UIA_MOCK_EV_LIVE else UIA_MOCK_EV_FOCUS end
+    __uia_emit_mock br kind node_id event_id
+    return UI_UIA_OK
+  end
+  if (__uia_should_raise br) == 0 || br.fn_UiaRaiseAutomationEvent == 0
+    return UI_UIA_OK
+  end
+  hr = (ffi_call(br.fn_UiaRaiseAutomationEvent, prov, event_id)) & 0xFFFFFFFF
+  br.last_hr = hr
+  br.emitted_events = br.emitted_events + 1
+  return if hr == 0 then UI_UIA_OK else UI_UIA_ERR_CALL_FAILED end
+end
+
+// Raise a UIA structure-changed event on `parent_id` for `child_id`.
+fn ui_win_uia_raise_structure (br: UiWinUiaBridge, parent_id: i64, change_type: i64, child_id: i64) -> i64 effects(read,write,alloc,io,state)
+  if br == 0 || parent_id == 0; return UI_UIA_ERR_INVALID_ARG; end
+  prov = ui_win_uia_get_provider br parent_id
+  if prov == 0; return UI_UIA_ERR_INVALID_ARG; end
+  if br.is_mock != 0
+    __uia_emit_mock br UIA_MOCK_EV_STRUCTURE child_id change_type
+    return UI_UIA_OK
+  end
+  if (__uia_should_raise br) == 0 || br.fn_UiaRaiseStructureChangedEvent == 0
+    return UI_UIA_OK
+  end
+  rid_buf = bytes_new 8
+  for i in 0..8; bytes_push_u8 rid_buf 0; end
+  rp = bytes_ptr rid_buf
+  ptr_write_u32 rp 0 UIA_APPEND_RUNTIME_ID
+  ptr_write_u32 rp 4 (child_id & 0x7FFFFFFF)
+  hr = (ffi_call(br.fn_UiaRaiseStructureChangedEvent, prov, change_type, rp, 2)) & 0xFFFFFFFF
+  br.last_hr = hr
+  br.emitted_events = br.emitted_events + 1
+  return if hr == 0 then UI_UIA_OK else UI_UIA_ERR_CALL_FAILED end
+end
+
+// Raise a UIA `UIA_PROP_NAME` property-changed event on `node_id`.
+fn ui_win_uia_raise_name_changed (br: UiWinUiaBridge, node_id: i64, old_p: i64, old_l: i64, new_p: i64, new_l: i64) -> i64 effects(read,write,alloc,io,state)
+  if br == 0 || node_id == 0; return UI_UIA_ERR_INVALID_ARG; end
+  prov = ui_win_uia_get_provider br node_id
+  if prov == 0; return UI_UIA_ERR_INVALID_ARG; end
+  if br.is_mock != 0
+    __uia_emit_mock br UIA_MOCK_EV_PROPERTY node_id UIA_PROP_NAME
+    return UI_UIA_OK
+  end
+  if (__uia_should_raise br) == 0 || br.fn_UiaRaiseAutomationPropertyChanged == 0
+    return UI_UIA_OK
+  end
+  // Win64 x86_64 & ARM64 ABIs both pass 24-byte VARIANT by hidden pointer!
+  vbuf = bytes_new 48
+  for i in 0..48; bytes_push_u8 vbuf 0; end
+  vp_old = bytes_ptr vbuf
+  vp_new = vp_old + 24
+  old_bstr = if old_p != 0 && old_l > 0 then (__uia_alloc_bstr br old_p old_l) else 0 end
+  new_bstr = if new_p != 0 && new_l > 0 then (__uia_alloc_bstr br new_p new_l) else 0 end
+  if old_bstr != 0; ui_uia_variant_bstr vp_old old_bstr; else ui_uia_variant_empty vp_old; end
+  if new_bstr != 0; ui_uia_variant_bstr vp_new new_bstr; else ui_uia_variant_empty vp_new; end
+  hr = (ffi_call(br.fn_UiaRaiseAutomationPropertyChanged, prov, UIA_PROP_NAME, vp_old, vp_new)) & 0xFFFFFFFF
+  __uia_free_bstr br old_bstr
+  __uia_free_bstr br new_bstr
+  br.last_hr = hr
+  br.emitted_events = br.emitted_events + 1
+  return if hr == 0 then UI_UIA_OK else UI_UIA_ERR_CALL_FAILED end
+end
+
+// Sync an incremental `UiSemTree` diff (`prev -> next`) into Windows UI Automation.
+// Returns total UIA events raised for this frame.
+fn ui_win_uia_sync_tree (br: UiWinUiaBridge, next: UiSemTree) -> i64 effects(read,write,alloc,io,state)
+  if br == 0 || next == 0; return 0; end
+  prev = br.prev_tree
+  br.cur_tree = next
+  // Ensure root provider matches `next.root_id`
+  rp = ui_win_uia_get_provider br next.root_id
+  if rp != 0; br.root_provider = rp; end
+
+  up:UiTreeUpdate = ui_sem_tree_diff prev next
+  before_ev = br.emitted_events
+  br.last_added   = vec_len up.added_ids
+  br.last_changed = vec_len up.changed_ids
+  br.last_removed = vec_len up.removed_ids
+  br.last_focus_ev = 0
+
+  // 1. Added nodes -> UiaRaiseStructureChangedEvent(ChildAdded)
+  for i in 0..(br.last_added)
+    nid = up.added_ids[i]
+    ni = ui_sem_tree_find next nid
+    pid = if ni >= 0 && next.parents[ni] != 0 then next.parents[ni] else next.root_id end
+    _ = ui_win_uia_get_provider br nid
+    _ = ui_win_uia_raise_structure br pid UIA_STRUCT_CHILD_ADDED nid
+  end
+
+  // 2. Removed nodes -> UiaRaiseStructureChangedEvent(ChildRemoved)
+  for i in 0..(br.last_removed)
+    nid = up.removed_ids[i]
+    pi = if prev != 0 then (ui_sem_tree_find prev nid) else (-1) end
+    pid = if pi >= 0 && prev.parents[pi] != 0 then prev.parents[pi] else next.root_id end
+    _ = ui_win_uia_raise_structure br pid UIA_STRUCT_CHILD_REMOVED nid
+  end
+
+  // 3. Changed nodes -> UiaRaiseAutomationPropertyChangedEvent(UIA_NamePropertyId)
+  for i in 0..(br.last_changed)
+    nid = up.changed_ids[i]
+    ni = ui_sem_tree_find next nid
+    pi = if prev != 0 then (ui_sem_tree_find prev nid) else (-1) end
+    op = 0; ol = 0; np = 0; nl = 0
+    if pi >= 0 && prev.label_lens[pi] > 0
+      op = (bytes_ptr prev.strings) + prev.label_offs[pi]
+      ol = prev.label_lens[pi]
+    end
+    if ni >= 0 && next.label_lens[ni] > 0
+      np = (bytes_ptr next.strings) + next.label_offs[ni]
+      nl = next.label_lens[ni]
+    end
+    _ = ui_win_uia_raise_name_changed br nid op ol np nl
+  end
+
+  // 4. Focus transition -> UiaRaiseAutomationEvent(UIA_AutomationFocusChangedEventId)
+  if up.focus_changed != 0 && up.new_focus_id != 0
+    _ = ui_win_uia_raise_event br up.new_focus_id UIA_EVENT_FOCUS_CHANGED
+    br.last_focus_ev = 1
+  end
+
+  br.prev_tree = next
+  return br.emitted_events - before_ev
+end
+
+// Sync a live `UiScene` directly into Windows UI Automation.
+fn ui_win_uia_sync_scene (br: UiWinUiaBridge, sc: UiScene) -> i64 effects(read,write,alloc,io,state)
+  if br == 0 || sc == 0; return 0; end
+  t = ui_scene_sem_tree sc
+  return ui_win_uia_sync_tree br t
+end
+
+// Announce a live-region message to Windows screen readers (Narrator/NVDA).
+fn ui_win_uia_announce (br: UiWinUiaBridge, msg_p: i64, msg_l: i64, assertive: i64) -> i64 effects(read,write,alloc,io,state)
+  if br == 0 || msg_p == 0 || msg_l <= 0; return UI_UIA_ERR_INVALID_ARG; end
+  bytes_clear br.announce_buf
+  bytes_push br.announce_buf msg_p msg_l
+  br.announce_assertive = if assertive != 0 then 1 else 0 end
+  rid = if br.cur_tree != 0 then br.cur_tree.root_id else ui_id_root end
+  return ui_win_uia_raise_event br rid UIA_EVENT_LIVE_REGION_CHANGED
+end
+
+// Disconnect all live COM UIA providers cleanly and release DLL handles.
+fn ui_win_uia_close (br: UiWinUiaBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  if br.is_mock == 0 && br.fn_UiaDisconnectProvider != 0
+    n = vec_len br.providers
+    for i in 0..n
+      p = br.providers[i]
+      if p != 0
+        ffi_call(br.fn_UiaDisconnectProvider, p)
+      end
+    end
+  end
+  if br.h_oleaut != 0; dl_close(br.h_oleaut); br.h_oleaut = 0; end
+  if br.h_uia != 0; dl_close(br.h_uia); br.h_uia = 0; end
+  return 0
+end
