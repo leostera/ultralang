@@ -1,0 +1,403 @@
+// UltraLang Pure Standard Library: lib/net/tls/client
+// Architecture modeled on `rustls::client::ClientConnection` & `ClientConfig`
+// (MIT/Apache-2.0): drives the explicit `TlsHandshakeState` machine over split
+// `TlsRecordReader`/`TlsRecordWriter`, `TlsKeySchedule`, `TlsCryptoProvider`,
+// and `TlsCertVerifier`.
+
+use ./suites
+use ./key_schedule
+use ./record
+use ./verify
+use ./handshake
+use net/win_tcp
+use crypto/hmac
+
+// =============================================================================
+// 1. `Tls13Config` (rustls::ClientConfig-shaped)
+// =============================================================================
+
+struct Tls13Config
+  timeout_ms:i64
+  cipher_mask:i64
+  alpn:i64
+  ca_pem:i64
+  ca_path:i64
+  now_unix:i64
+  insecure_skip_verify:i64
+  provider:TlsCryptoProvider
+  verifier:TlsCertVerifier
+end
+
+fn tls13_config_default () -> Tls13Config effects(read,write,alloc)
+  cfg = alloc Tls13Config
+  cfg.timeout_ms = 15000
+  cfg.cipher_mask = TLS13_CIPHER_ALL
+  alpn = bytes_new 16
+  bytes_push alpn "http/1.1"
+  cfg.alpn = alpn
+  cfg.ca_pem = 0
+  cfg.ca_path = 0
+  cfg.now_unix = 0
+  cfg.insecure_skip_verify = 0
+  cfg.provider = tls_crypto_provider_default
+  cfg.verifier = 0
+  return cfg
+
+// =============================================================================
+// 2. `Tls13Conn` (rustls::ClientConnection-shaped)
+// =============================================================================
+
+struct Tls13Conn
+  state:i64
+  fd:i64
+  transport:Tls13Transport
+  reader:TlsRecordReader
+  writer:TlsRecordWriter
+  ks:TlsKeySchedule
+  timeout_ms:i64
+  cipher:i64
+  established:i64
+  eof:i64
+  closed:i64
+  last_err:i64
+  last_alert:i64
+  handshake_ns:i64
+  hs_bytes_tx:i64
+  hs_bytes_rx:i64
+  app_buf:i64
+  app_off:i64
+  alpn_selected:i64
+end
+
+fn tls13_conn_new () -> Tls13Conn effects(read,write,alloc)
+  c = alloc Tls13Conn
+  c.state = TlsHandshakeState.Start
+  c.fd = -1
+  c.transport = 0
+  c.reader = tls_record_reader_new
+  c.writer = tls_record_writer_new
+  c.ks = 0
+  c.timeout_ms = 15000
+  c.cipher = 0
+  c.established = 0
+  c.eof = 0
+  c.closed = 0
+  c.last_err = TLS13_OK
+  c.last_alert = -1
+  c.handshake_ns = 0
+  c.hs_bytes_tx = 0
+  c.hs_bytes_rx = 0
+  c.app_buf = bytes_new 16384
+  c.app_off = 0
+  c.alpn_selected = bytes_new 32
+  return c
+
+fn _tls13_sync_conn_stats (conn:Tls13Conn, err:i64) -> i64 effects(read,write)
+  conn.hs_bytes_tx = conn.writer.bytes_tx
+  conn.hs_bytes_rx = conn.reader.bytes_rx
+  if conn.reader.last_alert >= 0
+    conn.last_alert = conn.reader.last_alert
+  end
+  if err != TLS13_OK
+    conn.state = TlsHandshakeState.Error
+    conn.last_err = err
+  end
+  return err
+
+// =============================================================================
+// 3. Explicit State-Machine Handshake Driver (`tls13_connect_transport`)
+// =============================================================================
+
+fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if tr == 0 || conn == 0; return TLS13_ERR_IO; end
+  if tr.kind == TLS13_TRANSPORT_CUSTOM && (tr.read_fn == 0 || tr.write_fn == 0); return TLS13_ERR_IO; end
+  if tr.kind == TLS13_TRANSPORT_TCP && tr.ctx < 0; return TLS13_ERR_IO; end
+
+  eff_cfg = if cfg == 0 then (tls13_config_default) else cfg end
+  prov = if eff_cfg.provider != 0 then eff_cfg.provider else (tls_crypto_provider_default) end
+  if eff_cfg.cipher_mask != 0
+    prov.cipher_mask = eff_cfg.cipher_mask
+  end
+  ver:TlsCertVerifier = eff_cfg.verifier
+  if ver == 0
+    if eff_cfg.insecure_skip_verify != 0
+      ver = tls_verifier_insecure
+    else
+      ver = tls_verifier_from_pem_or_default eff_cfg.ca_pem eff_cfg.ca_path
+    end
+  end
+
+  t0 = clock_ns
+  conn.transport = tr
+  conn.timeout_ms = if eff_cfg.timeout_ms > 0 then eff_cfg.timeout_ms else 15000 end
+  deadline = if conn.timeout_ms > 0 then (t0 + conn.timeout_ms * 1000000) else 0 end
+  rd = conn.reader
+  wr = conn.writer
+  ks = tls_ks_new TLS13_CS_AES_128_GCM_SHA256
+  conn.ks = ks
+
+  // State: Start -> generate ephemeral X25519 keypair + randoms, emit ClientHello
+  rand32 = bytes_new 32; _ = tls_rand_bytes rand32 32
+  sid32 = bytes_new 32; _ = tls_rand_bytes sid32 32
+  priv32 = bytes_new 32; pub32 = bytes_new 32
+  if (tls_provider_x25519_keypair priv32 pub32) != 0
+    return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
+  end
+
+  alpn_b:bytes = eff_cfg.alpn
+  ch = tls_build_client_hello host rand32 sid32 pub32 prov alpn_b 0
+  _ = tls_ks_transcript_update ks (bytes_as_ptr ch) (bytes_len ch)
+  rc = tls_record_write tr wr TLS13_REC_HANDSHAKE (bytes_as_ptr ch) (bytes_len ch) deadline
+  if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+  conn.state = TlsHandshakeState.ExpectServerHello
+
+  msg = bytes_new 4096
+  shi = alloc TlsServerHelloInfo
+  certs = vec_new 4
+  cvi = alloc TlsCertVerifyInfo
+  th_buf = bytes_new 48
+  exp_sf = bytes_new 48
+  cf_mac = bytes_new 48
+
+  while conn.state != TlsHandshakeState.Traffic
+    st = conn.state
+
+    if st == TlsHandshakeState.ExpectServerHello || st == TlsHandshakeState.ExpectServerHelloAfterHrr
+      mtype = tls_record_read_handshake tr rd msg deadline
+      if mtype < 0; return _tls13_sync_conn_stats conn mtype; end
+      if mtype != TLS13_HS_SERVER_HELLO; return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE; end
+      rc = tls_parse_server_hello msg sid32 prov shi
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+
+      if shi.is_hrr != 0
+        if st == TlsHandshakeState.ExpectServerHelloAfterHrr
+          return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE
+        end
+        if shi.hrr_group != 0 && shi.hrr_group != TLS13_GROUP_X25519
+          return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
+        end
+        _ = tls_ks_apply_hrr_transcript ks msg
+        ck:bytes = shi.cookie
+        ch2 = tls_build_client_hello host rand32 sid32 pub32 prov alpn_b ck
+        _ = tls_ks_transcript_update ks (bytes_as_ptr ch2) (bytes_len ch2)
+        rc = tls_record_write tr wr TLS13_REC_HANDSHAKE (bytes_as_ptr ch2) (bytes_len ch2) deadline
+        if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+        conn.state = TlsHandshakeState.ExpectServerHelloAfterHrr
+        continue
+      end
+
+      // Real ServerHello: update transcript, compute X25519 shared secret, install HS keys
+      _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
+      conn.cipher = shi.cipher
+      shared = bytes_new 32
+      spub:bytes = shi.server_pub
+      if (tls_provider_x25519_agree shared priv32 spub) != 0
+        return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
+      end
+      rc = tls_ks_advance_handshake ks conn.cipher shared
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+
+      shs:bytes = ks.s_hs_secret
+      chs:bytes = ks.c_hs_secret
+      _ = tls_cipher_state_set rd.cipher conn.cipher shs
+      _ = tls_cipher_state_set wr.cipher conn.cipher chs
+      conn.state = TlsHandshakeState.ExpectEncryptedExtensions
+
+    elif st == TlsHandshakeState.ExpectEncryptedExtensions
+      mtype = tls_record_read_handshake tr rd msg deadline
+      if mtype < 0; return _tls13_sync_conn_stats conn mtype; end
+      if mtype != TLS13_HS_ENCRYPTED_EXTENSIONS; return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE; end
+      alpn_sel:bytes = conn.alpn_selected
+      rc = tls_parse_encrypted_extensions msg alpn_sel
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+      _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
+      conn.state = TlsHandshakeState.ExpectCertificate
+
+    elif st == TlsHandshakeState.ExpectCertificate
+      mtype = tls_record_read_handshake tr rd msg deadline
+      if mtype < 0; return _tls13_sync_conn_stats conn mtype; end
+      if mtype != TLS13_HS_CERTIFICATE; return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE; end
+      rc = tls_parse_certificate_msg msg certs
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+      rc = tls_verify_server_cert ver certs host eff_cfg.now_unix
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+      _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
+      conn.state = TlsHandshakeState.ExpectCertificateVerify
+
+    elif st == TlsHandshakeState.ExpectCertificateVerify
+      mtype = tls_record_read_handshake tr rd msg deadline
+      if mtype < 0; return _tls13_sync_conn_stats conn mtype; end
+      if mtype != TLS13_HS_CERTIFICATE_VERIFY; return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE; end
+      rc = tls_parse_certificate_verify msg cvi
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+      _ = tls_ks_transcript_hash ks th_buf
+      leaf_der:bytes = vec_get certs 0
+      sig_b:bytes = cvi.sig
+      rc = tls_verify_cert_verify_sig ver cvi.scheme leaf_der th_buf sig_b
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+      _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
+      conn.state = TlsHandshakeState.ExpectFinished
+
+    elif st == TlsHandshakeState.ExpectFinished
+      mtype = tls_record_read_handshake tr rd msg deadline
+      if mtype < 0; return _tls13_sync_conn_stats conn mtype; end
+      if mtype != TLS13_HS_FINISHED; return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE; end
+      hl = ks.hash_len
+      if (bytes_len msg) != 4 + hl; return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE; end
+      shs:bytes = ks.s_hs_secret
+      _ = tls_ks_finished_verify_data ks shs exp_sf
+      got_sf = tls_bytes_slice msg 4 hl
+      if (ct_eq exp_sf got_sf) == 0
+        return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
+      end
+      _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
+
+      // Advance key schedule to Application Traffic keys (transcript = CH..SF)
+      rc = tls_ks_advance_application ks
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+
+      // Send Client Finished encrypted under Client Handshake Traffic key
+      chs:bytes = ks.c_hs_secret
+      _ = tls_ks_finished_verify_data ks chs cf_mac
+      cf_msg = tls_build_finished_msg cf_mac
+      rc = tls_record_write tr wr TLS13_REC_HANDSHAKE (bytes_as_ptr cf_msg) (bytes_len cf_msg) deadline
+      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+
+      // Install Application Traffic keys for both reader and writer
+      sap:bytes = ks.s_ap_secret
+      cap:bytes = ks.c_ap_secret
+      _ = tls_cipher_state_set rd.cipher conn.cipher sap
+      _ = tls_cipher_state_set wr.cipher conn.cipher cap
+      conn.state = TlsHandshakeState.Traffic
+    else
+      return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE
+    end
+  end
+
+  conn.established = 1
+  conn.handshake_ns = (clock_ns) - t0
+  _ = _tls13_sync_conn_stats conn TLS13_OK
+  return TLS13_OK
+
+// =============================================================================
+// 4. Socket Convenience Entrypoints, Application Read/Write & Close
+// =============================================================================
+
+fn tls13_connect_fd (fd:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if fd < 0 || conn == 0; return TLS13_ERR_IO; end
+  conn.fd = fd
+  if (net_is_windows) != 0
+    to_ms = if cfg != 0 && cfg.timeout_ms > 0 then cfg.timeout_ms else 15000 end
+    _ = net_tcp_set_timeout fd to_ms
+  else
+    _ = net_set_nonblock fd
+  end
+  tr = tls13_transport_tcp fd
+  return tls13_connect_transport tr host cfg conn
+
+fn tls13_connect (ip_be:i64, port:i64, host:bytes, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  to_ms = if cfg != 0 && cfg.timeout_ms > 0 then cfg.timeout_ms else 15000 end
+  fd = net_tcp_connect_timeout ip_be port to_ms
+  if fd < 0
+    if conn != 0; conn.last_err = TLS13_ERR_IO; end
+    return TLS13_ERR_IO
+  end
+  rc = tls13_connect_fd fd host cfg conn
+  if rc != TLS13_OK
+    _ = net_tcp_close fd
+    conn.fd = -1
+    conn.closed = 1
+  end
+  return rc
+
+fn tls13_write (conn:Tls13Conn, data_p: ptr? u8, data_len:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if conn == 0 || conn.established == 0 || conn.closed != 0; return TLS13_ERR_IO; end
+  if data_len <= 0; return 0; end
+  if data_p == 0; return TLS13_ERR_IO; end
+  deadline = if conn.timeout_ms > 0 then ((clock_ns) + conn.timeout_ms * 1000000) else 0 end
+  rc = tls_record_write conn.transport conn.writer TLS13_REC_APP data_p data_len deadline
+  if rc != TLS13_OK
+    conn.last_err = rc
+    return rc
+  end
+  return data_len
+
+fn tls13_read (conn:Tls13Conn, out_buf:bytes, max_len:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if conn == 0 || out_buf == 0 || max_len <= 0; return TLS13_ERR_IO; end
+  ab:bytes = conn.app_buf
+  avail = (bytes_len ab) - conn.app_off
+  if avail > 0
+    take = if avail < max_len then avail else max_len end
+    bytes_push out_buf ((bytes_as_ptr ab) + conn.app_off) take
+    conn.app_off += take
+    if conn.app_off == (bytes_len ab)
+      bytes_clear ab
+      conn.app_off = 0
+    end
+    return take
+  end
+  if conn.eof != 0; return 0; end
+  if conn.established == 0 || conn.closed != 0; return TLS13_ERR_IO; end
+
+  deadline = if conn.timeout_ms > 0 then ((clock_ns) + conn.timeout_ms * 1000000) else 0 end
+  rec = bytes_new 16384
+  rd = conn.reader
+  while 1
+    ctype = tls_record_read conn.transport rd rec deadline
+    if ctype < 0
+      raw:bytes = rd.rx_raw
+      if ctype == TLS13_ERR_IO && (bytes_len raw) == rd.rx_raw_off
+        conn.eof = 1
+        return 0
+      end
+      conn.last_err = ctype
+      if rd.last_alert >= 0; conn.last_alert = rd.last_alert; end
+      return ctype
+    end
+    if ctype == TLS13_REC_APP
+      rlen = bytes_len rec
+      if rlen == 0; continue; end
+      take = if rlen < max_len then rlen else max_len end
+      bytes_push out_buf (bytes_as_ptr rec) take
+      if take < rlen
+        bytes_clear ab
+        bytes_push ab ((bytes_as_ptr rec) + take) (rlen - take)
+        conn.app_off = 0
+      end
+      return take
+    elif ctype == TLS13_REC_HANDSHAKE
+      // Post-handshake NewSessionTicket (4) and KeyUpdate (24) ignored cleanly
+      continue
+    elif ctype == TLS13_REC_ALERT
+      if (bytes_len rec) >= 2 && rec[1] == TLS13_ALERT_CLOSE_NOTIFY
+        conn.eof = 1
+        return 0
+      end
+      if (bytes_len rec) >= 2; conn.last_alert = rec[1]; end
+      conn.last_err = TLS13_ERR_ALERT
+      return TLS13_ERR_ALERT
+    end
+  end
+  return 0
+
+fn tls13_close (conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if conn == 0 || conn.closed != 0; return 0; end
+  tr = conn.transport
+  if conn.established != 0 && tr != 0 && (tr.kind == TLS13_TRANSPORT_TCP || tr.write_fn != 0)
+    alert = stack_array u8 2
+    alert[0] = 1
+    alert[1] = TLS13_ALERT_CLOSE_NOTIFY
+    deadline = (clock_ns) + 1000000000
+    _ = tls_record_write tr conn.writer TLS13_REC_ALERT alert 2 deadline
+  end
+  if tr != 0 && tr.kind == TLS13_TRANSPORT_CUSTOM
+    if tr.close_fn != 0; _ = call_ind tr.close_fn tr.ctx; end
+  elif tr != 0 && tr.kind == TLS13_TRANSPORT_TCP && tr.ctx >= 0
+    _ = net_tcp_close tr.ctx
+  elif conn.fd >= 0
+    _ = net_tcp_close conn.fd
+  end
+  conn.fd = -1
+  conn.state = TlsHandshakeState.Closed
+  conn.closed = 1
+  return 0

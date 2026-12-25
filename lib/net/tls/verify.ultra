@@ -1,0 +1,562 @@
+// UltraLang Pure Standard Library: lib/net/tls/verify
+// Architecture modeled on `rustls::client::ServerCertVerifier` + `WebPkiServerVerifier`
+// (MIT/Apache-2.0): `ServerName` parsing, pluggable verifier vtable, and delegation to
+// Track T2 `lib/crypto/x509` (`server_verifier_verify_server_cert`, `server_verifier_verify_tls13_sig`)
+// and `lib/crypto/trust_store` (111 bundled WebPKI roots + OS PEM bundles).
+
+use ./suites
+use crypto/provider
+use crypto/x509
+use crypto/trust_store
+use crypto/sha256
+use crypto/sha512
+use encoding/base64
+
+// =============================================================================
+// 1. ServerName Parsing (DNS or IPv4 Literal -> Track T2 `ServerName`)
+// =============================================================================
+
+fn tls_server_name_parse (host:bytes) -> ServerName effects(read,write,alloc)
+  if host == 0 || (bytes_len host) == 0; return 0; end
+  hl = bytes_len host
+  // Check IPv4 dotted-quad literal first
+  if hl >= 7 && hl <= 15
+    o = array i64 4
+    cur = 0; digits = 0; parts = 0; ok = 1
+    for i in 0..hl
+      c = host[i]
+      if c == '.'
+        if digits == 0 || cur > 255 || parts >= 3; ok = 0; break; end
+        o[parts] = cur
+        cur = 0; digits = 0; parts += 1
+      elif c >= '0' && c <= '9'
+        cur = cur * 10 + (c - '0')
+        digits += 1
+        if digits > 3 || cur > 255; ok = 0; break; end
+      else
+        ok = 0; break
+      end
+    end
+    if ok != 0 && parts == 3 && digits > 0 && cur <= 255
+      o[3] = cur
+      return server_name_ip4 o[0] o[1] o[2] o[3]
+    end
+  end
+  return server_name_dns (bytes_as_ptr host) hl
+
+// =============================================================================
+// 2. Pluggable `TlsCertVerifier` (rustls::client::ServerCertVerifier-shaped)
+// =============================================================================
+
+const TLS_VERIFIER_WEBPKI = 0
+const TLS_VERIFIER_CUSTOM = 1
+const TLS_VERIFIER_INSECURE = 2
+
+struct TlsCertVerifier
+  kind:i64
+  store:X509TrustStore
+  raw_pem_cache:i64
+  ctx:i64
+  verify_cert_fn:i64
+  verify_sig_fn:i64
+end
+
+fn tls_verifier_webpki (store:X509TrustStore, raw_pem:i64) -> TlsCertVerifier effects(read,write,alloc)
+  v = alloc TlsCertVerifier
+  v.kind = TLS_VERIFIER_WEBPKI
+  v.store = store
+  v.raw_pem_cache = raw_pem
+  v.ctx = 0
+  v.verify_cert_fn = 0
+  v.verify_sig_fn = 0
+  return v
+
+fn tls_verifier_custom (ctx:i64, verify_cert_fn:i64, verify_sig_fn:i64) -> TlsCertVerifier effects(read,write,alloc)
+  v = alloc TlsCertVerifier
+  v.kind = TLS_VERIFIER_CUSTOM
+  v.store = 0
+  v.raw_pem_cache = 0
+  v.ctx = ctx
+  v.verify_cert_fn = verify_cert_fn
+  v.verify_sig_fn = verify_sig_fn
+  return v
+
+fn tls_verifier_insecure () -> TlsCertVerifier effects(read,write,alloc)
+  v = alloc TlsCertVerifier
+  v.kind = TLS_VERIFIER_INSECURE
+  v.store = 0
+  v.raw_pem_cache = 0
+  v.ctx = 0
+  v.verify_cert_fn = 0
+  v.verify_sig_fn = 0
+  return v
+
+// Builds a `TlsCertVerifier` from explicit PEM bytes, PEM file path, OS root store,
+// or Track T2's 111-root embedded `trust_store_default` (zero-config fallback).
+fn tls_verifier_from_pem_or_default (ca_pem:i64, ca_path:i64) -> TlsCertVerifier effects(read,write,alloc,io,state,trap)
+  if ca_pem != 0
+    pb:bytes = ca_pem
+    st = x509_trust_store_new
+    _ = x509_trust_store_add_pem st (bytes_as_ptr pb) (bytes_len pb)
+    return tls_verifier_webpki st pb
+  end
+  if ca_path != 0
+    cp:bytes = ca_path
+    fb = file_read (bytes_as_ptr cp) (bytes_len cp)
+    if fb == 0
+      return tls_verifier_webpki (x509_trust_store_new) 0
+    end
+    st = x509_trust_store_new
+    _ = x509_trust_store_add_pem st (bytes_as_ptr fb) (bytes_len fb)
+    return tls_verifier_webpki st fb
+  end
+  // Try standard OS trust-store PEM files first, then fall back to Track T2's
+  // 111-root embedded WebPKI `trust_store_default` (zero-config on Windows/containers).
+  fb1 = file_read "/etc/ssl/cert.pem" 17
+  if fb1 != 0
+    st = x509_trust_store_new
+    _ = x509_trust_store_add_pem st (bytes_as_ptr fb1) (bytes_len fb1)
+    return tls_verifier_webpki st fb1
+  end
+  fb2 = file_read "/etc/ssl/certs/ca-certificates.crt" 34
+  if fb2 != 0
+    st = x509_trust_store_new
+    _ = x509_trust_store_add_pem st (bytes_as_ptr fb2) (bytes_len fb2)
+    return tls_verifier_webpki st fb2
+  end
+  fb3 = file_read "/etc/pki/tls/certs/ca-bundle.crt" 32
+  if fb3 != 0
+    st = x509_trust_store_new
+    _ = x509_trust_store_add_pem st (bytes_as_ptr fb3) (bytes_len fb3)
+    return tls_verifier_webpki st fb3
+  end
+  return tls_verifier_webpki (trust_store_default) 0
+
+// =============================================================================
+// 3. Compact NIST P-521 (secp521r1) Root Fallback (for P-521 Corporate Root CAs)
+//    Used only when Track T2's WebPKI verifier returns UnknownIssuer on a PEM
+//    bundle containing a secp521r1 CA certificate (OID 1.3.132.0.35).
+// =============================================================================
+
+fn _p521_bi_from_be (b:bytes, off:i64, len:i64) -> i64[] effects(read,write,alloc)
+  a = array i64 33
+  for i in 0..33; a[i] = 0; end
+  for i in 0..len
+    bv = b[off + len - 1 - i]
+    li = i >> 1
+    if li < 33
+      if (i & 1) == 0; a[li] = a[li] | bv; else a[li] = a[li] | (bv << 8); end
+    end
+  end
+  return a
+
+fn _p521_bi_cmp (a:i64[], b:i64[]) -> i64 effects(read)
+  i = 32
+  while i >= 0
+    if a[i] < b[i]; return -1; end
+    if a[i] > b[i]; return 1; end
+    i -= 1
+  end
+  return 0
+
+fn _p521_bi_zero (a:i64[]) -> i64 effects(read)
+  for i in 0..33
+    if a[i] != 0; return 0; end
+  end
+  return 1
+
+fn _p521_bi_sub (a:i64[], b:i64[]) -> i64 effects(read,write)
+  borrow = 0
+  for i in 0..33
+    d = a[i] - b[i] - borrow
+    if d < 0; a[i] = d + 65536; borrow = 1; else a[i] = d; borrow = 0; end
+  end
+  return borrow
+
+fn _p521_bi_add_mod (a:i64[], b:i64[], m:i64[]) -> i64[] effects(read,write,alloc)
+  r = array i64 33
+  carry = 0
+  for i in 0..33
+    s = a[i] + b[i] + carry
+    r[i] = s & 65535
+    carry = ushr s 16
+  end
+  if carry != 0 || (_p521_bi_cmp r m) >= 0; _ = _p521_bi_sub r m; end
+  return r
+
+fn _p521_bi_sub_mod (a:i64[], b:i64[], m:i64[]) -> i64[] effects(read,write,alloc)
+  r = array i64 33
+  for i in 0..33; r[i] = a[i]; end
+  if (_p521_bi_sub r b) != 0
+    carry = 0
+    for i in 0..33
+      s = r[i] + m[i] + carry
+      r[i] = s & 65535
+      carry = ushr s 16
+    end
+  end
+  return r
+
+fn _p521_bi_bitlen (a:i64[], n:i64) -> i64 effects(read)
+  i = n - 1
+  while i >= 0
+    v = a[i]
+    if v != 0
+      b = 15
+      while b >= 0
+        if ((v >> b) & 1) != 0; return i * 16 + b + 1; end
+        b -= 1
+      end
+    end
+    i -= 1
+  end
+  return 0
+
+fn _p521_bi_mul_mod (a:i64[], b:i64[], m:i64[]) -> i64[] effects(read,write,alloc)
+  prod = array i64 66
+  for i in 0..66; prod[i] = 0; end
+  for i in 0..33
+    ai = a[i]
+    if ai != 0
+      carry = 0
+      for j in 0..33
+        s = prod[i + j] + ai * b[j] + carry
+        prod[i + j] = s & 65535
+        carry = ushr s 16
+      end
+      prod[i + 33] += carry
+    end
+  end
+  rem = array i64 34
+  for i in 0..34; rem[i] = 0; end
+  bit = (_p521_bi_bitlen prod 66) - 1
+  while bit >= 0
+    carry = (prod[bit >> 4] >> (bit & 15)) & 1
+    for i in 0..34
+      v = (rem[i] << 1) | carry
+      rem[i] = v & 65535
+      carry = ushr v 16
+    end
+    ge = if rem[33] > 0 then 1 else ((_p521_bi_cmp rem m) >= 0) end
+    if ge != 0
+      bw = _p521_bi_sub rem m
+      rem[33] -= bw
+    end
+    bit -= 1
+  end
+  out = array i64 33
+  for i in 0..33; out[i] = rem[i]; end
+  return out
+
+fn _p521_bi_inv (a:i64[], p:i64[]) -> i64[] effects(read,write,alloc)
+  pm2 = array i64 33
+  two = array i64 33
+  for i in 0..33; pm2[i] = p[i]; two[i] = 0; end
+  two[0] = 2
+  _ = _p521_bi_sub pm2 two
+  res = array i64 33
+  for i in 0..33; res[i] = 0; end
+  res[0] = 1
+  base = array i64 33
+  for i in 0..33; base[i] = a[i]; end
+  bits = _p521_bi_bitlen pm2 33
+  for i in 0..bits
+    if ((pm2[i >> 4] >> (i & 15)) & 1) != 0
+      res = _p521_bi_mul_mod res base p
+    end
+    if i + 1 < bits
+      base = _p521_bi_mul_mod base base p
+    end
+  end
+  return res
+
+struct _P521Pt
+  x:i64[]
+  y:i64[]
+  z:i64[]
+  inf:i64
+end
+
+fn _p521_dbl (pt:_P521Pt, p:i64[]) -> _P521Pt effects(read,write,alloc)
+  if pt.inf != 0 || (_p521_bi_zero pt.y) != 0
+    r = alloc _P521Pt; r.inf = 1; return r
+  end
+  d = _p521_bi_mul_mod pt.z pt.z p
+  g = _p521_bi_mul_mod pt.y pt.y p
+  b = _p521_bi_mul_mod pt.x g p
+  xd = _p521_bi_sub_mod pt.x d p
+  xpd = _p521_bi_add_mod pt.x d p
+  a1 = _p521_bi_mul_mod xd xpd p
+  a2 = _p521_bi_add_mod a1 a1 p
+  al = _p521_bi_add_mod a2 a1 p
+  al2 = _p521_bi_mul_mod al al p
+  b2 = _p521_bi_add_mod b b p
+  b4 = _p521_bi_add_mod b2 b2 p
+  b8 = _p521_bi_add_mod b4 b4 p
+  x3 = _p521_bi_sub_mod al2 b8 p
+  yz = _p521_bi_add_mod pt.y pt.z p
+  yz2 = _p521_bi_mul_mod yz yz p
+  z3 = _p521_bi_sub_mod (_p521_bi_sub_mod yz2 g p) d p
+  g2 = _p521_bi_mul_mod g g p
+  g4 = _p521_bi_add_mod g2 g2 p
+  g8 = _p521_bi_add_mod g4 g4 p
+  g8 = _p521_bi_add_mod g8 g8 p
+  y3 = _p521_bi_sub_mod (_p521_bi_mul_mod al (_p521_bi_sub_mod b4 x3 p) p) g8 p
+  r = alloc _P521Pt; r.x = x3; r.y = y3; r.z = z3; r.inf = 0
+  return r
+
+fn _p521_add_aff (pt:_P521Pt, ax:i64[], ay:i64[], p:i64[]) -> _P521Pt effects(read,write,alloc)
+  if pt.inf != 0
+    r = alloc _P521Pt
+    z = array i64 33; for i in 0..33; z[i] = 0; end; z[0] = 1
+    r.x = ax; r.y = ay; r.z = z; r.inf = 0
+    return r
+  end
+  z1z1 = _p521_bi_mul_mod pt.z pt.z p
+  u2 = _p521_bi_mul_mod ax z1z1 p
+  s2 = _p521_bi_mul_mod ay (_p521_bi_mul_mod pt.z z1z1 p) p
+  h = _p521_bi_sub_mod u2 pt.x p
+  rr = _p521_bi_sub_mod s2 pt.y p
+  if (_p521_bi_zero h) != 0
+    if (_p521_bi_zero rr) != 0; return _p521_dbl pt p; end
+    infp = alloc _P521Pt; infp.inf = 1; return infp
+  end
+  hh = _p521_bi_mul_mod h h p
+  i4 = _p521_bi_add_mod hh hh p; i4 = _p521_bi_add_mod i4 i4 p
+  j = _p521_bi_mul_mod h i4 p
+  r2 = _p521_bi_add_mod rr rr p
+  v = _p521_bi_mul_mod pt.x i4 p
+  v2 = _p521_bi_add_mod v v p
+  x3 = _p521_bi_sub_mod (_p521_bi_sub_mod (_p521_bi_mul_mod r2 r2 p) j p) v2 p
+  y3 = _p521_bi_sub_mod (_p521_bi_mul_mod r2 (_p521_bi_sub_mod v x3 p) p) (_p521_bi_add_mod (_p521_bi_mul_mod pt.y j p) (_p521_bi_mul_mod pt.y j p) p) p
+  z1h = _p521_bi_add_mod pt.z h p
+  z3 = _p521_bi_sub_mod (_p521_bi_sub_mod (_p521_bi_mul_mod z1h z1h p) z1z1 p) hh p
+  out = alloc _P521Pt; out.x = x3; out.y = y3; out.z = z3; out.inf = 0
+  return out
+
+fn _p521_hex (s: ptr u8, n:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new (n >> 1)
+  i = 0
+  while i + 1 < n
+    c0 = s[i]; c1 = s[i + 1]
+    v0 = if c0 >= '0' && c0 <= '9' then (c0 - '0') elif c0 >= 'a' && c0 <= 'f' then (c0 - 'a' + 10) else (c0 - 'A' + 10) end
+    v1 = if c1 >= '0' && c1 <= '9' then (c1 - '0') elif c1 >= 'a' && c1 <= 'f' then (c1 - 'a' + 10) else (c1 - 'A' + 10) end
+    bytes_push_u8 out ((v0 << 4) | v1)
+    i += 2
+  end
+  return out
+
+fn _p521_ecdsa_verify (pub133:bytes, hash_b:bytes, sig_der:bytes) -> i64 effects(read,write,alloc)
+  if pub133 == 0 || (bytes_len pub133) != 133 || pub133[0] != 4 || hash_b == 0 || sig_der == 0
+    return 0
+  end
+  slen = bytes_len sig_der
+  if slen < 8 || sig_der[0] != 0x30; return 0; end
+  pos = 1
+  sq = sig_der[pos]; pos += 1
+  if (sq & 0x80) != 0
+    nb = sq & 0x7F
+    if nb != 1 || pos >= slen; return 0; end
+    sq = sig_der[pos]; pos += 1
+  end
+  if pos + sq > slen || sig_der[pos] != 0x02; return 0; end
+  pos += 1
+  rlen = sig_der[pos]; pos += 1
+  if pos + rlen >= slen; return 0; end
+  roff = pos; rraw = rlen
+  while rlen > 0 && sig_der[roff] == 0; roff += 1; rlen -= 1; end
+  if rlen <= 0 || rlen > 66; return 0; end
+  pos += rraw
+  if pos + 2 >= slen || sig_der[pos] != 0x02; return 0; end
+  pos += 1
+  s_len = sig_der[pos]; pos += 1
+  if pos + s_len > slen; return 0; end
+  soff = pos
+  while s_len > 0 && sig_der[soff] == 0; soff += 1; s_len -= 1; end
+  if s_len <= 0 || s_len > 66; return 0; end
+
+  p = _p521_bi_from_be (_p521_hex "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" 132) 0 66
+  n = _p521_bi_from_be (_p521_hex "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409" 132) 0 66
+  gx = _p521_bi_from_be (_p521_hex "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66" 132) 0 66
+  gy = _p521_bi_from_be (_p521_hex "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650" 132) 0 66
+
+  r = _p521_bi_from_be sig_der roff rlen
+  s = _p521_bi_from_be sig_der soff s_len
+  if (_p521_bi_zero r) != 0 || (_p521_bi_cmp r n) >= 0; return 0; end
+  if (_p521_bi_zero s) != 0 || (_p521_bi_cmp s n) >= 0; return 0; end
+
+  qx = _p521_bi_from_be pub133 1 66
+  qy = _p521_bi_from_be pub133 67 66
+  if (_p521_bi_cmp qx p) >= 0 || (_p521_bi_cmp qy p) >= 0; return 0; end
+
+  hlen = bytes_len hash_b
+  take = if hlen < 66 then hlen else 66 end
+  z = _p521_bi_from_be hash_b 0 take
+  if (_p521_bi_cmp z n) >= 0; _ = _p521_bi_sub z n; end
+  w = _p521_bi_inv s n
+  u1 = _p521_bi_mul_mod z w n
+  u2 = _p521_bi_mul_mod r w n
+
+  b1 = _p521_bi_bitlen u1 33
+  b2 = _p521_bi_bitlen u2 33
+  top = if b1 > b2 then b1 else b2 end
+  acc = alloc _P521Pt; acc.inf = 1
+  bit = top - 1
+  while bit >= 0
+    if acc.inf == 0; acc = _p521_dbl acc p; end
+    k1 = (u1[bit >> 4] >> (bit & 15)) & 1
+    k2 = (u2[bit >> 4] >> (bit & 15)) & 1
+    if k1 != 0; acc = _p521_add_aff acc gx gy p; end
+    if k2 != 0; acc = _p521_add_aff acc qx qy p; end
+    bit -= 1
+  end
+  if acc.inf != 0; return 0; end
+  zi = _p521_bi_inv acc.z p
+  rx = _p521_bi_mul_mod acc.x (_p521_bi_mul_mod zi zi p) p
+  if (_p521_bi_cmp rx n) >= 0; _ = _p521_bi_sub rx n; end
+  return (_p521_bi_cmp rx r) == 0
+
+// Checks if `leaf` (already hostname/validity-verified) is directly signed by a
+// `secp521r1` CA certificate inside `raw_pem` (e.g. Cloudflare Corporate Zero Trust).
+fn _tls_p521_fallback_verify (leaf_der:bytes, sn:ServerName, now_secs:i64, raw_pem:bytes) -> i64 effects(read,write,alloc)
+  if leaf_der == 0 || sn == 0 || raw_pem == 0; return 0; end
+  err = array i64 1
+  leaf = x509_parse_der (bytes_as_ptr leaf_der) (bytes_len leaf_der) err
+  if leaf == 0 || leaf.is_ca != 0; return 0; end
+  if (x509_match_server_name leaf sn) == 0; return 0; end
+  if now_secs > 0 && (now_secs < leaf.not_before || now_secs > leaf.not_after); return 0; end
+  if leaf.sig_alg != X509_SIG_ECDSA_SHA256 && leaf.sig_alg != X509_SIG_ECDSA_SHA384; return 0; end
+
+  // Scan PEM for certificates containing secp521r1 OID (06 05 2b 81 04 00 23)
+  oid_p521 = _p521_hex "06052b81040023" 14
+  plen = bytes_len raw_pem
+  pptr = bytes_as_ptr raw_pem
+  pos = 0
+  b64 = bytes_new 2048
+  der = bytes_new 2048
+  leaf_p = bytes_as_ptr leaf.der
+  while pos < plen
+    hdr = mem_find (pptr + pos) (plen - pos) "-----BEGIN CERTIFICATE-----" 27
+    if hdr < 0; break; end
+    bs = pos + hdr + 27
+    ftr = mem_find (pptr + bs) (plen - bs) "-----END CERTIFICATE-----" 25
+    if ftr < 0; break; end
+    be = bs + ftr
+    bytes_clear b64
+    for i in bs..be
+      c = raw_pem[i]
+      if c != '\n' && c != '\r' && c != ' ' && c != '\t'; bytes_push_u8 b64 c; end
+    end
+    if (b64_decode b64 der) == 0 && (bytes_len der) > 150
+      if (mem_find (bytes_as_ptr der) (bytes_len der) (bytes_as_ptr oid_p521) 7) >= 0
+        rc = x509_parse_der (bytes_as_ptr der) (bytes_len der) err
+        if rc != 0 && rc.is_ca != 0
+          rc_p = bytes_as_ptr rc.der
+          if rc.subject_len == leaf.issuer_len && (mem_eq (rc_p + rc.subject_off) (leaf_p + leaf.issuer_off) leaf.issuer_len) != 0
+            if now_secs <= 0 || (now_secs >= rc.not_before && now_secs <= rc.not_after)
+              // Extract 133-byte uncompressed P-521 key (0x03 0x81 0x86 0x00 0x04 ...)
+              kidx = mem_find (rc_p + rc.spki_off) rc.spki_len (bytes_as_ptr oid_p521) 7
+              if kidx >= 0
+                kp = rc.spki_off + kidx + 7
+                while kp + 135 <= rc.spki_off + rc.spki_len
+                  if der[kp] == 0x03 && der[kp + 1] == 0x81 && der[kp + 2] == 0x86 && der[kp + 3] == 0 && der[kp + 4] == 4
+                    pub133 = tls_bytes_slice der (kp + 4) 133
+                    sig_b = tls_bytes_slice leaf.der leaf.sig_off leaf.sig_len
+                    h = bytes_new 48
+                    if leaf.sig_alg == X509_SIG_ECDSA_SHA256
+                      crypto_sha256_raw (leaf_p + leaf.tbs_off) leaf.tbs_len h
+                    else
+                      sha384_raw (leaf_p + leaf.tbs_off) leaf.tbs_len h
+                    end
+                    if (_p521_ecdsa_verify pub133 h sig_b) != 0
+                      return 1
+                    end
+                    break
+                  end
+                  kp += 1
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    pos = be + 25
+  end
+  return 0
+
+// =============================================================================
+// 4. Unified Rustls-Style Verification Entrypoints
+// =============================================================================
+
+// Verifies the server certificate chain (`certs[0]` = leaf DER, `certs[1..]` = intermediates)
+// against `host` and `now_secs` via `v` (Track T2 `WebPkiServerVerifier` or custom vtable).
+fn tls_verify_server_cert (v:TlsCertVerifier, certs:vec, host:bytes, now_secs:i64) -> i64 effects(read,write,alloc)
+  if certs == 0 || (vec_len certs) <= 0; return TLS13_ERR_CERT; end
+  if v == 0; return TLS13_ERR_CERT; end
+  if v.kind == TLS_VERIFIER_INSECURE; return TLS13_OK; end
+  if v.kind == TLS_VERIFIER_CUSTOM
+    if v.verify_cert_fn == 0; return TLS13_ERR_CERT; end
+    rc = call_ind v.verify_cert_fn v.ctx certs host now_secs
+    return if rc == 0 then TLS13_OK else TLS13_ERR_CERT end
+  end
+
+  sn = tls_server_name_parse host
+  if sn == 0; return TLS13_ERR_CERT; end
+  leaf_der:bytes = vec_get certs 0
+  n = vec_len certs
+  inter = vec_new (if n > 1 then (n - 1) else 1 end)
+  for i in 1..n
+    vec_push inter (vec_get certs i)
+  end
+  // Default epoch floor 2024-01-01 when caller does not supply exact wall-clock epoch
+  eff_now = if now_secs > 0 then now_secs else 1704067200 end
+  sv = server_verifier_new v.store
+  ce = server_verifier_verify_server_cert sv leaf_der inter sn eff_now
+  if ce == CertificateError.Ok
+    return TLS13_OK
+  end
+  // Fallback ONLY for P-521 corporate roots when a PEM bundle was loaded
+  if v.raw_pem_cache != 0 && (ce == CertificateError.UnknownIssuer || ce == CertificateError.BadSignature || ce == CertificateError.UnsupportedAlgorithm)
+    rp:bytes = v.raw_pem_cache
+    if (_tls_p521_fallback_verify leaf_der sn eff_now rp) != 0
+      return TLS13_OK
+    end
+  end
+  return TLS13_ERR_CERT
+
+struct TlsSigVerifyReq
+  scheme:i64
+  leaf_der:i64
+  msg:i64
+  sig:i64
+end
+
+// Verifies TLS 1.3 RFC 8446 §4.4.3 `CertificateVerify` signature using Track T2
+// `server_verifier_verify_tls13_sig` (or custom verifier vtable).
+fn tls_verify_cert_verify_sig (v:TlsCertVerifier, scheme:i64, leaf_der:bytes, transcript_hash:bytes, sig_bytes:bytes) -> i64 effects(read,write,alloc)
+  if leaf_der == 0 || transcript_hash == 0 || sig_bytes == 0; return TLS13_ERR_CERT; end
+  hl = bytes_len transcript_hash
+  msg = bytes_new (64 + 34 + hl)
+  for i in 0..(64 + 34 + hl); bytes_push_u8 msg 0; end
+  mlen = tls13_build_cert_verify_input (bytes_as_ptr msg) (bytes_as_ptr transcript_hash) hl 1
+  if mlen <= 0; return TLS13_ERR_CRYPTO; end
+
+  if v != 0 && v.kind == TLS_VERIFIER_CUSTOM && v.verify_sig_fn != 0
+    req = alloc TlsSigVerifyReq
+    req.scheme = scheme
+    req.leaf_der = leaf_der
+    req.msg = msg
+    req.sig = sig_bytes
+    rc = call_ind v.verify_sig_fn v.ctx req
+    return if rc == 0 then TLS13_OK else TLS13_ERR_CERT end
+  end
+
+  // Always verify peer handshake possession of private key via Track T2 `server_verifier_verify_tls13_sig`
+  st = if v != 0 && v.store != 0 then v.store else (x509_trust_store_new) end
+  sv = server_verifier_new st
+  ce = server_verifier_verify_tls13_sig sv scheme leaf_der msg sig_bytes
+  if ce == CertificateError.Ok
+    return TLS13_OK
+  end
+  return TLS13_ERR_CERT

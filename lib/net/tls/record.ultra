@@ -1,0 +1,399 @@
+// UltraLang Pure Standard Library: lib/net/tls/record
+// Architecture modeled on `rustls::record_layer` + `MessageDeframer` (MIT/Apache-2.0):
+// split `TlsRecordReader` and `TlsRecordWriter` with independent `TlsRecordCipherState`,
+// reusable caller/connection scratch buffers (zero heap allocation in hot AEAD paths),
+// 2^14 plaintext limit, middlebox CCS skipping, and pluggable `Tls13Transport`.
+
+use ./suites
+use net/win_tcp
+use crypto/provider
+
+// =============================================================================
+// 1. Pluggable Transport (`Tls13Transport`: POSIX/Windows TCP or custom vtable)
+// =============================================================================
+
+const TLS13_TRANSPORT_TCP = 0
+const TLS13_TRANSPORT_CUSTOM = 1
+
+struct Tls13Transport
+  kind:i64
+  ctx:i64
+  read_fn:i64
+  write_fn:i64
+  close_fn:i64
+  wait_fn:i64
+end
+
+fn tls_tcp_wait (fd:i64, mask:i64, wait_ms:i64) -> i64 effects(read,write,alloc,io,state)
+  if (net_is_windows) != 0; return 1; end
+  pfd = net_poll_new
+  if pfd < 0; return 1; end
+  if (net_poll_add pfd fd mask) < 0
+    _ = net_poll_close pfd
+    return -1
+  end
+  fds = vec_new 2
+  evs = vec_new 2
+  n = net_poll_wait pfd fds evs wait_ms
+  _ = net_poll_close pfd
+  if n > 0; return 1; end
+  if n == 0; return 0; end
+  return -1
+
+fn tls13_transport_tcp (fd:i64) -> Tls13Transport effects(read,write,alloc)
+  tr = alloc Tls13Transport
+  tr.kind = TLS13_TRANSPORT_TCP
+  tr.ctx = fd
+  tr.read_fn = 0
+  tr.write_fn = 0
+  tr.close_fn = 0
+  tr.wait_fn = 0
+  return tr
+
+fn tls13_transport_custom (ctx:i64, read_fn:i64, write_fn:i64, close_fn:i64, wait_fn:i64) -> Tls13Transport effects(read,write,alloc)
+  tr = alloc Tls13Transport
+  tr.kind = TLS13_TRANSPORT_CUSTOM
+  tr.ctx = ctx
+  tr.read_fn = read_fn
+  tr.write_fn = write_fn
+  tr.close_fn = close_fn
+  tr.wait_fn = wait_fn
+  return tr
+
+// =============================================================================
+// 2. Per-Direction `TlsRecordCipherState` + Split Reader / Writer
+// =============================================================================
+
+struct TlsRecordCipherState
+  active:i64
+  suite:i64
+  key:i64
+  iv:i64
+  seq:i64
+end
+
+fn tls_cipher_state_new () -> TlsRecordCipherState effects(read,write,alloc)
+  st = alloc TlsRecordCipherState
+  st.active = 0
+  st.suite = 0
+  st.key = bytes_new 32
+  st.iv = bytes_new 12
+  st.seq = 0
+  return st
+
+fn tls_cipher_state_set (st:TlsRecordCipherState, suite:i64, traffic_secret:bytes) -> i64 effects(read,write,alloc)
+  klen = tls13_cipher_key_len suite
+  kb:bytes = st.key
+  ivb:bytes = st.iv
+  bytes_clear kb
+  bytes_clear ivb
+  for i in 0..klen; bytes_push_u8 kb 0; end
+  for i in 0..12; bytes_push_u8 ivb 0; end
+  _ = tls13_derive_traffic_keys suite (bytes_as_ptr traffic_secret) (bytes_as_ptr kb) (bytes_as_ptr ivb)
+  st.suite = suite
+  st.seq = 0
+  st.active = 1
+  return 0
+
+struct TlsRecordReader
+  cipher:TlsRecordCipherState
+  rx_raw:i64
+  rx_raw_off:i64
+  hs_buf:i64
+  hs_off:i64
+  dec_scratch:i64
+  bytes_rx:i64
+  last_alert:i64
+  last_err:i64
+end
+
+fn tls_record_reader_new () -> TlsRecordReader effects(read,write,alloc)
+  r = alloc TlsRecordReader
+  r.cipher = tls_cipher_state_new
+  r.rx_raw = bytes_new 18432
+  r.rx_raw_off = 0
+  r.hs_buf = bytes_new 8192
+  r.hs_off = 0
+  r.dec_scratch = bytes_new 16640
+  r.bytes_rx = 0
+  r.last_alert = -1
+  r.last_err = TLS13_OK
+  return r
+
+struct TlsRecordWriter
+  cipher:TlsRecordCipherState
+  rec_scratch:i64
+  inner_scratch:i64
+  send_scratch:i64
+  bytes_tx:i64
+  last_err:i64
+end
+
+fn tls_record_writer_new () -> TlsRecordWriter effects(read,write,alloc)
+  w = alloc TlsRecordWriter
+  w.cipher = tls_cipher_state_new
+  w.rec_scratch = bytes_new 16650
+  w.inner_scratch = bytes_new 16386
+  w.send_scratch = bytes_new 16650
+  w.bytes_tx = 0
+  w.last_err = TLS13_OK
+  return w
+
+// =============================================================================
+// 3. Transport Send / Receive Helpers
+// =============================================================================
+
+fn tls_transport_send_all (tr:Tls13Transport, w:TlsRecordWriter, buf:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if tr == 0; return TLS13_ERR_IO; end
+  if tr.kind == TLS13_TRANSPORT_CUSTOM && tr.write_fn == 0; return TLS13_ERR_IO; end
+  total = bytes_len buf
+  if total <= 0; return TLS13_OK; end
+  off = 0
+  tmp:bytes = w.send_scratch
+  while off < total
+    rem = total - off
+    bytes_clear tmp
+    bytes_push tmp ((bytes_as_ptr buf) + off) rem
+    n = if tr.kind == TLS13_TRANSPORT_TCP then (net_tcp_write tr.ctx tmp) else (call_ind tr.write_fn tr.ctx tmp) end
+    if n > 0
+      off += n
+      continue
+    end
+    if n == -2
+      now = clock_ns
+      if deadline_ns > 0 && now >= deadline_ns; return TLS13_ERR_TIMEOUT; end
+      wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
+      if wait_ms > 500; wait_ms = 500; end
+      r = if tr.kind == TLS13_TRANSPORT_TCP then (tls_tcp_wait tr.ctx 2 wait_ms) elif tr.wait_fn != 0 then (call_ind tr.wait_fn tr.ctx 2 wait_ms) else 1 end
+      if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns; return TLS13_ERR_TIMEOUT; end
+      if r < 0; return TLS13_ERR_IO; end
+      continue
+    end
+    return TLS13_ERR_IO
+  end
+  return TLS13_OK
+
+fn tls_reader_fill_raw (tr:Tls13Transport, rd:TlsRecordReader, need:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  if tr == 0; return TLS13_ERR_IO; end
+  if tr.kind == TLS13_TRANSPORT_CUSTOM && tr.read_fn == 0; return TLS13_ERR_IO; end
+  raw:bytes = rd.rx_raw
+  avail = (bytes_len raw) - rd.rx_raw_off
+  if avail >= need; return TLS13_OK; end
+  if rd.rx_raw_off > 0
+    if avail > 0
+      tmp = tls_bytes_slice raw rd.rx_raw_off avail
+      bytes_clear raw
+      bytes_push raw (bytes_as_ptr tmp) avail
+    else
+      bytes_clear raw
+    end
+    rd.rx_raw_off = 0
+  end
+  while (bytes_len raw) < need
+    want = need - (bytes_len raw)
+    if want < 4096; want = 4096; end
+    n = if tr.kind == TLS13_TRANSPORT_TCP then (net_tcp_read tr.ctx raw want) else (call_ind tr.read_fn tr.ctx raw want) end
+    if n > 0
+      rd.bytes_rx += n
+      continue
+    end
+    if n == 0; return TLS13_ERR_IO; end
+    if n == -2
+      now = clock_ns
+      if deadline_ns > 0 && now >= deadline_ns; return TLS13_ERR_TIMEOUT; end
+      wait_ms = if deadline_ns > 0 then ((deadline_ns - now) / 1000000 + 1) else 1000 end
+      if wait_ms > 500; wait_ms = 500; end
+      r = if tr.kind == TLS13_TRANSPORT_TCP then (tls_tcp_wait tr.ctx 1 wait_ms) elif tr.wait_fn != 0 then (call_ind tr.wait_fn tr.ctx 1 wait_ms) else 1 end
+      if r == 0 && deadline_ns > 0 && (clock_ns) >= deadline_ns; return TLS13_ERR_TIMEOUT; end
+      if r < 0; return TLS13_ERR_IO; end
+      continue
+    end
+    return TLS13_ERR_IO
+  end
+  return TLS13_OK
+
+// =============================================================================
+// 4. Encrypt & Send / Receive & Decrypt Records (Zero-Alloc AEAD Hot Path)
+// =============================================================================
+
+fn tls_record_write (tr:Tls13Transport, w:TlsRecordWriter, ctype:i64, payload_p: ptr? u8, plen:i64, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  off = 0
+  rec:bytes = w.rec_scratch
+  inner:bytes = w.inner_scratch
+  cs = w.cipher
+  while off < plen || (plen == 0 && off == 0)
+    chunk = plen - off
+    if chunk > TLS13_MAX_PLAINTEXT; chunk = TLS13_MAX_PLAINTEXT; end
+    bytes_clear rec
+    if cs.active == 0
+      bytes_push_u8 rec ctype
+      _ = tls_push_u16_be rec TLS13_VER_LEGACY
+      _ = tls_push_u16_be rec chunk
+      if chunk > 0 && payload_p != 0
+        bytes_push rec (payload_p + off) chunk
+      end
+    else
+      bytes_clear inner
+      if chunk > 0 && payload_p != 0
+        bytes_push inner (payload_p + off) chunk
+      end
+      bytes_push_u8 inner ctype
+      inner_len = chunk + 1
+      ct_len = inner_len + 16
+      // Build 5-byte AAD + reserve ct_len bytes directly in `rec` (zero temp alloc!)
+      bytes_push_u8 rec TLS13_REC_APP
+      _ = tls_push_u16_be rec TLS13_VER_LEGACY
+      _ = tls_push_u16_be rec ct_len
+      for i in 0..ct_len; bytes_push_u8 rec 0; end
+      rec_p = bytes_as_ptr rec
+      kb:bytes = cs.key
+      ivb:bytes = cs.iv
+      if (tls13_aead_seal cs.suite (bytes_as_ptr kb) (bytes_as_ptr ivb) cs.seq rec_p 5 (bytes_as_ptr inner) inner_len (rec_p + 5) (rec_p + 5 + inner_len)) != 0
+        w.last_err = TLS13_ERR_CRYPTO
+        return TLS13_ERR_CRYPTO
+      end
+      cs.seq += 1
+    end
+    w.bytes_tx += bytes_len rec
+    rc = tls_transport_send_all tr w rec deadline_ns
+    if rc != TLS13_OK
+      w.last_err = rc
+      return rc
+    end
+    off += chunk
+    if plen == 0; break; end
+  end
+  return TLS13_OK
+
+// Reads & decrypts one TLS record into `out_payload`. Returns inner `ContentType` (>0)
+// or negative `Tls13Err`. Transparently skips RFC 8446 middlebox ChangeCipherSpec.
+fn tls_record_read (tr:Tls13Transport, rd:TlsRecordReader, out_payload:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  bytes_clear out_payload
+  raw:bytes = rd.rx_raw
+  cs = rd.cipher
+  while 1
+    rc = tls_reader_fill_raw tr rd 5 deadline_ns
+    if rc != TLS13_OK; rd.last_err = rc; return rc; end
+    base = rd.rx_raw_off
+    ctype = raw[base]
+    rlen = tls_u16_be raw (base + 3)
+    max_allowed = if cs.active != 0 then TLS13_MAX_CIPHERTEXT else TLS13_MAX_PLAINTEXT end
+    if rlen > max_allowed
+      rd.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    rc2 = tls_reader_fill_raw tr rd (5 + rlen) deadline_ns
+    if rc2 != TLS13_OK; rd.last_err = rc2; return rc2; end
+    base = rd.rx_raw_off
+    // Middlebox compatibility ChangeCipherSpec (RFC 8446 §5)
+    if ctype == TLS13_REC_CCS
+      if rlen != 1 || raw[base + 5] != 1
+        rd.last_err = TLS13_ERR_RECORD
+        return TLS13_ERR_RECORD
+      end
+      rd.rx_raw_off = base + 5 + rlen
+      continue
+    end
+    if cs.active == 0
+      if ctype != TLS13_REC_HANDSHAKE && ctype != TLS13_REC_ALERT
+        rd.last_err = TLS13_ERR_RECORD
+        return TLS13_ERR_RECORD
+      end
+      if rlen > 0
+        bytes_push out_payload ((bytes_as_ptr raw) + base + 5) rlen
+      end
+      rd.rx_raw_off = base + 5 + rlen
+      return ctype
+    end
+    if ctype == TLS13_REC_ALERT
+      if rlen >= 2
+        rd.last_alert = raw[base + 6]
+        rd.rx_raw_off = base + 5 + rlen
+        rd.last_err = TLS13_ERR_ALERT
+        return TLS13_ERR_ALERT
+      end
+      rd.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    if ctype != TLS13_REC_APP || rlen < 17
+      rd.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+
+    // Zero-alloc AEAD decrypt directly into `rd.dec_scratch`
+    pt_len = rlen - 16
+    pt:bytes = rd.dec_scratch
+    bytes_clear pt
+    for i in 0..pt_len; bytes_push_u8 pt 0; end
+    raw_p = bytes_as_ptr raw
+    kb:bytes = cs.key
+    ivb:bytes = cs.iv
+    if (tls13_aead_open cs.suite (bytes_as_ptr kb) (bytes_as_ptr ivb) cs.seq (raw_p + base) 5 (raw_p + base + 5) pt_len (raw_p + base + 5 + pt_len) (bytes_as_ptr pt)) != 0
+      rd.rx_raw_off = base + 5 + rlen
+      rd.last_err = TLS13_ERR_CRYPTO
+      return TLS13_ERR_CRYPTO
+    end
+    cs.seq += 1
+    rd.rx_raw_off = base + 5 + rlen
+
+    // Strip trailing zero padding to locate TLSInnerPlaintext.type (RFC 8446 §5.4)
+    k = pt_len - 1
+    while k >= 0 && pt[k] == 0
+      k -= 1
+    end
+    if k < 0 || k > TLS13_MAX_PLAINTEXT
+      rd.last_err = TLS13_ERR_RECORD
+      return TLS13_ERR_RECORD
+    end
+    inner_type = pt[k]
+    if k > 0
+      bytes_push out_payload (bytes_as_ptr pt) k
+    end
+    return inner_type
+  end
+  return TLS13_ERR_RECORD
+
+// Reassembles one complete handshake message (4-byte header + body) into `out_msg`.
+fn tls_record_read_handshake (tr:Tls13Transport, rd:TlsRecordReader, out_msg:bytes, deadline_ns:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  bytes_clear out_msg
+  hb:bytes = rd.hs_buf
+  rec_buf = bytes_new 16384
+  while 1
+    avail = (bytes_len hb) - rd.hs_off
+    if avail >= 4
+      mtype = hb[rd.hs_off]
+      mlen = tls_u24_be hb (rd.hs_off + 1)
+      if mlen > TLS13_MAX_HANDSHAKE_MSG
+        rd.last_err = TLS13_ERR_HANDSHAKE
+        return TLS13_ERR_HANDSHAKE
+      end
+      if avail >= 4 + mlen
+        bytes_push out_msg ((bytes_as_ptr hb) + rd.hs_off) (4 + mlen)
+        rd.hs_off += 4 + mlen
+        if rd.hs_off == (bytes_len hb)
+          bytes_clear hb
+          rd.hs_off = 0
+        end
+        return mtype
+      end
+    end
+    ctype = tls_record_read tr rd rec_buf deadline_ns
+    if ctype < 0; return ctype; end
+    if ctype == TLS13_REC_ALERT
+      if (bytes_len rec_buf) >= 2
+        rd.last_alert = rec_buf[1]
+      end
+      rd.last_err = TLS13_ERR_ALERT
+      return TLS13_ERR_ALERT
+    end
+    if ctype != TLS13_REC_HANDSHAKE
+      rd.last_err = TLS13_ERR_HANDSHAKE
+      return TLS13_ERR_HANDSHAKE
+    end
+    if (bytes_len rec_buf) == 0
+      rd.last_err = TLS13_ERR_HANDSHAKE
+      return TLS13_ERR_HANDSHAKE
+    end
+    bytes_push hb (bytes_as_ptr rec_buf) (bytes_len rec_buf)
+  end
+  return TLS13_ERR_HANDSHAKE

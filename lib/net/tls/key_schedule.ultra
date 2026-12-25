@@ -1,0 +1,226 @@
+// UltraLang Pure Standard Library: lib/net/tls/key_schedule
+// Architecture modeled on `rustls::tls13::key_schedule` (MIT/Apache-2.0):
+// explicit `TlsKeyScheduleStage` state machine (`Early -> Handshake -> Master -> Traffic`)
+// backed by Track T1's zero-allocation `lib/crypto/provider` streaming transcript & HKDF.
+
+use ./suites
+use crypto/provider
+
+enum TlsKeyScheduleStage {
+  Early = 0,
+  Handshake = 1,
+  Master = 2,
+  Traffic = 3
+}
+
+struct TlsKeySchedule
+  stage:i64
+  suite:i64
+  hash_len:i64
+  transcript:i64[]
+  current_secret:i64
+  c_hs_secret:i64
+  s_hs_secret:i64
+  c_ap_secret:i64
+  s_ap_secret:i64
+end
+
+fn tls_ks_new (suite:i64) -> TlsKeySchedule effects(read,write,alloc)
+  ks = alloc TlsKeySchedule
+  ks.stage = TlsKeyScheduleStage.Early
+  ks.suite = if suite != 0 then suite else TLS13_CS_AES_128_GCM_SHA256 end
+  ks.hash_len = tls13_cipher_hash_len ks.suite
+  tr = array i64 TLS13_TRANSCRIPT_WORDS
+  _ = tls13_transcript_init tr ks.suite
+  ks.transcript = tr
+
+  // Early Secret = HKDF-Extract(0, 0)
+  z = stack_array u8 48
+  for i in 0..48; z[i] = 0; end
+  sec = bytes_new ks.hash_len
+  for i in 0..(ks.hash_len); bytes_push_u8 sec 0; end
+  _ = tls13_hkdf_extract_suite ks.suite (bytes_as_ptr sec) z ks.hash_len z ks.hash_len
+  ks.current_secret = sec
+  ks.c_hs_secret = 0
+  ks.s_hs_secret = 0
+  ks.c_ap_secret = 0
+  ks.s_ap_secret = 0
+  return ks
+
+fn tls_ks_transcript_update (ks:TlsKeySchedule, data: ptr? u8, len:i64) -> i64 effects(read,write)
+  if ks == 0 || data == 0 || len <= 0; return 0; end
+  _ = tls13_transcript_update ks.transcript data len
+  return 0
+
+fn tls_ks_transcript_hash (ks:TlsKeySchedule, out_buf:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_buf
+  for i in 0..(ks.hash_len); bytes_push_u8 out_buf 0; end
+  return tls13_transcript_snapshot ks.transcript (bytes_as_ptr out_buf)
+
+// RFC 8446 §4.4.1 HelloRetryRequest transcript replacement:
+//   transcript := MessageHash(254, 0, 0, Hash.length, H(ClientHello1)) || HRR
+fn tls_ks_apply_hrr_transcript (ks:TlsKeySchedule, hrr_msg:bytes) -> i64 effects(read,write,alloc)
+  ch1_hash = stack_array u8 48
+  hl = tls13_transcript_snapshot ks.transcript ch1_hash
+  _ = tls13_transcript_init ks.transcript ks.suite
+  hdr = stack_array u8 4
+  hdr[0] = TLS13_HS_MESSAGE_HASH
+  hdr[1] = 0
+  hdr[2] = 0
+  hdr[3] = hl & 255
+  _ = tls13_transcript_update ks.transcript hdr 4
+  _ = tls13_transcript_update ks.transcript ch1_hash hl
+  if hrr_msg != 0 && (bytes_len hrr_msg) > 0
+    _ = tls13_transcript_update ks.transcript (bytes_as_ptr hrr_msg) (bytes_len hrr_msg)
+  end
+  return 0
+
+// Advances `Early -> Handshake` using the ECDHE shared secret and derives
+// `c hs traffic` and `s hs traffic` secrets from the current transcript (`CH || SH`).
+fn tls_ks_advance_handshake (ks:TlsKeySchedule, suite:i64, shared_secret:bytes) -> i64 effects(read,write,alloc)
+  if ks == 0 || ks.stage != TlsKeyScheduleStage.Early || shared_secret == 0
+    return TLS13_ERR_CRYPTO
+  end
+  ks.suite = suite
+  hl = tls13_cipher_hash_len suite
+  ks.hash_len = hl
+
+  empty_h = stack_array u8 48
+  _ = tls13_transcript_empty_hash suite empty_h
+  derived = stack_array u8 48
+  cur:bytes = ks.current_secret
+  _ = tls13_derive_secret_suite suite derived (bytes_as_ptr cur) "derived" 7 empty_h
+
+  hs = bytes_new hl
+  for i in 0..hl; bytes_push_u8 hs 0; end
+  _ = tls13_hkdf_extract_suite suite (bytes_as_ptr hs) derived hl (bytes_as_ptr shared_secret) (bytes_len shared_secret)
+  ks.current_secret = hs
+
+  th = stack_array u8 48
+  _ = tls13_transcript_snapshot ks.transcript th
+
+  chs = bytes_new hl
+  shs = bytes_new hl
+  for i in 0..hl; bytes_push_u8 chs 0; bytes_push_u8 shs 0; end
+  _ = tls13_derive_secret_suite suite (bytes_as_ptr chs) (bytes_as_ptr hs) "c hs traffic" 12 th
+  _ = tls13_derive_secret_suite suite (bytes_as_ptr shs) (bytes_as_ptr hs) "s hs traffic" 12 th
+  ks.c_hs_secret = chs
+  ks.s_hs_secret = shs
+  ks.stage = TlsKeyScheduleStage.Handshake
+  return TLS13_OK
+
+// Advances `Handshake -> Master -> Traffic` after Server Finished, deriving
+// `c ap traffic` and `s ap traffic` from the current transcript (`CH..SF`).
+fn tls_ks_advance_application (ks:TlsKeySchedule) -> i64 effects(read,write,alloc)
+  if ks == 0 || ks.stage != TlsKeyScheduleStage.Handshake
+    return TLS13_ERR_CRYPTO
+  end
+  suite = ks.suite
+  hl = ks.hash_len
+  empty_h = stack_array u8 48
+  _ = tls13_transcript_empty_hash suite empty_h
+  derived = stack_array u8 48
+  cur:bytes = ks.current_secret
+  _ = tls13_derive_secret_suite suite derived (bytes_as_ptr cur) "derived" 7 empty_h
+
+  z = stack_array u8 48
+  for i in 0..48; z[i] = 0; end
+  master = bytes_new hl
+  for i in 0..hl; bytes_push_u8 master 0; end
+  _ = tls13_hkdf_extract_suite suite (bytes_as_ptr master) derived hl z hl
+  ks.current_secret = master
+
+  th = stack_array u8 48
+  _ = tls13_transcript_snapshot ks.transcript th
+
+  cap = bytes_new hl
+  sap = bytes_new hl
+  for i in 0..hl; bytes_push_u8 cap 0; bytes_push_u8 sap 0; end
+  _ = tls13_derive_secret_suite suite (bytes_as_ptr cap) (bytes_as_ptr master) "c ap traffic" 12 th
+  _ = tls13_derive_secret_suite suite (bytes_as_ptr sap) (bytes_as_ptr master) "s ap traffic" 12 th
+  ks.c_ap_secret = cap
+  ks.s_ap_secret = sap
+  ks.stage = TlsKeyScheduleStage.Traffic
+  return TLS13_OK
+
+fn tls_ks_finished_verify_data (ks:TlsKeySchedule, base_secret:bytes, out_mac:bytes) -> i64 effects(read,write,alloc)
+  hl = ks.hash_len
+  fk = stack_array u8 48
+  th = stack_array u8 48
+  _ = tls13_derive_finished_key_suite ks.suite fk (bytes_as_ptr base_secret)
+  _ = tls13_transcript_snapshot ks.transcript th
+  bytes_clear out_mac
+  for i in 0..hl; bytes_push_u8 out_mac 0; end
+  _ = tls13_verify_data_suite ks.suite (bytes_as_ptr out_mac) fk th
+  return hl
+
+// =============================================================================
+// Public RFC 8448 Vector / Standalone Key-Schedule Helpers (bytes-returning)
+// =============================================================================
+
+fn tls13_hkdf_expand_label (secret:bytes, label:bytes, ctx:bytes, out_len:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new (if out_len > 0 then out_len else 1 end)
+  for i in 0..out_len; bytes_push_u8 out 0; end
+  ctx_p = if ctx == 0 then ptr_cast(u8, 0) else (bytes_as_ptr ctx) end
+  ctx_l = if ctx == 0 then 0 else (bytes_len ctx) end
+  _ = tls13_hkdf_expand_label_suite TLS13_CS_AES_128_GCM_SHA256 (bytes_as_ptr out) out_len (bytes_as_ptr secret) (bytes_as_ptr label) (bytes_len label) ctx_p ctx_l
+  return out
+
+fn tls13_ks_derive_secret (secret:bytes, label:bytes, transcript_hash:bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new 32
+  for i in 0..32; bytes_push_u8 out 0; end
+  _ = tls13_derive_secret_suite TLS13_CS_AES_128_GCM_SHA256 (bytes_as_ptr out) (bytes_as_ptr secret) (bytes_as_ptr label) (bytes_len label) (bytes_as_ptr transcript_hash)
+  return out
+
+fn tls13_early_secret () -> bytes effects(read,write,alloc)
+  z = stack_array u8 32
+  for i in 0..32; z[i] = 0; end
+  out = bytes_new 32
+  for i in 0..32; bytes_push_u8 out 0; end
+  _ = tls13_hkdf_extract_suite TLS13_CS_AES_128_GCM_SHA256 (bytes_as_ptr out) z 32 z 32
+  return out
+
+fn tls13_handshake_secret (early:bytes, shared_secret:bytes) -> bytes effects(read,write,alloc)
+  empty_h = stack_array u8 32
+  _ = tls13_transcript_empty_hash TLS13_CS_AES_128_GCM_SHA256 empty_h
+  derived = stack_array u8 32
+  _ = tls13_derive_secret_suite TLS13_CS_AES_128_GCM_SHA256 derived (bytes_as_ptr early) "derived" 7 empty_h
+  out = bytes_new 32
+  for i in 0..32; bytes_push_u8 out 0; end
+  _ = tls13_hkdf_extract_suite TLS13_CS_AES_128_GCM_SHA256 (bytes_as_ptr out) derived 32 (bytes_as_ptr shared_secret) (bytes_len shared_secret)
+  return out
+
+fn tls13_master_secret (hs_secret:bytes) -> bytes effects(read,write,alloc)
+  empty_h = stack_array u8 32
+  _ = tls13_transcript_empty_hash TLS13_CS_AES_128_GCM_SHA256 empty_h
+  derived = stack_array u8 32
+  _ = tls13_derive_secret_suite TLS13_CS_AES_128_GCM_SHA256 derived (bytes_as_ptr hs_secret) "derived" 7 empty_h
+  z = stack_array u8 32
+  for i in 0..32; z[i] = 0; end
+  out = bytes_new 32
+  for i in 0..32; bytes_push_u8 out 0; end
+  _ = tls13_hkdf_extract_suite TLS13_CS_AES_128_GCM_SHA256 (bytes_as_ptr out) derived 32 z 32
+  return out
+
+fn tls13_traffic_key (traffic_secret:bytes, cipher:i64) -> bytes effects(read,write,alloc)
+  klen = tls13_cipher_key_len cipher
+  out = bytes_new klen
+  for i in 0..klen; bytes_push_u8 out 0; end
+  iv = stack_array u8 12
+  _ = tls13_derive_traffic_keys cipher (bytes_as_ptr traffic_secret) (bytes_as_ptr out) iv
+  return out
+
+fn tls13_traffic_iv (traffic_secret:bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new 12
+  for i in 0..12; bytes_push_u8 out 0; end
+  k = stack_array u8 32
+  _ = tls13_derive_traffic_keys TLS13_CS_AES_128_GCM_SHA256 (bytes_as_ptr traffic_secret) k (bytes_as_ptr out)
+  return out
+
+fn tls13_finished_mac (base_secret:bytes, transcript_hash:bytes) -> bytes effects(read,write,alloc)
+  fk = stack_array u8 32
+  _ = tls13_derive_finished_key fk (bytes_as_ptr base_secret)
+  out = bytes_new 32
+  for i in 0..32; bytes_push_u8 out 0; end
+  _ = tls13_verify_data (bytes_as_ptr out) fk (bytes_as_ptr transcript_hash)
+  return out
