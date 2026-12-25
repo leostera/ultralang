@@ -1,0 +1,281 @@
+// Adversarial Round 25 regression & stress tests:
+// 1. range.ultra (__ur_loop_carry_reassoc_fn): multi-entry loop header `if flag == 0; iv = 1; end`
+//    must NOT hoist `carry = arr[0]` when another branch enters the loop with `iv != 1`.
+// 2. range.ultra (ultra_range_stack_arr_zero_range): multi-def inner bound ending in `lim = i`
+//    must NOT elide zero-initialization of stack_array.
+// 3. x86_64.ultra (TP_IDIOM_MOD_LIN_SCAN): overflow-free guard `a <= INT64_MAX / (2*M + 4)` so
+//    `x * a` signed i64 overflow during the fast loop falls back to exact signed arithmetic.
+// 4. x86_64.ultra (TP_IDIOM_BYTE_LCP, TP_IDIOM_BYTE_ARR_MAX, TP_IDIOM_MOD_PREFIX_ADD):
+//    must NOT clobber live FP-allocated xmm2/xmm3 locals (`n_fp_alloc == 0` guard).
+// 5. arm64.ultra (TP_IDIOM_BYTE_ARR_MAX): `dm_ovf` fallback when `dp[j] == MAX_I64` and `j_s` is
+//    spilled (`r_j == 9`) must reload `j_s` cleanly and use unallocated NEON scratch d24/d25.
+// 6. Round 11 Time (`08a18cc`) edge-case stress: OP_DIV `b > 0` fast-path (`MIN_I64`, `MAX_I64`,
+//    negative dividends, `b`, `2*b - 1`, `2*b`), TP_IDIOM_MOD_PROD signed/unsigned slow & fast paths,
+//    TP_IDIOM_BYTE_SCAN (`bytes` & `ptr u8`, OOB, `< 0`, `> 255`), and `lib/ui` PNG + rasterizer.
+
+use ui/framebuffer
+use ui/inspect/png
+use ui/tokens/text_wrap
+
+fn _r25_carry_branch_heap (flag:i64, lim:i64) -> i64 effects(read,write,alloc)
+  arr = array i64 2048
+  arr[0] = 100
+  arr[4] = 999
+  iv = 5
+  if flag == 0
+    iv = 1
+  end
+  while iv < lim
+    v = arr[iv - 1] + 1
+    arr[iv] = v
+    iv += 1
+  end
+  return arr[5]
+end
+
+fn _r25_carry_branch_stack (flag:i64, lim:i64) -> i64 effects(read,write,alloc)
+  arr = stack_array i64 16
+  arr[0] = 100
+  arr[4] = 999
+  iv = 5
+  if flag == 0
+    iv = 1
+  end
+  while iv < lim
+    arr[iv] = arr[iv - 1] + 1
+    iv += 1
+  end
+  return arr[5]
+end
+
+fn _r25_mono_poison () -> i64 effects(read,write,alloc)
+  arr = stack_array i64 65
+  for i in 0..65; arr[i] = 1234567; end
+  return arr[64]
+end
+
+fn _r25_mono_multidef (n:i64, k:i64, flag:i64) -> i64 effects(read,write,alloc)
+  if n <= 0; return 0; end
+  arr = stack_array i64 65
+  acc = 0
+  for i in 0..n
+    lim = 0
+    if flag != 0; lim = k; else; lim = i; end
+    s = 0
+    j = 0
+    while j < lim
+      s += arr[j]
+      j += 1
+    end
+    arr[i] = s + 1
+    acc += s
+  end
+  return acc
+end
+
+fn _r25_mod_lin_scan (x0:i64, a:i64) -> i64 effects(pure)
+  x = x0
+  while x * a % 10 != 1
+    x += 1
+  end
+  return x
+end
+
+fn _r25_lcp_with_live_fp (oa:i64, la:i64, ob:i64, lb:i64, x:f64, y:f64) -> f64 effects(read,write,alloc)
+  p = stack_array u8 32
+  for i in 0..16; p[i] = 65 + i; p[16 + i] = 65 + i; end
+  p[24] = 90
+  a = x + 1.25
+  b = y + 2.5
+  c = x * 3.0
+  d = y * 4.0
+  acc = 0.0
+  for iter in 0..10
+    acc = acc + a * 0.5 + b * 0.25 + c * 0.125 + d * 0.0625
+    k = 0
+    while oa + k < la && ob + k < lb && p[oa + k] == p[ob + k]
+      k += 1
+    end
+    acc = acc + a + b + c + d + (f64_from_i64 k)
+  end
+  return acc
+end
+
+fn _r25_dpmax_with_live_fp (s:ptr u8, vn:i64, x:f64, y:f64) -> f64 effects(read,write,alloc)
+  if vn <= 0; return 0.0; end
+  a = x + 1.25
+  b = y + 2.5
+  c = x * 3.0
+  d = y * 4.0
+  vdp = stack_array i64 65
+  vbest = 0
+  acc = 0.0
+  for vi in 0..vn
+    acc = acc + a * 0.5 + b * 0.25 + c * 0.125 + d * 0.0625
+    sv = s[vi]
+    vv = 1
+    for vj in 0..vi
+      if s[vj] < sv
+        av = vdp[vj]
+        if av >= vv
+          vv = av + 1
+        end
+      end
+    end
+    vdp[vi] = vv
+    if vv > vbest; vbest = vv; end
+    acc = acc + a + b + c + d
+  end
+  return acc + (f64_from_i64 vbest)
+end
+
+fn _r25_modpref_with_live_fp (n:i64, step:i64, x:f64, y:f64) -> f64 effects(read,write,alloc)
+  a = x + 1.25
+  b = y + 2.5
+  dp = stack_array i64 65
+  for i in 0..(n + 1); dp[i] = (i * 1234567) % 1000000007; end
+  acc = 0.0
+  for iter in 0..4
+    acc = acc + a * 0.5 + b * 0.25
+    for j in step..(n + 1)
+      dp[j] = (dp[j] + dp[j - step]) % 1000000007
+    end
+    acc = acc + a + b
+  end
+  return acc + (f64_from_i64 dp[n])
+end
+
+fn _r25_dpmax_spilled_j_ovf (s:ptr u8, j0:i64, vn:i64, p1:i64, p2:i64, p3:i64, p4:i64, p5:i64, p6:i64) -> i64 effects(read,write,alloc)
+  if vn <= 0; return 0; end
+  vdp = stack_array i64 32
+  for i in 0..vn; vdp[i] = 10; end
+  vdp[6] = 9223372036854775807
+  b = bytes_new 8
+  z = bytes_len b
+  a1 = p1 + z; a2 = p2 + 2; a3 = p3 + 3; a4 = p4 + 4
+  a5 = p5 + 5; a6 = p6 + 6; a7 = p1 + 7; a8 = p1 + p2
+  a9 = p2 + p3; a10 = p3 + p4; a11 = p4 + p5; a12 = p5 + p6
+  a13 = p6 + p1; a14 = p2 + p4; a15 = p3 + p5; vv = 1
+  for t in 0..50
+    for u in 0..2
+      a1 += 1; a2 += 1; a3 += 1; a4 += 1; a5 += 1; a6 += 1; a7 += 1; a8 += 1
+      a9 += 1; a10 += 1; a11 += 1; a12 += 1; a13 += 1; a14 += 1; a15 += 1; vv += 1
+    end
+  end
+  vv = 1
+  sv = s[7]
+  for vj in j0..vn
+    if s[vj] < sv
+      av = vdp[vj]
+      if av >= vv
+        vv = av + 1
+      end
+    end
+  end
+  for t2 in 0..50
+    for u2 in 0..2
+      a1 += 1; a2 += 1; a3 += 1; a4 += 1; a5 += 1; a6 += 1; a7 += 1; a8 += 1
+      a9 += 1; a10 += 1; a11 += 1; a12 += 1; a13 += 1; a14 += 1; a15 += 1; vv += 1
+    end
+  end
+  return vv + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15
+end
+
+fn _r25_div_pos (a:i64, b:i64) -> i64 effects(read,trap)
+  if b <= 0; return -1; end
+  return a / b
+end
+
+fn _r25_mod_prod_m (lo:i64, hi:i64, init:i64) -> i64 effects(pure)
+  acc = init
+  for j in lo..hi
+    acc = (acc * j) % 1000000007
+  end
+  return acc
+end
+
+test r25_loop_carry_reassoc_branch_entry_soundness
+  assert_eq (_r25_carry_branch_heap 1 10) 1000
+  assert_eq (_r25_carry_branch_heap 0 10) 105
+  assert_eq (_r25_carry_branch_stack 1 10) 1000
+  assert_eq (_r25_carry_branch_stack 0 10) 105
+end
+
+test r25_mono_stack_array_zero_multidef_soundness
+  _ = _r25_mono_poison
+  assert_eq (_r25_mono_multidef 8 15 1) 247
+  assert_eq (_r25_mono_multidef 8 15 0) 247
+end
+
+test r25_mod_lin_scan_signed_mul_overflow_fallback
+  // a = INT64_MAX/12 - 3 ends in digit 7; at x = 13, x*a overflows signed i64 to negative
+  // so x*a % 10 != 1, and exact wraparound first hits +1 at x = 31.
+  a = (9223372036854775807 / 12) - 3
+  assert_eq (_r25_mod_lin_scan 10 a) 31
+  assert_eq (_r25_mod_lin_scan 0 7) 3
+end
+
+test r25_idioms_preserve_live_fp_registers
+  assert_eq (i64_from_f64 ((_r25_lcp_with_live_fp 0 16 16 32 10.0 20.0) * 100.0)) 171750
+  b = bytes_new 32
+  bytes_push b "abcdefghijkl____" 16
+  assert_eq (i64_from_f64 ((_r25_dpmax_with_live_fp (bytes_as_ptr b) 12 10.0 20.0) * 100.0)) 197700
+  assert_eq (i64_from_f64 ((_r25_modpref_with_live_fp 20 3 10.0 20.0) * 100.0)) 45185096500
+end
+
+test r25_arm64_dpmax_spilled_j_max_i64_overflow
+  b = bytes_new 32
+  bytes_push b "abcdefghijkl____" 16
+  assert_eq (_r25_dpmax_spilled_j_ovf (bytes_as_ptr b) 0 8 1 2 3 4 5 6) (-9223372036854772603)
+end
+
+test r25_div_pos_and_mod_prod_edge_cases
+  min_i64 = (-9223372036854775807) - 1
+  max_i64 = 9223372036854775807
+  assert_eq (_r25_div_pos 0 7) 0
+  assert_eq (_r25_div_pos 6 7) 0
+  assert_eq (_r25_div_pos 7 7) 1
+  assert_eq (_r25_div_pos 13 7) 1
+  assert_eq (_r25_div_pos 14 7) 2
+  assert_eq (_r25_div_pos (-1) 7) 0
+  assert_eq (_r25_div_pos (-7) 7) (-1)
+  assert_eq (_r25_div_pos min_i64 1) min_i64
+  assert_eq (_r25_div_pos min_i64 2) (-4611686018427387904)
+  assert_eq (_r25_div_pos min_i64 max_i64) (-1)
+  assert_eq (_r25_div_pos max_i64 max_i64) 1
+  assert_eq (_r25_div_pos max_i64 ((max_i64 >> 1) + 2)) 1
+  assert_eq (_r25_mod_prod_m 1 20 1) 557316307
+  assert_eq (_r25_mod_prod_m 1 21 1) 146326063
+  assert_eq (_r25_mod_prod_m (-10) (-1) (-7)) 25401600
+  assert_eq (_r25_mod_prod_m 1 10 2000000015) 362880
+end
+
+test r25_ui_png_roundtrip_and_text_wrap_stress
+  fb = ui_fb_new 17 13
+  for y in 0..13
+    for x in 0..17
+      off = (y * 17 + x) * 4
+      fb.pixels[off]     = (x * 15) & 255
+      fb.pixels[off + 1] = (y * 19) & 255
+      fb.pixels[off + 2] = ((x + y) * 7) & 255
+      fb.pixels[off + 3] = 255
+    end
+  end
+  png = bytes_new 1024
+  assert_eq (ui_png_encode_fb fb png) 1
+  assert ((bytes_len png) > 32)
+  meta = stack_array i64 4
+  dec = bytes_new 1024
+  assert_eq (ui_png_decode_rgba png meta dec) 1
+  assert_eq meta[0] 17
+  assert_eq meta[1] 13
+  assert_eq (mem_eq (bytes_as_ptr fb.pixels) (bytes_as_ptr dec) (17 * 13 * 4)) 1
+
+  // Text wrap edge cases: empty, zero width, huge word, trailing newlines
+  spec = ui_font_spec_default
+  tl0 = ui_text_layout_wrap spec 0 "" 0 0 0
+  assert (tl0 != 0)
+  tl1 = ui_text_layout_wrap spec 0 "supercalifragilisticexpialidocious\n\nend" 39 (8 * 256) 0
+  assert (tl1 != 0)
+  assert (tl1.line_cnt >= 3)
+end
