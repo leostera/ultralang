@@ -1,0 +1,729 @@
+// UltraLang Pure Standard Library: compiler/verify_ir
+// Fast fail-closed structural IR verifier run after each IR pass (`--verify-ir` / `--verify-opt`).
+//
+// Verified structural invariants (per pass, per function):
+//   1. Module & function table bounds (`fn_pc`, `fn_end_pc`, 4-word alignment, `fn_locals >= fn_arity`)
+//   2. Opcode validity (`0..94`) and operand slot bounds (`0 <= slot < fn_locals`)
+//   3. Reference bounds: callee `fid`, exact `OP_CALL` arity, `OP_REG_*` id, `OP_STR_PTR` id,
+//      `OP_CONST_*` id, `OP_PROBE` str id & optional arg slots, `OP_FN_ADDR` fid & mode,
+//      non-negative field byte offsets (`OP_FIELD_LOAD`/`OP_FIELD_STORE`), valid `OP_BUILTIN` id/argc
+//   4. CFG & terminator invariants: 4-aligned in-function jump targets (`OP_JMP`/`OP_JZ`),
+//      explicit terminator (`OP_RET`/`OP_JMP`) at end of non-empty function, and contiguous
+//      basic-block `OP_ARG` staging matching every `OP_CALL`/`OP_BUILTIN`/`OP_CALL_IND`/`OP_CAS`
+//   5. SSA / def-use sanity: every slot used in reachable instructions has a definition
+//      (parameter or defining instruction), and entry-block uses never precede first definition
+//   6. `ptr T` / handle type invariants: valid `fn_param_kind`/`fn_ret_kind` encodings and
+//      no cross-kind corruption (`ptr T` / `bytes` / `vec` / `map` vs `f64`/`f32`, container handle
+//      builtin mismatch, or `f64`/`f32` used as memory pointer base)
+//   7. Effect invariants (reusing `__u_op_effects` / `__u_builtin_effects` from `compiler/ir`):
+//      post-pass operations, calls, `fn_ref` targets, and non-const-nonzero `div`/`mod` remain
+//      within the function's declared `fn_effects` bound.
+
+use ./ir
+
+fn __uvir_fail (u:UltraEnv, pass_p:ptr u8, pass_l, fid, pc, op, msg_p:ptr u8, msg_l) -> i64 effects(read,write,alloc)
+  eb:bytes = u.err_buf
+  if eb == 0; return 0; end
+  bytes_clear eb
+  bytes_push eb "verify-ir [" 11
+  if pass_p != 0 && pass_l > 0
+    bytes_push eb pass_p pass_l
+  else
+    bytes_push eb "ir" 2
+  end
+  bytes_push eb "] in " 5
+  if fid >= 0 && fid < u.fn_count && u.fn_names != 0 && u.fn_name_off != 0 && u.fn_name_len != 0
+    fnb:bytes = u.fn_names
+    fno:vec = u.fn_name_off
+    fnl:vec = u.fn_name_len
+    fl = fnl[fid]
+    if fl > 0
+      bytes_push eb ((bytes_as_ptr fnb) + fno[fid]) fl
+    else
+      bytes_push eb "fn#" 3
+      bytes_push_i64 eb fid
+    end
+  elif fid >= 0
+    bytes_push eb "fn#" 3
+    bytes_push_i64 eb fid
+  else
+    bytes_push eb "<module>" 8
+  end
+  if pc >= 0
+    bytes_push eb " (pc=" 5
+    bytes_push_i64 eb pc
+    if op >= 0
+      bytes_push eb ", op=" 5
+      bytes_push_i64 eb op
+    end
+    bytes_push eb ")" 1
+  end
+  bytes_push eb ": " 2
+  if msg_p != 0 && msg_l > 0
+    bytes_push eb msg_p msg_l
+  end
+  return 0
+
+fn __uvir_valid_kind (k) -> i64 effects(pure)
+  if k <= -1000; return 1; end
+  if k >= 0 && k <= 23; return 1; end
+  if (__u_is_struct_kind k) != 0; return 1; end
+  if (__u_is_aref_kind k) != 0; return 1; end
+  if (__u_is_vec_kind k) != 0; return 1; end
+  if (__u_is_map_kind k) != 0; return 1; end
+  if k >= 4000000 && k < 5000000; return 1; end
+  if (__u_is_result_kind k) != 0; return 1; end
+  if (__u_is_option_kind k) != 0; return 1; end
+  if (__u_is_ptr_kind k) != 0
+    ek = __u_ptr_elem_kind k
+    if ek == 4 || ek == 5 || ek == 6 || ek == 7 || ek == 8 || ek == 9 || ek == 16 || ek == 18 || ek == 21 || ek == 22 || ek == 99 || (__u_is_struct_kind ek) != 0
+      return 1
+    end
+    return 0
+  end
+  return 0
+
+// Classifies a kind code into coarse verifier category for fast handle/ptr/float safety checks:
+//   0 = unknown/scalar i64/struct/other
+//   1 = bytes handle
+//   2 = vec (i64) handle
+//   3 = map handle
+//   4 = typed ptr T
+//   5 = f64
+//   6 = f32
+//   7 = generic Vec<T> handle (may lower to UBytes* for Vec<u8>/Vec<i8> or UVec*/compact)
+fn __uvir_kind_cat (k) -> i64 effects(pure)
+  if k == 1; return 1; end
+  if k == 2; return 2; end
+  if k >= 2000000 && k < 3000000; return 7; end
+  if (__u_is_map_kind k) != 0; return 3; end
+  if (__u_is_ptr_kind k) != 0; return 4; end
+  if k == 21; return 5; end
+  if k == 22; return 6; end
+  return 0
+
+fn __uvir_builtin_recv_cat (bid) -> i64 effects(pure)
+  if (bid >= 2 && bid <= 9) || bid == 70 || bid == 204 || bid == 206 || bid == 214
+    return 1
+  end
+  if bid == 11 || bid == 12 || bid == 17 || bid == 18
+    return 7
+  end
+  if (bid >= 13 && bid <= 16) || bid == 19 || bid == 205 || bid == 207 || bid == 215
+    return 2
+  end
+  if (bid >= 21 && bid <= 30) || bid == 216
+    return 3
+  end
+  return 0
+
+fn __uvir_builtin_ret_cat (bid) -> i64 effects(pure)
+  if bid == 1; return 1; end
+  if bid == 10; return 2; end
+  if bid == 20; return 3; end
+  return 0
+
+fn __uvir_cats_conflict (exp_cat, got_cat) -> i64 effects(pure)
+  if exp_cat == 0 || got_cat == 0 || exp_cat == got_cat
+    return 0
+  end
+  // Generic Vec<T> (7) is compatible with bytes (1) and vec (2), conflicts with map/ptr/float.
+  if exp_cat == 7 && (got_cat == 1 || got_cat == 2); return 0; end
+  if got_cat == 7 && (exp_cat == 1 || exp_cat == 2); return 0; end
+  // Float (f64/f32) vs pointer/container handle is always invalid.
+  if (exp_cat == 5 || exp_cat == 6) && ((got_cat >= 1 && got_cat <= 4) || got_cat == 7); return 1; end
+  if (got_cat == 5 || got_cat == 6) && ((exp_cat >= 1 && exp_cat <= 4) || exp_cat == 7); return 1; end
+  // Container handles (bytes/vec/map/Vec<T>) must not cross-substitute or alias typed ptr T.
+  if (exp_cat >= 1 && exp_cat <= 3) || exp_cat == 7
+    if (got_cat >= 1 && got_cat <= 4) || got_cat == 7; return 1; end
+  end
+  if exp_cat == 4 && ((got_cat >= 1 && got_cat <= 3) || got_cat == 7); return 1; end
+  return 0
+
+fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read,write,alloc)
+  if u == 0; return 0; end
+  nf = u.fn_count
+  if f < 0 || f >= nf
+    return __uvir_fail u pass_p pass_l f (-1) (-1) "function index out of bounds" 28
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  clen = vec_len cv
+  st = fpc[f]
+  en = fepc[f]
+  ar = far[f]
+  nl = floc[f]
+  if st < 0 || en < st || (st & 3) != 0 || (en & 3) != 0 || en > clen
+    return __uvir_fail u pass_p pass_l f st (-1) "invalid function pc bounds or alignment" 39
+  end
+  if ar < 0 || nl < ar
+    return __uvir_fail u pass_p pass_l f st (-1) "invalid function arity or locals count" 38
+  end
+  if st == en
+    return __uvir_fail u pass_p pass_l f st (-1) "empty function body without terminator" 38
+  end
+
+  // Validate parameter & return kind metadata for this function when present.
+  fpo:vec = u.fn_param_off
+  fpk:vec = u.fn_param_kind
+  frk:vec = u.fn_ret_kind
+  fpk_len = if fpk != 0 then (vec_len fpk) else 0 end
+  if frk != 0 && f < (vec_len frk)
+    if (__uvir_valid_kind frk[f]) == 0
+      return __uvir_fail u pass_p pass_l f st (-1) "invalid fn_ret_kind encoding" 28
+    end
+  end
+  poff = -1
+  if fpo != 0 && fpk != 0 && f < (vec_len fpo)
+    poff = fpo[f]
+    if poff < 0 || poff + ar > fpk_len
+      return __uvir_fail u pass_p pass_l f st (-1) "fn_param_off out of fn_param_kind bounds" 40
+    end
+    for pi in 0..ar
+      if (__uvir_valid_kind fpk[poff + pi]) == 0
+        return __uvir_fail u pass_p pass_l f st (-1) "invalid fn_param_kind ptr/type encoding" 39
+      end
+    end
+  end
+
+  nins = (en - st) >> 2
+  nl_sz = if nl > 0 then nl else 1 end
+  is_bb = array i64 nins
+  def_cnt = array i64 nl_sz
+  for pi in 0..ar
+    def_cnt[pi] = 1
+  end
+
+  // Pass 1: opcode validity, slot/ref/offset bounds, jump-target validation, and def counts.
+  last_real_op = 0
+  last_real_pc = st
+  pc = st
+  while pc < en
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if op < 0 || op > 94
+      return __uvir_fail u pass_p pass_l f pc op "unknown IR opcode" 17
+    end
+    if op != 0
+      last_real_op = op
+      last_real_pc = pc
+    end
+    if op == 1
+      if dst < 0 || dst >= nl
+        return __uvir_fail u pass_p pass_l f pc op "dst slot out of bounds" 22
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 2 || (op >= 23 && op <= 25) || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
+      if dst < 0 || dst >= nl || a < 0 || a >= nl
+        return __uvir_fail u pass_p pass_l f pc op "unary/mov slot out of bounds" 28
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
+      if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b >= nl
+        return __uvir_fail u pass_p pass_l f pc op "binary/load slot out of bounds" 30
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 26
+      if a < st || a >= en || (a & 3) != 0
+        return __uvir_fail u pass_p pass_l f pc op "jmp target out of function bounds or misaligned" 47
+      end
+      is_bb[(a - st) >> 2] = 1
+    elif op == 27
+      if dst < 0 || dst >= nl
+        return __uvir_fail u pass_p pass_l f pc op "jz condition slot out of bounds" 31
+      end
+      if a < st || a >= en || (a & 3) != 0
+        return __uvir_fail u pass_p pass_l f pc op "jz target out of function bounds or misaligned" 46
+      end
+      is_bb[(a - st) >> 2] = 1
+    elif op == 28
+      if dst < 0 || dst >= 256
+        return __uvir_fail u pass_p pass_l f pc op "arg index out of bounds (0..255)" 32
+      end
+      if a < 0 || a >= nl
+        return __uvir_fail u pass_p pass_l f pc op "arg source slot out of bounds" 29
+      end
+    elif op == 29
+      if dst < 0 || dst >= nl
+        return __uvir_fail u pass_p pass_l f pc op "call dst slot out of bounds" 27
+      end
+      if a < 0 || a >= nf
+        return __uvir_fail u pass_p pass_l f pc op "call target fid out of bounds" 29
+      end
+      if b < 0 || b > 256 || b != far[a]
+        return __uvir_fail u pass_p pass_l f pc op "call argc does not match callee arity" 37
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 30 || op == 33
+      if dst < 0 || dst >= nl
+        return __uvir_fail u pass_p pass_l f pc op "ret/print value slot out of bounds" 34
+      end
+    elif op == 31
+      if dst < 0 || dst >= nl || a < 0 || a >= u.reg_count
+        return __uvir_fail u pass_p pass_l f pc op "reg_get dst slot or reg id out of bounds" 40
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 32
+      if dst < 0 || dst >= u.reg_count || a < 0 || a >= nl
+        return __uvir_fail u pass_p pass_l f pc op "reg_set reg id or value slot out of bounds" 42
+      end
+    elif op == 34
+      if dst < 0 || dst >= nl || a < 0 || a >= u.str_count
+        return __uvir_fail u pass_p pass_l f pc op "str_ptr dst slot or str id out of bounds" 40
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 35
+      if dst < 0 || dst >= nl || a < 0 || a >= u.const_count || b < 0 || b >= nl
+        return __uvir_fail u pass_p pass_l f pc op "const_get slot or const id out of bounds" 40
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 36 || op == 46
+      if dst < 0 || dst >= nl || a < 0 || a >= u.const_count
+        return __uvir_fail u pass_p pass_l f pc op "const_len/const_ptr slot or const id out of bounds" 50
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+      if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b >= nl
+        return __uvir_fail u pass_p pass_l f pc op "indexed/atomic store slot out of bounds" 39
+      end
+    elif op == 43
+      if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0
+        return __uvir_fail u pass_p pass_l f pc op "field_load slot out of bounds or negative offset" 48
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 44
+      if dst < 0 || dst >= nl || a < 0 || b < 0 || b >= nl
+        return __uvir_fail u pass_p pass_l f pc op "field_store slot out of bounds or negative offset" 49
+      end
+    elif op == 45
+      if dst < 0 || dst >= nl || a <= 0 || b < 0 || b > 256
+        return __uvir_fail u pass_p pass_l f pc op "builtin dst slot, id, or argc out of bounds" 43
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 47
+      if dst < 0 || dst >= u.str_count
+        return __uvir_fail u pass_p pass_l f pc op "probe string id out of bounds" 29
+      end
+      if a != (-1) && (a < 0 || a >= nl)
+        return __uvir_fail u pass_p pass_l f pc op "probe arg0 slot out of bounds" 29
+      end
+      if b != (-1) && (b < 0 || b >= nl)
+        return __uvir_fail u pass_p pass_l f pc op "probe arg1 slot out of bounds" 29
+      end
+    elif op == 55
+      if dst < 0 || dst >= nl
+        return __uvir_fail u pass_p pass_l f pc op "atomic_cas dst slot out of bounds" 33
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 60
+      if dst < 0 || dst >= nl || a < 0 || a >= nf || b < 0 || b > 2
+        return __uvir_fail u pass_p pass_l f pc op "fn_addr dst slot, fid, or mode out of bounds" 44
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 61
+      if dst < 0 || dst >= nl
+        return __uvir_fail u pass_p pass_l f pc op "native_image_target dst slot out of bounds" 42
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    elif op == 64
+      if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b > 256
+        return __uvir_fail u pass_p pass_l f pc op "call_ind dst/fn_ptr slot or argc out of bounds" 46
+      end
+      def_cnt[dst] = def_cnt[dst] + 1
+    end
+    pc += 4
+  end
+
+  if last_real_op != 30 && last_real_op != 26
+    return __uvir_fail u pass_p pass_l f last_real_pc last_real_op "function missing trailing terminator (OP_RET or OP_JMP)" 55
+  end
+
+  // Pass 2: CFG reachability BFS from entry instruction 0.
+  reach = array i64 nins
+  q = array i64 nins
+  qh = 0
+  qt = 0
+  reach[0] = 1
+  q[0] = 0
+  qt = 1
+  while qh < qt
+    ci = q[qh]
+    qh += 1
+    cpc = st + (ci << 2)
+    cop = cv[cpc]
+    if cop == 30
+      continue
+    elif cop == 26
+      ti = (cv[cpc + 2] - st) >> 2
+      if reach[ti] == 0
+        reach[ti] = 1
+        q[qt] = ti
+        qt += 1
+      end
+    elif cop == 27
+      ti = (cv[cpc + 2] - st) >> 2
+      if reach[ti] == 0
+        reach[ti] = 1
+        q[qt] = ti
+        qt += 1
+      end
+      if ci + 1 < nins && reach[ci + 1] == 0
+        reach[ci + 1] = 1
+        q[qt] = ci + 1
+        qt += 1
+      end
+    else
+      if ci + 1 < nins && reach[ci + 1] == 0
+        reach[ci + 1] = 1
+        q[qt] = ci + 1
+        qt += 1
+      end
+    end
+  end
+
+  // Pass 3: def-use sanity, entry-block use-before-def, OP_ARG staging, ptr/handle types, and effects.
+  feff:vec = u.fn_effects
+  check_eff = 0
+  allowed = 0
+  if feff != 0 && f < (vec_len feff) && feff[f] > 0
+    check_eff = 1
+    allowed = feff[f] - 1
+  end
+
+  // Track single-def function-wide constants + per-BB constants (for div/mod nonzero proof).
+  c_gen = array i64 nl_sz
+  c_val = array i64 nl_sz
+  sdef_c = array i64 nl_sz
+  sdef_v = array i64 nl_sz
+  pc = st
+  while pc < en
+    if cv[pc] == 1
+      cd = cv[pc + 1]
+      if def_cnt[cd] == 1
+        sdef_c[cd] = 1
+        sdef_v[cd] = cv[pc + 2]
+      end
+    end
+    pc += 4
+  end
+
+  seen_def = array i64 nl_sz
+  scat = array i64 nl_sz
+  scat_gen = array i64 nl_sz
+  for pi in 0..ar
+    seen_def[pi] = 1
+    if poff >= 0
+      pcat = __uvir_kind_cat fpk[poff + pi]
+      if pcat != 0
+        scat[pi] = pcat
+        scat_gen[pi] = -1
+      end
+    end
+  end
+
+  arg_slot = array i64 256
+  arg_gen = array i64 256
+  stage_epoch = 1
+  staged_cnt = 0
+  bb_gen = 1
+  in_entry_bb = 1
+
+  for i in 0..nins
+    if i > 0 && is_bb[i] != 0
+      bb_gen += 1
+      in_entry_bb = 0
+      stage_epoch += 1
+      staged_cnt = 0
+    end
+    if reach[i] == 0
+      continue
+    end
+    pc = st + (i << 2)
+    op = cv[pc]
+    if op == 0
+      continue
+    end
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+
+    // 3a. Def-use checks for all read operands (+ strict use-before-def in entry block).
+    if op == 2 || (op >= 23 && op <= 25) || op == 28 || op == 32 || op == 43 || op == 63 || op == 64 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
+      if def_cnt[a] == 0 || (in_entry_bb != 0 && seen_def[a] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined slot (op a)" 28
+      end
+    elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
+      if def_cnt[a] == 0 || (in_entry_bb != 0 && seen_def[a] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined slot (op a)" 28
+      end
+      if def_cnt[b] == 0 || (in_entry_bb != 0 && seen_def[b] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined slot (op b)" 28
+      end
+    elif op == 27 || op == 30 || op == 33
+      if def_cnt[dst] == 0 || (in_entry_bb != 0 && seen_def[dst] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined slot (op dst)" 30
+      end
+    elif op == 35
+      if def_cnt[b] == 0 || (in_entry_bb != 0 && seen_def[b] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined index slot" 27
+      end
+    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+      if def_cnt[dst] == 0 || (in_entry_bb != 0 && seen_def[dst] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined store base slot" 32
+      end
+      if def_cnt[a] == 0 || (in_entry_bb != 0 && seen_def[a] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined store index slot" 33
+      end
+      if def_cnt[b] == 0 || (in_entry_bb != 0 && seen_def[b] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined store value slot" 33
+      end
+    elif op == 44
+      if def_cnt[dst] == 0 || (in_entry_bb != 0 && seen_def[dst] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined field store base slot" 38
+      end
+      if def_cnt[b] == 0 || (in_entry_bb != 0 && seen_def[b] == 0)
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined field store value slot" 39
+      end
+    elif op == 47
+      if a != (-1) && (def_cnt[a] == 0 || (in_entry_bb != 0 && seen_def[a] == 0))
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined probe arg0 slot" 32
+      end
+      if b != (-1) && (def_cnt[b] == 0 || (in_entry_bb != 0 && seen_def[b] == 0))
+        return __uvir_fail u pass_p pass_l f pc op "use of undefined probe arg1 slot" 32
+      end
+    end
+
+    // 3b. OP_ARG staging & call ABI integrity.
+    if op == 28
+      arg_slot[dst] = a
+      arg_gen[dst] = stage_epoch
+      staged_cnt += 1
+    elif op == 29 || op == 45 || op == 64
+      for ai in 0..b
+        if arg_gen[ai] != stage_epoch
+          return __uvir_fail u pass_p pass_l f pc op "missing staged OP_ARG before call/builtin" 41
+        end
+      end
+    elif op == 55
+      if arg_gen[0] != stage_epoch || arg_gen[1] != stage_epoch || arg_gen[2] != stage_epoch
+        return __uvir_fail u pass_p pass_l f pc op "missing staged OP_ARG before atomic_cas" 39
+      end
+    elif op == 26 || op == 27 || op == 30
+      if staged_cnt != 0
+        return __uvir_fail u pass_p pass_l f pc op "dangling OP_ARG across control-flow terminator" 46
+      end
+    end
+
+    // 3c. ptr T / handle / float type invariants.
+    if (op >= 65 && op <= 75) || op == 78 || (op >= 79 && op <= 89) || op == 92 || op == 93 || op == 94
+      ca = if scat_gen[a] == (-1) || scat_gen[a] == bb_gen then scat[a] else 0 end
+      if (ca >= 1 && ca <= 4) || ca == 7
+        return __uvir_fail u pass_p pass_l f pc op "float op received ptr T or container handle operand" 51
+      end
+      if (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
+        cb = if scat_gen[b] == (-1) || scat_gen[b] == bb_gen then scat[b] else 0 end
+        if (cb >= 1 && cb <= 4) || cb == 7
+          return __uvir_fail u pass_p pass_l f pc op "float op received ptr T or container handle operand" 51
+        end
+      end
+    elif op == 37 || op == 39 || op == 41 || op == 43 || op == 53 || op == 56 || op == 57
+      ca = if scat_gen[a] == (-1) || scat_gen[a] == bb_gen then scat[a] else 0 end
+      if ca == 5 || ca == 6
+        return __uvir_fail u pass_p pass_l f pc op "memory load base slot has float type" 36
+      end
+    elif op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58
+      cd = if scat_gen[dst] == (-1) || scat_gen[dst] == bb_gen then scat[dst] else 0 end
+      if cd == 5 || cd == 6
+        return __uvir_fail u pass_p pass_l f pc op "memory store base slot has float type" 37
+      end
+    elif op == 45
+      rcat = __uvir_builtin_recv_cat a
+      if rcat != 0 && b >= 1
+        s0 = arg_slot[0]
+        c0 = if scat_gen[s0] == (-1) || scat_gen[s0] == bb_gen then scat[s0] else 0 end
+        if (__uvir_cats_conflict rcat c0) != 0
+          return __uvir_fail u pass_p pass_l f pc op "container builtin arg0 handle/ptr kind mismatch" 47
+        end
+      end
+    elif op == 29
+      if fpo != 0 && fpk != 0 && a < (vec_len fpo)
+        cpo = fpo[a]
+        if cpo >= 0 && cpo + b <= fpk_len
+          for ai in 0..b
+            ecat = __uvir_kind_cat fpk[cpo + ai]
+            if ecat != 0
+              as_i = arg_slot[ai]
+              gcat = if scat_gen[as_i] == (-1) || scat_gen[as_i] == bb_gen then scat[as_i] else 0 end
+              if (__uvir_cats_conflict ecat gcat) != 0
+                return __uvir_fail u pass_p pass_l f pc op "call argument ptr/handle/float kind mismatch" 44
+              end
+            end
+          end
+        end
+      end
+    end
+
+    // Reset staged args after consuming call/builtin/cas.
+    if op == 29 || op == 45 || op == 55 || op == 64
+      stage_epoch += 1
+      staged_cnt = 0
+    end
+
+    // 3d. Effect contract invariants (reusing __u_op_effects from compiler/ir).
+    if check_eff != 0
+      if op == 6 || op == 7
+        is_nz = 0
+        if c_gen[b] == bb_gen && c_val[b] != 0
+          is_nz = 1
+        elif sdef_c[b] != 0 && sdef_v[b] != 0
+          is_nz = 1
+        end
+        if is_nz == 0 && (32 & allowed) != 32
+          return __uvir_fail u pass_p pass_l f pc op "effect invariant violated: div/mod requires trap" 48
+        end
+      elif op == 29
+        if a < (vec_len feff)
+          req = feff[a] - 1
+          if req < 0 || (req & allowed) != req
+            return __uvir_fail u pass_p pass_l f pc op "effect invariant violated: callee exceeds caller effects" 56
+          end
+        end
+      elif op == 60 && b == 1
+        if a < (vec_len feff)
+          req = feff[a] - 1
+          if req < 0 || (req & 7) != req
+            return __uvir_fail u pass_p pass_l f pc op "effect invariant violated: fn_ref target exceeds {read,write,alloc}" 67
+          end
+        end
+      elif op == 60 && b == 2
+        if a < (vec_len feff) && feff[a] <= 0
+          return __uvir_fail u pass_p pass_l f pc op "effect invariant violated: fn_addr target missing effects" 57
+        end
+      elif op > 30
+        req = __u_op_effects op a
+        if (req & allowed) != req
+          return __uvir_fail u pass_p pass_l f pc op "effect invariant violated: op exceeds declared effects" 54
+        end
+      end
+    end
+
+    // 3e. Update def/const/kind tracking for destination slot.
+    if op == 1
+      seen_def[dst] = 1
+      c_gen[dst] = bb_gen
+      c_val[dst] = a
+      scat[dst] = 0
+      scat_gen[dst] = bb_gen
+    elif op == 2
+      seen_def[dst] = 1
+      if c_gen[a] == bb_gen
+        c_gen[dst] = bb_gen
+        c_val[dst] = c_val[a]
+      else
+        c_gen[dst] = 0
+      end
+      ca = if scat_gen[a] == (-1) || scat_gen[a] == bb_gen then scat[a] else 0 end
+      scat[dst] = ca
+      scat_gen[dst] = if def_cnt[dst] == 1 && ca != 0 then (-1) else bb_gen end
+    elif op == 23
+      seen_def[dst] = 1
+      if c_gen[a] == bb_gen
+        c_gen[dst] = bb_gen
+        c_val[dst] = 0 - c_val[a]
+      else
+        c_gen[dst] = 0
+      end
+      scat[dst] = 0
+      scat_gen[dst] = bb_gen
+    elif op == 29
+      seen_def[dst] = 1
+      c_gen[dst] = 0
+      rc = if frk != 0 && a < (vec_len frk) then (__uvir_kind_cat frk[a]) else 0 end
+      scat[dst] = rc
+      scat_gen[dst] = if def_cnt[dst] == 1 && rc != 0 then (-1) else bb_gen end
+    elif op == 45
+      seen_def[dst] = 1
+      c_gen[dst] = 0
+      rc = __uvir_builtin_ret_cat a
+      scat[dst] = rc
+      scat_gen[dst] = if def_cnt[dst] == 1 && rc != 0 then (-1) else bb_gen end
+    elif (op >= 65 && op <= 68) || op == 75 || op == 76 || op == 78 || op == 94
+      seen_def[dst] = 1
+      c_gen[dst] = 0
+      scat[dst] = 5
+      scat_gen[dst] = if def_cnt[dst] == 1 then (-1) else bb_gen end
+    elif (op >= 79 && op <= 82) || op == 89 || op == 90 || op == 92 || op == 93
+      seen_def[dst] = 1
+      c_gen[dst] = 0
+      scat[dst] = 6
+      scat_gen[dst] = if def_cnt[dst] == 1 then (-1) else bb_gen end
+    elif (op >= 3 && op <= 25) || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 46 || (op >= 48 && op <= 53) || op == 55 || op == 56 || op == 57 || (op >= 60 && op <= 64) || (op >= 69 && op <= 74) || op == 77 || (op >= 83 && op <= 88) || op == 91
+      seen_def[dst] = 1
+      c_gen[dst] = 0
+      scat[dst] = 0
+      scat_gen[dst] = bb_gen
+    end
+  end
+
+  return 1
+
+// Verifies all functions in `u` after `pass_p[0..pass_l]`.
+// Returns 1 if valid; 0 on first structural invariant violation (diagnostic written to `u.err_buf`).
+fn ultra_verify_ir_pass (u:UltraEnv, pass_p:ptr u8, pass_l) -> i64 effects(read,write,alloc)
+  if u == 0; return 0; end
+  if u.code == 0 || u.fn_pc == 0 || u.fn_end_pc == 0 || u.fn_arity == 0 || u.fn_locals == 0
+    return __uvir_fail u pass_p pass_l (-1) (-1) (-1) "missing IR tables on UltraEnv" 29
+  end
+  cv:vec = u.code
+  if ((vec_len cv) & 3) != 0
+    return __uvir_fail u pass_p pass_l (-1) (-1) (-1) "IR code vector length not a multiple of 4" 41
+  end
+  nf = u.fn_count
+  if nf < 0
+    return __uvir_fail u pass_p pass_l (-1) (-1) (-1) "negative fn_count" 17
+  end
+  for f in 0..nf
+    if (ultra_verify_ir_fn u f pass_p pass_l) == 0
+      return 0
+    end
+  end
+  return 1
+
+// Verifies live functions in `u` (or all functions if `live_fn == 0`).
+fn ultra_verify_ir_live (u:UltraEnv, live_fn:vec, pass_p:ptr u8, pass_l) -> i64 effects(read,write,alloc)
+  if live_fn == 0
+    return ultra_verify_ir_pass u pass_p pass_l
+  end
+  if u == 0; return 0; end
+  nf = u.fn_count
+  if nf < 0
+    return __uvir_fail u pass_p pass_l (-1) (-1) (-1) "negative fn_count" 17
+  end
+  ln = vec_len live_fn
+  for f in 0..nf
+    if f < ln && live_fn[f] == 0
+      continue
+    end
+    if (ultra_verify_ir_fn u f pass_p pass_l) == 0
+      return 0
+    end
+  end
+  return 1
+
+fn ultra_verify_ir (u:UltraEnv) -> i64 effects(read,write,alloc)
+  return ultra_verify_ir_pass u "ir" 2
+
+// Registers (or clears) the per-pass structural IR verifier callback on `u`.
+fn ultra_set_verify_ir (u:UltraEnv, enabled) -> i64 effects(read,write)
+  if u == 0; return 0; end
+  u.verify_ir_cb = if enabled != 0 then (fn_ref ultra_verify_ir_pass) else 0 end
+  return 0
+
+fn ultra_verify_ir_enabled (u:UltraEnv) -> i64 effects(read)
+  if u == 0; return 0; end
+  return if u.verify_ir_cb != 0 then 1 else 0 end

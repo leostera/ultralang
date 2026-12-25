@@ -1,0 +1,295 @@
+// Self-hosted tests for the per-pass structural IR verifier (`compiler/verify_ir`).
+// Verifies valid IR across all passes (`lower`, `inline`, `simplify`, `loop_idiom`,
+// `simplify_post_idiom`, `tce`, `range`) plus synthetic malformed IR rejection for every
+// invariant class, asserting exact pass name + offending function name reporting.
+
+use compiler/ir
+use compiler/range
+use compiler/wasm
+use compiler/verify_ir
+use binfmt/wasm
+
+fn _vir_err_contains (u:UltraEnv, needle:ptr u8, nlen) -> i64 effects(read)
+  eb:bytes = u.err_buf
+  if eb == 0; return 0; end
+  return if (mem_find (bytes_as_ptr eb) (bytes_len eb) needle nlen) >= 0 then 1 else 0 end
+
+fn _vir_compile_clean (src:ptr u8, slen) -> UltraEnv effects(read,write,alloc,io,trap)
+  u:UltraEnv = ultra_new
+  ultra_set_verify_ir u 1
+  assert_eq (ultra_verify_ir_enabled u) 1
+  assert_eq (ultra_compile u src slen) 1
+  assert_eq (ultra_opt_range_env u) 1
+  return u
+
+test verify_ir_valid_programs_and_wasm_parity
+  // Covers pure/effectful fns, typed ptr u8/i64, bytes/vec/map, f64/f32, branches, loops,
+  // TCO recursion, and fn_ref/call_ind through every pass with verify-ir enabled.
+  src = bytes_new 2048
+  bytes_push src "fn pure_add (a:i64, b:i64) -> i64 effects(pure)\n  return a + b + (a / 3)\n"
+  bytes_push src "fn tco_sum (n:i64, acc:i64) -> i64 effects(pure)\n  if n <= 0; return acc; end\n  return tco_sum (n - 1) (acc + n)\n"
+  bytes_push src "fn ptr_read_first (p:ptr u8) -> i64 effects(read)\n  if p == 0; return 0; end\n  return p[0]\n"
+  bytes_push src "fn float_mix (x:f64, y:f64) -> f64 effects(pure)\n  return (x + y) * 0.5\n"
+  bytes_push src "fn cb_inc (x:i64) -> i64 effects(pure)\n  return x + 1\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src "  b = bytes_new 32\n  bytes_push b \"hello\" 5\n  v = vec_new 8\n  vec_push v 10\n"
+  bytes_push src "  m = map_new\n  map_set_i64 m \"k\" 1 7\n"
+  bytes_push src "  f = fn_ref cb_inc\n  r = call_ind f 41\n"
+  bytes_push src "  fx = float_mix 2.0 4.0\n  ix = i64_from_f64 fx\n"
+  bytes_push src "  return (pure_add r (tco_sum 4 0)) + (ptr_read_first (bytes_as_ptr b)) + (vec_get v 0) + (map_get_i64 m \"k\" 1 0) + ix\n"
+
+  u:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  assert_eq (ultra_verify_ir u) 1
+  wb = ultra_emit_native_wasm u
+  assert ((bytes_len wb) > 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr wb) (bytes_len wb)) 1
+
+test verify_ir_catches_slot_opcode_cfg_terminator_and_ssa_bugs
+  src = bytes_new 1024
+  bytes_push src "fn bad_slot_fn (x:i64) -> i64 effects(pure)\n  y = x + 1\n  return y\n"
+  bytes_push src "fn bad_op_fn (x:i64) -> i64 effects(pure)\n  return x + 2\n"
+  bytes_push src "fn bad_cfg_fn (x:i64) -> i64 effects(pure)\n  if x > 0; return 1; end\n  return 0\n"
+  bytes_push src "fn bad_term_fn (x:i64) -> i64 effects(pure)\n  return x\n"
+  bytes_push src "fn bad_ssa_fn (x:i64) -> i64 effects(pure)\n  y = x + 1\n  return y\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n  return (bad_slot_fn 1) + (bad_op_fn 1) + (bad_cfg_fn 1) + (bad_term_fn 1) + (bad_ssa_fn 1)\n"
+
+  // 1. Slot out of bounds under pass "simplify"
+  u1:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid1 = map_get_i64 u1.fn_map "bad_slot_fn" 11 (-1)
+  assert (fid1 >= 0)
+  cv1:vec = u1.code
+  fpc1:vec = u1.fn_pc
+  floc1:vec = u1.fn_locals
+  cv1[fpc1[fid1] + 1] = floc1[fid1] + 5
+  assert_eq (ultra_verify_ir_pass u1 "simplify" 8) 0
+  assert_eq (_vir_err_contains u1 "verify-ir [simplify]" 20) 1
+  assert_eq (_vir_err_contains u1 "bad_slot_fn" 11) 1
+  assert_eq (_vir_err_contains u1 "out of bounds" 13) 1
+
+  // 2. Unknown opcode under pass "lower"
+  u2:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid2 = map_get_i64 u2.fn_map "bad_op_fn" 9 (-1)
+  cv2:vec = u2.code
+  fpc2:vec = u2.fn_pc
+  cv2[fpc2[fid2]] = 999
+  assert_eq (ultra_verify_ir_pass u2 "lower" 5) 0
+  assert_eq (_vir_err_contains u2 "verify-ir [lower]" 17) 1
+  assert_eq (_vir_err_contains u2 "bad_op_fn" 9) 1
+  assert_eq (_vir_err_contains u2 "unknown IR opcode" 17) 1
+
+  // 3. CFG misaligned / out-of-function jump target under pass "tce"
+  u3:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid3 = map_get_i64 u3.fn_map "bad_cfg_fn" 10 (-1)
+  cv3:vec = u3.code
+  fpc3:vec = u3.fn_pc
+  fepc3:vec = u3.fn_end_pc
+  patched_j = 0
+  pc3 = fpc3[fid3]
+  while pc3 < fepc3[fid3]
+    if cv3[pc3] == 26 || cv3[pc3] == 27
+      cv3[pc3 + 2] = fepc3[fid3] + 4
+      patched_j = 1
+      break
+    end
+    pc3 += 4
+  end
+  assert_eq patched_j 1
+  assert_eq (ultra_verify_ir_pass u3 "tce" 3) 0
+  assert_eq (_vir_err_contains u3 "verify-ir [tce]" 15) 1
+  assert_eq (_vir_err_contains u3 "bad_cfg_fn" 10) 1
+  assert_eq (_vir_err_contains u3 "target out of function bounds" 29) 1
+
+  // 4. Missing trailing terminator under pass "inline"
+  u4:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid4 = map_get_i64 u4.fn_map "bad_term_fn" 11 (-1)
+  cv4:vec = u4.code
+  fepc4:vec = u4.fn_end_pc
+  last4 = fepc4[fid4] - 4
+  cv4[last4] = 1
+  cv4[last4 + 1] = 0
+  cv4[last4 + 2] = 42
+  cv4[last4 + 3] = 0
+  assert_eq (ultra_verify_ir_pass u4 "inline" 6) 0
+  assert_eq (_vir_err_contains u4 "verify-ir [inline]" 18) 1
+  assert_eq (_vir_err_contains u4 "bad_term_fn" 11) 1
+  assert_eq (_vir_err_contains u4 "missing trailing terminator" 27) 1
+
+  // 5. SSA / def-use violation (use of never-defined slot) under pass "range"
+  u5:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid5 = map_get_i64 u5.fn_map "bad_ssa_fn" 10 (-1)
+  cv5:vec = u5.code
+  fpc5:vec = u5.fn_pc
+  floc5:vec = u5.fn_locals
+  undef_slot = floc5[fid5]
+  floc5[fid5] = undef_slot + 1
+  // Replace last instruction (OP_RET dst) with OP_RET undef_slot
+  fepc5:vec = u5.fn_end_pc
+  cv5[fepc5[fid5] - 4] = 30
+  cv5[fepc5[fid5] - 3] = undef_slot
+  assert_eq (ultra_verify_ir_pass u5 "range" 5) 0
+  assert_eq (_vir_err_contains u5 "verify-ir [range]" 17) 1
+  assert_eq (_vir_err_contains u5 "bad_ssa_fn" 10) 1
+  assert_eq (_vir_err_contains u5 "use of undefined slot" 21) 1
+
+test verify_ir_catches_arg_arity_ptr_handle_and_effect_bugs
+  src = bytes_new 2048
+  bytes_push src "fn callee2 (a:i64, b:i64) -> i64 effects(pure)\n  s = a\n  for i in 0..b; s += i; end\n  return s\n"
+  bytes_push src "fn io_sink (x:i64) -> i64 effects(io)\n  print x\n  return 0\n"
+  bytes_push src "fn bad_arity_fn (x:i64) -> i64 effects(pure)\n  return callee2 x 2\n"
+  bytes_push src "fn bad_arg_fn (x:i64) -> i64 effects(pure)\n  return callee2 x 2\n"
+  bytes_push src "fn bad_ptr_meta_fn (p:ptr u8) -> i64 effects(read)\n  if p == 0; return 0; end\n  return p[0]\n"
+  bytes_push src "fn bad_handle_fn (b:bytes, v:vec) -> i64 effects(read)\n  return (bytes_len b) + (vec_len v)\n"
+  bytes_push src "fn bad_ptr_float_fn (p:ptr u8, x:f64) -> f64 effects(pure)\n  return x + 1.0\n"
+  bytes_push src "fn bad_eff_pure_fn (a:i64, b:i64) -> i64 effects(pure)\n  return a + b\n"
+  bytes_push src "fn bad_eff_call_fn (x:i64) -> i64 effects(pure)\n  return callee2 x 1\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,io,trap)\n"
+  bytes_push src "  b = bytes_new 8\n  v = vec_new 4\n"
+  bytes_push src "  return (bad_arity_fn 1) + (bad_arg_fn 1) + (bad_ptr_meta_fn (bytes_as_ptr b)) + (bad_handle_fn b v) + (i64_from_f64 (bad_ptr_float_fn (bytes_as_ptr b) 1.0)) + (bad_eff_pure_fn 4 2) + (bad_eff_call_fn 3) + (io_sink 0)\n"
+
+  // 1. Callee arity mismatch under pass "inline"
+  u1:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid1 = map_get_i64 u1.fn_map "bad_arity_fn" 12 (-1)
+  cv1:vec = u1.code
+  fpc1:vec = u1.fn_pc
+  fepc1:vec = u1.fn_end_pc
+  patched1 = 0
+  pc1 = fpc1[fid1]
+  while pc1 < fepc1[fid1]
+    if cv1[pc1] == 29
+      cv1[pc1 + 3] = 1
+      patched1 = 1
+      break
+    end
+    pc1 += 4
+  end
+  assert_eq patched1 1
+  assert_eq (ultra_verify_ir_pass u1 "inline" 6) 0
+  assert_eq (_vir_err_contains u1 "verify-ir [inline]" 18) 1
+  assert_eq (_vir_err_contains u1 "bad_arity_fn" 12) 1
+  assert_eq (_vir_err_contains u1 "arity" 5) 1
+
+  // 2. Missing staged OP_ARG before OP_CALL under pass "loop_idiom"
+  u2:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid2 = map_get_i64 u2.fn_map "bad_arg_fn" 10 (-1)
+  cv2:vec = u2.code
+  fpc2:vec = u2.fn_pc
+  fepc2:vec = u2.fn_end_pc
+  patched2 = 0
+  pc2 = fpc2[fid2]
+  while pc2 < fepc2[fid2]
+    if cv2[pc2] == 28
+      cv2[pc2] = 0
+      patched2 = 1
+      break
+    end
+    pc2 += 4
+  end
+  assert_eq patched2 1
+  assert_eq (ultra_verify_ir_pass u2 "loop_idiom" 10) 0
+  assert_eq (_vir_err_contains u2 "verify-ir [loop_idiom]" 22) 1
+  assert_eq (_vir_err_contains u2 "bad_arg_fn" 10) 1
+  assert_eq (_vir_err_contains u2 "missing staged OP_ARG" 21) 1
+
+  // 3. Invalid ptr T metadata encoding under pass "lower"
+  u3:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid3 = map_get_i64 u3.fn_map "bad_ptr_meta_fn" 15 (-1)
+  fpo3:vec = u3.fn_param_off
+  fpk3:vec = u3.fn_param_kind
+  fpk3[fpo3[fid3]] = 7000098
+  assert_eq (ultra_verify_ir_pass u3 "lower" 5) 0
+  assert_eq (_vir_err_contains u3 "verify-ir [lower]" 17) 1
+  assert_eq (_vir_err_contains u3 "bad_ptr_meta_fn" 15) 1
+  assert_eq (_vir_err_contains u3 "fn_param_kind" 13) 1
+
+  // 4. Container handle kind mismatch (passing `vec` slot 1 to `bytes_len`) under pass "simplify"
+  u4:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid4 = map_get_i64 u4.fn_map "bad_handle_fn" 13 (-1)
+  cv4:vec = u4.code
+  fpc4:vec = u4.fn_pc
+  fepc4:vec = u4.fn_end_pc
+  patched4 = 0
+  pc4 = fpc4[fid4]
+  while pc4 < fepc4[fid4]
+    if cv4[pc4] == 28 && cv4[pc4 + 1] == 0 && cv4[pc4 + 2] == 0
+      // Rewrite arg0 from `b` (slot 0, bytes) to `v` (slot 1, vec) right before bytes_len
+      cv4[pc4 + 2] = 1
+      patched4 = 1
+      break
+    end
+    pc4 += 4
+  end
+  assert_eq patched4 1
+  assert_eq (ultra_verify_ir_pass u4 "simplify" 8) 0
+  assert_eq (_vir_err_contains u4 "verify-ir [simplify]" 20) 1
+  assert_eq (_vir_err_contains u4 "bad_handle_fn" 13) 1
+  assert_eq (_vir_err_contains u4 "handle/ptr kind mismatch" 24) 1
+
+  // 5. Typed ptr T passed into f64 arithmetic op under pass "range"
+  u5:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid5 = map_get_i64 u5.fn_map "bad_ptr_float_fn" 16 (-1)
+  cv5:vec = u5.code
+  fpc5:vec = u5.fn_pc
+  fepc5:vec = u5.fn_end_pc
+  patched5 = 0
+  pc5 = fpc5[fid5]
+  while pc5 < fepc5[fid5]
+    if cv5[pc5] == 65
+      // Rewrite fadd lhs from `x` (slot 1, f64) to `p` (slot 0, ptr u8)
+      cv5[pc5 + 2] = 0
+      patched5 = 1
+      break
+    end
+    pc5 += 4
+  end
+  assert_eq patched5 1
+  assert_eq (ultra_verify_ir_pass u5 "range" 5) 0
+  assert_eq (_vir_err_contains u5 "verify-ir [range]" 17) 1
+  assert_eq (_vir_err_contains u5 "bad_ptr_float_fn" 16) 1
+  assert_eq (_vir_err_contains u5 "ptr T or container handle" 25) 1
+
+  // 6. Effect invariant violation: rewriting OP_ADD (3) -> OP_DIV (6) inside effects(pure) fn
+  u6:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid6 = map_get_i64 u6.fn_map "bad_eff_pure_fn" 15 (-1)
+  cv6:vec = u6.code
+  fpc6:vec = u6.fn_pc
+  fepc6:vec = u6.fn_end_pc
+  patched6 = 0
+  pc6 = fpc6[fid6]
+  while pc6 < fepc6[fid6]
+    if cv6[pc6] == 3
+      cv6[pc6] = 6
+      patched6 = 1
+      break
+    end
+    pc6 += 4
+  end
+  assert_eq patched6 1
+  assert_eq (ultra_verify_ir_pass u6 "simplify" 8) 0
+  assert_eq (_vir_err_contains u6 "verify-ir [simplify]" 20) 1
+  assert_eq (_vir_err_contains u6 "bad_eff_pure_fn" 15) 1
+  assert_eq (_vir_err_contains u6 "effect invariant violated" 25) 1
+
+  // 7. Effect invariant violation: retargeting OP_CALL in pure fn to io_sink (effects(io))
+  u7:UltraEnv = _vir_compile_clean (bytes_as_ptr src) (bytes_len src)
+  fid7 = map_get_i64 u7.fn_map "bad_eff_call_fn" 15 (-1)
+  io_fid = map_get_i64 u7.fn_map "io_sink" 7 (-1)
+  assert (io_fid >= 0)
+  cv7:vec = u7.code
+  fpc7:vec = u7.fn_pc
+  fepc7:vec = u7.fn_end_pc
+  patched7 = 0
+  pc7 = fpc7[fid7]
+  while pc7 < fepc7[fid7]
+    if cv7[pc7] == 29
+      cv7[pc7 + 2] = io_fid
+      cv7[pc7 + 3] = 1
+      patched7 = 1
+      break
+    end
+    pc7 += 4
+  end
+  assert_eq patched7 1
+  assert_eq (ultra_verify_ir_pass u7 "inline" 6) 0
+  assert_eq (_vir_err_contains u7 "verify-ir [inline]" 18) 1
+  assert_eq (_vir_err_contains u7 "bad_eff_call_fn" 15) 1
+  assert_eq (_vir_err_contains u7 "callee exceeds caller effects" 29) 1
