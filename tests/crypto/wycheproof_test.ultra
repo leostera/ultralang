@@ -1,0 +1,295 @@
+// Project Wycheproof & Adversarial Edge-Case Test Suite (`tests/crypto/wycheproof_test.ultra`, RFD0039 Track T2)
+//
+// Covers Wycheproof ECDSA P-256, RSA PKCS#1 v1.5 / RSA-PSS, Ed25519 (RFC 8032 Vectors 2 & 3),
+// strict ASN.1 DER rejections, and X.509 algorithm-substitution & hostname/NUL-byte attacks.
+
+use crypto/asn1
+use crypto/pem
+use crypto/rsa
+use crypto/ecdsa
+use crypto/x509
+
+fn _wp_hex_nib (c: i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57; return c - 48; end
+  if c >= 65 && c <= 70; return 10 + (c - 65); end
+  if c >= 97 && c <= 102; return 10 + (c - 97); end
+  return 0
+end
+
+fn _wp_hex (s: ptr u8, slen: i64) -> bytes effects(read,write,alloc)
+  n = slen / 2
+  out = bytes_new n
+  for i in 0..n
+    bytes_push_u8 out (((_wp_hex_nib s[i * 2]) << 4) | (_wp_hex_nib s[i * 2 + 1]))
+  end
+  return out
+end
+
+fn _wp_load_pem_cert (path: ptr u8, path_len: i64) -> X509Cert effects(read,write,alloc,io,trap)
+  raw:bytes = file_read path path_len
+  assert raw != 0
+  der = bytes_new 2048
+  nxt = array i64 1
+  n = pem_decode_block (bytes_as_ptr raw) (bytes_len raw) "CERTIFICATE" 11 0 der nxt
+  assert n > 0
+  err = array i64 1
+  c = x509_parse_der (bytes_as_ptr der) (bytes_len der) err
+  assert c != 0
+  return c
+end
+
+// Build a DER SEQUENCE { INTEGER r_bytes, INTEGER s_bytes } verbatim (without sanitizing)
+fn _wp_build_der_rs (r: bytes, s: bytes) -> bytes effects(read,write,alloc)
+  rl = bytes_len r
+  sl = bytes_len s
+  body_len = 2 + rl + 2 + sl
+  out = bytes_new (body_len + 4)
+  bytes_push_u8 out 0x30
+  bytes_push_u8 out body_len
+  bytes_push_u8 out 0x02
+  bytes_push_u8 out rl
+  bytes_push out (bytes_as_ptr r) rl
+  bytes_push_u8 out 0x02
+  bytes_push_u8 out sl
+  bytes_push out (bytes_as_ptr s) sl
+  return out
+end
+
+// 1. Wycheproof ECDSA P-256 edge cases: r/s boundaries, non-minimal DER, trailing bytes, off-curve keys
+test wycheproof_ecdsa_p256_edge_cases
+  issuer = _wp_load_pem_cert "tests/crypto/fixtures/p256_inter.pem" 36
+  leaf   = _wp_load_pem_cert "tests/crypto/fixtures/p256_leaf.pem" 35
+  id = bytes_as_ptr issuer.der
+  ld = bytes_as_ptr leaf.der
+  pub_p = ptr_add id issuer.pub_off
+  pub_l = issuer.pub_len
+  tbs_p = ptr_add ld leaf.tbs_off
+  tbs_l = leaf.tbs_len
+  sig_p = ptr_add ld leaf.sig_off
+  sig_l = leaf.sig_len
+
+  // Baseline valid OpenSSL P-256 signature must verify
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l sig_p sig_l) 1
+
+  // 1a. r = 0, s = 1 -> reject
+  z1 = bytes_new 1; bytes_push_u8 z1 0x00
+  o1 = bytes_new 1; bytes_push_u8 o1 0x01
+  sig_r0 = _wp_build_der_rs z1 o1
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_r0) (bytes_len sig_r0)) 0
+
+  // 1b. r = 1, s = 0 -> reject
+  sig_s0 = _wp_build_der_rs o1 z1
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_s0) (bytes_len sig_s0)) 0
+
+  // 1c. r = N (P-256 order), s = 1 -> reject (strict r < N)
+  n_order = _wp_hex "00ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" 66
+  sig_rn = _wp_build_der_rs n_order o1
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_rn) (bytes_len sig_rn)) 0
+
+  // 1d. s = N + 1 -> reject (strict s < N)
+  n_plus1 = _wp_hex "00ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552" 66
+  sig_sn1 = _wp_build_der_rs o1 n_plus1
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_sn1) (bytes_len sig_sn1)) 0
+
+  // 1e. Non-minimal INTEGER (leading 0x00 before 0x01) -> reject
+  bad_nm = bytes_new 2; bytes_push_u8 bad_nm 0x00; bytes_push_u8 bad_nm 0x01
+  sig_nm = _wp_build_der_rs bad_nm o1
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_nm) (bytes_len sig_nm)) 0
+
+  // 1f. Negative INTEGER (0x80 without leading 0x00) -> reject
+  neg_r = bytes_new 1; bytes_push_u8 neg_r 0x80
+  sig_neg = _wp_build_der_rs neg_r o1
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_neg) (bytes_len sig_neg)) 0
+
+  // 1g. Trailing garbage byte after valid DER ECDSA signature -> reject
+  sig_trail = bytes_new (sig_l + 2)
+  bytes_push sig_trail sig_p sig_l
+  bytes_push_u8 sig_trail 0x00
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_trail) (bytes_len sig_trail)) 0
+
+  // 1h. Indefinite-length SEQUENCE wrapping valid r/s -> reject
+  sig_indef = bytes_new (sig_l + 4)
+  bytes_push_u8 sig_indef 0x30
+  bytes_push_u8 sig_indef 0x80
+  bytes_push sig_indef (ptr_add sig_p 2) (sig_l - 2)
+  bytes_push_u8 sig_indef 0x00
+  bytes_push_u8 sig_indef 0x00
+  assert_eq (ecdsa_p256_verify_der pub_p pub_l tbs_p tbs_l (bytes_as_ptr sig_indef) (bytes_len sig_indef)) 0
+
+  // 1i. Off-curve public key (increment Y by 1) & compressed prefix (0x02) -> reject
+  bad_pub = bytes_new pub_l
+  bytes_push bad_pub pub_p pub_l
+  bad_pub[pub_l - 1] = bad_pub[pub_l - 1] ^ 1
+  assert_eq (ecdsa_p256_verify_der (bytes_as_ptr bad_pub) pub_l tbs_p tbs_l sig_p sig_l) 0
+  bad_pub[pub_l - 1] = bad_pub[pub_l - 1] ^ 1
+  bad_pub[0] = 0x02
+  assert_eq (ecdsa_p256_verify_der (bytes_as_ptr bad_pub) pub_l tbs_p tbs_l sig_p sig_l) 0
+end
+
+// 2. Wycheproof RSA PKCS#1 v1.5 & RSA-PSS edge cases
+test wycheproof_rsa_pkcs1_and_pss_edge_cases
+  issuer = _wp_load_pem_cert "tests/crypto/fixtures/rsa_inter.pem" 35
+  leaf   = _wp_load_pem_cert "tests/crypto/fixtures/rsa_leaf.pem" 34
+  pss    = _wp_load_pem_cert "tests/crypto/fixtures/rsa_pss_leaf.pem" 38
+
+  id = bytes_as_ptr issuer.der
+  ld = bytes_as_ptr leaf.der
+  pd = bytes_as_ptr pss.der
+  n_p = ptr_add id issuer.rsa_n_off; n_l = issuer.rsa_n_len
+  e_p = ptr_add id issuer.rsa_e_off; e_l = issuer.rsa_e_len
+  tbs_p = ptr_add ld leaf.tbs_off; tbs_l = leaf.tbs_len
+  sig_p = ptr_add ld leaf.sig_off; sig_l = leaf.sig_len
+  ptbs_p = ptr_add pd pss.tbs_off; ptbs_l = pss.tbs_len
+  psig_p = ptr_add pd pss.sig_off; psig_l = pss.sig_len
+
+  // Baselines pass
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l e_p e_l tbs_p tbs_l sig_p sig_l) 1
+  assert_eq (rsa_verify_pss RSA_HASH_SHA256 32 n_p n_l e_p e_l ptbs_p ptbs_l psig_p psig_l) 1
+
+  // 2a. Cross-scheme confusion: PKCS#1 sig with PSS verifier & PSS sig with PKCS#1 verifier -> reject
+  assert_eq (rsa_verify_pss RSA_HASH_SHA256 32 n_p n_l e_p e_l tbs_p tbs_l sig_p sig_l) 0
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l e_p e_l ptbs_p ptbs_l psig_p psig_l) 0
+
+  // 2b. Wrong PSS explicit salt length (20 instead of 32) -> reject
+  assert_eq (rsa_verify_pss RSA_HASH_SHA256 20 n_p n_l e_p e_l ptbs_p ptbs_l psig_p psig_l) 0
+
+  // 2c. sig == n (Wycheproof: signature >= modulus) -> reject
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l e_p e_l tbs_p tbs_l n_p n_l) 0
+  assert_eq (rsa_verify_pss RSA_HASH_SHA256 32 n_p n_l e_p e_l ptbs_p ptbs_l n_p n_l) 0
+
+  // 2d. sig = 0 and sig = 1 -> reject
+  z_sig = bytes_new 256; for i in 0..256; bytes_push_u8 z_sig 0; end
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l e_p e_l tbs_p tbs_l (bytes_as_ptr z_sig) 256) 0
+  z_sig[255] = 1
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l e_p e_l tbs_p tbs_l (bytes_as_ptr z_sig) 256) 0
+
+  // 2e. Oversized signature (257 bytes) -> reject
+  big_sig = bytes_new 258
+  bytes_push big_sig sig_p sig_l
+  bytes_push_u8 big_sig 0x00
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l e_p e_l tbs_p tbs_l (bytes_as_ptr big_sig) (bytes_len big_sig)) 0
+
+  // 2f. Weak 1024-bit modulus (128 bytes) -> reject
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p 128 e_p e_l tbs_p tbs_l sig_p 128) 0
+
+  // 2g. Even modulus (flip LSB of modulus to 0) -> reject
+  even_n = bytes_new n_l
+  bytes_push even_n n_p n_l
+  even_n[n_l - 1] = even_n[n_l - 1] & 0xFE
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 (bytes_as_ptr even_n) n_l e_p e_l tbs_p tbs_l sig_p sig_l) 0
+
+  // 2h. Invalid exponents e = 1 and e = 2 -> reject
+  e1 = bytes_new 1; bytes_push_u8 e1 1
+  e2 = bytes_new 1; bytes_push_u8 e2 2
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l (bytes_as_ptr e1) 1 tbs_p tbs_l sig_p sig_l) 0
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA256 n_p n_l (bytes_as_ptr e2) 1 tbs_p tbs_l sig_p sig_l) 0
+
+  // 2i. Wrong hash algorithm (SHA-384 on SHA-256 sig) -> reject
+  assert_eq (rsa_verify_pkcs1v15 RSA_HASH_SHA384 n_p n_l e_p e_l tbs_p tbs_l sig_p sig_l) 0
+  assert_eq (rsa_verify_pss RSA_HASH_SHA384 32 n_p n_l e_p e_l ptbs_p ptbs_l psig_p psig_l) 0
+end
+
+// 3. Wycheproof & RFC 8032 Ed25519 vectors + non-canonical S / Y rejections
+test wycheproof_ed25519_rfc8032_and_malleability
+  // RFC 8032 §7.1 TEST 2 (msg = 0x72)
+  pk2 = _wp_hex "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c" 64
+  m2  = _wp_hex "72" 2
+  sg2 = _wp_hex "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00" 128
+  assert_eq (ed25519_verify (bytes_as_ptr pk2) 32 (bytes_as_ptr m2) 1 (bytes_as_ptr sg2) 64) 1
+
+  // RFC 8032 §7.1 TEST 3 (msg = 0xaf82)
+  pk3 = _wp_hex "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025" 64
+  m3  = _wp_hex "af82" 4
+  sg3 = _wp_hex "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a" 128
+  assert_eq (ed25519_verify (bytes_as_ptr pk3) 32 (bytes_as_ptr m3) 2 (bytes_as_ptr sg3) 64) 1
+
+  // Non-canonical s = L (exact curve order in little-endian) -> reject (malleability)
+  sg_bad_s = bytes_new 64
+  bytes_push sg_bad_s (bytes_as_ptr sg2) 32
+  l_le = _wp_hex "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010" 64
+  bytes_push sg_bad_s (bytes_as_ptr l_le) 32
+  assert_eq (ed25519_verify (bytes_as_ptr pk2) 32 (bytes_as_ptr m2) 1 (bytes_as_ptr sg_bad_s) 64) 0
+
+  // Non-canonical public key y = p = 2^255 - 19 (little-endian ed ff..ff 7f) -> reject
+  pk_ge_p = _wp_hex "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f" 64
+  assert_eq (ed25519_verify (bytes_as_ptr pk_ge_p) 32 (bytes_as_ptr m2) 1 (bytes_as_ptr sg2) 64) 0
+
+  // Non-canonical x = 0 with sign bit = 1 (01 00..00 80) -> reject
+  pk_neg0 = _wp_hex "0100000000000000000000000000000000000000000000000000000000000080" 64
+  assert_eq (ed25519_verify (bytes_as_ptr pk_neg0) 32 (bytes_as_ptr m2) 1 (bytes_as_ptr sg2) 64) 0
+end
+
+// 4. Wycheproof ASN.1 DER & X.509 parser edge cases (non-minimal lengths, NUL SAN, alg mismatch)
+test wycheproof_asn1_and_x509_strictness
+  c = alloc Asn1Cursor
+  e = alloc Asn1Elem
+  out = array i64 2
+
+  // 4a. Non-canonical BOOLEAN 0x01 (must be 0x00 or 0xFF)
+  b_bool = _wp_hex "010101" 6
+  _ = asn1_cursor_init c (bytes_as_ptr b_bool) 0 3
+  assert_eq (asn1_read_bool c e out) ASN1_ERR_NON_MINIMAL
+
+  // 4b. Zero-padded 2-byte long length (04 82 00 80 ...) -> non-minimal
+  b_zlen = _wp_hex "04820080" 8
+  _ = asn1_cursor_init c (bytes_as_ptr b_zlen) 0 4
+  assert_eq (asn1_read_elem c e) ASN1_ERR_NON_MINIMAL
+
+  // 4c. 5-byte length (overflowing 32-bit DER length cap) -> non-minimal
+  b_5len = _wp_hex "04850100000000" 14
+  _ = asn1_cursor_init c (bytes_as_ptr b_5len) 0 7
+  assert_eq (asn1_read_elem c e) ASN1_ERR_NON_MINIMAL
+
+  // 4d. Non-minimal OID base-128 arc (leading 0x80) -> reject
+  b_oid = _wp_hex "06032a8001" 10
+  _ = asn1_cursor_init c (bytes_as_ptr b_oid) 0 5
+  assert_eq (asn1_read_oid c e) ASN1_ERR_NON_MINIMAL
+
+  // 4e. Calendar leap-year & boundary validation
+  // Valid leap day: 2028-02-29T23:59:59Z
+  t_leap = bytes_new 20
+  bytes_push_u8 t_leap 0x18; bytes_push_u8 t_leap 15
+  bytes_push t_leap "20280229235959Z" 15
+  _ = asn1_cursor_init c (bytes_as_ptr t_leap) 0 (bytes_len t_leap)
+  assert_eq (asn1_read_time c e out) ASN1_OK
+  assert_eq out[0] 1835481599
+
+  // Invalid date: 2026-04-31T00:00:00Z
+  t_apr31 = bytes_new 20
+  bytes_push_u8 t_apr31 0x18; bytes_push_u8 t_apr31 15
+  bytes_push t_apr31 "20260431000000Z" 15
+  _ = asn1_cursor_init c (bytes_as_ptr t_apr31) 0 (bytes_len t_apr31)
+  assert_eq (asn1_read_time c e out) ASN1_ERR_INVALID_VAL
+
+  // 4f. Moxie Marlinspike NUL-byte hostname injection attack
+  leaf = _wp_load_pem_cert "tests/crypto/fixtures/p256_leaf.pem" 35
+  nul_host = bytes_new 32
+  bytes_push nul_host "ultra.leostera.dev" 18
+  bytes_push_u8 nul_host 0
+  bytes_push nul_host ".evil.com" 9
+  assert_eq (x509_match_hostname leaf (bytes_as_ptr nul_host) (bytes_len nul_host)) 0
+
+  // 4g. Algorithm-substitution attack: flip last byte of outer signatureAlgorithm OID
+  //     (ecdsa-with-SHA256 `04 03 02` -> ecdsa-with-SHA384 `04 03 03`) so outer != tbsCertificate.signature
+  raw_leaf:bytes = file_read "tests/crypto/fixtures/p256_leaf.pem" 35
+  der_m = bytes_new 2048
+  nxt = array i64 1
+  _ = pem_decode_block (bytes_as_ptr raw_leaf) (bytes_len raw_leaf) "CERTIFICATE" 11 0 der_m nxt
+  // Find second occurrence of ecdsa-with-SHA256 OID bytes `2A 86 48 CE 3D 04 03 02` (outer signatureAlgorithm)
+  dlen = bytes_len der_m
+  hits = 0
+  for i in 0..(dlen - 8)
+    if der_m[i] == 0x2A && der_m[i + 1] == 0x86 && der_m[i + 2] == 0x48 && der_m[i + 3] == 0xCE && der_m[i + 4] == 0x3D && der_m[i + 5] == 0x04 && der_m[i + 6] == 0x03 && der_m[i + 7] == 0x02
+      hits = hits + 1
+      if hits == 2
+        der_m[i + 7] = 0x03 // mutate outer OID to SHA-384 while TBS stays SHA-256
+        break
+      end
+    end
+  end
+  assert_eq hits 2
+  err = array i64 1
+  bad_c = x509_parse_der (bytes_as_ptr der_m) dlen err
+  assert bad_c == 0
+  assert_eq err[0] X509_ERR_PARSE
+end
