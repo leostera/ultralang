@@ -82,6 +82,9 @@ struct __NaScratch
   const_val: i64[]
   u32_gen: i64[]
   nn_gen: i64[]
+  upward_exposed: i64[]
+  bb_def_gen: i64[]
+  ret_hoist: i64[]
   // Fixed-size reusable arrays
   pending_arg: i64[]
   pending_arg_bb: i64[]
@@ -133,7 +136,7 @@ fn __na_scratch_ensure (sc:__NaScratch, need_insns, need_slots) -> i64 effects(r
     sc.call_prefix = array i64 nc; sc.loop_delta = array i64 nc; sc.loop_wt = array i64 nc; sc.bb_of_idx = array i64 nc
     sc.dead_sc = array i64 nc; sc.sc_redir = array i64 nc; sc.ib_at_def = array i64 nc; sc.sp_cnt = array i64 nc
     sc.stack_arr_sz = array i64 nc; sc.stack_arr_off = array i64 nc; sc.stack_arr_zlo = array i64 nc; sc.stack_arr_zhi = array i64 nc
-    sc.pc_offs = array i64 nc; sc.tgts = array i64 nc
+    sc.pc_offs = array i64 nc; sc.tgts = array i64 nc; sc.ret_hoist = array i64 nc
   end
   if sc.cap_slots < need_slots
     nc = if sc.cap_slots > 0 then sc.cap_slots else 512 end
@@ -148,6 +151,7 @@ fn __na_scratch_ensure (sc:__NaScratch, need_insns, need_slots) -> i64 effects(r
     sc.iv_hi = array i64 nc; sc.slot_dom = array i64 nc; sc.crosses_call = array i64 nc; sc.sp_pool_end = array i64 nc
     sc.sp_ord = array i64 nc; sc.dm_cval = array i64 nc; sc.dm_cgen = array i64 nc; sc.sw_cdef = array i64 nc
     sc.sw_cval = array i64 nc; sc.const_seen = array i64 nc; sc.const_val = array i64 nc; sc.u32_gen = array i64 nc; sc.nn_gen = array i64 nc
+    sc.upward_exposed = array i64 nc; sc.bb_def_gen = array i64 nc
   end
   return 0
 end
@@ -174,6 +178,11 @@ struct __UNative
   bounded_mod_max_k: i64
   enable_loop_idiom_vec: i64
   sha256_k_doff: i64
+  fwd_slot: i64[]
+  fwd_mask: i64
+  fwd_safe_mask: i64
+  fwd_dead_mask: i64
+  fwd_cur_mask: i64
   st_slot: i64
   st_reg: i64
   probe_sids: i64
@@ -9780,12 +9789,30 @@ fn __na_emit_ret (code:bytes, ret_fix:vec, frameless_zero, is_last) effects(read
   end
   return 0
 
+// Multi-register stack store->load & load->load forwarding table (ARM64).
+// Safe regs: x1..x8 (0x01FE), x13..x15 (0xE000), x16..x17 (0x30000 if allow_ip),
+// callee-saved x19..x27 (0x0FF80000, survives bl/blr), and xzr (31 = 0x80000000).
 fn __na_st_clear (na:__UNative) effects(write)
+  na.fwd_mask = 0
+  na.fwd_cur_mask = 0
   na.st_slot = (-1)
   na.st_reg = (-1)
   return 0
 
+fn __na_st_clear_caller (na:__UNative) effects(read,write)
+  m = na.fwd_mask & 0x8FF80000
+  na.fwd_mask = m
+  na.fwd_cur_mask = 0
+  if na.st_reg >= 0 && ((m >> na.st_reg) & 1) == 0
+    na.st_slot = (-1)
+    na.st_reg = (-1)
+  end
+  return 0
+
 fn __na_st_inval_reg (na:__UNative, reg) effects(read,write)
+  if reg >= 0 && reg < 32
+    na.fwd_mask = na.fwd_mask & ((1 << reg) ^ (-1))
+  end
   if na.st_reg == reg
     na.st_slot = (-1)
     na.st_reg = (-1)
@@ -9793,6 +9820,16 @@ fn __na_st_inval_reg (na:__UNative, reg) effects(read,write)
   return 0
 
 fn __na_st_inval_slot (na:__UNative, slot) effects(read,write)
+  m = na.fwd_mask
+  if m != 0
+    fs:i64[] = na.fwd_slot
+    for r in 0..32
+      if ((m >> r) & 1) != 0 && fs[r] == slot
+        m = m & ((1 << r) ^ (-1))
+      end
+    end
+    na.fwd_mask = m
+  end
   if na.st_slot == slot
     na.st_slot = (-1)
     na.st_reg = (-1)
@@ -9800,14 +9837,86 @@ fn __na_st_inval_slot (na:__UNative, slot) effects(read,write)
   return 0
 
 fn __na_st_set (na:__UNative, slot, reg) effects(read,write)
-  if (reg >= 1 && reg <= 8) || (reg >= 13 && reg <= 27) || reg == 31
+  if reg >= 0 && reg < 32 && ((na.fwd_safe_mask >> reg) & 1) != 0
+    fs:i64[] = na.fwd_slot
+    fs[reg] = slot
+    na.fwd_mask = na.fwd_mask | (1 << reg)
     na.st_slot = slot
     na.st_reg = reg
-  elif na.st_slot == slot
-    na.st_slot = (-1)
-    na.st_reg = (-1)
   end
   return 0
+
+fn __na_st_find (na:__UNative, slot) -> i64 effects(read)
+  m = na.fwd_mask
+  if m == 0
+    return -1
+  end
+  if na.st_slot == slot && na.st_reg >= 0 && ((m >> na.st_reg) & 1) != 0
+    return na.st_reg
+  end
+  fs:i64[] = na.fwd_slot
+  for r in 0..32
+    if ((m >> r) & 1) != 0 && fs[r] == slot
+      return r
+    end
+  end
+  return -1
+
+fn __na_pick_dead_from_mask (na:__UNative, mask, avoid_mask) -> i64 effects(read)
+  cand = mask & (avoid_mask ^ (-1))
+  if cand == 0
+    return -1
+  end
+  fm = na.fwd_mask
+  cm = na.fwd_cur_mask
+  // Prefer an empty dead register first
+  empty = cand & (fm ^ (-1))
+  if empty != 0
+    for r in 1..18
+      if ((empty >> r) & 1) != 0
+        return r
+      end
+    end
+  end
+  // Otherwise pick any dead register not already used by this instruction
+  evict = cand & (cm ^ (-1))
+  if evict != 0
+    for r in 1..18
+      if ((evict >> r) & 1) != 0
+        return r
+      end
+    end
+  end
+  return -1
+
+fn __na_compute_dead_mask (idx, cand_mask, riv_cnt:i64[], riv_lo:i64[], riv_hi:i64[], is_ib_temp:i64[], reg_of_slot:i64[], first_def_idx:i64[], last_use_idx:i64[], nl, ar, n_ib_cand) -> i64 effects(read)
+  dm = cand_mask
+  if dm == 0
+    return 0
+  end
+  for r in 1..18
+    if ((dm >> r) & 1) != 0
+      rc = riv_cnt[r]
+      rb = r << 4
+      for ki in 0..rc
+        if idx >= riv_lo[rb + ki] && idx <= riv_hi[rb + ki]
+          dm = dm & ((1 << r) ^ (-1))
+          break
+        end
+      end
+    end
+  end
+  if dm != 0 && n_ib_cand > 0
+    for si in ar..nl
+      if is_ib_temp[si] != 0
+        rr = reg_of_slot[si]
+        if rr > 0 && rr < 18 && ((dm >> rr) & 1) != 0 && idx >= first_def_idx[si] && idx <= last_use_idx[si]
+          dm = dm & ((1 << rr) ^ (-1))
+        end
+      end
+    end
+  end
+  return dm
 
 fn __na_load_arg (na:__UNative, rt, ai, arg_slots:i64[], arg_is_c:i64[], arg_cval:i64[], cache_slot, reg_of_slot:i64[], slot_off:i64[]) effects(read,write,alloc)
   code:bytes = na.code
@@ -9825,11 +9934,12 @@ fn __na_load_arg (na:__UNative, rt, ai, arg_slots:i64[], arg_is_c:i64[], arg_cva
     __na_mov_reg code rt 0
     return 0
   end
-  if s == na.st_slot && na.st_reg >= 0
-    if na.st_reg == 31
+  fr = __na_st_find na s
+  if fr >= 0
+    if fr == 31
       arm64_movz code rt 0 0
     else
-      __na_mov_reg code rt na.st_reg
+      __na_mov_reg code rt fr
     end
     return 0
   end
@@ -9850,12 +9960,13 @@ fn __na_get_arg_reg (na:__UNative, ai, fallback_reg, arg_slots:i64[], arg_is_c:i
   if s == cache_slot
     return 0
   end
-  if s == na.st_slot && na.st_reg >= 0
-    if na.st_reg == 31
+  fr = __na_st_find na s
+  if fr >= 0
+    if fr == 31
       arm64_movz code fallback_reg 0 0
       return fallback_reg
     end
-    return na.st_reg
+    return fr
   end
   __na_load_sp code fallback_reg slot_off[s]
   return fallback_reg
@@ -9869,16 +9980,27 @@ fn __na_load_op (na:__UNative, slot, fallback_reg, cache_slot, const_seen:i64[],
   if slot == cache_slot
     return 0
   end
-  if slot == na.st_slot && na.st_reg >= 0
-    if na.st_reg == 31
+  fr = __na_st_find na slot
+  if fr >= 0
+    if fr == 31
       arm64_movz code fallback_reg 0 0
       return fallback_reg
     end
-    return na.st_reg
+    na.fwd_cur_mask = na.fwd_cur_mask | (1 << fr)
+    return fr
   end
   if const_seen[slot] == const_gen || const_seen[slot] == (-1)
     arm64_mov_imm64 code fallback_reg const_val[slot]
     return fallback_reg
+  end
+  if na.fwd_dead_mask != 0 && fallback_reg >= 9 && fallback_reg <= 12
+    cr = __na_pick_dead_from_mask na na.fwd_dead_mask 0
+    if cr > 0
+      __na_load_sp code cr slot_off[slot]
+      __na_st_set na slot cr
+      na.fwd_cur_mask = na.fwd_cur_mask | (1 << cr)
+      return cr
+    end
   end
   __na_load_sp code fallback_reg slot_off[slot]
   return fallback_reg
@@ -13211,6 +13333,8 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   first_def_bb = sc.first_def_bb
   first_def_idx = sc.first_def_idx; mem_set first_def_idx 255 nl_b
   s_def_idx = sc.s_def_idx; mem_set s_def_idx 255 nl_b
+  upward_exposed = sc.upward_exposed; mem_set upward_exposed 0 nl_b
+  bb_def_gen = sc.bb_def_gen; mem_set bb_def_gen 0 nl_b
   for si in 0..nl
     use_bb[si] = (-2)
     const_def_bb[si] = (-2)
@@ -13220,6 +13344,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   for a in 0..ar
     def_cnt[a] = 1
     slot_wt[a] = 1
+    bb_def_gen[a] = 1
   end
   arg_cap = if max_out > 32 then max_out else 32 end
   pending_arg = if arg_cap > 32 then (array i64 arg_cap) else sc.pending_arg end
@@ -13230,11 +13355,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   end
   bb_of_idx = sc.bb_of_idx; mem_set bb_of_idx 0 ni1_b
   s_bb = 0
+  ue_gen = 1
   s_idx = 0
   scan = start_pc
   while scan < end_pc
     if is_target[s_idx] != 0
       s_bb += 1
+      ue_gen += 1
     end
     bb_of_idx[s_idx] = s_bb
     w = loop_wt[s_idx]
@@ -13302,22 +13429,30 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
       if first_def_bb[md] == (-2); first_def_bb[md] = s_bb; first_def_idx[md] = s_idx; end
     end
     if mu1 >= 0 && mu1 < nl
+      if bb_def_gen[mu1] != ue_gen; upward_exposed[mu1] = 1; end
       use_cnt[mu1] = use_cnt[mu1] + 1; slot_wt[mu1] = slot_wt[mu1] + w; ubb = use_bb[mu1]
       if ubb == (-2); use_bb[mu1] = s_bb; first_use_idx[mu1] = s_idx
       elif ubb != s_bb; use_bb[mu1] = (-1); end
       last_use_idx[mu1] = s_idx
     end
     if mu2 >= 0 && mu2 < nl
+      if bb_def_gen[mu2] != ue_gen; upward_exposed[mu2] = 1; end
       use_cnt[mu2] = use_cnt[mu2] + 1; slot_wt[mu2] = slot_wt[mu2] + w; ubb = use_bb[mu2]
       if ubb == (-2); use_bb[mu2] = s_bb; first_use_idx[mu2] = s_idx
       elif ubb != s_bb; use_bb[mu2] = (-1); end
       last_use_idx[mu2] = s_idx
     end
     if mu3 >= 0 && mu3 < nl
+      if bb_def_gen[mu3] != ue_gen; upward_exposed[mu3] = 1; end
       use_cnt[mu3] = use_cnt[mu3] + 1; slot_wt[mu3] = slot_wt[mu3] + w; ubb = use_bb[mu3]
       if ubb == (-2); use_bb[mu3] = s_bb; first_use_idx[mu3] = s_idx
       elif ubb != s_bb; use_bb[mu3] = (-1); end
       last_use_idx[mu3] = s_idx
+    end
+    if md >= 0 && md < nl
+      bb_def_gen[md] = ue_gen
+    elif (sop == 1 || sop == 2 || sop == 36) && sdst >= 0 && sdst < nl
+      bb_def_gen[sdst] = ue_gen
     end
     if sdst >= ar && sdst < nl && s_idx + 1 < n_insns && is_target[s_idx + 1] == 0
       s_val = 0
@@ -13347,6 +13482,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
     end
     if sop == 26 || sop == 27 || sop == 30
       s_bb += 1
+      ue_gen += 1
     end
     scan += 4
     s_idx += 1
@@ -13501,6 +13637,115 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   dead_sc = sc.dead_sc; mem_set dead_sc 0 ni1_b
   sc_redir = sc.sc_redir
   target_pass_analyze_short_circuit cv start_pc n_insns nl ar 0 is_target tgt_min_src tgt_max_src def_cnt use_cnt first_def_idx s_def_idx first_use_idx skip_slot slot_wt dead_imm elide_cand dead_sc sc_redir
+
+  // Return-value hoisting pre-pass: hoist block-exit defs + JMP/fallthrough -> OP_RET r
+  // directly into x0 + ret/epilogue instead of routing through merge slot r.
+  ret_hoist = sc.ret_hoist; mem_set ret_hoist 0 ni1_b
+  if n_insns >= 2
+    for rh_i in 0..n_insns
+      if dead_sc[rh_i] != 0; continue; end
+      rh_pc = start_pc + (rh_i << 2)
+      rh_op = cv[rh_pc]
+      if rh_op == 26 && rh_i >= 1 && is_target[rh_i] == 0
+        rh_t = target_pass_resolve_jmp cv start_pc n_insns ((cv[rh_pc + 2] - start_pc) >> 2)
+        if rh_t >= 0 && rh_t < n_insns && sc_redir[rh_t] >= 0; rh_t = sc_redir[rh_t]; end
+        if rh_t >= 0 && rh_t < n_insns && dead_sc[rh_t] == 0 && cv[start_pc + (rh_t << 2)] == 30
+          rh_r = cv[start_pc + (rh_t << 2) + 1]
+          p1 = rh_i - 1
+          p1_pc = start_pc + (p1 << 2)
+          p1_op = cv[p1_pc]
+          p1_dst = cv[p1_pc + 1]
+          if p1_op == 2 && p1_dst == rh_r && dead_sc[p1] == 0
+            p1_src = cv[p1_pc + 2]
+            if p1 >= 1 && is_target[p1] == 0 && dead_sc[p1 - 1] == 0 && p1_src >= ar && p1_src < nl && skip_slot[p1_src] != 0 && def_cnt[p1_src] == 1 && use_cnt[p1_src] == 1
+              p0_op = cv[p1_pc - 4]
+              if cv[p1_pc - 3] == p1_src && (p0_op == 1 || (p0_op >= 3 && p0_op <= 25) || (p0_op >= 48 && p0_op <= 52) || p0_op == 29 || p0_op == 31 || p0_op == 34 || p0_op == 35 || p0_op == 36 || p0_op == 37 || p0_op == 39 || p0_op == 41 || p0_op == 43 || p0_op == 45 || p0_op == 46 || p0_op == 62 || p0_op == 63 || p0_op == 64 || (p0_op >= 65 && p0_op <= 94))
+                ret_hoist[p1 - 1] = 3
+              else
+                ret_hoist[p1] = 2
+              end
+            else
+              ret_hoist[p1] = 2
+            end
+          elif p1_dst == rh_r && dead_sc[p1] == 0 && (p1_op == 1 || (p1_op >= 3 && p1_op <= 25) || (p1_op >= 48 && p1_op <= 52) || p1_op == 29 || p1_op == 31 || p1_op == 34 || p1_op == 35 || p1_op == 36 || p1_op == 37 || p1_op == 39 || p1_op == 41 || p1_op == 43 || p1_op == 45 || p1_op == 46 || p1_op == 62 || p1_op == 63 || p1_op == 64 || (p1_op >= 65 && p1_op <= 94))
+            ret_hoist[p1] = 2
+          end
+        end
+      elif rh_op == 30 && rh_i >= 1 && is_target[rh_i] != 0
+        rh_r = cv[rh_pc + 1]
+        p1 = rh_i - 1
+        p1_pc = start_pc + (p1 << 2)
+        p1_op = cv[p1_pc]
+        p1_dst = cv[p1_pc + 1]
+        if p1_op == 2 && p1_dst == rh_r && dead_sc[p1] == 0
+          p1_src = cv[p1_pc + 2]
+          if p1 >= 1 && is_target[p1] == 0 && dead_sc[p1 - 1] == 0 && p1_src >= ar && p1_src < nl && skip_slot[p1_src] != 0 && def_cnt[p1_src] == 1 && use_cnt[p1_src] == 1
+            p0_op = cv[p1_pc - 4]
+            if cv[p1_pc - 3] == p1_src && (p0_op == 1 || (p0_op >= 3 && p0_op <= 25) || (p0_op >= 48 && p0_op <= 52) || p0_op == 29 || p0_op == 31 || p0_op == 34 || p0_op == 35 || p0_op == 36 || p0_op == 37 || p0_op == 39 || p0_op == 41 || p0_op == 43 || p0_op == 45 || p0_op == 46 || p0_op == 62 || p0_op == 63 || p0_op == 64 || (p0_op >= 65 && p0_op <= 94))
+              ret_hoist[p1 - 1] = 2
+            else
+              ret_hoist[p1] = 1
+            end
+          else
+            ret_hoist[p1] = 1
+          end
+        elif p1_dst == rh_r && dead_sc[p1] == 0 && (p1_op == 1 || (p1_op >= 3 && p1_op <= 25) || (p1_op >= 48 && p1_op <= 52) || p1_op == 29 || p1_op == 31 || p1_op == 34 || p1_op == 35 || p1_op == 36 || p1_op == 37 || p1_op == 39 || p1_op == 41 || p1_op == 43 || p1_op == 45 || p1_op == 46 || p1_op == 62 || p1_op == 63 || p1_op == 64 || (p1_op >= 65 && p1_op <= 94))
+          ret_hoist[p1] = 1
+        end
+      end
+    end
+    for rh_i in 1..n_insns
+      if dead_sc[rh_i] != 0 || is_target[rh_i] == 0; continue; end
+      rh_pc = start_pc + (rh_i << 2)
+      if cv[rh_pc] != 30; continue; end
+      rh_r = cv[rh_pc + 1]
+      if rh_r < ar || rh_r >= nl || use_cnt[rh_r] != 1 || fp_reg_of_slot[rh_r] >= 0; continue; end
+      all_hoisted = 1
+      ft_i = rh_i - 1
+      while ft_i >= 0 && dead_sc[ft_i] != 0; ft_i -= 1; end
+      if ft_i >= 0
+        ft_op = cv[start_pc + (ft_i << 2)]
+        if ft_op != 26 && ft_op != 30
+          ft_ok = if ret_hoist[ft_i] != 0 then 1 elif ft_i >= 1 && ret_hoist[ft_i - 1] >= 2 then 1 else 0 end
+          if ft_ok == 0; all_hoisted = 0; end
+        end
+      end
+      if all_hoisted != 0
+        rh_nj = 0
+        rh_last_j = -1
+        for ji in 0..n_insns
+          if dead_sc[ji] != 0; continue; end
+          jpc = start_pc + (ji << 2)
+          jop = cv[jpc]
+          if jop == 26 || jop == 27
+            jt_raw = (cv[jpc + 2] - start_pc) >> 2
+            jt = target_pass_resolve_jmp cv start_pc n_insns jt_raw
+            if jt >= 0 && jt < n_insns && sc_redir[jt] >= 0; jt = sc_redir[jt]; end
+            if jt_raw == rh_i || jt == rh_i
+              if jop == 27
+                all_hoisted = 0; break
+              else
+                rh_nj += 1; rh_last_j = ji
+                jh_ok = if ji >= 1 && ret_hoist[ji - 1] >= 2 then 1 elif ji >= 2 && ret_hoist[ji - 2] >= 3 then 1 else 0 end
+                if jh_ok == 0; all_hoisted = 0; break; end
+              end
+            end
+          end
+        end
+        // Preserve tiny 2-way diamonds (<= 6-insn else arm) for branchless ifconv/zigzag/csel!
+        if all_hoisted != 0 && rh_nj == 1 && rh_last_j >= 0 && (rh_i - rh_last_j - 1) <= 6 && def_cnt[rh_r] <= 2
+          all_hoisted = 0
+        end
+      end
+      if all_hoisted != 0
+        dead_sc[rh_i] = 1
+        is_target[rh_i] = 0
+        skip_slot[rh_r] = 1
+        use_cnt[rh_r] = 0
+        slot_wt[rh_r] = 0
+      end
+    end
+  end
 
   for s_i in 1..n_insns
     if is_target[s_i] == 0
@@ -14353,7 +14598,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   if n_spill_nonargs > 0
     need_z = 0
     for si in ar..nl
-      if reg_of_slot[si] < 0 && skip_slot[si] == 0 && slot_dom[si] == 0
+      if reg_of_slot[si] < 0 && skip_slot[si] == 0 && slot_dom[si] == 0 && upward_exposed[si] != 0
         if !(first_def_bb[si] == sw_bb && (first_use_idx[si] < 0 || first_def_idx[si] < first_use_idx[si]))
           need_z += 1
         end
@@ -14361,7 +14606,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
     end
     if need_z > 0 && need_z <= 4
       for si in ar..nl
-        if reg_of_slot[si] < 0 && skip_slot[si] == 0 && slot_dom[si] == 0
+        if reg_of_slot[si] < 0 && skip_slot[si] == 0 && slot_dom[si] == 0 && upward_exposed[si] != 0
           if !(first_def_bb[si] == sw_bb && (first_use_idx[si] < 0 || first_def_idx[si] < first_use_idx[si]))
             __na_store_sp code 31 slot_off[si]
           end
@@ -14436,7 +14681,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   reg_z = sc.reg_z; mem_set reg_z 0 256
   for si in ar..nl
     r = reg_of_slot[si]
-    if r >= 0 && is_ib_temp[si] == 0 && slot_dom[si] == 0
+    if r >= 0 && is_ib_temp[si] == 0 && slot_dom[si] == 0 && upward_exposed[si] != 0
       if !(first_def_bb[si] == sw_bb && (first_use_idx[si] < 0 || first_def_idx[si] < first_use_idx[si]))
         reg_z[r] = 1
       end
@@ -14522,6 +14767,17 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   short_br = if n_insns < 24000 then 1 else 0 end
   frameless_zero = if need_fp == 0 && n_callee == 0 && frame == 0 then 1 else 0 end
   last_was_term = 0
+  na.fwd_safe_mask = 0x8FF8E1FE | (if allow_ip != 0 then 0x30000 else 0 end)
+  fwd_cand_mask = if has_call == 0 then (0x0000E1FE | (if allow_ip != 0 then 0x30000 else 0 end)) else (0x0000E100 | (if allow_ip != 0 then 0x30000 else 0 end)) end
+  if dm_hoist_m_reg >= 0 && dm_hoist_m_reg < 32
+    fwd_cand_mask = fwd_cand_mask & ((1 << dm_hoist_m_reg) ^ (-1))
+    na.fwd_safe_mask = na.fwd_safe_mask & ((1 << dm_hoist_m_reg) ^ (-1))
+  end
+  if dm_hoist_d_reg >= 0 && dm_hoist_d_reg < 32
+    fwd_cand_mask = fwd_cand_mask & ((1 << dm_hoist_d_reg) ^ (-1))
+    na.fwd_safe_mask = na.fwd_safe_mask & ((1 << dm_hoist_d_reg) ^ (-1))
+  end
+  na.fwd_dead_mask = 0
   __na_st_clear na
 
   epilogue_off = 0
@@ -14622,7 +14878,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
     eff_dst = dst
     fuse_mov = 0
     fuse_ret = 0
-    if is_val_op != 0 && dst >= 0 && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && idx + 1 < n_insns && is_target[idx + 1] == 0
+    ret_hoist_extra = 0
+    em_end_idx_rh = (em_end_pc - start_pc) >> 2
+    rh_val = ret_hoist[idx]
+    if rh_val != 0 && (idx + (rh_val - 1)) < em_end_idx_rh
+      fuse_ret = 1
+      ret_hoist_extra = rh_val - 2
+    elif is_val_op != 0 && dst >= 0 && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && idx + 1 < n_insns && is_target[idx + 1] == 0
       nop = cv[pc + 4]
       if nop == 2 && cv[pc + 6] == dst
         eff_dst = cv[pc + 5]
@@ -14631,11 +14893,46 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         fuse_ret = 1
       end
     end
-    eff_idx = if fuse_mov != 0 || fuse_ret != 0 then (idx + 1) else idx end
+    eff_idx = if fuse_ret != 0 then (idx + 1 + ret_hoist_extra) elif fuse_mov != 0 then (idx + 1) else idx end
 
+    na.fwd_dead_mask = 0
+    na.fwd_cur_mask = 0
     dest_reg = 0
+    fwd_spill_reg = -1
     if fuse_ret == 0 && eff_dst >= 0 && eff_dst < nl && reg_of_slot[eff_dst] >= 0
       dest_reg = reg_of_slot[eff_dst]
+    end
+    if n_spill > 0 && fwd_cand_mask != 0
+      has_sp_here = 0
+      if fuse_ret == 0 && dest_reg == 0 && eff_dst >= 0 && eff_dst < nl && skip_slot[eff_dst] == 0 && fp_reg_of_slot[eff_dst] < 0 && use_cnt[eff_dst] > 0
+        has_sp_here = 1
+      elif (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 32 || op == 37 || op == 38 || op == 39 || op == 40 || op == 41 || op == 42 || op == 43 || op == 44 || op == 62 || op == 63
+        if a >= 0 && a < nl && reg_of_slot[a] < 0 && skip_const[a] == 0; has_sp_here = 1; end
+        if b >= 0 && b < nl && reg_of_slot[b] < 0 && skip_const[b] == 0; has_sp_here = 1; end
+      end
+      if has_sp_here != 0
+        dm_here = __na_compute_dead_mask idx fwd_cand_mask riv_cnt riv_lo riv_hi is_ib_temp reg_of_slot first_def_idx last_use_idx nl ar n_ib_cand
+        na.fwd_dead_mask = dm_here
+        if fuse_ret == 0 && dest_reg == 0 && dm_here != 0 && eff_dst >= 0 && eff_dst < nl && skip_slot[eff_dst] == 0 && fp_reg_of_slot[eff_dst] < 0 && use_cnt[eff_dst] > 0 && last_use_idx[eff_dst] > idx
+          if (op >= 3 && op <= 25) || (op >= 48 && op <= 52) || op == 31 || op == 34 || op == 37 || op == 39 || op == 41 || op == 43 || op == 46 || op == 62 || op == 63
+            av_m = 0
+            if a >= 0 && a < nl
+              ra_t = if reg_of_slot[a] >= 0 then reg_of_slot[a] else (__na_st_find na a) end
+              if ra_t >= 0 && ra_t < 32; av_m = av_m | (1 << ra_t); end
+            end
+            if b >= 0 && b < nl && ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 62)
+              rb_t = if reg_of_slot[b] >= 0 then reg_of_slot[b] else (__na_st_find na b) end
+              if rb_t >= 0 && rb_t < 32; av_m = av_m | (1 << rb_t); end
+            end
+            fr_pick = __na_pick_dead_from_mask na dm_here av_m
+            if fr_pick > 0
+              fwd_spill_reg = fr_pick
+              dest_reg = fr_pick
+              na.fwd_dead_mask = dm_here & ((1 << fr_pick) ^ (-1))
+            end
+          end
+        end
+      end
     end
 
     is_const_res = 0
@@ -18270,7 +18567,29 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
       is_const_res = 1
       c_res = clen[a]
     elif op == 2
-      if dst == a
+      if fuse_ret != 0
+        if fp_reg_of_slot[a] >= 0
+          arm64_fmov_x_d code 0 fp_reg_of_slot[a]
+        elif reg_of_slot[a] >= 0
+          __na_mov_reg code 0 reg_of_slot[a]
+        elif a == cache_slot
+          is_const_res = 0
+        elif (const_seen[a] == const_gen || const_seen[a] == (-1))
+          arm64_mov_imm64 code 0 const_val[a]
+        else
+          fr_m2 = __na_st_find na a
+          if fr_m2 >= 0
+            if fr_m2 == 31
+              arm64_movz code 0 0 0
+            else
+              __na_mov_reg code 0 fr_m2
+            end
+          else
+            __na_load_sp code 0 slot_off[a]
+          end
+        end
+        emit_store_res = 1
+      elif dst == a
         is_const_res = 0
       elif fp_reg_of_slot[dst] >= 0
         fp_d = fp_reg_of_slot[dst]
@@ -18291,7 +18610,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         is_const_res = 1
         c_res = const_val[a]
       else
-        a_spilled = if reg_of_slot[a] < 0 && a != cache_slot && a != na.st_slot then 1 else 0 end
+        a_spilled = if reg_of_slot[a] < 0 && a != cache_slot && (__na_st_find na a) < 0 then 1 else 0 end
         ra = __na_load_op na a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
         if dest_reg != 0
           __na_mov_reg code dest_reg ra
@@ -18304,6 +18623,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         elif ra != 0
           if use_cnt[dst] != 0
             __na_store_sp code ra slot_off[dst]
+            __na_st_inval_slot na dst
             __na_st_set na dst ra
           else
             __na_st_inval_slot na dst
@@ -18768,7 +19088,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
             zpc = start_pc + (fall_idx << 2)
             if cv[zpc] == 1 && cv[zpc + 2] == (-2) && cv[zpc + 4] == 5 && cv[zpc + 8] == 1 && cv[zpc + 10] == 1 && cv[zpc + 12] == 4 && cv[zpc + 16] == 26
               z_join = (cv[zpc + 18] - start_pc) >> 2
-              if z_join == (t_tgt + 2) && z_join <= n_insns && is_target[fall_idx] == 0 && is_target[fall_idx + 1] == 0 && is_target[fall_idx + 2] == 0 && is_target[fall_idx + 3] == 0 && is_target[fall_idx + 4] == 0 && is_target[t_tgt + 1] == 0
+              if z_join == (t_tgt + 2) && z_join <= n_insns && (z_join == n_insns || dead_sc[z_join] == 0) && is_target[fall_idx] == 0 && is_target[fall_idx + 1] == 0 && is_target[fall_idx + 2] == 0 && is_target[fall_idx + 3] == 0 && is_target[fall_idx + 4] == 0 && is_target[t_tgt + 1] == 0
                 epc_z = start_pc + (t_tgt << 2)
                 z_m2 = cv[zpc + 1]; z_mul = cv[zpc + 5]; z_o1 = cv[zpc + 9]; z_dst = cv[zpc + 13]; z_sh1 = cv[epc_z + 1]
                 z_mul_ok = if (cv[zpc + 6] == z_m2 && cv[zpc + 7] == a) || (cv[zpc + 6] == a && cv[zpc + 7] == z_m2) then 1 else 0 end
@@ -18798,7 +19118,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
           // Branchless linear-else diamond fold (`q7 collatz` & general `if cond then x >> sh else k1*x + k2 end`):
           if did_ifconv == 0 && over_jmp == 0 && t_tgt >= (fall_idx + 2) && t_tgt <= (fall_idx + 5) && t_tgt < n_insns && ((cv[jz_pc + 2] - start_pc) >> 2) == t_tgt && tgt_min_src[t_tgt] == jz_i && tgt_max_src[t_tgt] == jz_i && is_target[t_tgt - 1] == 0 && cv[start_pc + ((t_tgt - 1) << 2)] == 26
             cj_join = (cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2
-            if cj_join == (t_tgt + 4) && cj_join <= n_insns
+            if cj_join == (t_tgt + 4) && cj_join <= n_insns && (cj_join == n_insns || dead_sc[cj_join] == 0)
               cj_ok_t = 1
               for ci in fall_idx..(t_tgt - 1); if is_target[ci] != 0; cj_ok_t = 0; break; end; end
               for ci in (t_tgt + 1)..cj_join; if is_target[ci] != 0; cj_ok_t = 0; break; end; end
@@ -18867,7 +19187,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
           if did_ifconv == 0 && over_jmp == 0 && t_tgt > fall_idx + 1 && t_tgt <= (fall_idx + 6) && t_tgt < n_insns && ((cv[jz_pc + 2] - start_pc) >> 2) == t_tgt && tgt_min_src[t_tgt] == jz_i && tgt_max_src[t_tgt] == jz_i && is_target[t_tgt - 1] == 0 && cv[start_pc + ((t_tgt - 1) << 2)] == 26
             dm_join = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2)
             if dm_join >= 0 && dm_join < n_insns && sc_redir[dm_join] >= 0; dm_join = sc_redir[dm_join]; end
-            if dm_join > t_tgt && dm_join <= (t_tgt + 6) && dm_join <= n_insns
+            if dm_join > t_tgt && dm_join <= (t_tgt + 6) && dm_join <= n_insns && (dm_join == n_insns || dead_sc[dm_join] == 0)
               t_end = t_tgt - 2
               t_i = fall_idx
               t_ok = 1
@@ -20433,11 +20753,14 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
               __na_store_sp code ar_reg ((ai - 8) << 3)
             elif aslot == cache_slot
               __na_store_sp code 0 ((ai - 8) << 3)
-            elif aslot == na.st_slot && na.st_reg >= 0
-              __na_store_sp code na.st_reg ((ai - 8) << 3)
             else
-              __na_load_sp code 9 slot_off[aslot]
-              __na_store_sp code 9 ((ai - 8) << 3)
+              afr = __na_st_find na aslot
+              if afr >= 0
+                __na_store_sp code afr ((ai - 8) << 3)
+              else
+                __na_load_sp code 9 slot_off[aslot]
+                __na_store_sp code 9 ((ai - 8) << 3)
+              end
             end
           end
         end
@@ -20446,6 +20769,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
       ai = nreg - 1
       while ai >= 0
         __na_load_arg na ai ai arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+        __na_st_inval_reg na ai
         ai -= 1
       end
       __na_emit_bl na a
@@ -20453,7 +20777,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         __na_mov_reg code dest_reg 0
       end
       cache_slot = (-1)
-      __na_st_clear na
+      __na_st_clear_caller na
       emit_store_res = 1
     elif op == 30
       if fp_reg_of_slot[dst] >= 0
@@ -20462,18 +20786,21 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         __na_mov_reg code 0 reg_of_slot[dst]
       elif dst == cache_slot
         is_const_res = 0
-      elif dst == na.st_slot && na.st_reg >= 0
-        if na.st_reg == 31
-          arm64_movz code 0 0 0
-        else
-          __na_mov_reg code 0 na.st_reg
-        end
       elif (const_seen[dst] == const_gen || const_seen[dst] == (-1))
         arm64_mov_imm64 code 0 const_val[dst]
       else
-        __na_load_sp code 0 slot_off[dst]
+        rfr = __na_st_find na dst
+        if rfr >= 0
+          if rfr == 31
+            arm64_movz code 0 0 0
+          else
+            __na_mov_reg code 0 rfr
+          end
+        else
+          __na_load_sp code 0 slot_off[dst]
+        end
       end
-      is_last_ret = if idx + 1 == n_insns && is_target[n_insns] == 0 then 1 else 0 end
+      is_last_ret = if em_phase == 0 && idx + 1 == n_insns && is_target[n_insns] == 0 then 1 else 0 end
       __na_emit_ret code ret_fix frameless_zero is_last_ret
       last_was_term = 1
       cur_bb += 1
@@ -20502,16 +20829,19 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         __na_mov_reg code 0 reg_of_slot[dst]
       elif dst == cache_slot
         is_const_res = 0
-      elif dst == na.st_slot && na.st_reg >= 0
-        if na.st_reg == 31
-          arm64_movz code 0 0 0
-        else
-          __na_mov_reg code 0 na.st_reg
-        end
       elif (const_seen[dst] == const_gen || const_seen[dst] == (-1))
         arm64_mov_imm64 code 0 const_val[dst]
       else
-        __na_load_sp code 0 slot_off[dst]
+        pfr = __na_st_find na dst
+        if pfr >= 0
+          if pfr == 31
+            arm64_movz code 0 0 0
+          else
+            __na_mov_reg code 0 pfr
+          end
+        else
+          __na_load_sp code 0 slot_off[dst]
+        end
       end
       arm64_movz code 1 (if a == 0 then 1 else 0 end) 0
       __na_emit_bl na (-10)
@@ -21145,21 +21475,25 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         __na_mov_reg code 12 fr
       elif a == cache_slot
         __na_mov_reg code 12 0
-      elif a == na.st_slot && na.st_reg >= 0
-        if na.st_reg == 31
-          arm64_movz code 12 0 0
-        else
-          __na_mov_reg code 12 na.st_reg
-        end
       elif (const_seen[a] == const_gen || const_seen[a] == (-1))
         arm64_mov_imm64 code 12 const_val[a]
       else
-        __na_load_sp code 12 slot_off[a]
+        cfr = __na_st_find na a
+        if cfr >= 0
+          if cfr == 31
+            arm64_movz code 12 0 0
+          else
+            __na_mov_reg code 12 cfr
+          end
+        else
+          __na_load_sp code 12 slot_off[a]
+        end
       end
       nreg = if b < 8 then b else 8 end
       ai = nreg - 1
       while ai >= 0
         __na_load_arg na ai ai arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+        __na_st_inval_reg na ai
         ai -= 1
       end
       j_ci_null = bytes_len code
@@ -21174,14 +21508,27 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         __na_mov_reg code dest_reg 0
       end
       cache_slot = (-1)
-      __na_st_clear na
+      __na_st_clear_caller na
       emit_store_res = 1
     end
 
     if is_const_res != 0
       if fuse_ret != 0
         arm64_mov_imm64 code 0 c_res
-        is_last_ret = if eff_idx + 1 == n_insns && is_target[n_insns] == 0 then 1 else 0 end
+        is_last_ret = 0
+        if em_phase == 0 && is_target[n_insns] == 0
+          if eff_idx + 1 == n_insns
+            is_last_ret = 1
+          elif eff_idx + 1 < n_insns
+            lr_i = eff_idx + 1
+            lr_ok = 1
+            while lr_i < n_insns
+              if dead_sc[lr_i] == 0 || is_target[lr_i] != 0; lr_ok = 0; break; end
+              lr_i += 1
+            end
+            if lr_ok != 0; is_last_ret = 1; end
+          end
+        end
         __na_emit_ret code ret_fix frameless_zero is_last_ret
         last_was_term = 1
         pc += 4
@@ -21200,7 +21547,19 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
             const_seen[eff_dst] = const_gen
             const_val[eff_dst] = c_res
           end
-          if dest_reg != 0
+          if fwd_spill_reg > 0 && dest_reg == fwd_spill_reg
+            __na_st_inval_reg na fwd_spill_reg
+            __na_st_inval_slot na eff_dst
+            if c_res == 0
+              __na_store_sp code 31 slot_off[eff_dst]
+              __na_st_set na eff_dst 31
+            else
+              arm64_mov_imm64 code fwd_spill_reg c_res
+              __na_store_sp code fwd_spill_reg slot_off[eff_dst]
+              __na_st_set na eff_dst fwd_spill_reg
+            end
+            if cache_slot == eff_dst; cache_slot = (-1); end
+          elif dest_reg != 0
             arm64_mov_imm64 code dest_reg c_res
             __na_st_inval_reg na dest_reg
             __na_st_inval_slot na eff_dst
@@ -21220,6 +21579,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
               __na_st_inval_slot na eff_dst
             elif c_res == 0
               __na_store_sp code 31 slot_off[eff_dst]
+              __na_st_inval_slot na eff_dst
               __na_st_set na eff_dst 31
               if cache_slot == eff_dst
                 cache_slot = (-1)
@@ -21240,7 +21600,20 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
       end
     elif emit_store_res != 0
       if fuse_ret != 0
-        is_last_ret = if eff_idx + 1 == n_insns && is_target[n_insns] == 0 then 1 else 0 end
+        is_last_ret = 0
+        if em_phase == 0 && is_target[n_insns] == 0
+          if eff_idx + 1 == n_insns
+            is_last_ret = 1
+          elif eff_idx + 1 < n_insns
+            lr_i = eff_idx + 1
+            lr_ok = 1
+            while lr_i < n_insns
+              if dead_sc[lr_i] == 0 || is_target[lr_i] != 0; lr_ok = 0; break; end
+              lr_i += 1
+            end
+            if lr_ok != 0; is_last_ret = 1; end
+          end
+        end
         __na_emit_ret code ret_fix frameless_zero is_last_ret
         last_was_term = 1
         pc += 4
@@ -21260,7 +21633,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
             u32_gen[eff_dst] = 0
           end
         end
-        if dest_reg != 0
+        if fwd_spill_reg > 0 && dest_reg == fwd_spill_reg
+          __na_st_inval_reg na fwd_spill_reg
+          __na_st_inval_slot na eff_dst
+          __na_store_sp code fwd_spill_reg slot_off[eff_dst]
+          __na_st_set na eff_dst fwd_spill_reg
+          if cache_slot == eff_dst; cache_slot = (-1); end
+        elif dest_reg != 0
           __na_st_inval_reg na dest_reg
           __na_st_inval_slot na eff_dst
         else
@@ -21297,6 +21676,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         end
         ki_nn += 1
       end
+    end
+
+    if ret_hoist_extra > 0
+      pc += 4; idx += 1
+      pc_offs[idx] = bytes_len code
+    elif ret_hoist_extra < 0
+      pc -= 4; idx -= 1
     end
 
     pc += 4
@@ -21457,6 +21843,11 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
 
 fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, trace_mode, profile_id) effects(read,write,alloc,trap)
   na = alloc __UNative
+  na.fwd_slot = array i64 32
+  na.fwd_mask = 0
+  na.fwd_safe_mask = 0x8FF8E1FE
+  na.fwd_dead_mask = 0
+  na.fwd_cur_mask = 0
   na.code = bytes_new 65536
   na.data = bytes_new 4096
   na.const_doff = vec_new 16
