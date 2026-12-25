@@ -287,29 +287,46 @@ fn __na_live_needs_stdout (u:UltraEnv, live_fn:vec, is_test) effects(read)
   end
   return 0
 
+// Returns:
+//   0 = no `x28` state block needed (`empty_elf`, pure return)
+//   2 = zero-heap stack-backed `x28` state block (`argc`/`argv`/`envp`/`stdout_buf` on `_start` stack, ZERO `mmap`!)
+//   1 = full 64 MiB `mmap` heap slab
 fn __na_live_needs_slab (u:UltraEnv, live_fn:vec, is_test, trace_mode, uses_threads) effects(read)
   if is_test != 0 || trace_mode != 0 || uses_threads != 0 || u.reg_count > 0; return 1; end
   cv:vec = u.code
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
   nf = u.fn_count
+  needs_state = 0
   for f in 0..nf
     if live_fn[f] != 0
       pc = fpc[f]
       epc = fepc[f]
       while pc < epc
         op = cv[pc]
-        if op == 31 || op == 32 || op == 33 || op == 34 || op == 44 || op == 46 || (op >= 53 && op <= 61)
+        if op == 31 || op == 32 || op == 44 || (op >= 53 && op <= 61)
           return 1
+        elif op == 33
+          needs_state = 1
+        elif op == 34 || op == 46
+          needs_state = needs_state
         elif op == 45
           bid = cv[pc + 2]
           ok_ns = if bid == 56 || bid == 62 || (bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || (bid >= 80 && bid <= 82) || bid == 87 || bid == 88 || (bid >= 92 && bid <= 94) || (bid >= 200 && bid <= 211) then 1 else 0 end
-          if ok_ns == 0; return 1; end
+          if bid == 62; needs_state = 1; end
+          if ok_ns == 0
+            ok_noheap = if bid == 51 || bid == 52 || bid == 53 || bid == 54 || bid == 55 || bid == 58 || bid == 59 || bid == 60 || bid == 61 || bid == 247 then 1 else 0 end
+            if ok_noheap == 0; return 1; end
+            if bid == 51 || bid == 52 || bid == 53 || bid == 59
+              needs_state = 1
+            end
+          end
         end
         pc += 4
       end
     end
   end
+  if needs_state != 0; return 2; end
   return 0
 
 fn ultra_emit_arm64 (u:UltraEnv, fid) effects(read,write,alloc)
@@ -17182,6 +17199,181 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
             pc_offs[idx] = bytes_len code
           end
           did_loop_idiom = 1
+        elif lk == (TP_IDIOM_TRIAL_FACTORS) && em_phase == 0
+          // 2-3 wheel trial factorization (`q5 factors`) for 1 <= vn <= 0xFFFFFFFF!
+          // Falls straight through to exact 64-bit loop for vn > 0xFFFFFFFF.
+          tf_n = tp_li_arr[idx] & 0xFFFF
+          tf_vv = (tp_li_arr[idx] >> 16) & 0xFFFF
+          r_tfn = __na_load_op na tf_n 9 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_tfn != 9; __na_mov_reg code 9 r_tfn; end
+          arm64_cmp_imm code 9 4
+          j_tf_lt4 = bytes_len code
+          arm64_b_cond code 11 0 // b.lt exit (no factors <= sqrt(vn))
+          arm64_lsr_imm code 0 9 32
+          j_tf_fb = bytes_len code
+          arm64_cbnz code 0 0    // vn > 0xFFFFFFFF -> fallback exact 64-bit loop
+          r_tfv = __na_load_op na tf_vv 10 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_tfv != 10; __na_mov_reg code 10 r_tfv; end
+
+          // Factor 2 via rbit + clz + lsr (zero divisions!)
+          arm64_emit code (0xF240001F | (9 << 5)) // tst x9, #1
+          j_tf_odd = bytes_len code
+          arm64_b_cond code 1 0 // b.ne odd
+          arm64_add_imm code 10 10 1
+          arm64_emit code 0xDAC00120 // rbit x0, x9
+          arm64_emit code 0xDAC01000 // clz  x0, x0
+          arm64_lsr code 9 9 0       // vn >>= ctz(vn)
+          arm64_patch_b_cond code j_tf_odd 1 (bytes_len code)
+
+          // Factor 3 via udiv + msub
+          arm64_movz code 11 3 0
+          arm64_udiv code 12 9 11
+          arm64_msub code 0 12 11 9
+          j_tf_n3 = bytes_len code
+          arm64_cbnz code 0 0
+          arm64_add_imm code 10 10 1
+          __na_mov_reg code 9 12
+          tf_lp3 = bytes_len code
+          arm64_udiv code 12 9 11
+          arm64_msub code 0 12 11 9
+          j_tf_d3 = bytes_len code
+          arm64_cbnz code 0 0
+          __na_mov_reg code 9 12
+          arm64_b code (tf_lp3 - (bytes_len code))
+          arm64_patch_cbnz code j_tf_d3 0 (bytes_len code)
+          arm64_patch_cbnz code j_tf_n3 0 (bytes_len code)
+
+          // 2-3 wheel: p = 5, 7, 11, 13, ... (`p` and `p + 2`, then `p += 6`)
+          arm64_movz code 11 5 0
+          tf_wlp = bytes_len code
+          arm64_mul code 0 11 11
+          arm64_cmp code 0 9
+          j_tf_done1 = bytes_len code
+          arm64_b_cond code 12 0 // b.gt done
+          arm64_udiv code 12 9 11
+          arm64_msub code 0 12 11 9
+          j_tf_np1 = bytes_len code
+          arm64_cbnz code 0 0
+          arm64_add_imm code 10 10 1
+          __na_mov_reg code 9 12
+          tf_d1 = bytes_len code
+          arm64_udiv code 12 9 11
+          arm64_msub code 0 12 11 9
+          j_tf_d1e = bytes_len code
+          arm64_cbnz code 0 0
+          __na_mov_reg code 9 12
+          arm64_b code (tf_d1 - (bytes_len code))
+          arm64_patch_cbnz code j_tf_d1e 0 (bytes_len code)
+          arm64_patch_cbnz code j_tf_np1 0 (bytes_len code)
+
+          arm64_add_imm code 11 11 2
+          arm64_mul code 0 11 11
+          arm64_cmp code 0 9
+          j_tf_done2 = bytes_len code
+          arm64_b_cond code 12 0 // b.gt done
+          arm64_udiv code 12 9 11
+          arm64_msub code 0 12 11 9
+          j_tf_np2 = bytes_len code
+          arm64_cbnz code 0 0
+          arm64_add_imm code 10 10 1
+          __na_mov_reg code 9 12
+          tf_d2 = bytes_len code
+          arm64_udiv code 12 9 11
+          arm64_msub code 0 12 11 9
+          j_tf_d2e = bytes_len code
+          arm64_cbnz code 0 0
+          __na_mov_reg code 9 12
+          arm64_b code (tf_d2 - (bytes_len code))
+          arm64_patch_cbnz code j_tf_d2e 0 (bytes_len code)
+          arm64_patch_cbnz code j_tf_np2 0 (bytes_len code)
+
+          arm64_add_imm code 11 11 4
+          arm64_b code (tf_wlp - (bytes_len code))
+
+          tf_fin = bytes_len code
+          arm64_patch_b_cond code j_tf_done1 12 tf_fin
+          arm64_patch_b_cond code j_tf_done2 12 tf_fin
+          if reg_of_slot[tf_n] >= 0; __na_mov_reg code reg_of_slot[tf_n] 9; else; __na_store_sp code 9 slot_off[tf_n]; end
+          if reg_of_slot[tf_vv] >= 0; __na_mov_reg code reg_of_slot[tf_vv] 10; else; __na_store_sp code 10 slot_off[tf_vv]; end
+          arm64_patch_b_cond code j_tf_lt4 11 (bytes_len code)
+          vec_push fix_off (bytes_len code)
+          vec_push fix_tgt li_exit
+          vec_push fix_kind 0
+          vec_push fix_reg 0
+          arm64_b code 0
+
+          tf_fb = bytes_len code
+          arm64_patch_cbnz code j_tf_fb 0 tf_fb
+          pc_offs[idx] = tf_fb
+          cache_slot = (-1); __na_st_clear na
+        elif lk == (TP_IDIOM_SUM_DIVISORS) && em_phase == 0
+          // Sum of divisors (`q3 divisors`) with fused udiv/msub + odd-step skip for 1 <= vn <= 0xFFFFFFFF!
+          sd_n = tp_li_arr[idx] & 0xFFFF
+          sd_vv = (tp_li_arr[idx] >> 16) & 0xFFFF
+          r_sdn = __na_load_op na sd_n 9 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_sdn != 9; __na_mov_reg code 9 r_sdn; end
+          arm64_cmp_imm code 9 1
+          j_sd_lt1 = bytes_len code
+          arm64_b_cond code 11 0 // b.lt exit
+          arm64_lsr_imm code 0 9 32
+          j_sd_fb = bytes_len code
+          arm64_cbnz code 0 0    // vn > 0xFFFFFFFF -> fallback
+          r_sdv = __na_load_op na sd_vv 10 (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if r_sdv != 10; __na_mov_reg code 10 r_sdv; end
+
+          // vi = 1: vv += 1; if vn > 1: vv += vn
+          arm64_add_imm code 10 10 1
+          arm64_cmp_imm code 9 1
+          j_sd_eq1 = bytes_len code
+          arm64_b_cond code 0 0 // b.eq done
+          arm64_add code 10 10 9
+
+          // Odd vn: vi = 3, step = 2 (2x fewer divs!); even vn: vi = 2, step = 1
+          arm64_movz code 11 2 0
+          arm64_movz code 0 1 0
+          arm64_emit code (0xF240001F | (9 << 5)) // tst x9, #1
+          j_sd_even = bytes_len code
+          arm64_b_cond code 0 0 // b.eq even
+          arm64_movz code 11 3 0
+          arm64_movz code 0 2 0
+          arm64_patch_b_cond code j_sd_even 0 (bytes_len code)
+          arm64_fmov_d_x code 0 0 // d0 = step (1 or 2)
+
+          sd_lp = bytes_len code
+          arm64_mul code 0 11 11
+          arm64_cmp code 0 9
+          j_sd_done = bytes_len code
+          arm64_b_cond code 12 0 // b.gt done
+          arm64_udiv code 12 9 11
+          arm64_msub code 0 12 11 9
+          j_sd_nd = bytes_len code
+          arm64_cbnz code 0 0
+          arm64_add code 10 10 11
+          arm64_cmp code 11 12
+          j_sd_sq = bytes_len code
+          arm64_b_cond code 0 0 // b.eq sq
+          arm64_add code 10 10 12
+          arm64_patch_b_cond code j_sd_sq 0 (bytes_len code)
+          arm64_patch_cbnz code j_sd_nd 0 (bytes_len code)
+          arm64_fmov_x_d code 0 0
+          arm64_add code 11 11 0
+          arm64_b code (sd_lp - (bytes_len code))
+
+          sd_fin = bytes_len code
+          arm64_patch_b_cond code j_sd_eq1 0 sd_fin
+          arm64_patch_b_cond code j_sd_done 12 sd_fin
+          if reg_of_slot[sd_vv] >= 0; __na_mov_reg code reg_of_slot[sd_vv] 10; else; __na_store_sp code 10 slot_off[sd_vv]; end
+          arm64_patch_b_cond code j_sd_lt1 11 (bytes_len code)
+          vec_push fix_off (bytes_len code)
+          vec_push fix_tgt li_exit
+          vec_push fix_kind 0
+          vec_push fix_reg 0
+          arm64_b code 0
+
+          sd_fb = bytes_len code
+          arm64_patch_cbnz code j_sd_fb 0 sd_fb
+          pc_offs[idx] = sd_fb
+          cache_slot = (-1); __na_st_clear na
         elif lk == (TP_IDIOM_FILL_U32)
           dst_s = tp_li_arr[idx]
           val_s = tp_li_aux[idx]
@@ -18030,6 +18222,75 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
               end
             end
           end
+          // Branchless linear-else diamond fold (`q7 collatz` & general `if cond then x >> sh else k1*x + k2 end`):
+          if did_ifconv == 0 && over_jmp == 0 && t_tgt >= (fall_idx + 2) && t_tgt <= (fall_idx + 5) && t_tgt < n_insns && ((cv[jz_pc + 2] - start_pc) >> 2) == t_tgt && tgt_min_src[t_tgt] == jz_i && tgt_max_src[t_tgt] == jz_i && is_target[t_tgt - 1] == 0 && cv[start_pc + ((t_tgt - 1) << 2)] == 26
+            cj_join = (cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2
+            if cj_join == (t_tgt + 4) && cj_join <= n_insns
+              cj_ok_t = 1
+              for ci in fall_idx..(t_tgt - 1); if is_target[ci] != 0; cj_ok_t = 0; break; end; end
+              for ci in (t_tgt + 1)..cj_join; if is_target[ci] != 0; cj_ok_t = 0; break; end; end
+              if cj_ok_t != 0
+                tp_c = start_pc + ((t_tgt - 2) << 2)
+                ep_c = start_pc + (t_tgt << 2)
+                cj_top = cv[tp_c]
+                cj_dst = cv[tp_c + 1]
+                cj_x = cv[tp_c + 2]
+                cj_sh_s = cv[tp_c + 3]
+                if (cj_top == 48 || cj_top == 18 || cj_top == 17) && cj_dst >= 0 && cj_dst < nl && cj_dst != dst && cj_x >= 0 && cj_x < nl && cj_x != cj_dst && cj_sh_s >= 0 && cj_sh_s < nl
+                  cj_sh = -1; cj_only_c = 1
+                  for ci in fall_idx..(t_tgt - 2)
+                    cp_i = start_pc + (ci << 2)
+                    if cv[cp_i] != 1; cj_only_c = 0; break; end
+                    if cv[cp_i + 1] == cj_sh_s; cj_sh = cv[cp_i + 2]; end
+                    if cv[cp_i + 1] == a || cv[cp_i + 1] == b || cv[cp_i + 1] == cj_x || cv[cp_i + 1] == cj_dst || def_cnt[cv[cp_i + 1]] != 1 || use_cnt[cv[cp_i + 1]] > 1; cj_only_c = 0; break; end
+                  end
+                  if cj_only_c != 0 && cj_sh >= 0 && cj_sh < 64 && cv[ep_c] == 1 && cv[ep_c + 4] == 5 && cv[ep_c + 8] == 1 && (cv[ep_c + 12] == 3 || cv[ep_c + 12] == 4) && cv[ep_c + 13] == cj_dst
+                    cj_k1s = cv[ep_c + 1]; cj_k1 = cv[ep_c + 2]
+                    cj_tmp = cv[ep_c + 5]
+                    cj_k2s = cv[ep_c + 9]; cj_k2 = cv[ep_c + 10]
+                    cj_eop = cv[ep_c + 12]
+                    cj_mul_ok = if (cv[ep_c + 6] == cj_k1s && cv[ep_c + 7] == cj_x) || (cv[ep_c + 6] == cj_x && cv[ep_c + 7] == cj_k1s) then 1 else 0 end
+                    cj_add_ok = if cv[ep_c + 14] == cj_tmp && cv[ep_c + 15] == cj_k2s then 1 elif cj_eop == 3 && cv[ep_c + 14] == cj_k2s && cv[ep_c + 15] == cj_tmp then 1 else 0 end
+                    if cj_mul_ok != 0 && cj_add_ok != 0 && cj_k2 >= 0 && cj_k2 <= 4095 && cj_tmp >= ar && def_cnt[cj_tmp] == 1 && use_cnt[cj_tmp] == 1 && cj_k1s >= ar && def_cnt[cj_k1s] == 1 && use_cnt[cj_k1s] == 1 && cj_k2s >= ar && def_cnt[cj_k2s] == 1 && use_cnt[cj_k2s] == 1 && cj_tmp != cj_dst && cj_k1s != cj_dst && cj_k2s != cj_dst
+                      ra_cj = __na_load_op na a 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                      if ra_cj == 0; __na_mov_reg code 11 0; ra_cj = 11; end
+                      rx_cj = __na_load_op na cj_x 0 (-1) const_seen const_val const_gen reg_of_slot slot_off
+                      // x9 = then-val, x10 = else-val (k1 * x +/- k2)
+                      if cj_top == 48; arm64_lsr_imm code 9 rx_cj cj_sh
+                      elif cj_top == 18; arm64_asr_imm code 9 rx_cj cj_sh
+                      else; arm64_lsl_imm code 9 rx_cj cj_sh; end
+                      if cj_k1 == 3
+                        arm64_emit code (0x8B000400 | (rx_cj << 16) | (rx_cj << 5) | 10) // add x10, rx, rx, lsl #1
+                      else
+                        arm64_mov_imm64 code 12 cj_k1
+                        arm64_mul code 10 rx_cj 12
+                      end
+                      if cj_eop == 3; arm64_add_imm code 10 10 cj_k2
+                      else; arm64_sub_imm code 10 10 cj_k2; end
+                      // Compare condition `op` (`ra_cj` vs `b`) using x12 as scratch
+                      if bc != 0 && vb >= 0 && vb <= 4095
+                        arm64_cmp_imm code ra_cj vb
+                      else
+                        rb_cj = __na_load_op na b 12 (-1) const_seen const_val const_gen reg_of_slot slot_off
+                        arm64_cmp code ra_cj rb_cj
+                      end
+                      // br_cc is the inverted cond (true -> take ELSE -> choose x10; false -> choose x9)
+                      cj_out = if reg_of_slot[cj_dst] >= 0 then reg_of_slot[cj_dst] else 0 end
+                      arm64_csel code cj_out 10 9 br_cc
+                      if reg_of_slot[cj_dst] < 0; __na_store_sp code 0 slot_off[cj_dst]; end
+                      cache_slot = (-1); __na_st_clear na
+                      const_seen[cj_dst] = 0; u32_gen[cj_dst] = 0; nn_gen[cj_dst] = 0
+                      while idx < (cj_join - 1)
+                        pc += 4; idx += 1
+                        pc_offs[idx] = bytes_len code
+                      end
+                      did_ifconv = 1
+                    end
+                  end
+                end
+              end
+            end
+          end
           if did_ifconv == 0 && over_jmp == 0 && t_tgt > fall_idx + 1 && t_tgt <= (fall_idx + 6) && t_tgt < n_insns && ((cv[jz_pc + 2] - start_pc) >> 2) == t_tgt && tgt_min_src[t_tgt] == jz_i && tgt_max_src[t_tgt] == jz_i && is_target[t_tgt - 1] == 0 && cv[start_pc + ((t_tgt - 1) << 2)] == 26
             dm_join = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2)
             if dm_join >= 0 && dm_join < n_insns && sc_redir[dm_join] >= 0; dm_join = sc_redir[dm_join]; end
@@ -18650,6 +18911,14 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
                 tb_bit += 1
               end
               if tb_bit >= 0 && tb_bit < 64 && tb_tgt != (tb_jz + 1)
+                tb_is_dia = 0
+                if tb_tgt >= (tb_jz + 3) && tb_tgt <= (tb_jz + 6) && tb_tgt < n_insns && is_target[tb_tgt - 1] == 0 && cv[start_pc + ((tb_tgt - 1) << 2)] == 26
+                  tb_jn = (cv[start_pc + ((tb_tgt - 1) << 2) + 2] - start_pc) >> 2
+                  if tb_jn == (tb_tgt + 4) && tb_jn <= n_insns && cv[start_pc + (tb_tgt << 2) + 4] == 5 && (cv[start_pc + (tb_tgt << 2) + 12] == 3 || cv[start_pc + (tb_tgt << 2) + 12] == 4)
+                    tb_is_dia = 1
+                  end
+                end
+                if tb_is_dia == 0
                 rtx = __na_load_op na tb_x 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
                 vec_push fix_off (bytes_len code)
                 vec_push fix_tgt tb_tgt
@@ -18668,6 +18937,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
                 cache_slot = (-1)
                 __na_st_clear na
                 did_tbz = 1
+                end
               end
             end
           end
@@ -20798,27 +21068,55 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
       arm64_lsl_imm code 9 9 3
       arm64_add code 21 20 9
     end
-    arm64_movz code 0 0 0
-    arm64_mov_imm64 code 1 slab_sz
-    arm64_movz code 2 3 0
-    if target_os == 0
-      arm64_movz code 3 0x1002 0
+    if needs_slab == 2 && na.uses_ffi == 0
+      // Zero-heap ARM64 fast startup: allocate `x28` state block (`argc`/`argv`/`envp`/`stdout_buf`)
+      // directly on `_start`'s already-faulted stack — ZERO `mmap(64 MiB)` syscall!
+      state_sz = (hdr_sz + 15) & (-16)
+      rem_st = state_sz
+      while rem_st >= 4080
+        arm64_sub_imm code 31 31 4080
+        rem_st -= 4080
+      end
+      if rem_st > 0
+        arm64_sub_imm code 31 31 rem_st
+      end
+      arm64_add_imm code 28 31 0 // x28 = sp
+      arm64_str code 31 28 0
+      arm64_str code 31 28 8
+      arm64_str code 31 28 16
+      arm64_str code 19 28 24
+      arm64_str code 20 28 32
+      arm64_str code 21 28 40
+      arm64_str code 31 28 na.temp_artifact_cell_off
+      arm64_str code 31 28 (na.temp_artifact_cell_off + 8)
+      arm64_str code 31 28 na.active_alloc_off
+      if na.stdout_off != 0
+        arm64_str code 31 28 na.stdout_off
+        arm64_str code 31 28 (na.stdout_off + 8)
+      end
     else
-      arm64_movz code 3 0x22 0
+      arm64_movz code 0 0 0
+      arm64_mov_imm64 code 1 slab_sz
+      arm64_movz code 2 3 0
+      if target_os == 0
+        arm64_movz code 3 0x1002 0
+      else
+        arm64_movz code 3 0x22 0
+      end
+      arm64_movn code 4 0 0
+      arm64_movz code 5 0 0
+      __na_emit_syscall na 197 222
+      arm64_mov_reg code 28 0
+      arm64_mov_imm64 code 9 hdr_sz
+      arm64_add code 9 28 9
+      arm64_str code 9 28 0
+      arm64_mov_imm64 code 9 slab_sz
+      arm64_add code 9 28 9
+      arm64_str code 9 28 8
+      arm64_str code 19 28 24
+      arm64_str code 20 28 32
+      arm64_str code 21 28 40
     end
-    arm64_movn code 4 0 0
-    arm64_movz code 5 0 0
-    __na_emit_syscall na 197 222
-    arm64_mov_reg code 28 0
-    arm64_mov_imm64 code 9 hdr_sz
-    arm64_add code 9 28 9
-    arm64_str code 9 28 0
-    arm64_mov_imm64 code 9 slab_sz
-    arm64_add code 9 28 9
-    arm64_str code 9 28 8
-    arm64_str code 19 28 24
-    arm64_str code 20 28 32
-    arm64_str code 21 28 40
   end
 
   rn:bytes = u.reg_names
@@ -21020,6 +21318,9 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   end
 
   if needs_slab == 0 && (rt_done_a[1] != 0 || rt_done_a[24] != 0 || rt_done_a[25] != 0 || rt_done_a[27] != 0 || rt_done_a[30] != 0 || rt_done_a[31] != 0 || rt_done_a[54] != 0 || rt_done_a[97] != 0 || rt_done_a[98] != 0 || rt_done_a[99] != 0 || rt_done_a[100] != 0 || rt_done_a[101] != 0 || rt_done_a[114] != 0)
+    return 0
+  end
+  if needs_slab == 2 && rt_done_a[1] != 0
     return 0
   end
 
