@@ -1,0 +1,481 @@
+// UltraLang Pure Standard Library: pkg/lock (RFD 0039)
+// Canonical sorted JSON `ultra.lock` reader/writer, entry lookup, `ultra mod verify`, and `--frozen` check.
+
+use std/json
+use ./version
+use ./manifest
+use ./cache
+
+const PKG_LOCK_SCHEMA_VERSION = 1
+
+struct PkgLockEntry
+  key: bytes
+  mod_path: bytes
+  version: bytes
+  h1: bytes
+  sha256: bytes
+  source: bytes
+end
+
+struct PkgLock
+  ok: i64
+  schema_version: i64
+  entries: vec
+  err: bytes
+end
+
+fn _pl_clone (s: bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new (if s == 0 then 1 else ((bytes_len s) + 1) end)
+  if s != 0 && (bytes_len s) > 0
+    bytes_push out s
+  end
+  return out
+end
+
+fn _pl_eq_str (b: bytes, s_lit) -> i64 effects(read)
+  if b == 0; return 0; end
+  return str_eq (bytes_as_ptr b) (bytes_len b) s_lit (str_len s_lit)
+end
+
+fn _pl_bytes_eq (a: bytes, b: bytes) -> i64 effects(read)
+  if a == 0 && b == 0; return 1; end
+  if a == 0 || b == 0; return 0; end
+  la = bytes_len a
+  lb = bytes_len b
+  if la != lb; return 0; end
+  if la == 0; return 1; end
+  return mem_eq (bytes_as_ptr a) (bytes_as_ptr b) la
+end
+
+fn _pl_bytes_cmp (a: bytes, b: bytes) -> i64 effects(read)
+  la = bytes_len a
+  lb = bytes_len b
+  n = if la < lb then la else lb end
+  for i in 0..n
+    ca = a[i]
+    cb = b[i]
+    if ca < cb; return -1; end
+    if ca > cb; return 1; end
+  end
+  if la < lb; return -1; end
+  if la > lb; return 1; end
+  return 0
+end
+
+fn _pl_is_hex64 (s: bytes) -> i64 effects(read)
+  if s == 0 || (bytes_len s) != 64; return 0; end
+  for i in 0..64
+    c = s[i]
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
+      return 0
+    end
+  end
+  return 1
+end
+
+fn _pl_make_key (mod_path: bytes, version: bytes) -> bytes effects(read,write,alloc)
+  k = bytes_new ((bytes_len mod_path) + (bytes_len version) + 2)
+  bytes_push k mod_path
+  bytes_push_u8 k '@'
+  bytes_push k version
+  return k
+end
+
+fn _pl_obj_key (doc: JsonDoc, src: bytes, cid: i64) -> bytes effects(read,write,alloc)
+  koff = vec_get doc.key_off cid
+  klen = vec_get doc.key_len cid
+  out = bytes_new (klen + 2)
+  if klen <= 0; return out; end
+  has_esc = 0
+  for i in 0..klen
+    if src[koff + i] == '\\'; has_esc = 1; break; end
+  end
+  if has_esc == 0
+    for i in 0..klen
+      bytes_push_u8 out src[koff + i]
+    end
+    return out
+  end
+  quoted = bytes_new (klen + 4)
+  bytes_push_u8 quoted '"'
+  for i in 0..klen
+    bytes_push_u8 quoted src[koff + i]
+  end
+  bytes_push_u8 quoted '"'
+  qd: JsonDoc = json_parse (bytes_as_ptr quoted) (bytes_len quoted)
+  if (json_ok qd) != 0
+    json_as_str qd (json_root qd) out
+  end
+  return out
+end
+
+fn _pl_new_err (msg: bytes) -> PkgLock effects(read,write,alloc)
+  lk = alloc PkgLock
+  lk.ok = 0
+  lk.schema_version = 0
+  lk.entries = vec_new 1
+  lk.err = msg
+  return lk
+end
+
+fn pkg_lock_new () -> PkgLock effects(read,write,alloc)
+  lk = alloc PkgLock
+  lk.ok = 1
+  lk.schema_version = PKG_LOCK_SCHEMA_VERSION
+  lk.entries = vec_new 16
+  lk.err = bytes_new 1
+  return lk
+end
+
+// Sorts `lk.entries` lexicographically by `entry.key` (`<mod>@<ver>`).
+fn _pl_sort_entries (lk: PkgLock) -> i64 effects(read,write)
+  es: vec = lk.entries
+  n = vec_len es
+  for i in 1..n
+    cur: PkgLockEntry = es[i]
+    j = i - 1
+    while j >= 0
+      prev: PkgLockEntry = es[j]
+      if (_pl_bytes_cmp prev.key cur.key) > 0
+        es[j + 1] = es[j]
+        j -= 1
+      else
+        break
+      end
+    end
+    es[j + 1] = cur
+  end
+  return 0
+end
+
+// Inserts or updates a lock entry and keeps `lk.entries` sorted by `<mod>@<ver>`.
+// Returns 1 on success, 0 on invalid fields.
+fn pkg_lock_set (lk: PkgLock, mod_path: bytes, version: bytes, h1: bytes, sha256: bytes, source: bytes) -> i64 effects(read,write,alloc)
+  if lk == 0 || (pkg_validate_mod_path mod_path) == 0; return 0; end
+  pv = pkg_ver_parse version
+  if pv.ok == 0; return 0; end
+  if (pkg_validate_h1 h1) == 0 || (_pl_is_hex64 sha256) == 0 || source == 0 || (bytes_len source) == 0
+    return 0
+  end
+  key = _pl_make_key mod_path version
+  es: vec = lk.entries
+  n = vec_len es
+  for i in 0..n
+    e: PkgLockEntry = es[i]
+    if (_pl_bytes_eq e.key key) != 0
+      e.h1 = _pl_clone h1
+      e.sha256 = _pl_clone sha256
+      e.source = _pl_clone source
+      return 1
+    end
+  end
+  ne = alloc PkgLockEntry
+  ne.key = key
+  ne.mod_path = _pl_clone mod_path
+  ne.version = _pl_clone version
+  ne.h1 = _pl_clone h1
+  ne.sha256 = _pl_clone sha256
+  ne.source = _pl_clone source
+  vec_push es ne
+  _pl_sort_entries lk
+  return 1
+end
+
+// Finds an exact `(mod_path, version)` lock entry, or returns 0 if absent.
+fn pkg_lock_find (lk: PkgLock, mod_path: bytes, version: bytes) -> PkgLockEntry effects(read,write,alloc)
+  if lk == 0 || lk.ok == 0 || mod_path == 0 || version == 0; return 0; end
+  key = _pl_make_key mod_path version
+  es: vec = lk.entries
+  n = vec_len es
+  for i in 0..n
+    e: PkgLockEntry = es[i]
+    if (_pl_bytes_eq e.key key) != 0
+      return e
+    end
+  end
+  return 0
+end
+
+// Finds the first lock entry matching `mod_path` (any version), or returns 0 if absent.
+fn pkg_lock_find_mod (lk: PkgLock, mod_path: bytes) -> PkgLockEntry effects(read)
+  if lk == 0 || lk.ok == 0 || mod_path == 0; return 0; end
+  es: vec = lk.entries
+  n = vec_len es
+  for i in 0..n
+    e: PkgLockEntry = es[i]
+    if (_pl_bytes_eq e.mod_path mod_path) != 0
+      return e
+    end
+  end
+  return 0
+end
+
+// Parses and strictly validates an `ultra.lock` JSON document.
+fn pkg_lock_parse (src: bytes, file_label: bytes) -> PkgLock effects(read,write,alloc)
+  fl = if file_label != 0 && (bytes_len file_label) > 0 then file_label else fmt "ultra.lock" end
+  if src == 0 || (bytes_len src) == 0
+    return _pl_new_err (fmt "{fl}: empty lockfile")
+  end
+  doc: JsonDoc = json_parse (bytes_as_ptr src) (bytes_len src)
+  if (json_ok doc) == 0
+    return _pl_new_err (fmt "{fl}: invalid JSON syntax")
+  end
+  root = json_root doc
+  if (json_kind doc root) != (JSON_OBJ)
+    return _pl_new_err (fmt "{fl}: root value must be a JSON object")
+  end
+
+  lk = pkg_lock_new
+  has_sv = 0
+  has_pkgs = 0
+
+  cnt = vec_get doc.child_count root
+  cstart = vec_get doc.child_start root
+  for i in 0..cnt
+    cid = vec_get doc.children (cstart + i)
+    key = _pl_obj_key doc src cid
+    if (_pl_eq_str key "schema_version") != 0
+      if (json_kind doc cid) != (JSON_NUM)
+        return _pl_new_err (fmt "{fl}: field 'schema_version': must be integer 1")
+      end
+      sv = json_as_i64 doc cid -1
+      if sv != PKG_LOCK_SCHEMA_VERSION
+        return _pl_new_err (fmt "{fl}: field 'schema_version': unsupported version {sv} (expected 1)")
+      end
+      lk.schema_version = sv
+      has_sv = 1
+    elif (_pl_eq_str key "packages") != 0
+      if (json_kind doc cid) != (JSON_OBJ)
+        return _pl_new_err (fmt "{fl}: field 'packages': must be an object")
+      end
+      has_pkgs = 1
+      pcnt = vec_get doc.child_count cid
+      pstart = vec_get doc.child_start cid
+      seen = map_new
+      for j in 0..pcnt
+        pcid = vec_get doc.children (pstart + j)
+        pkey = _pl_obj_key doc src pcid
+        if (map_has seen (bytes_as_ptr pkey) (bytes_len pkey)) != 0
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': duplicate entry")
+        end
+        map_set_i64 seen (bytes_as_ptr pkey) (bytes_len pkey) 1
+
+        // Split `<mod_path>@<version>` at '@'.
+        at_i = -1
+        pl = bytes_len pkey
+        for k in 0..pl
+          if pkey[k] == '@'; at_i = k; break; end
+        end
+        if at_i <= 0 || at_i + 1 >= pl
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': key must be '<module>@<version>'")
+        end
+        mpath = bytes_new (at_i + 1)
+        for k in 0..at_i; bytes_push_u8 mpath pkey[k]; end
+        ver = bytes_new (pl - at_i)
+        for k in (at_i + 1)..pl; bytes_push_u8 ver pkey[k]; end
+        if (pkg_validate_mod_path mpath) == 0
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': invalid module path '{mpath}'")
+        end
+        pv = pkg_ver_parse ver
+        if pv.ok == 0
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': {pv.err}")
+        end
+
+        if (json_kind doc pcid) != (JSON_OBJ)
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': entry must be an object")
+        end
+        ecnt = vec_get doc.child_count pcid
+        estart = vec_get doc.child_start pcid
+        eh1 = bytes_new 64
+        esha = bytes_new 68
+        esrc = bytes_new 128
+        got_h1 = 0
+        got_sha = 0
+        got_src = 0
+        for k in 0..ecnt
+          ecid = vec_get doc.children (estart + k)
+          ek = _pl_obj_key doc src ecid
+          if (_pl_eq_str ek "h1") != 0
+            if (json_kind doc ecid) != (JSON_STR) || (json_as_str doc ecid eh1) == 0 || (pkg_validate_h1 eh1) == 0
+              return _pl_new_err (fmt "{fl}: field 'packages.{pkey}.h1': invalid h1 hash")
+            end
+            got_h1 = 1
+          elif (_pl_eq_str ek "sha256") != 0
+            if (json_kind doc ecid) != (JSON_STR) || (json_as_str doc ecid esha) == 0 || (_pl_is_hex64 esha) == 0
+              return _pl_new_err (fmt "{fl}: field 'packages.{pkey}.sha256': must be 64 lowercase hex chars")
+            end
+            got_sha = 1
+          elif (_pl_eq_str ek "source") != 0
+            if (json_kind doc ecid) != (JSON_STR) || (json_as_str doc ecid esrc) == 0 || (bytes_len esrc) == 0
+              return _pl_new_err (fmt "{fl}: field 'packages.{pkey}.source': must be a non-empty string")
+            end
+            got_src = 1
+          else
+            return _pl_new_err (fmt "{fl}: field 'packages.{pkey}.{ek}': unknown lock entry field")
+          end
+        end
+        if got_h1 == 0
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': missing required 'h1'")
+        end
+        if got_sha == 0
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': missing required 'sha256'")
+        end
+        if got_src == 0
+          return _pl_new_err (fmt "{fl}: field 'packages.{pkey}': missing required 'source'")
+        end
+        pkg_lock_set lk mpath ver eh1 esha esrc
+      end
+    else
+      return _pl_new_err (fmt "{fl}: field '{key}': unknown top-level field")
+    end
+  end
+
+  if has_sv == 0
+    return _pl_new_err (fmt "{fl}: field 'schema_version': missing required field")
+  end
+  if has_pkgs == 0
+    return _pl_new_err (fmt "{fl}: field 'packages': missing required field")
+  end
+  return lk
+end
+
+fn pkg_lock_read (path: bytes) -> PkgLock effects(read,write,alloc,io)
+  if path == 0 || (bytes_len path) == 0
+    return _pl_new_err (fmt "ultra.lock: empty path")
+  end
+  src = file_read (bytes_as_ptr path) (bytes_len path)
+  if src == 0
+    return _pl_new_err (fmt "{path}: unable to read file")
+  end
+  return pkg_lock_parse src path
+end
+
+// Formats `lk` as canonical sorted 2-space JSON with trailing newline (byte-for-byte deterministic).
+fn pkg_lock_format (lk: PkgLock) -> bytes effects(read,write,alloc)
+  _pl_sort_entries lk
+  out = bytes_new 512
+  bytes_push out "{\n  \"schema_version\": "
+  bytes_push_i64 out lk.schema_version
+  bytes_push out ",\n  \"packages\": {"
+  es: vec = lk.entries
+  n = vec_len es
+  if n > 0
+    bytes_push_u8 out '\n'
+    for i in 0..n
+      e: PkgLockEntry = es[i]
+      if i > 0; bytes_push out ",\n"; end
+      bytes_push out "    "
+      json_write_str out (bytes_as_ptr e.key) (bytes_len e.key)
+      bytes_push out ": {\n      \"h1\": "
+      json_write_str out (bytes_as_ptr e.h1) (bytes_len e.h1)
+      bytes_push out ",\n      \"sha256\": "
+      json_write_str out (bytes_as_ptr e.sha256) (bytes_len e.sha256)
+      bytes_push out ",\n      \"source\": "
+      json_write_str out (bytes_as_ptr e.source) (bytes_len e.source)
+      bytes_push out "\n    }"
+    end
+    bytes_push out "\n  "
+  end
+  bytes_push out "}\n}\n"
+  return out
+end
+
+fn pkg_lock_write (lk: PkgLock, path: bytes) -> i64 effects(read,write,alloc,io)
+  if lk == 0 || lk.ok == 0 || path == 0 || (bytes_len path) == 0; return 0; end
+  data = pkg_lock_format lk
+  rc = file_write (bytes_as_ptr path) (bytes_len path) (bytes_as_ptr data) (bytes_len data)
+  return if rc >= 0 then 1 else 0 end
+end
+
+// Verifies `std` (if `std_h1` non-empty) and every entry in `lk` against `<cache_dir>/src/h1/<hex>` (`ultra mod verify`).
+// Returns 1 if all hashes match, 0 on any missing/tampered package (populates `err_out`).
+fn pkg_cache_verify_lock (cache_dir: bytes, lk: PkgLock, std_h1: bytes, err_out: bytes) -> i64 effects(read,write,alloc,io,trap)
+  if std_h1 != 0 && (bytes_len std_h1) > 0
+    sdir = pkg_cache_src_dir cache_dir std_h1
+    if (bytes_len sdir) == 0 || (pkg_cache_verify_dir sdir std_h1 err_out) == 0
+      return 0
+    end
+  end
+  if lk == 0 || lk.ok == 0
+    bytes_clear err_out
+    bytes_push err_out (fmt "invalid lockfile")
+    return 0
+  end
+  es: vec = lk.entries
+  n = vec_len es
+  for i in 0..n
+    e: PkgLockEntry = es[i]
+    pdir = pkg_cache_src_dir cache_dir e.h1
+    if (bytes_len pdir) == 0
+      bytes_clear err_out
+      bytes_push err_out (fmt "invalid h1 hash for {e.key}")
+      return 0
+    end
+    if (path_stat (bytes_as_ptr pdir) (bytes_len pdir)) != -2
+      bytes_clear err_out
+      bytes_push err_out (fmt "missing cached package {e.key} at '{pdir}'")
+      return 0
+    end
+    if (pkg_cache_verify_dir pdir e.h1 err_out) == 0
+      return 0
+    end
+  end
+  return 1
+end
+
+fn _pl_find_replace_idx (m: PkgManifest, mod_path: bytes) -> i64 effects(read)
+  nr = vec_len m.rep_orig
+  for i in 0..nr
+    ro: bytes = m.rep_orig[i]
+    if (_pl_bytes_eq ro mod_path) != 0; return i; end
+  end
+  return -1
+end
+
+// Enforces `--frozen`: checks that `ultra.json` requirements match `ultra.lock` (accounting for main-module
+// local and fork `replace` entries), AND verifies `std_h1` + every locked package's `h1:` hash in `cache_dir`.
+// Returns 1 on pass, 0 on drift/missing/tamper (populates `err_out`).
+fn pkg_lock_check_frozen (m: PkgManifest, lk: PkgLock, cache_dir: bytes, std_h1: bytes, err_out: bytes) -> i64 effects(read,write,alloc,io,trap)
+  if m == 0 || m.ok == 0
+    bytes_clear err_out
+    bytes_push err_out (fmt "frozen: invalid manifest")
+    return 0
+  end
+  if lk == 0 || lk.ok == 0
+    bytes_clear err_out
+    bytes_push err_out (fmt "frozen: invalid lockfile")
+    return 0
+  end
+
+  nreq = vec_len m.req_mods
+  for i in 0..nreq
+    rm: bytes = m.req_mods[i]
+    rv: bytes = m.req_vers[i]
+    ri = _pl_find_replace_idx m rm
+    eff_mod = rm
+    eff_ver = rv
+    if ri >= 0
+      if m.rep_is_local[ri] != 0
+        // Local path replace does not require a lock entry.
+        continue
+      end
+      eff_mod = m.rep_path[ri]
+      eff_ver = m.rep_ver[ri]
+    end
+    // Must exist in lockfile with version >= required minimum (MVS may select higher version from transitive dep).
+    le = pkg_lock_find_mod lk eff_mod
+    if le == 0
+      bytes_clear err_out
+      bytes_push err_out (fmt "frozen: manifest requires {eff_mod}@{eff_ver}, missing from ultra.lock")
+      return 0
+    end
+    cmp = pkg_ver_cmp_str le.version eff_ver
+    if cmp < 0
+      bytes_clear err_out
+      bytes_push err_out (fmt "frozen: ultra.lock pins {eff_mod}@{le.version}, below manifest requirement {eff_ver}")
+      return 0
+    end
+  end
+
+  return pkg_cache_verify_lock cache_dir lk std_h1 err_out
+end

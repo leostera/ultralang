@@ -1,0 +1,189 @@
+// Tests for lib/pkg/manifest.ultra & lib/pkg/lock.ultra:
+// ultra.json validation, error reporting (file + field), canonical lockfile stable re-write.
+
+use pkg/manifest
+use pkg/lock
+
+fn _tml_eq (a: bytes, lit) -> i64 effects(read)
+  if a == 0; return 0; end
+  return str_eq (bytes_as_ptr a) (bytes_len a) lit (str_len lit)
+end
+
+fn _tml_has (a: bytes, sub) -> i64 effects(read)
+  if a == 0; return 0; end
+  return if (mem_find (bytes_as_ptr a) (bytes_len a) sub (str_len sub)) >= 0 then 1 else 0 end
+end
+
+test pkg_manifest_module_path_validation
+  assert_eq (pkg_validate_mod_path (fmt "std")) 1
+  assert_eq (pkg_validate_mod_path (fmt "ultralang/cf")) 1
+  assert_eq (pkg_validate_mod_path (fmt "github.com/acme/jsonrpc")) 1
+  assert_eq (pkg_validate_mod_path (fmt "github.com/acme/jsonrpc/v2")) 1
+  assert_eq (pkg_validate_mod_path (fmt "codeberg.org/dev/csvx")) 1
+
+  assert_eq (pkg_validate_mod_path (fmt "")) 0
+  assert_eq (pkg_validate_mod_path (fmt "nodot/owner/repo")) 0
+  assert_eq (pkg_validate_mod_path (fmt "github.com/onlytwo")) 0
+  assert_eq (pkg_validate_mod_path (fmt "github.com/acme/../evil")) 0
+  assert_eq (pkg_validate_mod_path (fmt "/github.com/acme/repo")) 0
+  assert_eq (pkg_validate_mod_path (fmt "github.com/acme/repo/")) 0
+  assert_eq (pkg_validate_mod_path (fmt "ultralang/cf/extra")) 0
+  assert_eq (pkg_validate_mod_path (fmt "github.com/acme/has space")) 0
+end
+
+test pkg_manifest_parse_full_and_roundtrip
+  src = bytes_new 512
+  bytes_push src "{\n"
+  bytes_push src "  \"name\": \"github.com/acme/myapp\",\n"
+  bytes_push src "  \"version\": \"0.91\",\n"
+  bytes_push src "  \"ultra\": \">=0.91\",\n"
+  bytes_push src "  \"requires\": {\n"
+  bytes_push src "    \"ultralang/cf\": \"v0.91\",\n"
+  bytes_push src "    \"github.com/acme/jsonrpc\": \"v1.2.0\"\n"
+  bytes_push src "  },\n"
+  bytes_push src "  \"replace\": {\n"
+  bytes_push src "    \"github.com/acme/jsonrpc\": \"../local-jsonrpc\",\n"
+  bytes_push src "    \"codeberg.org/dev/csvx\": {\"path\": \"github.com/fork/csvx\", \"version\": \"v0.4.2\"}\n"
+  bytes_push src "  },\n"
+  bytes_push src "  \"include\": [\"ultra.json\", \"*.ultra\", \"glue/worker_shim.mjs\"],\n"
+  bytes_push src "  \"exclude\": [\"**/*_test.ultra\", \"tests/**\"],\n"
+  bytes_push src "  \"targets\": [\"wasm\", \"wasi\"],\n"
+  bytes_push src "  \"effects\": [\"read\", \"write\", \"alloc\", \"io\"],\n"
+  bytes_push src "  \"builtin\": false\n"
+  bytes_push src "}\n"
+
+  m = pkg_manifest_parse src (fmt "app/ultra.json")
+  assert_eq m.ok 1
+  assert (_tml_eq m.name "github.com/acme/myapp")
+  assert (_tml_eq m.version "0.91")
+  assert (_tml_eq m.ultra_range ">=0.91")
+  assert_eq (vec_len m.req_mods) 2
+  assert_eq (vec_len m.rep_orig) 2
+  assert_eq m.rep_is_local[0] 1
+  assert_eq m.rep_is_local[1] 0
+  assert (_tml_eq m.rep_path[1] "github.com/fork/csvx")
+  assert (_tml_eq m.rep_ver[1] "v0.4.2")
+  assert_eq (vec_len m.includes) 3
+  assert_eq (vec_len m.excludes) 2
+  assert_eq (pkg_manifest_target_allowed m (fmt "wasm")) 1
+  assert_eq (pkg_manifest_target_allowed m (fmt "wasi")) 1
+  assert_eq (pkg_manifest_target_allowed m (fmt "macos-arm64")) 0
+
+  // Format -> re-parse round-trip
+  formatted = pkg_manifest_format m
+  m2 = pkg_manifest_parse formatted (fmt "formatted.json")
+  assert_eq m2.ok 1
+  assert (_tml_eq m2.name "github.com/acme/myapp")
+  assert_eq (vec_len m2.req_mods) 2
+  assert_eq (vec_len m2.rep_orig) 2
+end
+
+fn _tml_b (lit) -> bytes effects(read,write,alloc)
+  b = bytes_new ((str_len lit) + 1)
+  bytes_push b lit (str_len lit)
+  return b
+end
+
+test pkg_manifest_strict_errors_include_file_and_field
+  // Missing required `name`
+  m1 = pkg_manifest_parse (_tml_b "{\"version\": \"0.1.0\"}") (fmt "bad1/ultra.json")
+  assert_eq m1.ok 0
+  assert (_tml_has m1.err "bad1/ultra.json")
+  assert (_tml_has m1.err "name")
+
+  // Unknown top-level field
+  m2 = pkg_manifest_parse (_tml_b "{\"name\": \"github.com/a/b\", \"bogus\": 123}") (fmt "bad2/ultra.json")
+  assert_eq m2.ok 0
+  assert (_tml_has m2.err "bad2/ultra.json")
+  assert (_tml_has m2.err "bogus")
+
+  // Bad `include` traversal glob
+  m3 = pkg_manifest_parse (_tml_b "{\"name\": \"github.com/a/b\", \"include\": [\"../secret.ultra\"]}") (fmt "bad3/ultra.json")
+  assert_eq m3.ok 0
+  assert (_tml_has m3.err "bad3/ultra.json")
+  assert (_tml_has m3.err "include")
+
+  // `stdlib: true` only allowed on `"name": "std"`
+  m4 = pkg_manifest_parse (_tml_b "{\"name\": \"github.com/a/b\", \"stdlib\": true}") (fmt "bad4/ultra.json")
+  assert_eq m4.ok 0
+  assert (_tml_has m4.err "stdlib")
+
+  // Valid `std` manifest with `stdlib: true` and `builtin: true`
+  m5 = pkg_manifest_parse (_tml_b "{\"name\": \"std\", \"version\": \"0.91\", \"stdlib\": true, \"builtin\": true}") (fmt "lib/ultra.json")
+  assert_eq m5.ok 1
+  assert_eq m5.is_stdlib 1
+  assert_eq m5.is_builtin 1
+  assert_eq (pkg_manifest_target_allowed m5 (fmt "macos-arm64")) 1
+
+  // Unknown target rejected
+  m6 = pkg_manifest_parse (_tml_b "{\"name\": \"github.com/a/b\", \"targets\": [\"pdp11\"]}") (fmt "bad6/ultra.json")
+  assert_eq m6.ok 0
+  assert (_tml_has m6.err "targets")
+end
+
+test pkg_lock_canonical_sorted_and_stable_rewrite
+  lk = pkg_lock_new
+  h1_empty = fmt "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+  sha_a = fmt "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  sha_b = fmt "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+  // Insert in REVERSE order; lockfile must sort lexicographically.
+  assert_eq (pkg_lock_set lk (fmt "ultralang/cf") (fmt "v0.91") h1_empty sha_b (fmt "https://ultra.leostera.dev/pkg/ultralang/cf/@v/v0.91.tar.gz")) 1
+  assert_eq (pkg_lock_set lk (fmt "codeberg.org/dev/csvx") (fmt "v0.4.1") h1_empty sha_a (fmt "https://ultra.leostera.dev/pkg/codeberg.org/dev/csvx/@v/v0.4.1.tar.gz")) 1
+  assert_eq (pkg_lock_set lk (fmt "github.com/acme/jsonrpc") (fmt "v1.2.0") h1_empty sha_b (fmt "https://ultra.leostera.dev/pkg/github.com/acme/jsonrpc/@v/v1.2.0.tar.gz")) 1
+
+  out1 = pkg_lock_format lk
+  lk2 = pkg_lock_parse out1 (fmt "ultra.lock")
+  assert_eq lk2.ok 1
+  assert_eq (vec_len lk2.entries) 3
+  e0: PkgLockEntry = lk2.entries[0]
+  e1: PkgLockEntry = lk2.entries[1]
+  e2: PkgLockEntry = lk2.entries[2]
+  assert (_tml_eq e0.key "codeberg.org/dev/csvx@v0.4.1")
+  assert (_tml_eq e1.key "github.com/acme/jsonrpc@v1.2.0")
+  assert (_tml_eq e2.key "ultralang/cf@v0.91")
+
+  // Re-formatting parsed lockfile must be byte-for-byte identical!
+  out2 = pkg_lock_format lk2
+  assert_eq (bytes_len out1) (bytes_len out2)
+  assert_eq (mem_eq (bytes_as_ptr out1) (bytes_as_ptr out2) (bytes_len out1)) 1
+
+  // Reject malformed lockfiles
+  bad_sv = pkg_lock_parse (_tml_b "{\"schema_version\": 2, \"packages\": {}}") (fmt "ultra.lock")
+  assert_eq bad_sv.ok 0
+  bad_h1 = pkg_lock_parse (_tml_b "{\"schema_version\": 1, \"packages\": {\"github.com/a/b@v1.0.0\": {\"h1\": \"bad\", \"sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"source\": \"https://x\"}}}") (fmt "ultra.lock")
+  assert_eq bad_h1.ok 0
+  bad_sha = pkg_lock_parse (_tml_b "{\"schema_version\": 1, \"packages\": {\"github.com/a/b@v1.0.0\": {\"h1\": \"h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\", \"sha256\": \"short\", \"source\": \"https://x\"}}}") (fmt "ultra.lock")
+  assert_eq bad_sha.ok 0
+end
+
+test pkg_manifest_and_lock_disk_roundtrip
+  ts = clock_ns
+  d = fmt "/tmp/ultra_pkg_ml_{ts}"
+  _ = dir_create (bytes_as_ptr d) (bytes_len d)
+  mf_path = fmt "{d}/ultra.json"
+  lk_path = fmt "{d}/ultra.lock"
+  defer path_remove (bytes_as_ptr d) (bytes_len d)
+  defer path_remove (bytes_as_ptr mf_path) (bytes_len mf_path)
+  defer path_remove (bytes_as_ptr lk_path) (bytes_len lk_path)
+
+  m_src = _tml_b "{\"name\":\"github.com/acme/diskapp\",\"version\":\"0.91\",\"requires\":{\"github.com/acme/lib\":\"v1.0.0\"}}\n"
+  assert_eq (file_write (bytes_as_ptr mf_path) (bytes_len mf_path) (bytes_as_ptr m_src) (bytes_len m_src)) 0
+  m = pkg_manifest_read mf_path
+  assert_eq m.ok 1
+  assert (_tml_eq m.name "github.com/acme/diskapp")
+  assert (_tml_eq m.version "0.91")
+
+  lk = pkg_lock_new
+  assert_eq (pkg_lock_set lk (fmt "github.com/acme/lib") (fmt "v1.0.0") (fmt "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") (fmt "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") (fmt "https://ultra.leostera.dev/pkg/github.com/acme/lib/@v/v1.0.0.tar.gz")) 1
+  assert_eq (pkg_lock_write lk lk_path) 1
+
+  lk2 = pkg_lock_read lk_path
+  assert_eq lk2.ok 1
+  assert_eq (vec_len lk2.entries) 1
+  raw1 = file_read (bytes_as_ptr lk_path) (bytes_len lk_path)
+  assert_eq (pkg_lock_write lk2 lk_path) 1
+  raw2 = file_read (bytes_as_ptr lk_path) (bytes_len lk_path)
+  assert_eq (bytes_len raw1) (bytes_len raw2)
+  assert_eq (mem_eq (bytes_as_ptr raw1) (bytes_as_ptr raw2) (bytes_len raw1)) 1
+end

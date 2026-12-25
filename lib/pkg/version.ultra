@@ -1,0 +1,851 @@
+// UltraLang Pure Standard Library: pkg/version (RFD 0039)
+// Semver + two-part version parsing/comparison (v0.90), CLI selectors (@latest, @v1, @v1.2.3, @<sha>),
+// pseudo-versions, toolchain range matching, and Minimal Version Selection (MVS) with replace & cycle detection.
+
+const PKG_SEL_INVALID = 0
+const PKG_SEL_EXACT   = 1
+const PKG_SEL_LATEST  = 2
+const PKG_SEL_MAJOR   = 3
+const PKG_SEL_MINOR   = 4
+const PKG_SEL_SHA     = 5
+
+const PKG_REP_NONE  = 0
+const PKG_REP_LOCAL = 1
+const PKG_REP_FORK  = 2
+
+struct PkgVersion
+  ok: i64
+  major: i64
+  minor: i64
+  patch: i64
+  is_two_part: i64
+  has_v: i64
+  is_pre: i64
+  is_pseudo: i64
+  pre: bytes
+  raw: bytes
+  err: bytes
+end
+
+struct PkgSelector
+  ok: i64
+  kind: i64
+  major: i64
+  minor: i64
+  ver: PkgVersion
+  sha: bytes
+  raw: bytes
+  err: bytes
+end
+
+struct PkgMvsGraph
+  root_mod: bytes
+  root_ver: bytes
+  edge_from_mod: vec
+  edge_from_ver: vec
+  edge_req_mod: vec
+  edge_req_ver: vec
+  rep_orig: vec
+  rep_path: vec
+  rep_ver: vec
+end
+
+struct PkgMvsResult
+  ok: i64
+  mods: vec
+  vers: vec
+  replace_paths: vec
+  replace_vers: vec
+  replace_kinds: vec
+  err: bytes
+end
+
+fn _pv_clone (s: bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new (if s == 0 then 1 else ((bytes_len s) + 1) end)
+  if s != 0 && (bytes_len s) > 0
+    bytes_push out s
+  end
+  return out
+end
+
+fn _pv_bytes_eq (a: bytes, b: bytes) -> i64 effects(read)
+  if a == 0 && b == 0; return 1; end
+  if a == 0 || b == 0; return 0; end
+  la = bytes_len a
+  lb = bytes_len b
+  if la != lb; return 0; end
+  if la == 0; return 1; end
+  return mem_eq (bytes_as_ptr a) (bytes_as_ptr b) la
+end
+
+fn _pv_bytes_cmp (a: bytes, b: bytes) -> i64 effects(read)
+  if a == 0 && b == 0; return 0; end
+  if a == 0; return -1; end
+  if b == 0; return 1; end
+  la = bytes_len a
+  lb = bytes_len b
+  n = if la < lb then la else lb end
+  for i in 0..n
+    ca = a[i]
+    cb = b[i]
+    if ca < cb; return -1; end
+    if ca > cb; return 1; end
+  end
+  if la < lb; return -1; end
+  if la > lb; return 1; end
+  return 0
+end
+
+fn _pv_is_digit (c: i64) -> i64 effects(pure)
+  return if c >= '0' && c <= '9' then 1 else 0 end
+end
+
+fn _pv_is_hex_lower (c: i64) -> i64 effects(pure)
+  if c >= '0' && c <= '9'; return 1; end
+  if c >= 'a' && c <= 'f'; return 1; end
+  return 0
+end
+
+fn _pv_is_pre_char (c: i64) -> i64 effects(pure)
+  if c >= '0' && c <= '9'; return 1; end
+  if c >= 'a' && c <= 'z'; return 1; end
+  if c >= 'A' && c <= 'Z'; return 1; end
+  if c == '-' || c == '.'; return 1; end
+  return 0
+end
+
+fn _pv_parse_uint (s: bytes, start: i64, end_i: i64, out_val: i64[]) -> i64 effects(read,write)
+  if start >= end_i; return 0; end
+  // Reject leading zero on multi-digit numeric identifiers per semver.
+  if end_i - start > 1 && s[start] == '0'; return 0; end
+  acc = 0
+  for i in start..end_i
+    c = s[i]
+    if (_pv_is_digit c) == 0; return 0; end
+    if acc > 900000000000000000; return 0; end
+    acc = acc * 10 + (c - '0')
+  end
+  out_val[0] = acc
+  return 1
+end
+
+fn _pv_err (raw: bytes, msg: bytes) -> PkgVersion effects(read,write,alloc)
+  v = alloc PkgVersion
+  v.ok = 0
+  v.raw = _pv_clone raw
+  v.pre = bytes_new 1
+  v.err = msg
+  return v
+end
+
+// Checks whether prerelease string `pre` matches `<14-digit-ts>-<12-lower-hex>`.
+fn _pv_is_pseudo_pre (pre: bytes) -> i64 effects(read)
+  if pre == 0 || (bytes_len pre) != 27; return 0; end
+  for i in 0..14
+    if (_pv_is_digit pre[i]) == 0; return 0; end
+  end
+  if pre[14] != '-'; return 0; end
+  for i in 15..27
+    if (_pv_is_hex_lower pre[i]) == 0; return 0; end
+  end
+  return 1
+end
+
+// Parses semver (`[v]MAJOR.MINOR.PATCH[-prerelease][+build]`) or two-part (`[v]MAJOR.MINOR`).
+fn pkg_ver_parse (s: bytes) -> PkgVersion effects(read,write,alloc)
+  if s == 0 || (bytes_len s) == 0
+    return _pv_err s (fmt "empty version")
+  end
+  n = bytes_len s
+  pos = 0
+  has_v = 0
+  if s[0] == 'v'
+    has_v = 1
+    pos = 1
+  end
+  if pos >= n
+    return _pv_err s (fmt "invalid version '{s}': missing digits")
+  end
+
+  // Strip optional +build metadata (validate non-empty ASCII).
+  core_end = n
+  for i in pos..n
+    if s[i] == '+'
+      core_end = i
+      if i + 1 >= n
+        return _pv_err s (fmt "invalid version '{s}': empty build metadata")
+      end
+      for j in (i + 1)..n
+        if (_pv_is_pre_char s[j]) == 0
+          return _pv_err s (fmt "invalid version '{s}': invalid build metadata")
+        end
+      end
+      break
+    end
+  end
+
+  // Split optional -prerelease.
+  pre_start = -1
+  for i in pos..core_end
+    if s[i] == '-'
+      pre_start = i + 1
+      core_end = i
+      break
+    end
+  end
+
+  // Locate dots in core [pos..core_end).
+  d1 = -1
+  d2 = -1
+  for i in pos..core_end
+    if s[i] == '.'
+      if d1 < 0
+        d1 = i
+      elif d2 < 0
+        d2 = i
+      else
+        return _pv_err s (fmt "invalid version '{s}': too many dots")
+      end
+    end
+  end
+  if d1 < 0
+    return _pv_err s (fmt "invalid version '{s}': expected MAJOR.MINOR[.PATCH]")
+  end
+
+  tmp = array i64 1
+  if (_pv_parse_uint s pos d1 tmp) == 0
+    return _pv_err s (fmt "invalid version '{s}': invalid major")
+  end
+  maj = tmp[0]
+
+  min_end = if d2 >= 0 then d2 else core_end end
+  if (_pv_parse_uint s (d1 + 1) min_end tmp) == 0
+    return _pv_err s (fmt "invalid version '{s}': invalid minor")
+  end
+  min = tmp[0]
+
+  pat = 0
+  is_two = 1
+  if d2 >= 0
+    is_two = 0
+    if (_pv_parse_uint s (d2 + 1) core_end tmp) == 0
+      return _pv_err s (fmt "invalid version '{s}': invalid patch")
+    end
+    pat = tmp[0]
+  end
+
+  pre_b = bytes_new 16
+  is_pre = 0
+  if pre_start >= 0
+    // Rebuild prerelease up to '+' or end.
+    pre_end = n
+    for i in pre_start..n
+      if s[i] == '+'; pre_end = i; break; end
+    end
+    if pre_start >= pre_end
+      return _pv_err s (fmt "invalid version '{s}': empty prerelease")
+    end
+    if is_two != 0
+      return _pv_err s (fmt "invalid version '{s}': prerelease requires MAJOR.MINOR.PATCH")
+    end
+    // Validate dot-separated non-empty prerelease identifiers.
+    seg_start = pre_start
+    for i in pre_start..(pre_end + 1)
+      if i == pre_end || s[i] == '.'
+        if i == seg_start
+          return _pv_err s (fmt "invalid version '{s}': empty prerelease identifier")
+        end
+        seg_start = i + 1
+      else
+        if (_pv_is_pre_char s[i]) == 0
+          return _pv_err s (fmt "invalid version '{s}': bad prerelease character")
+        end
+      end
+    end
+    for i in pre_start..pre_end
+      bytes_push_u8 pre_b s[i]
+    end
+    is_pre = 1
+  end
+
+  v = alloc PkgVersion
+  v.ok = 1
+  v.major = maj
+  v.minor = min
+  v.patch = pat
+  v.is_two_part = is_two
+  v.has_v = has_v
+  v.is_pre = is_pre
+  v.is_pseudo = if is_pre != 0 && maj == 0 && min == 0 && pat == 0 && (_pv_is_pseudo_pre pre_b) != 0 then 1 else 0 end
+  v.pre = pre_b
+  v.raw = _pv_clone s
+  v.err = bytes_new 1
+  return v
+end
+
+fn _pv_parse_uint_val (s: bytes, start: i64, end_i: i64) -> i64 effects(read)
+  if start >= end_i; return -1; end
+  if end_i - start > 1 && s[start] == '0'; return -1; end
+  acc = 0
+  for i in start..end_i
+    c = s[i]
+    if (_pv_is_digit c) == 0; return -1; end
+    if acc > 900000000000000000; return -1; end
+    acc = acc * 10 + (c - '0')
+  end
+  return acc
+end
+
+fn _pv_cmp_pre_seg (a: bytes, as0: i64, ae0: i64, b: bytes, bs0: i64, be0: i64) -> i64 effects(read)
+  va = _pv_parse_uint_val a as0 ae0
+  vb = _pv_parse_uint_val b bs0 be0
+  if va >= 0 && vb >= 0
+    if va < vb; return -1; end
+    if va > vb; return 1; end
+    return 0
+  end
+  if va >= 0; return -1; end
+  if vb >= 0; return 1; end
+  la = ae0 - as0
+  lb = be0 - bs0
+  m = if la < lb then la else lb end
+  for i in 0..m
+    ca = a[as0 + i]
+    cb = b[bs0 + i]
+    if ca < cb; return -1; end
+    if ca > cb; return 1; end
+  end
+  if la < lb; return -1; end
+  if la > lb; return 1; end
+  return 0
+end
+
+fn _pv_cmp_pre (a: bytes, b: bytes) -> i64 effects(read)
+  la = bytes_len a
+  lb = bytes_len b
+  ia = 0
+  ib = 0
+  while ia < la && ib < lb
+    ea = ia
+    while ea < la && a[ea] != '.'; ea += 1; end
+    eb = ib
+    while eb < lb && b[eb] != '.'; eb += 1; end
+    c = _pv_cmp_pre_seg a ia ea b ib eb
+    if c != 0; return c; end
+    ia = ea + 1
+    ib = eb + 1
+  end
+  if ia < la; return 1; end
+  if ib < lb; return -1; end
+  return 0
+end
+
+// Compares two parsed versions: -1 if a < b, 0 if equal, 1 if a > b.
+// Two-part `v0.90` compares equal to `v0.90.0` (normalized patch=0 per RFD 0039).
+fn pkg_ver_cmp (a: PkgVersion, b: PkgVersion) -> i64 effects(read)
+  if a.major != b.major; return if a.major < b.major then -1 else 1 end; end
+  if a.minor != b.minor; return if a.minor < b.minor then -1 else 1 end; end
+  if a.patch != b.patch; return if a.patch < b.patch then -1 else 1 end; end
+  if a.is_pre == 0 && b.is_pre == 0; return 0; end
+  if a.is_pre == 0 && b.is_pre != 0; return 1; end
+  if a.is_pre != 0 && b.is_pre == 0; return -1; end
+  return _pv_cmp_pre a.pre b.pre
+end
+
+// Compares two version strings. Returns -2 if either fails to parse, else -1 / 0 / 1.
+fn pkg_ver_cmp_str (a: bytes, b: bytes) -> i64 effects(read,write,alloc)
+  va = pkg_ver_parse a
+  if va.ok == 0; return -2; end
+  vb = pkg_ver_parse b
+  if vb.ok == 0; return -2; end
+  return pkg_ver_cmp va vb
+end
+
+fn pkg_ver_is_pseudo (s: bytes) -> i64 effects(read,write,alloc)
+  v = pkg_ver_parse s
+  return if v.ok != 0 && v.is_pseudo != 0 then 1 else 0 end
+end
+
+// Builds a canonical pseudo-version `v0.0.0-<14-digit-UTC>-<12-hex-sha>`.
+// Returns empty bytes on invalid input.
+fn pkg_ver_make_pseudo (ts14: bytes, sha_hex: bytes) -> bytes effects(read,write,alloc)
+  if ts14 == 0 || (bytes_len ts14) != 14; return bytes_new 1; end
+  for i in 0..14
+    if (_pv_is_digit ts14[i]) == 0; return bytes_new 1; end
+  end
+  if sha_hex == 0 || (bytes_len sha_hex) < 12; return bytes_new 1; end
+  out = bytes_new 40
+  bytes_push out "v0.0.0-"
+  bytes_push out ts14
+  bytes_push_u8 out '-'
+  for i in 0..12
+    c = sha_hex[i]
+    if c >= 'A' && c <= 'F'; c = c + 32; end
+    if (_pv_is_hex_lower c) == 0; return bytes_new 1; end
+    bytes_push_u8 out c
+  end
+  return out
+end
+
+// Checks whether `current` satisfies toolchain constraint `constraint` (`"0.91"`, `">=0.91"`, `"<=0.92"`, `">0.90"`, `"<1.0"`, `"==0.91"`).
+// Returns 1 if satisfied, 0 if not satisfied, -1 on invalid constraint or version.
+fn pkg_ver_satisfies_ultra (constraint: bytes, current: bytes) -> i64 effects(read,write,alloc)
+  if constraint == 0 || (bytes_len constraint) == 0 || current == 0 || (bytes_len current) == 0
+    return -1
+  end
+  cur = pkg_ver_parse current
+  if cur.ok == 0; return -1; end
+  n = bytes_len constraint
+  pos = 0
+  while pos < n && constraint[pos] == ' '; pos += 1; end
+  // op: 0=exact, 1=>=, 2=>, 3=<=, 4=<
+  op = 0
+  if pos + 1 < n && constraint[pos] == '>' && constraint[pos + 1] == '='
+    op = 1; pos += 2
+  elif pos + 1 < n && constraint[pos] == '<' && constraint[pos + 1] == '='
+    op = 3; pos += 2
+  elif pos + 1 < n && constraint[pos] == '=' && constraint[pos + 1] == '='
+    op = 0; pos += 2
+  elif pos < n && constraint[pos] == '>'
+    op = 2; pos += 1
+  elif pos < n && constraint[pos] == '<'
+    op = 4; pos += 1
+  end
+  while pos < n && constraint[pos] == ' '; pos += 1; end
+  vs = bytes_new (n - pos + 1)
+  for i in pos..n
+    if constraint[i] != ' '
+      bytes_push_u8 vs constraint[i]
+    end
+  end
+  req = pkg_ver_parse vs
+  if req.ok == 0; return -1; end
+  c = pkg_ver_cmp cur req
+  if op == 0; return if c == 0 then 1 else 0 end; end
+  if op == 1; return if c >= 0 then 1 else 0 end; end
+  if op == 2; return if c > 0 then 1 else 0 end; end
+  if op == 3; return if c <= 0 then 1 else 0 end; end
+  return if c < 0 then 1 else 0 end
+end
+
+fn _ps_err (raw: bytes, msg: bytes) -> PkgSelector effects(read,write,alloc)
+  sel = alloc PkgSelector
+  sel.ok = 0
+  sel.kind = PKG_SEL_INVALID
+  sel.raw = _pv_clone raw
+  sel.sha = bytes_new 1
+  sel.err = msg
+  return sel
+end
+
+// Parses CLI selector: `@latest`, `@v1`, `@v1.2`, `@v1.2.3`, `@v0.90`, `@<7..40 hex sha>` (leading `@` optional).
+fn pkg_sel_parse (s: bytes) -> PkgSelector effects(read,write,alloc)
+  if s == 0 || (bytes_len s) == 0
+    return _ps_err s (fmt "empty version selector")
+  end
+  n = bytes_len s
+  pos = if s[0] == '@' then 1 else 0 end
+  if pos >= n
+    return _ps_err s (fmt "empty version selector after '@'")
+  end
+  body = bytes_new (n - pos + 1)
+  for i in pos..n
+    bytes_push_u8 body s[i]
+  end
+  bl = bytes_len body
+
+  // `@latest`
+  if bl == 6 && (str_eq (bytes_as_ptr body) bl "latest") != 0
+    sel = alloc PkgSelector
+    sel.ok = 1
+    sel.kind = PKG_SEL_LATEST
+    sel.raw = _pv_clone s
+    sel.sha = bytes_new 1
+    sel.err = bytes_new 1
+    return sel
+  end
+
+  // `@v<MAJOR>` (major selector, no dot)
+  if bl >= 2 && body[0] == 'v'
+    has_dot = 0
+    for i in 1..bl
+      if body[i] == '.'; has_dot = 1; break; end
+    end
+    if has_dot == 0
+      tmp = array i64 1
+      if (_pv_parse_uint body 1 bl tmp) != 0
+        sel = alloc PkgSelector
+        sel.ok = 1
+        sel.kind = PKG_SEL_MAJOR
+        sel.major = tmp[0]
+        sel.raw = _pv_clone s
+        sel.sha = bytes_new 1
+        sel.err = bytes_new 1
+        return sel
+      end
+    end
+  end
+
+  // Exact semver or two-part version (`v1.2.3`, `v0.90`, `v0.0.0-...`)
+  pv = pkg_ver_parse body
+  if pv.ok != 0
+    sel = alloc PkgSelector
+    sel.ok = 1
+    sel.kind = PKG_SEL_EXACT
+    sel.major = pv.major
+    sel.minor = pv.minor
+    sel.ver = pv
+    sel.raw = _pv_clone s
+    sel.sha = bytes_new 1
+    sel.err = bytes_new 1
+    return sel
+  end
+
+  // Commit SHA (`7..40` hex chars)
+  if bl >= 7 && bl <= 40
+    all_hex = 1
+    sha_norm = bytes_new (bl + 1)
+    for i in 0..bl
+      c = body[i]
+      if c >= 'A' && c <= 'F'; c = c + 32; end
+      if (_pv_is_hex_lower c) == 0
+        all_hex = 0
+        break
+      end
+      bytes_push_u8 sha_norm c
+    end
+    if all_hex != 0
+      sel = alloc PkgSelector
+      sel.ok = 1
+      sel.kind = PKG_SEL_SHA
+      sel.sha = sha_norm
+      sel.raw = _pv_clone s
+      sel.err = bytes_new 1
+      return sel
+    end
+  end
+
+  return _ps_err s (fmt "invalid version selector '{s}'")
+end
+
+// Picks the highest matching tag string from `candidates` (`vec` of `bytes`) for `sel`.
+// Prerelease versions are skipped unless `sel` is an exact prerelease match.
+// Returns empty `bytes` if no candidate matches.
+fn pkg_sel_pick_best (sel: PkgSelector, candidates: vec) -> bytes effects(read,write,alloc)
+  if sel == 0 || sel.ok == 0 || candidates == 0
+    return bytes_new 1
+  end
+  best_raw = bytes_new 1
+  best_v: PkgVersion = 0
+  nc = vec_len candidates
+  for i in 0..nc
+    cand: bytes = candidates[i]
+    pv = pkg_ver_parse cand
+    if pv.ok == 0; continue; end
+    matched = 0
+    if sel.kind == PKG_SEL_LATEST
+      if pv.is_pre == 0; matched = 1; end
+    elif sel.kind == PKG_SEL_MAJOR
+      if pv.is_pre == 0 && pv.major == sel.major; matched = 1; end
+    elif sel.kind == PKG_SEL_MINOR
+      if pv.is_pre == 0 && pv.major == sel.major && pv.minor == sel.minor; matched = 1; end
+    elif sel.kind == PKG_SEL_EXACT
+      if (pkg_ver_cmp pv sel.ver) == 0
+        // Prefer exact raw tag match if both v0.90 and v0.90.0 exist.
+        if (_pv_bytes_eq cand sel.ver.raw) != 0
+          return _pv_clone cand
+        end
+        matched = 1
+      end
+    end
+    if matched != 0 && (best_v == 0 || (pkg_ver_cmp pv best_v) > 0)
+      best_v = pv
+      best_raw = _pv_clone cand
+    end
+  end
+  return best_raw
+end
+
+// =============================================================================
+// Minimal Version Selection (MVS) with replace & cycle detection
+// =============================================================================
+
+fn pkg_mvs_new () -> PkgMvsGraph effects(read,write,alloc)
+  g = alloc PkgMvsGraph
+  g.root_mod = bytes_new 1
+  g.root_ver = bytes_new 1
+  g.edge_from_mod = vec_new 16
+  g.edge_from_ver = vec_new 16
+  g.edge_req_mod = vec_new 16
+  g.edge_req_ver = vec_new 16
+  g.rep_orig = vec_new 8
+  g.rep_path = vec_new 8
+  g.rep_ver = vec_new 8
+  return g
+end
+
+fn pkg_mvs_set_root (g: PkgMvsGraph, mod_path: bytes, ver: bytes) -> i64 effects(read,write,alloc)
+  if g == 0 || mod_path == 0 || (bytes_len mod_path) == 0; return 0; end
+  g.root_mod = _pv_clone mod_path
+  g.root_ver = _pv_clone ver
+  return 1
+end
+
+fn pkg_mvs_add_req (g: PkgMvsGraph, from_mod: bytes, from_ver: bytes, req_mod: bytes, req_ver: bytes) -> i64 effects(read,write,alloc)
+  if g == 0 || from_mod == 0 || req_mod == 0 || req_ver == 0; return 0; end
+  pv = pkg_ver_parse req_ver
+  if pv.ok == 0; return 0; end
+  vec_push g.edge_from_mod (_pv_clone from_mod)
+  vec_push g.edge_from_ver (_pv_clone from_ver)
+  vec_push g.edge_req_mod (_pv_clone req_mod)
+  vec_push g.edge_req_ver (_pv_clone req_ver)
+  return 1
+end
+
+// Registers a main-module `replace`. Empty `target_ver` means local dir/file replacement;
+// non-empty `target_ver` means fork module replacement (`target_path@target_ver`).
+fn pkg_mvs_add_replace (g: PkgMvsGraph, orig_mod: bytes, target_path: bytes, target_ver: bytes) -> i64 effects(read,write,alloc)
+  if g == 0 || orig_mod == 0 || target_path == 0 || (bytes_len orig_mod) == 0 || (bytes_len target_path) == 0
+    return 0
+  end
+  if target_ver != 0 && (bytes_len target_ver) > 0
+    pv = pkg_ver_parse target_ver
+    if pv.ok == 0; return 0; end
+  end
+  vec_push g.rep_orig (_pv_clone orig_mod)
+  vec_push g.rep_path (_pv_clone target_path)
+  vec_push g.rep_ver (_pv_clone target_ver)
+  return 1
+end
+
+fn _mvs_find_rep (g: PkgMvsGraph, mod_path: bytes) -> i64 effects(read)
+  n = vec_len g.rep_orig
+  for i in 0..n
+    ro: bytes = g.rep_orig[i]
+    if (_pv_bytes_eq ro mod_path) != 0
+      return i
+    end
+  end
+  return -1
+end
+
+fn _mvs_find_mod (mods: vec, mod_path: bytes) -> i64 effects(read)
+  n = vec_len mods
+  for i in 0..n
+    m: bytes = mods[i]
+    if (_pv_bytes_eq m mod_path) != 0
+      return i
+    end
+  end
+  return -1
+end
+
+fn _mvs_fail (msg: bytes) -> PkgMvsResult effects(read,write,alloc)
+  r = alloc PkgMvsResult
+  r.ok = 0
+  r.mods = vec_new 1
+  r.vers = vec_new 1
+  r.replace_paths = vec_new 1
+  r.replace_vers = vec_new 1
+  r.replace_kinds = vec_new 1
+  r.err = msg
+  return r
+end
+
+fn _mvs_dfs_cycle (u: i64, adj_start: vec, adj_cnt: vec, adj_to: vec, color: i64[], mods: vec, err_out: bytes) -> i64 effects(read,write,alloc)
+  color[u] = 1
+  st = adj_start[u]
+  cn = adj_cnt[u]
+  for k in 0..cn
+    v = adj_to[st + k]
+    if color[v] == 1
+      mu: bytes = mods[u]
+      mv: bytes = mods[v]
+      bytes_clear err_out
+      bytes_push err_out (fmt "dependency cycle detected: {mu} -> {mv}")
+      return 1
+    end
+    if color[v] == 0
+      if (_mvs_dfs_cycle v adj_start adj_cnt adj_to color mods err_out) != 0
+        return 1
+      end
+    end
+  end
+  color[u] = 2
+  return 0
+end
+
+// Runs Minimal Version Selection over `g`, validates acyclicity of the selected active graph,
+// applies main-module `replace` directives, and returns lexicographically sorted modules.
+fn pkg_mvs_resolve (g: PkgMvsGraph) -> PkgMvsResult effects(read,write,alloc)
+  if g == 0 || (bytes_len g.root_mod) == 0
+    return _mvs_fail (fmt "mvs: root module not set")
+  end
+
+  // Active selected map: parallel vecs (index 0 = root).
+  sel_mods = vec_new 16
+  sel_vers = vec_new 16
+  sel_pvs = vec_new 16
+  vec_push sel_mods (_pv_clone g.root_mod)
+  vec_push sel_vers (_pv_clone g.root_ver)
+  vec_push sel_pvs 0
+
+  ne = vec_len g.edge_from_mod
+  changed = 1
+  iters = 0
+  while changed != 0
+    changed = 0
+    iters += 1
+    if iters > 4096
+      return _mvs_fail (fmt "mvs: iteration limit exceeded")
+    end
+    nm = vec_len sel_mods
+    for mi in 0..nm
+      cur_m: bytes = sel_mods[mi]
+      cur_v: bytes = sel_vers[mi]
+      // If `cur_m` has a fork replacement in main module, read edges from the replacement module@version!
+      eff_m = cur_m
+      eff_v = cur_v
+      if mi > 0
+        ri = _mvs_find_rep g cur_m
+        if ri >= 0
+          rv: bytes = g.rep_ver[ri]
+          if (bytes_len rv) > 0
+            eff_m = g.rep_path[ri]
+            eff_v = rv
+          end
+        end
+      end
+      for ei in 0..ne
+        efm: bytes = g.edge_from_mod[ei]
+        efv: bytes = g.edge_from_ver[ei]
+        if (_pv_bytes_eq efm eff_m) == 0; continue; end
+        if mi > 0 && (_pv_bytes_eq efv eff_v) == 0; continue; end
+        if mi == 0 && (bytes_len eff_v) > 0 && (bytes_len efv) > 0 && (_pv_bytes_eq efv eff_v) == 0; continue; end
+        rm: bytes = g.edge_req_mod[ei]
+        rv: bytes = g.edge_req_ver[ei]
+        if (_pv_bytes_eq rm g.root_mod) != 0
+          return _mvs_fail (fmt "dependency cycle detected: {cur_m} -> {rm}")
+        end
+        rpv = pkg_ver_parse rv
+        if rpv.ok == 0
+          return _mvs_fail (fmt "mvs: invalid required version '{rv}' for {rm}")
+        end
+        idx = _mvs_find_mod sel_mods rm
+        if idx < 0
+          vec_push sel_mods (_pv_clone rm)
+          vec_push sel_vers (_pv_clone rv)
+          vec_push sel_pvs rpv
+          changed = 1
+        else
+          old_pv: PkgVersion = sel_pvs[idx]
+          if (pkg_ver_cmp rpv old_pv) > 0
+            sel_vers[idx] = _pv_clone rv
+            sel_pvs[idx] = rpv
+            changed = 1
+          end
+        end
+      end
+    end
+  end
+
+  // Build adjacency list over the final selected graph for cycle detection.
+  nm_all = vec_len sel_mods
+  adj_start = vec_new nm_all
+  adj_cnt = vec_new nm_all
+  adj_to = vec_new (ne + 4)
+  for mi in 0..nm_all
+    cur_m: bytes = sel_mods[mi]
+    cur_v: bytes = sel_vers[mi]
+    eff_m = cur_m
+    eff_v = cur_v
+    if mi > 0
+      ri = _mvs_find_rep g cur_m
+      if ri >= 0
+        rv: bytes = g.rep_ver[ri]
+        if (bytes_len rv) > 0
+          eff_m = g.rep_path[ri]
+          eff_v = rv
+        end
+      end
+    end
+    st = vec_len adj_to
+    cnt = 0
+    for ei in 0..ne
+      efm: bytes = g.edge_from_mod[ei]
+      efv: bytes = g.edge_from_ver[ei]
+      if (_pv_bytes_eq efm eff_m) == 0; continue; end
+      if mi > 0 && (_pv_bytes_eq efv eff_v) == 0; continue; end
+      if mi == 0 && (bytes_len eff_v) > 0 && (bytes_len efv) > 0 && (_pv_bytes_eq efv eff_v) == 0; continue; end
+      rm: bytes = g.edge_req_mod[ei]
+      ti = _mvs_find_mod sel_mods rm
+      if ti >= 0
+        vec_push adj_to ti
+        cnt += 1
+      end
+    end
+    vec_push adj_start st
+    vec_push adj_cnt cnt
+  end
+
+  color = array i64 nm_all
+  err_b = bytes_new 64
+  for mi in 0..nm_all
+    if color[mi] == 0
+      if (_mvs_dfs_cycle mi adj_start adj_cnt adj_to color sel_mods err_b) != 0
+        return _mvs_fail err_b
+      end
+    end
+  end
+
+  // Extract non-root selected modules and sort lexicographically by module path.
+  nd = nm_all - 1
+  order = array i64 (if nd > 0 then nd else 1 end)
+  for i in 0..nd; order[i] = i + 1; end
+  // Insertion sort (module graphs are small; deterministic).
+  for i in 1..nd
+    key = order[i]
+    km: bytes = sel_mods[key]
+    j = i - 1
+    while j >= 0
+      jm: bytes = sel_mods[order[j]]
+      if (_pv_bytes_cmp jm km) > 0
+        order[j + 1] = order[j]
+        j -= 1
+      else
+        break
+      end
+    end
+    order[j + 1] = key
+  end
+
+  res = alloc PkgMvsResult
+  res.ok = 1
+  res.mods = vec_new (nd + 1)
+  res.vers = vec_new (nd + 1)
+  res.replace_paths = vec_new (nd + 1)
+  res.replace_vers = vec_new (nd + 1)
+  res.replace_kinds = vec_new (nd + 1)
+  res.err = bytes_new 1
+
+  for i in 0..nd
+    idx = order[i]
+    m: bytes = sel_mods[idx]
+    v: bytes = sel_vers[idx]
+    vec_push res.mods m
+    vec_push res.vers v
+    ri = _mvs_find_rep g m
+    if ri < 0
+      vec_push res.replace_paths (bytes_new 1)
+      vec_push res.replace_vers (bytes_new 1)
+      vec_push res.replace_kinds PKG_REP_NONE
+    else
+      rp: bytes = g.rep_path[ri]
+      rv: bytes = g.rep_ver[ri]
+      vec_push res.replace_paths (_pv_clone rp)
+      vec_push res.replace_vers (_pv_clone rv)
+      vec_push res.replace_kinds (if (bytes_len rv) > 0 then PKG_REP_FORK else PKG_REP_LOCAL end)
+    end
+  end
+  return res
+end

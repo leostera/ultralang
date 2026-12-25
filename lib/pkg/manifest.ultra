@@ -1,0 +1,633 @@
+// UltraLang Pure Standard Library: pkg/manifest (RFD 0039)
+// Strict parser, validator, and canonical formatter for `ultra.json` manifests via `std/json`.
+
+use std/json
+use ./version
+
+struct PkgManifest
+  ok: i64
+  file: bytes
+  name: bytes
+  version: bytes
+  ultra_range: bytes
+  req_mods: vec
+  req_vers: vec
+  rep_orig: vec
+  rep_path: vec
+  rep_ver: vec
+  rep_is_local: vec
+  includes: vec
+  excludes: vec
+  targets: vec
+  effects: vec
+  is_stdlib: i64
+  is_builtin: i64
+  err: bytes
+end
+
+fn _pm_clone (s: bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new (if s == 0 then 1 else ((bytes_len s) + 1) end)
+  if s != 0 && (bytes_len s) > 0
+    bytes_push out s
+  end
+  return out
+end
+
+fn _pm_eq_lit (b: bytes, lit: bytes) -> i64 effects(read)
+  if b == 0 || lit == 0; return 0; end
+  lb = bytes_len b
+  ll = bytes_len lit
+  if lb != ll; return 0; end
+  if lb == 0; return 1; end
+  return mem_eq (bytes_as_ptr b) (bytes_as_ptr lit) lb
+end
+
+fn _pm_eq_str (b: bytes, s_lit) -> i64 effects(read)
+  if b == 0; return 0; end
+  return str_eq (bytes_as_ptr b) (bytes_len b) s_lit (str_len s_lit)
+end
+
+fn _pm_new_err (file_label: bytes, msg: bytes) -> PkgManifest effects(read,write,alloc)
+  m = alloc PkgManifest
+  m.ok = 0
+  m.file = _pm_clone file_label
+  m.name = bytes_new 1
+  m.version = bytes_new 1
+  m.ultra_range = bytes_new 1
+  m.req_mods = vec_new 1
+  m.req_vers = vec_new 1
+  m.rep_orig = vec_new 1
+  m.rep_path = vec_new 1
+  m.rep_ver = vec_new 1
+  m.rep_is_local = vec_new 1
+  m.includes = vec_new 1
+  m.excludes = vec_new 1
+  m.targets = vec_new 1
+  m.effects = vec_new 1
+  m.is_stdlib = 0
+  m.is_builtin = 0
+  m.err = msg
+  return m
+end
+
+fn _pm_field_err (file_label: bytes, field: bytes, detail: bytes) -> PkgManifest effects(read,write,alloc)
+  fl = if file_label != 0 && (bytes_len file_label) > 0 then file_label else fmt "ultra.json" end
+  return _pm_new_err fl (fmt "{fl}: field '{field}': {detail}")
+end
+
+fn _pm_is_seg_char (c: i64) -> i64 effects(pure)
+  if c >= 'a' && c <= 'z'; return 1; end
+  if c >= 'A' && c <= 'Z'; return 1; end
+  if c >= '0' && c <= '9'; return 1; end
+  if c == '-' || c == '_' || c == '.'; return 1; end
+  return 0
+end
+
+fn _pm_is_host_char (c: i64) -> i64 effects(pure)
+  if c >= 'a' && c <= 'z'; return 1; end
+  if c >= '0' && c <= '9'; return 1; end
+  if c == '-' || c == '.'; return 1; end
+  return 0
+end
+
+// Validates a canonical UltraLang module path:
+//   - "std"
+//   - "ultralang/<pkg>" (single non-empty segment)
+//   - "<host>/<owner>/<repo>[/<subpath>...]" where <host> contains '.' (no '..', no empty segs, no spaces/backslashes)
+fn pkg_validate_mod_path (mod_path: bytes) -> i64 effects(read)
+  if mod_path == 0; return 0; end
+  n = bytes_len mod_path
+  if n <= 0 || n > 256; return 0; end
+  if (_pm_eq_str mod_path "std") != 0; return 1; end
+  if mod_path[0] == '/' || mod_path[n - 1] == '/'; return 0; end
+
+  // Split segments by '/'.
+  seg_idx = 0
+  seg_start = 0
+  first_has_dot = 0
+  first_is_ultralang = 0
+  for i in 0..(n + 1)
+    if i == n || mod_path[i] == '/'
+      sl = i - seg_start
+      if sl <= 0; return 0; end
+      // Reject '.' and '..' segments.
+      if sl == 1 && mod_path[seg_start] == '.'; return 0; end
+      if sl == 2 && mod_path[seg_start] == '.' && mod_path[seg_start + 1] == '.'; return 0; end
+      if seg_idx == 0
+        if sl == 9 && (mem_eq ((bytes_as_ptr mod_path) + seg_start) "ultralang" 9) != 0
+          first_is_ultralang = 1
+        else
+          if mod_path[seg_start] == '.' || mod_path[i - 1] == '.' || mod_path[seg_start] == '-' || mod_path[i - 1] == '-'
+            return 0
+          end
+          prev_dot = 0
+          for k in seg_start..i
+            c = mod_path[k]
+            if (_pm_is_host_char c) == 0; return 0; end
+            if c == '.'
+              if prev_dot != 0; return 0; end
+              first_has_dot = 1
+              prev_dot = 1
+            else
+              prev_dot = 0
+            end
+          end
+          if first_has_dot == 0; return 0; end
+        end
+      else
+        for k in seg_start..i
+          if (_pm_is_seg_char mod_path[k]) == 0; return 0; end
+        end
+      end
+      seg_idx += 1
+      seg_start = i + 1
+    end
+  end
+  if first_is_ultralang != 0
+    return if seg_idx == 2 then 1 else 0 end
+  end
+  return if seg_idx >= 3 then 1 else 0 end
+end
+
+fn _pm_validate_rel_glob (g: bytes) -> i64 effects(read)
+  if g == 0; return 0; end
+  n = bytes_len g
+  if n == 0; return 0; end
+  if g[0] == '/' || g[0] == '\\'; return 0; end
+  // Reject Windows drive prefix (e.g. "C:")
+  if n >= 2 && g[1] == ':'; return 0; end
+  seg_s = 0
+  for i in 0..(n + 1)
+    if i == n || g[i] == '/'
+      sl = i - seg_s
+      if sl == 2 && g[seg_s] == '.' && g[seg_s + 1] == '.'; return 0; end
+      seg_s = i + 1
+    elif g[i] == '\\' || g[i] == 0
+      return 0
+    end
+  end
+  return 1
+end
+
+fn _pm_is_valid_target (t: bytes) -> i64 effects(read)
+  if (_pm_eq_str t "all") != 0; return 1; end
+  if (_pm_eq_str t "macos-arm64") != 0 || (_pm_eq_str t "macos-x86_64") != 0 || (_pm_eq_str t "macos-universal") != 0; return 1; end
+  if (_pm_eq_str t "linux-arm64") != 0 || (_pm_eq_str t "linux-x86_64") != 0 || (_pm_eq_str t "linux-riscv64") != 0; return 1; end
+  if (_pm_eq_str t "windows-x86_64") != 0 || (_pm_eq_str t "windows-arm64") != 0; return 1; end
+  if (_pm_eq_str t "wasm") != 0 || (_pm_eq_str t "wasi") != 0; return 1; end
+  if (_pm_eq_str t "metal") != 0 || (_pm_eq_str t "ptx") != 0 || (_pm_eq_str t "wgsl") != 0; return 1; end
+  if (_pm_eq_str t "riscv32-bare") != 0 || (_pm_eq_str t "cortex-m4-bare") != 0 || (_pm_eq_str t "cortex-m0-bare") != 0; return 1; end
+  if (_pm_eq_str t "c99") != 0; return 1; end
+  return 0
+end
+
+fn _pm_is_valid_effect (e: bytes) -> i64 effects(read)
+  if e == 0 || (bytes_len e) == 0; return 0; end
+  n = bytes_len e
+  c0 = e[0]
+  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_')
+    return 0
+  end
+  for i in 1..n
+    c = e[i]
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.')
+      return 0
+    end
+  end
+  return 1
+end
+
+// Extracts the unescaped key string of object member node `cid` from `src`.
+fn _pm_obj_key (doc: JsonDoc, src: bytes, cid: i64) -> bytes effects(read,write,alloc)
+  koff = vec_get doc.key_off cid
+  klen = vec_get doc.key_len cid
+  out = bytes_new (klen + 2)
+  if klen <= 0; return out; end
+  // Check for backslash escape inside raw key slice.
+  has_esc = 0
+  for i in 0..klen
+    if src[koff + i] == '\\'; has_esc = 1; break; end
+  end
+  if has_esc == 0
+    for i in 0..klen
+      bytes_push_u8 out src[koff + i]
+    end
+    return out
+  end
+  // Re-parse `"<raw>"` via json_parse + json_as_str for exact RFC 8259 unescaping.
+  quoted = bytes_new (klen + 4)
+  bytes_push_u8 quoted '"'
+  for i in 0..klen
+    bytes_push_u8 quoted src[koff + i]
+  end
+  bytes_push_u8 quoted '"'
+  qd: JsonDoc = json_parse (bytes_as_ptr quoted) (bytes_len quoted)
+  if (json_ok qd) != 0
+    json_as_str qd (json_root qd) out
+  end
+  return out
+end
+
+fn _pm_node_str (doc: JsonDoc, nid: i64, out: bytes) -> i64 effects(read,write,alloc)
+  if (json_kind doc nid) != (JSON_STR); return 0; end
+  bytes_clear out
+  return json_as_str doc nid out
+end
+
+// Parses and strictly validates an `ultra.json` document.
+// Returns `PkgManifest` with `m.ok == 1` on success, or `m.ok == 0` with `m.err` naming `file_label` + field.
+fn pkg_manifest_parse (src: bytes, file_label: bytes) -> PkgManifest effects(read,write,alloc)
+  fl = if file_label != 0 && (bytes_len file_label) > 0 then file_label else fmt "ultra.json" end
+  if src == 0 || (bytes_len src) == 0
+    return _pm_new_err fl (fmt "{fl}: empty manifest")
+  end
+  if (bytes_len src) > 65536
+    return _pm_new_err fl (fmt "{fl}: manifest exceeds 64 KiB limit")
+  end
+  doc: JsonDoc = json_parse (bytes_as_ptr src) (bytes_len src)
+  if (json_ok doc) == 0
+    return _pm_new_err fl (fmt "{fl}: invalid JSON syntax")
+  end
+  root = json_root doc
+  if (json_kind doc root) != (JSON_OBJ)
+    return _pm_new_err fl (fmt "{fl}: root value must be a JSON object")
+  end
+
+  m = alloc PkgManifest
+  m.ok = 0
+  m.file = _pm_clone fl
+  m.name = bytes_new 32
+  m.version = bytes_new 16
+  m.ultra_range = bytes_new 16
+  m.req_mods = vec_new 8
+  m.req_vers = vec_new 8
+  m.rep_orig = vec_new 4
+  m.rep_path = vec_new 4
+  m.rep_ver = vec_new 4
+  m.rep_is_local = vec_new 4
+  m.includes = vec_new 8
+  m.excludes = vec_new 8
+  m.targets = vec_new 4
+  m.effects = vec_new 8
+  m.is_stdlib = 0
+  m.is_builtin = 0
+  m.err = bytes_new 1
+
+  has_name = 0
+  has_include = 0
+  has_targets = 0
+  seen_keys = map_new
+
+  cnt = vec_get doc.child_count root
+  cstart = vec_get doc.child_start root
+  for i in 0..cnt
+    cid = vec_get doc.children (cstart + i)
+    key = _pm_obj_key doc src cid
+    if (map_has seen_keys (bytes_as_ptr key) (bytes_len key)) != 0
+      return _pm_field_err fl key (fmt "duplicate top-level field")
+    end
+    map_set_i64 seen_keys (bytes_as_ptr key) (bytes_len key) 1
+
+    if (_pm_eq_str key "name") != 0
+      tmp = bytes_new 64
+      if (_pm_node_str doc cid tmp) == 0
+        return _pm_field_err fl key (fmt "must be a string")
+      end
+      if (pkg_validate_mod_path tmp) == 0
+        return _pm_field_err fl key (fmt "invalid module path '{tmp}'")
+      end
+      m.name = tmp
+      has_name = 1
+    elif (_pm_eq_str key "version") != 0
+      tmp = bytes_new 32
+      if (_pm_node_str doc cid tmp) == 0
+        return _pm_field_err fl key (fmt "must be a string")
+      end
+      pv = pkg_ver_parse tmp
+      if pv.ok == 0
+        return _pm_field_err fl key pv.err
+      end
+      m.version = tmp
+    elif (_pm_eq_str key "ultra") != 0
+      tmp = bytes_new 32
+      if (_pm_node_str doc cid tmp) == 0
+        return _pm_field_err fl key (fmt "must be a string")
+      end
+      probe = fmt "0.91"
+      if (pkg_ver_satisfies_ultra tmp probe) < 0
+        return _pm_field_err fl key (fmt "invalid toolchain range '{tmp}'")
+      end
+      m.ultra_range = tmp
+    elif (_pm_eq_str key "requires") != 0
+      if (json_kind doc cid) != (JSON_OBJ)
+        return _pm_field_err fl key (fmt "must be an object mapping module path to version")
+      end
+      rcnt = vec_get doc.child_count cid
+      rstart = vec_get doc.child_start cid
+      seen_req = map_new
+      for j in 0..rcnt
+        rcid = vec_get doc.children (rstart + j)
+        rmod = _pm_obj_key doc src rcid
+        if (pkg_validate_mod_path rmod) == 0
+          return _pm_field_err fl (fmt "requires.{rmod}") (fmt "invalid module path")
+        end
+        if (map_has seen_req (bytes_as_ptr rmod) (bytes_len rmod)) != 0
+          return _pm_field_err fl (fmt "requires.{rmod}") (fmt "duplicate dependency")
+        end
+        map_set_i64 seen_req (bytes_as_ptr rmod) (bytes_len rmod) 1
+        rver = bytes_new 32
+        if (_pm_node_str doc rcid rver) == 0
+          return _pm_field_err fl (fmt "requires.{rmod}") (fmt "version must be a string")
+        end
+        rpv = pkg_ver_parse rver
+        if rpv.ok == 0
+          return _pm_field_err fl (fmt "requires.{rmod}") rpv.err
+        end
+        vec_push m.req_mods rmod
+        vec_push m.req_vers rver
+      end
+    elif (_pm_eq_str key "replace") != 0
+      if (json_kind doc cid) != (JSON_OBJ)
+        return _pm_field_err fl key (fmt "must be an object")
+      end
+      pcnt = vec_get doc.child_count cid
+      pstart = vec_get doc.child_start cid
+      for j in 0..pcnt
+        pcid = vec_get doc.children (pstart + j)
+        omod = _pm_obj_key doc src pcid
+        if (pkg_validate_mod_path omod) == 0
+          return _pm_field_err fl (fmt "replace.{omod}") (fmt "invalid module path")
+        end
+        pk = json_kind doc pcid
+        if pk == (JSON_STR)
+          lpath = bytes_new 64
+          if (_pm_node_str doc pcid lpath) == 0 || (bytes_len lpath) == 0
+            return _pm_field_err fl (fmt "replace.{omod}") (fmt "replacement path cannot be empty")
+          end
+          vec_push m.rep_orig omod
+          vec_push m.rep_path lpath
+          vec_push m.rep_ver (bytes_new 1)
+          vec_push m.rep_is_local 1
+        elif pk == (JSON_OBJ)
+          ocnt = vec_get doc.child_count pcid
+          ostart = vec_get doc.child_start pcid
+          rpath = bytes_new 64
+          rver = bytes_new 32
+          got_p = 0
+          got_v = 0
+          for k in 0..ocnt
+            ocid = vec_get doc.children (ostart + k)
+            ok_key = _pm_obj_key doc src ocid
+            if (_pm_eq_str ok_key "path") != 0
+              if (_pm_node_str doc ocid rpath) == 0 || (bytes_len rpath) == 0
+                return _pm_field_err fl (fmt "replace.{omod}.path") (fmt "must be a non-empty string")
+              end
+              got_p = 1
+            elif (_pm_eq_str ok_key "version") != 0
+              if (_pm_node_str doc ocid rver) == 0
+                return _pm_field_err fl (fmt "replace.{omod}.version") (fmt "must be a string")
+              end
+              got_v = 1
+            else
+              return _pm_field_err fl (fmt "replace.{omod}.{ok_key}") (fmt "unknown replace field")
+            end
+          end
+          if got_p == 0
+            return _pm_field_err fl (fmt "replace.{omod}") (fmt "missing 'path' field")
+          end
+          if got_v != 0 && (bytes_len rver) > 0
+            if (pkg_validate_mod_path rpath) == 0
+              return _pm_field_err fl (fmt "replace.{omod}.path") (fmt "invalid fork module path '{rpath}'")
+            end
+            rpv = pkg_ver_parse rver
+            if rpv.ok == 0
+              return _pm_field_err fl (fmt "replace.{omod}.version") rpv.err
+            end
+            vec_push m.rep_orig omod
+            vec_push m.rep_path rpath
+            vec_push m.rep_ver rver
+            vec_push m.rep_is_local 0
+          else
+            vec_push m.rep_orig omod
+            vec_push m.rep_path rpath
+            vec_push m.rep_ver (bytes_new 1)
+            vec_push m.rep_is_local 1
+          end
+        else
+          return _pm_field_err fl (fmt "replace.{omod}") (fmt "must be a path string or {{path, version}} object")
+        end
+      end
+    elif (_pm_eq_str key "include") != 0
+      if (json_kind doc cid) != (JSON_ARR)
+        return _pm_field_err fl key (fmt "must be an array of glob strings")
+      end
+      has_include = 1
+      acnt = vec_get doc.child_count cid
+      for j in 0..acnt
+        el = json_at doc cid j
+        gs = bytes_new 32
+        if (_pm_node_str doc el gs) == 0 || (_pm_validate_rel_glob gs) == 0
+          return _pm_field_err fl key (fmt "invalid relative glob at index {j}")
+        end
+        vec_push m.includes gs
+      end
+    elif (_pm_eq_str key "exclude") != 0
+      if (json_kind doc cid) != (JSON_ARR)
+        return _pm_field_err fl key (fmt "must be an array of glob strings")
+      end
+      acnt = vec_get doc.child_count cid
+      for j in 0..acnt
+        el = json_at doc cid j
+        gs = bytes_new 32
+        if (_pm_node_str doc el gs) == 0 || (bytes_len gs) == 0
+          return _pm_field_err fl key (fmt "invalid glob at index {j}")
+        end
+        vec_push m.excludes gs
+      end
+    elif (_pm_eq_str key "targets") != 0
+      if (json_kind doc cid) != (JSON_ARR)
+        return _pm_field_err fl key (fmt "must be an array of target strings")
+      end
+      has_targets = 1
+      acnt = vec_get doc.child_count cid
+      if acnt == 0
+        return _pm_field_err fl key (fmt "must not be empty")
+      end
+      for j in 0..acnt
+        el = json_at doc cid j
+        ts = bytes_new 24
+        if (_pm_node_str doc el ts) == 0 || (_pm_is_valid_target ts) == 0
+          return _pm_field_err fl key (fmt "unknown target '{ts}' at index {j}")
+        end
+        vec_push m.targets ts
+      end
+    elif (_pm_eq_str key "effects") != 0
+      if (json_kind doc cid) != (JSON_ARR)
+        return _pm_field_err fl key (fmt "must be an array of effect strings")
+      end
+      acnt = vec_get doc.child_count cid
+      for j in 0..acnt
+        el = json_at doc cid j
+        es = bytes_new 24
+        if (_pm_node_str doc el es) == 0 || (_pm_is_valid_effect es) == 0
+          return _pm_field_err fl key (fmt "invalid effect '{es}' at index {j}")
+        end
+        vec_push m.effects es
+      end
+    elif (_pm_eq_str key "stdlib") != 0
+      if (json_kind doc cid) != (JSON_BOOL)
+        return _pm_field_err fl key (fmt "must be a boolean")
+      end
+      m.is_stdlib = json_as_bool doc cid
+    elif (_pm_eq_str key "builtin") != 0
+      if (json_kind doc cid) != (JSON_BOOL)
+        return _pm_field_err fl key (fmt "must be a boolean")
+      end
+      m.is_builtin = json_as_bool doc cid
+    else
+      return _pm_field_err fl key (fmt "unknown top-level field")
+    end
+  end
+
+  if has_name == 0
+    return _pm_field_err fl (fmt "name") (fmt "missing required field")
+  end
+  if m.is_stdlib != 0 && (_pm_eq_str m.name "std") == 0
+    return _pm_field_err fl (fmt "stdlib") (fmt "only valid when name is 'std'")
+  end
+  if has_include == 0
+    vec_push m.includes (fmt "ultra.json")
+    vec_push m.includes (fmt "**/*.ultra")
+  end
+  if has_targets == 0
+    vec_push m.targets (fmt "all")
+  end
+  m.ok = 1
+  return m
+end
+
+// Reads and validates an `ultra.json` file from disk.
+fn pkg_manifest_read (path: bytes) -> PkgManifest effects(read,write,alloc,io)
+  if path == 0 || (bytes_len path) == 0
+    return _pm_new_err (fmt "ultra.json") (fmt "empty manifest path")
+  end
+  src = file_read (bytes_as_ptr path) (bytes_len path)
+  if src == 0
+    return _pm_new_err path (fmt "{path}: unable to read file")
+  end
+  return pkg_manifest_parse src path
+end
+
+// Returns 1 if `target` (e.g. "wasm", "macos-arm64") is permitted by `m.targets`.
+fn pkg_manifest_target_allowed (m: PkgManifest, target: bytes) -> i64 effects(read)
+  if m == 0 || m.ok == 0 || target == 0; return 0; end
+  nt = vec_len m.targets
+  if nt == 0; return 1; end
+  for i in 0..nt
+    t: bytes = m.targets[i]
+    if (_pm_eq_str t "all") != 0 || (_pm_eq_lit t target) != 0
+      return 1
+    end
+  end
+  return 0
+end
+
+fn _pm_push_indent (out: bytes, spaces: i64) -> i64 effects(read,write,alloc)
+  for i in 0..spaces
+    bytes_push_u8 out ' '
+  end
+  return 0
+end
+
+// Formats `m` as canonical 2-space indented JSON with trailing newline.
+fn pkg_manifest_format (m: PkgManifest) -> bytes effects(read,write,alloc)
+  out = bytes_new 512
+  bytes_push out "{\n"
+  first = 1
+
+  bytes_push out "  \"name\": "
+  json_write_str out (bytes_as_ptr m.name) (bytes_len m.name)
+  first = 0
+
+  if (bytes_len m.version) > 0
+    bytes_push out ",\n  \"version\": "
+    json_write_str out (bytes_as_ptr m.version) (bytes_len m.version)
+  end
+  if (bytes_len m.ultra_range) > 0
+    bytes_push out ",\n  \"ultra\": "
+    json_write_str out (bytes_as_ptr m.ultra_range) (bytes_len m.ultra_range)
+  end
+  if m.is_stdlib != 0
+    bytes_push out ",\n  \"stdlib\": true"
+  end
+  if m.is_builtin != 0
+    bytes_push out ",\n  \"builtin\": true"
+  end
+
+  nreq = vec_len m.req_mods
+  bytes_push out ",\n  \"requires\": {"
+  if nreq > 0
+    bytes_push_u8 out '\n'
+    for i in 0..nreq
+      rm: bytes = m.req_mods[i]
+      rv: bytes = m.req_vers[i]
+      if i > 0; bytes_push out ",\n"; end
+      _pm_push_indent out 4
+      json_write_str out (bytes_as_ptr rm) (bytes_len rm)
+      bytes_push out ": "
+      json_write_str out (bytes_as_ptr rv) (bytes_len rv)
+    end
+    bytes_push out "\n  "
+  end
+  bytes_push_u8 out '}'
+
+  nrep = vec_len m.rep_orig
+  if nrep > 0
+    bytes_push out ",\n  \"replace\": {\n"
+    for i in 0..nrep
+      ro: bytes = m.rep_orig[i]
+      rp: bytes = m.rep_path[i]
+      rv: bytes = m.rep_ver[i]
+      is_loc = m.rep_is_local[i]
+      if i > 0; bytes_push out ",\n"; end
+      _pm_push_indent out 4
+      json_write_str out (bytes_as_ptr ro) (bytes_len ro)
+      bytes_push out ": "
+      if is_loc != 0
+        json_write_str out (bytes_as_ptr rp) (bytes_len rp)
+      else
+        bytes_push out "{\"path\": "
+        json_write_str out (bytes_as_ptr rp) (bytes_len rp)
+        bytes_push out ", \"version\": "
+        json_write_str out (bytes_as_ptr rv) (bytes_len rv)
+        bytes_push_u8 out '}'
+      end
+    end
+    bytes_push out "\n  }"
+  end
+
+  nt = vec_len m.targets
+  if nt > 0
+    bytes_push out ",\n  \"targets\": ["
+    for i in 0..nt
+      if i > 0; bytes_push out ", "; end
+      t: bytes = m.targets[i]
+      json_write_str out (bytes_as_ptr t) (bytes_len t)
+    end
+    bytes_push_u8 out ']'
+  end
+
+  ne = vec_len m.effects
+  if ne > 0
+    bytes_push out ",\n  \"effects\": ["
+    for i in 0..ne
+      if i > 0; bytes_push out ", "; end
+      e: bytes = m.effects[i]
+      json_write_str out (bytes_as_ptr e) (bytes_len e)
+    end
+    bytes_push_u8 out ']'
+  end
+
+  bytes_push out "\n}\n"
+  return out
+end

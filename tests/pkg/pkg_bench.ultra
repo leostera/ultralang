@@ -1,0 +1,135 @@
+// Reproducible benchmark for lib/pkg/cache.ultra (RFD 0039):
+//   - mode "dirhash1m": dirhash time on a 1 MiB tree (64 x 16 KiB files)
+//   - mode "unpack10m": unpack throughput (MB/s) & RSS on a 10 MiB tarball (.tar.gz)
+//   - default (no args): runs both and prints numbers.
+
+use pkg/cache
+
+fn _b_make_payload (sz: i64, seed: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (sz + 1)
+  s = seed
+  // Fill with semi-realistic printable ASCII source-like lines (compressible ~3x in gzip, like real .ultra packages)
+  for i in 0..sz
+    if (i & 63) == 63
+      bytes_push_u8 b '\n'
+    else
+      s = ((s * 1103515245) + 12345) & 0x7FFFFFFF
+      c = if (i & 7) == 0 then ' ' else ('a' + ((s >> 16) & 15)) end
+      bytes_push_u8 b c
+    end
+  end
+  return b
+end
+
+fn _b_prep_10m_targz (gz_path: bytes) -> i64 effects(read,write,alloc,io,trap)
+  // 160 files x 64 KiB = 10 MiB (10,485,760 bytes) unpacked payload!
+  tar = bytes_new 10800000
+  for i in 0..160
+    p = fmt "pkg-v1.0.0/src/mod_{i}.ultra"
+    body = _b_make_payload 65536 (i + 1)
+    pkg_tar_append_entry tar p '0' body 0
+    bytes_free body
+  end
+  pkg_tar_finish tar
+  gz = pkg_targz_compress tar
+  gz_len = bytes_len gz
+  bytes_free tar
+  rc = file_write (bytes_as_ptr gz_path) (bytes_len gz_path) (bytes_as_ptr gz) gz_len
+  bytes_free gz
+  return if rc == 0 then gz_len else -1 end
+end
+
+fn _b_run_dirhash_1m () -> i64 effects(read,write,alloc,io,trap)
+  ts = clock_ns
+  d = fmt "/tmp/ultra_pkg_bench_dh1m_{ts}"
+  pkg_rm_rf d
+  _ = dir_create (bytes_as_ptr d) (bytes_len d)
+  defer pkg_rm_rf d
+
+  // 64 files x 16 KiB = 1 MiB (1,048,576 bytes)
+  for i in 0..64
+    fp = fmt "{d}/f_{i}.ultra"
+    body = _b_make_payload 16384 (100 + i)
+    _ = file_write (bytes_as_ptr fp) (bytes_len fp) (bytes_as_ptr body) (bytes_len body)
+    bytes_free body
+  end
+
+  // Warmup
+  w = pkg_dirhash_dir d
+  if w.ok == 0; return 1; end
+
+  // 5 timed runs
+  iters = 5
+  t0 = clock_ns
+  for r in 0..iters
+    dh = pkg_dirhash_dir d
+    if dh.ok == 0; return 2; end
+  end
+  t1 = clock_ns
+  dt_ns = t1 - t0
+  avg_us = (dt_ns / iters) / 1000
+  avg_ms_x10 = avg_us / 100
+  mbps_x10 = if avg_us > 0 then (10000000 / avg_us) else 0 end
+  println (fmt "dirhash_1MiB: files=64 bytes=1048576 avg_ms={avg_ms_x10 / 10}.{avg_ms_x10 % 10} throughput_MiB_s={mbps_x10 / 10}.{mbps_x10 % 10} h1={w.h1}")
+  return 0
+end
+
+fn _b_run_unpack_10m (gz_path: bytes) -> i64 effects(read,write,alloc,io,trap)
+  gz = file_read (bytes_as_ptr gz_path) (bytes_len gz_path)
+  if gz == 0
+    println (fmt "error: cannot read {gz_path}")
+    return 1
+  end
+  gz_len = bytes_len gz
+
+  ts = clock_ns
+  cdir = fmt "/tmp/ultra_pkg_bench_u10m_{ts}"
+  pkg_rm_rf cdir
+  _ = dir_create (bytes_as_ptr cdir) (bytes_len cdir)
+  defer pkg_rm_rf cdir
+
+  t0 = clock_ns
+  u = pkg_cache_unpack_targz cdir gz (fmt "") (fmt "") 1
+  t1 = clock_ns
+  bytes_free gz
+  if u.ok == 0
+    println (fmt "unpack_10MiB FAILED: {u.err}")
+    return 2
+  end
+  dt_us = (t1 - t0) / 1000
+  dt_ms_x10 = dt_us / 100
+  // Unpacked MB/s = (unpacked_bytes / 1e6) / (dt_us / 1e6) = unpacked_bytes / dt_us
+  mb_s_x10 = if dt_us > 0 then ((u.unpacked_bytes * 10) / dt_us) else 0 end
+  println (fmt "unpack_10MiB: gz_bytes={gz_len} unpacked_bytes={u.unpacked_bytes} files={u.file_count} wall_ms={dt_ms_x10 / 10}.{dt_ms_x10 % 10} throughput_MB_s={mb_s_x10 / 10}.{mb_s_x10 % 10} h1={u.h1}")
+  return 0
+end
+
+fn main () -> i64 effects(read,write,alloc,io,trap)
+  ac = arg_count
+  if ac >= 1
+    p = arg_ptr 0
+    l = arg_len 0
+    if (str_eq p l "prep10m") != 0 && ac >= 2
+      gp = bytes_new ((arg_len 1) + 1)
+      bytes_push gp (arg_ptr 1) (arg_len 1)
+      n = _b_prep_10m_targz gp
+      if n < 0; return 1; end
+      println (fmt "prep10m: wrote {n} compressed bytes to {gp}")
+      return 0
+    elif (str_eq p l "unpack10m") != 0 && ac >= 2
+      gp = bytes_new ((arg_len 1) + 1)
+      bytes_push gp (arg_ptr 1) (arg_len 1)
+      return _b_run_unpack_10m gp
+    elif (str_eq p l "dirhash1m") != 0
+      return _b_run_dirhash_1m
+    end
+  end
+  rc1 = _b_run_dirhash_1m
+  if rc1 != 0; return rc1; end
+  tmp_gz = fmt "/tmp/ultra_pkg_bench_10m.tar.gz"
+  n = _b_prep_10m_targz tmp_gz
+  if n < 0; return 1; end
+  rc2 = _b_run_unpack_10m tmp_gz
+  _ = path_remove (bytes_as_ptr tmp_gz) (bytes_len tmp_gz)
+  return rc2
+end

@@ -1,0 +1,370 @@
+// Tests for lib/pkg/cache.ultra & lib/pkg/resolve.ultra:
+// Go-compatible h1: dirhash, atomic guarded .tar.gz unpack, path-traversal/symlink/hash attacks,
+// --frozen & verify, cache-gc, proxy/direct/glob URL resolution, and file:// replace normalization.
+
+use pkg/cache
+use pkg/lock
+use pkg/manifest
+use pkg/resolve
+
+fn _tcr_eq (a: bytes, lit) -> i64 effects(read)
+  if a == 0; return 0; end
+  return str_eq (bytes_as_ptr a) (bytes_len a) lit (str_len lit)
+end
+
+fn _tcr_has (a: bytes, sub) -> i64 effects(read)
+  if a == 0; return 0; end
+  return if (mem_find (bytes_as_ptr a) (bytes_len a) sub (str_len sub)) >= 0 then 1 else 0 end
+end
+
+fn _tcr_b (lit) -> bytes effects(read,write,alloc)
+  b = bytes_new ((str_len lit) + 1)
+  bytes_push b lit (str_len lit)
+  return b
+end
+
+fn _tcr_mktemp (tag: bytes) -> bytes effects(read,write,alloc,io)
+  ts = clock_ns
+  d = fmt "/tmp/ultra_pkg_t_{tag}_{ts}"
+  pkg_rm_rf d
+  _ = dir_create (bytes_as_ptr d) (bytes_len d)
+  return d
+end
+
+test pkg_dirhash_go_kat_empty_and_multifile
+  // Empty directory KAT matches Go dirhash.Hash1("") = h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+  d = _tcr_mktemp (fmt "empty")
+  defer pkg_rm_rf d
+  dh0 = pkg_dirhash_dir d
+  assert_eq dh0.ok 1
+  assert_eq dh0.file_count 0
+  assert (_tcr_eq dh0.h1 "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+  assert (_tcr_eq dh0.hex "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  assert (_tcr_eq (pkg_h1_to_hex dh0.h1) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+  // Nested files + .git ignored + matches pkg_dirhash_mem identically!
+  sub = fmt "{d}/sub"
+  gitd = fmt "{d}/.git"
+  _ = dir_create (bytes_as_ptr sub) (bytes_len sub)
+  _ = dir_create (bytes_as_ptr gitd) (bytes_len gitd)
+  f1 = fmt "{d}/lib.ultra"
+  f2 = fmt "{d}/sub/helper.ultra"
+  fg = fmt "{d}/.git/HEAD"
+  c1 = fmt "fn add (a, b) effects(pure); a + b\n"
+  c2 = fmt "fn one () effects(pure); 1\n"
+  cg = fmt "ref: refs/heads/main\n"
+  assert_eq (file_write (bytes_as_ptr f1) (bytes_len f1) (bytes_as_ptr c1) (bytes_len c1)) 0
+  assert_eq (file_write (bytes_as_ptr f2) (bytes_len f2) (bytes_as_ptr c2) (bytes_len c2)) 0
+  assert_eq (file_write (bytes_as_ptr fg) (bytes_len fg) (bytes_as_ptr cg) (bytes_len cg)) 0
+
+  dh1 = pkg_dirhash_dir d
+  assert_eq dh1.ok 1
+  assert_eq dh1.file_count 2
+
+  ps = vec_new 4
+  cs = vec_new 4
+  // Deliberately unsorted order in memory
+  vec_push ps (fmt "sub/helper.ultra"); vec_push cs c2
+  vec_push ps (fmt "lib.ultra"); vec_push cs c1
+  dhm = pkg_dirhash_mem ps cs
+  assert_eq dhm.ok 1
+  assert_eq (bytes_len dh1.h1) (bytes_len dhm.h1)
+  assert_eq (mem_eq (bytes_as_ptr dh1.h1) (bytes_as_ptr dhm.h1) (bytes_len dh1.h1)) 1
+
+  // On-disk symlink inside package directory must be rejected by pkg_dirhash_dir!
+  ln_cmd = fmt "ln -s lib.ultra {d}/sym.ultra"
+  if (proc_exec ln_cmd) == 0
+    dh_sym = pkg_dirhash_dir d
+    assert_eq dh_sym.ok 0
+    assert (_tcr_has dh_sym.err "symlink")
+  end
+end
+
+test pkg_cache_atomic_targz_unpack_frozen_verify_and_gc
+  cdir = _tcr_mktemp (fmt "cache")
+  defer pkg_rm_rf cdir
+
+  // Explicit --cache-dir flag always wins
+  assert (_tcr_eq (pkg_cache_dir (fmt "/custom/cache/dir")) "/custom/cache/dir")
+
+  // Build synthetic package `.tar.gz` with top-level prefix `jsonrpc-v1.2.0/`.
+  tar = bytes_new 4096
+  pkg_tar_append_entry tar (fmt "jsonrpc-v1.2.0/") '5' 0 0
+  pkg_tar_append_entry tar (fmt "jsonrpc-v1.2.0/ultra.json") '0' (_tcr_b "{\"name\":\"github.com/acme/jsonrpc\",\"version\":\"1.2.0\"}\n") 0
+  pkg_tar_append_entry tar (fmt "jsonrpc-v1.2.0/lib.ultra") '0' (fmt "fn rpc_ok () effects(pure); return 1\n") 0
+  pkg_tar_finish tar
+  gz = pkg_targz_compress tar
+  assert ((bytes_len gz) >= 18)
+
+  // Unpack atomically with strip_top = 1
+  u = pkg_cache_unpack_targz cdir gz (fmt "") (fmt "") 1
+  assert_eq u.ok 1
+  assert_eq u.file_count 2
+  assert_eq (pkg_validate_h1 u.h1) 1
+  expected_dir = pkg_cache_src_dir cdir u.h1
+  assert_eq (mem_eq (bytes_as_ptr u.dest_dir) (bytes_as_ptr expected_dir) (bytes_len u.dest_dir)) 1
+
+  // Re-unpacking with exact expected sha256 + h1 succeeds idempotently.
+  u2 = pkg_cache_unpack_targz cdir gz u.sha256 u.h1 1
+  assert_eq u2.ok 1
+
+  // Wrong sha256 or wrong h1 fails closed!
+  bad_sha = fmt "0000000000000000000000000000000000000000000000000000000000000000"
+  u_bs = pkg_cache_unpack_targz cdir gz bad_sha (fmt "") 1
+  assert_eq u_bs.ok 0
+  assert (_tcr_has u_bs.err "sha256 mismatch")
+
+  bad_h1 = fmt "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+  u_bh = pkg_cache_unpack_targz cdir gz u.sha256 bad_h1 1
+  assert_eq u_bh.ok 0
+  assert (_tcr_has u_bh.err "dirhash mismatch")
+
+  // Wire manifest + lockfile and verify `--frozen` passes!
+  m = pkg_manifest_parse (_tcr_b "{\"name\":\"github.com/acme/app\",\"requires\":{\"github.com/acme/jsonrpc\":\"v1.2.0\"}}") (fmt "ultra.json")
+  assert_eq m.ok 1
+  lk = pkg_lock_new
+  assert_eq (pkg_lock_set lk (fmt "github.com/acme/jsonrpc") (fmt "v1.2.0") u.h1 u.sha256 (fmt "https://ultra.leostera.dev/pkg/github.com/acme/jsonrpc/@v/v1.2.0.tar.gz")) 1
+
+  err_b = bytes_new 128
+  assert_eq (pkg_lock_check_frozen m lk cdir (fmt "") err_b) 1
+  assert_eq (pkg_cache_verify_lock cdir lk (fmt "") err_b) 1
+
+  // Manifest drift (requiring v1.3.0 while lockfile has v1.2.0) fails `--frozen`!
+  m_drift = pkg_manifest_parse (_tcr_b "{\"name\":\"github.com/acme/app\",\"requires\":{\"github.com/acme/jsonrpc\":\"v1.3.0\"}}") (fmt "ultra.json")
+  assert_eq (pkg_lock_check_frozen m_drift lk cdir (fmt "") err_b) 0
+  assert (_tcr_has err_b "below manifest requirement")
+
+  // Tamper cache (drop an extra file into cached dir) -> verify & frozen fail!
+  extra = fmt "{u.dest_dir}/tampered.ultra"
+  assert_eq (file_write (bytes_as_ptr extra) (bytes_len extra) "x" 1) 0
+  assert_eq (pkg_cache_verify_lock cdir lk (fmt "") err_b) 0
+  assert (_tcr_has err_b "integrity check failed")
+  _ = path_remove (bytes_as_ptr extra) (bytes_len extra)
+  assert_eq (pkg_cache_verify_lock cdir lk (fmt "") err_b) 1
+
+  // Unpack a second package, then run cache-gc keeping only the first!
+  tar2 = bytes_new 2048
+  pkg_tar_append_entry tar2 (fmt "lib.ultra") '0' (fmt "fn old () effects(pure); 0\n") 0
+  pkg_tar_finish tar2
+  u_old = pkg_cache_unpack_tar cdir tar2 (fmt "") (fmt "") 0
+  assert_eq u_old.ok 1
+
+  keep = vec_new 2
+  vec_push keep u.h1
+  dry_rem = vec_new 4
+  assert_eq (pkg_cache_gc cdir keep 1 dry_rem) 1
+  assert_eq (vec_len dry_rem) 1
+  // Still exists after dry-run
+  assert_eq (path_stat (bytes_as_ptr u_old.dest_dir) (bytes_len u_old.dest_dir)) -2
+
+  real_rem = vec_new 4
+  assert_eq (pkg_cache_gc cdir keep 0 real_rem) 1
+  assert_eq (path_stat (bytes_as_ptr u_old.dest_dir) (bytes_len u_old.dest_dir)) -1
+  assert_eq (path_stat (bytes_as_ptr u.dest_dir) (bytes_len u.dest_dir)) -2
+end
+
+test pkg_cache_unpack_rejects_traversal_abs_symlink_hardlink_and_bad_chksum
+  cdir = _tcr_mktemp (fmt "attacks")
+  defer pkg_rm_rf cdir
+
+  // 1. Path traversal `../evil.ultra`
+  t1 = bytes_new 2048
+  pkg_tar_append_entry t1 (fmt "../evil.ultra") '0' (fmt "boom") 0
+  pkg_tar_finish t1
+  r1 = pkg_cache_unpack_tar cdir t1 (fmt "") (fmt "") 0
+  assert_eq r1.ok 0
+  assert (_tcr_has r1.err "..")
+
+  // 2. Embedded traversal `pkg/sub/../../evil.ultra` even with strip_top = 1
+  t2 = bytes_new 2048
+  pkg_tar_append_entry t2 (fmt "pkg/sub/../../evil.ultra") '0' (fmt "boom") 0
+  pkg_tar_finish t2
+  r2 = pkg_cache_unpack_tar cdir t2 (fmt "") (fmt "") 1
+  assert_eq r2.ok 0
+  assert (_tcr_has r2.err "..")
+
+  // 3. Absolute path `/etc/passwd`
+  t3 = bytes_new 2048
+  pkg_tar_append_entry t3 (fmt "/etc/passwd") '0' (fmt "root") 0
+  pkg_tar_finish t3
+  r3 = pkg_cache_unpack_tar cdir t3 (fmt "") (fmt "") 0
+  assert_eq r3.ok 0
+  assert (_tcr_has r3.err "absolute path")
+
+  // 4. Symlink (`typeflag = '2'`)
+  t4 = bytes_new 2048
+  pkg_tar_append_entry t4 (fmt "link.ultra") '2' 0 (fmt "/etc/passwd")
+  pkg_tar_finish t4
+  r4 = pkg_cache_unpack_tar cdir t4 (fmt "") (fmt "") 0
+  assert_eq r4.ok 0
+  assert (_tcr_has r4.err "symlink")
+
+  // 5. Hardlink (`typeflag = '1'`)
+  t5 = bytes_new 2048
+  pkg_tar_append_entry t5 (fmt "hlink.ultra") '1' 0 (fmt "other.ultra")
+  pkg_tar_finish t5
+  r5 = pkg_cache_unpack_tar cdir t5 (fmt "") (fmt "") 0
+  assert_eq r5.ok 0
+  assert (_tcr_has r5.err "hardlink")
+
+  // 6. Corrupt checksum
+  t6 = bytes_new 2048
+  pkg_tar_append_entry t6 (fmt "ok.ultra") '0' (fmt "hi") 0
+  pkg_tar_finish t6
+  t6[0] = 'X'
+  r6 = pkg_cache_unpack_tar cdir t6 (fmt "") (fmt "") 0
+  assert_eq r6.ok 0
+  assert (_tcr_has r6.err "checksum")
+
+  // 7. Backslash path
+  t7 = bytes_new 2048
+  pkg_tar_append_entry t7 (fmt "sub\\evil.ultra") '0' (fmt "hi") 0
+  pkg_tar_finish t7
+  r7 = pkg_cache_unpack_tar cdir t7 (fmt "") (fmt "") 0
+  assert_eq r7.ok 0
+  assert (_tcr_has r7.err "unsafe character")
+end
+
+test pkg_resolve_proxy_direct_glob_local_and_imports
+  // Case escaping
+  assert (_tcr_eq (pkg_escape_mod_path (fmt "github.com/Acme/FooBar")) "github.com/!acme/!foo!bar")
+
+  // Default config: proxy first, then direct GitHub fallback
+  cfg = pkg_resolve_cfg_new (fmt "") (fmt "") 0
+  fp = pkg_resolve_fetch_urls cfg (fmt "github.com/Acme/JsonRpc") (fmt "v1.2.0")
+  assert_eq fp.ok 1
+  assert_eq (vec_len fp.manifest_urls) 1
+  assert (_tcr_eq fp.manifest_urls[0] "https://ultra.leostera.dev/pkg/github.com/!acme/!json!rpc/@v/v1.2.0.ultra.json")
+  assert_eq (vec_len fp.archive_urls) 2
+  assert (_tcr_eq fp.archive_urls[0] "https://ultra.leostera.dev/pkg/github.com/!acme/!json!rpc/@v/v1.2.0.tar.gz")
+  assert (_tcr_eq fp.archive_urls[1] "https://codeload.github.com/Acme/JsonRpc/tar.gz/refs/tags/v1.2.0")
+
+  // Pseudo-version routes direct GitHub archive to /tar.gz/<sha>
+  fp_sha = pkg_resolve_fetch_urls cfg (fmt "github.com/acme/codec") (fmt "v0.0.0-20261220143000-a1b2c3d4e5f6")
+  assert_eq fp_sha.ok 1
+  assert (_tcr_eq fp_sha.archive_urls[1] "https://codeload.github.com/acme/codec/tar.gz/a1b2c3d4e5f6")
+
+  // Content-addressed blob URL
+  sha = fmt "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  blobs = pkg_resolve_blob_urls cfg sha
+  assert_eq (vec_len blobs) 1
+  assert (_tcr_eq blobs[0] "https://ultra.leostera.dev/pkg/blobs/sha256/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+
+  // Tags discovery (proxy list + @latest + GitHub API)
+  tp = pkg_resolve_tags_urls cfg (fmt "github.com/acme/jsonrpc")
+  assert_eq tp.ok 1
+  assert_eq (vec_len tp.urls) 3
+  assert (_tcr_eq tp.urls[0] "https://ultra.leostera.dev/pkg/github.com/acme/jsonrpc/@v/list")
+  assert (_tcr_eq tp.urls[1] "https://ultra.leostera.dev/pkg/github.com/acme/jsonrpc/@latest")
+  assert (_tcr_eq tp.urls[2] "https://api.github.com/repos/acme/jsonrpc/tags?per_page=100")
+
+  // `--proxy direct` skips proxy completely
+  cfg_dir = pkg_resolve_cfg_new (fmt "direct") (fmt "") 0
+  fp_dir = pkg_resolve_fetch_urls cfg_dir (fmt "github.com/acme/jsonrpc") (fmt "v1.2.0")
+  assert_eq fp_dir.ok 1
+  assert_eq (vec_len fp_dir.manifest_urls) 0
+  assert_eq (vec_len fp_dir.archive_urls) 1
+  assert (_tcr_eq fp_dir.archive_urls[0] "https://codeload.github.com/acme/jsonrpc/tar.gz/refs/tags/v1.2.0")
+
+  // `--direct github.com/corp/*` bypasses proxy only for matching modules
+  cfg_g = pkg_resolve_cfg_new (fmt "") (fmt "github.com/corp/*,codeberg.org/priv/*") 0
+  assert_eq (pkg_is_direct_mod cfg_g (fmt "github.com/corp/secret")) 1
+  assert_eq (pkg_is_direct_mod cfg_g (fmt "github.com/acme/public")) 0
+  fp_priv = pkg_resolve_fetch_urls cfg_g (fmt "github.com/corp/secret") (fmt "v0.90")
+  assert_eq fp_priv.ok 1
+  assert_eq (vec_len fp_priv.manifest_urls) 0
+  assert_eq (vec_len fp_priv.archive_urls) 1
+  assert (_tcr_eq fp_priv.archive_urls[0] "https://codeload.github.com/corp/secret/tar.gz/refs/tags/v0.90")
+
+  // `--proxy off` fails closed
+  cfg_off = pkg_resolve_cfg_new (fmt "off") (fmt "") 0
+  assert_eq (pkg_resolve_fetch_urls cfg_off (fmt "github.com/acme/a") (fmt "v1.0.0")).ok 0
+
+  // `std` and `ultralang/cf` direct GitHub release URLs
+  fp_cf = pkg_resolve_fetch_urls cfg_dir (fmt "ultralang/cf") (fmt "v0.91")
+  assert_eq fp_cf.ok 1
+  assert (_tcr_eq fp_cf.archive_urls[0] "https://github.com/leostera/ultralang/releases/download/v0.91/ultralang-cf-v0.91.tar.gz")
+
+  // Local `file://` and relative `replace` normalization
+  assert (_tcr_eq (pkg_resolve_local_path (fmt "/work/app") (fmt "../local-jsonrpc")) "/work/local-jsonrpc")
+  assert (_tcr_eq (pkg_resolve_local_path (fmt "/work/app") (fmt "file:///opt/pkgs/rpc")) "/opt/pkgs/rpc")
+  assert (_tcr_eq (pkg_resolve_local_path (fmt "/work/a/b") (fmt "./sub/../c")) "/work/a/b/c")
+
+  // `use` import classification
+  i1 = pkg_split_import (fmt "./wire")
+  assert_eq i1.ok 1; assert_eq i1.kind PKG_IMP_REL
+  i2 = pkg_split_import (fmt "std/math")
+  assert_eq i2.ok 1; assert_eq i2.kind PKG_IMP_STD
+  i3 = pkg_split_import (fmt "ultralang/cf/worker")
+  assert_eq i3.ok 1; assert_eq i3.kind PKG_IMP_ULTRALANG
+  i4 = pkg_split_import (fmt "github.com/acme/jsonrpc@v1.2.0")
+  assert_eq i4.ok 1; assert_eq i4.kind PKG_IMP_REMOTE; assert (_tcr_eq i4.inline_ver "v1.2.0")
+  // `@latest` forbidden in source `use`
+  i5 = pkg_split_import (fmt "github.com/acme/jsonrpc@latest")
+  assert_eq i5.ok 0
+
+  // GitLab & Codeberg direct URLs + tags APIs
+  fp_gl = pkg_resolve_fetch_urls cfg_dir (fmt "gitlab.com/org/mod") (fmt "v1.0.0")
+  assert_eq fp_gl.ok 1
+  assert (_tcr_eq fp_gl.archive_urls[0] "https://gitlab.com/org/mod/-/archive/v1.0.0/mod-v1.0.0.tar.gz")
+  tp_gl = pkg_resolve_tags_urls cfg_dir (fmt "gitlab.com/org/mod")
+  assert_eq tp_gl.ok 1
+  assert (_tcr_eq tp_gl.urls[0] "https://gitlab.com/api/v4/projects/org%2Fmod/repository/tags")
+
+  fp_cb = pkg_resolve_fetch_urls cfg_dir (fmt "codeberg.org/dev/csvx") (fmt "v0.4.1")
+  assert_eq fp_cb.ok 1
+  assert (_tcr_eq fp_cb.archive_urls[0] "https://codeberg.org/dev/csvx/archive/v0.4.1.tar.gz")
+  tp_cb = pkg_resolve_tags_urls cfg_dir (fmt "codeberg.org/dev/csvx")
+  assert_eq tp_cb.ok 1
+  assert (_tcr_eq tp_cb.urls[0] "https://codeberg.org/api/v1/repos/dev/csvx/tags")
+end
+
+test pkg_cache_longname_pax_limits_and_frozen_replace
+  cdir = _tcr_mktemp (fmt "ext")
+  defer pkg_rm_rf cdir
+
+  // 1. GNU LongName ('L') + PAX ('x') header support
+  tar = bytes_new 4096
+  long_name = fmt "pkg-v1/very_long_subdir_a/very_long_subdir_b/very_long_subdir_c/very_long_subdir_d/very_long_module_name_here.ultra"
+  pkg_tar_append_entry tar (fmt "././@LongLink") 'L' long_name 0
+  pkg_tar_append_entry tar (fmt "truncated") '0' (fmt "fn long_ok () effects(pure); 1\n") 0
+  pax_rec = fmt "25 path=pkg-v1/pax.ultra\n"
+  pkg_tar_append_entry tar (fmt "PaxHeader") 'x' pax_rec 0
+  pax_body = fmt "fn pax_ok () effects(pure); 2\n"
+  pkg_tar_append_entry tar (fmt "ignored") '0' pax_body 0
+  pkg_tar_finish tar
+
+  u = pkg_cache_unpack_tar cdir tar (fmt "") (fmt "") 1
+  assert_eq u.ok 1
+  assert_eq u.file_count 2
+  f_pax = fmt "{u.dest_dir}/pax.ultra"
+  assert_eq (path_stat (bytes_as_ptr f_pax) (bytes_len f_pax)) (bytes_len pax_body)
+
+  // 2. Oversized entry (> 64 MiB) in tar header rejected before allocation/write
+  t_big = bytes_new 1536
+  for i in 0..1536; bytes_push_u8 t_big 0; end
+  // Minimal valid header claiming size = 0o400000001 (67108865 bytes > 64 MiB)
+  t_big[0] = 'b'; t_big[1] = 'i'; t_big[2] = 'g'
+  sz_str = fmt "00400000001"
+  for i in 0..11; t_big[124 + i] = sz_str[i]; end
+  t_big[156] = '0'
+  for i in 148..156; t_big[i] = 32; end
+  ck = 0
+  for i in 0..512; ck += t_big[i] & 255; end
+  // Write 6-digit octal checksum
+  for k in 0..6
+    t_big[153 - k] = '0' + ((ck >> (k * 3)) & 7)
+  end
+  t_big[154] = 0
+  t_big[155] = 32
+  r_big = pkg_cache_unpack_tar cdir t_big (fmt "") (fmt "") 0
+  assert_eq r_big.ok 0
+
+  // 3. Local replace skips lockfile under --frozen; fork replace verifies fork lock entry!
+  m = pkg_manifest_parse (_tcr_b "{\"name\":\"github.com/acme/app\",\"requires\":{\"github.com/acme/local\":\"v1.0.0\",\"github.com/acme/orig\":\"v1.0.0\"},\"replace\":{\"github.com/acme/local\":\"../local\",\"github.com/acme/orig\":{\"path\":\"github.com/fork/orig\",\"version\":\"v1.0.1\"}}}") (fmt "ultra.json")
+  assert_eq m.ok 1
+  lk = pkg_lock_new
+  assert_eq (pkg_lock_set lk (fmt "github.com/fork/orig") (fmt "v1.0.1") u.h1 u.sha256 (fmt "https://ultra.leostera.dev/pkg/github.com/fork/orig/@v/v1.0.1.tar.gz")) 1
+  err_b = bytes_new 128
+  assert_eq (pkg_lock_check_frozen m lk cdir (fmt "") err_b) 1
+end

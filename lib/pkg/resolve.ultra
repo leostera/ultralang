@@ -1,0 +1,521 @@
+// UltraLang Pure Standard Library: pkg/resolve (RFD 0039)
+// Pure string/URL resolution: module path -> proxy & direct GitHub/GitLab/Codeberg URLs,
+// case-escaping (!a), `--proxy direct|off`, `--direct <glob>`, `file://` / local `replace`,
+// and `use` import classification for `lib/compiler/loader.ultra`.
+
+use std/glob
+use ./version
+
+const PKG_IMP_INVALID   = 0
+const PKG_IMP_REL       = 1
+const PKG_IMP_STD       = 2
+const PKG_IMP_ULTRALANG = 3
+const PKG_IMP_REMOTE    = 4
+
+const PKG_TAG_SRC_PROXY_LIST   = 1
+const PKG_TAG_SRC_PROXY_LATEST = 2
+const PKG_TAG_SRC_GITHUB_API   = 3
+const PKG_TAG_SRC_GITLAB_API   = 4
+const PKG_TAG_SRC_CODEBERG_API = 5
+
+struct PkgResolveCfg
+  proxy_urls: vec
+  direct_globs: vec
+  allow_direct: i64
+  offline: i64
+end
+
+struct PkgFetchPlan
+  ok: i64
+  manifest_urls: vec
+  archive_urls: vec
+  info_urls: vec
+  strip_top_flags: vec
+  err: bytes
+end
+
+struct PkgTagPlan
+  ok: i64
+  urls: vec
+  kinds: vec
+  err: bytes
+end
+
+struct PkgImportSpec
+  ok: i64
+  kind: i64
+  path: bytes
+  inline_ver: bytes
+  err: bytes
+end
+
+fn _pr_eq_str (b: bytes, s_lit) -> i64 effects(read)
+  if b == 0; return 0; end
+  return str_eq (bytes_as_ptr b) (bytes_len b) s_lit (str_len s_lit)
+end
+
+fn _pr_starts_with (b: bytes, pfx) -> i64 effects(read)
+  if b == 0; return 0; end
+  pl = str_len pfx
+  if (bytes_len b) < pl; return 0; end
+  return mem_eq (bytes_as_ptr b) pfx pl
+end
+
+fn _pr_trim_slice (s: bytes, start: i64, end_i: i64) -> bytes effects(read,write,alloc)
+  a = start
+  b = end_i
+  while a < b && (s[a] == ' ' || s[a] == '\t'); a += 1; end
+  while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t'); b -= 1; end
+  out = bytes_new (b - a + 1)
+  for i in a..b
+    bytes_push_u8 out s[i]
+  end
+  return out
+end
+
+// Case-escapes uppercase ASCII letters as `!<lower>` per RFD 0039 §4.2
+// (e.g. `github.com/Acme/Foo` -> `github.com/!acme/!foo`).
+fn pkg_escape_mod_path (mod_path: bytes) -> bytes effects(read,write,alloc)
+  if mod_path == 0; return bytes_new 1; end
+  n = bytes_len mod_path
+  out = bytes_new (n + 16)
+  for i in 0..n
+    c = mod_path[i]
+    if c >= 'A' && c <= 'Z'
+      bytes_push_u8 out '!'
+      bytes_push_u8 out (c + 32)
+    else
+      bytes_push_u8 out c
+    end
+  end
+  return out
+end
+
+// Builds a `PkgResolveCfg` from CLI flags (`--proxy`, `--direct`, `--offline`).
+// Empty `proxy_flag` defaults to `"https://ultra.leostera.dev/pkg,direct"`.
+fn pkg_resolve_cfg_new (proxy_flag: bytes, direct_flag: bytes, offline: i64) -> PkgResolveCfg effects(read,write,alloc)
+  cfg = alloc PkgResolveCfg
+  cfg.proxy_urls = vec_new 4
+  cfg.direct_globs = vec_new 4
+  cfg.allow_direct = 0
+  cfg.offline = if offline != 0 then 1 else 0 end
+
+  pstr = if proxy_flag != 0 && (bytes_len proxy_flag) > 0 then proxy_flag else fmt "https://ultra.leostera.dev/pkg,direct" end
+  if cfg.offline == 0
+    pn = bytes_len pstr
+    s = 0
+    for i in 0..(pn + 1)
+      if i == pn || pstr[i] == ','
+        tok = _pr_trim_slice pstr s i
+        tl = bytes_len tok
+        if tl > 0
+          if (_pr_eq_str tok "off") != 0
+            vec_clear cfg.proxy_urls
+            cfg.allow_direct = 0
+            cfg.offline = 1
+            break
+          elif (_pr_eq_str tok "direct") != 0
+            cfg.allow_direct = 1
+          else
+            // Strip trailing '/'.
+            while tl > 1 && tok[tl - 1] == '/'; tl -= 1; end
+            clean = bytes_new (tl + 1)
+            for k in 0..tl; bytes_push_u8 clean tok[k]; end
+            vec_push cfg.proxy_urls clean
+          end
+        end
+        s = i + 1
+      end
+    end
+  end
+
+  if direct_flag != 0 && (bytes_len direct_flag) > 0
+    dn = bytes_len direct_flag
+    s = 0
+    for i in 0..(dn + 1)
+      if i == dn || direct_flag[i] == ','
+        tok = _pr_trim_slice direct_flag s i
+        if (bytes_len tok) > 0
+          vec_push cfg.direct_globs tok
+        end
+        s = i + 1
+      end
+    end
+  end
+  return cfg
+end
+
+// Returns 1 if `mod_path` matches any `--direct <glob>` pattern (bypasses proxy).
+fn pkg_is_direct_mod (cfg: PkgResolveCfg, mod_path: bytes) -> i64 effects(read)
+  if cfg == 0 || mod_path == 0; return 0; end
+  ng = vec_len cfg.direct_globs
+  for i in 0..ng
+    pat: bytes = cfg.direct_globs[i]
+    if (glob_match (bytes_as_ptr pat) (bytes_len pat) (bytes_as_ptr mod_path) (bytes_len mod_path)) != 0
+      return 1
+    end
+  end
+  return 0
+end
+
+// Splits `mod_path` into first 3 slash-separated segments (host, owner, repo).
+// Returns number of segments pushed into `out_segs` (`vec<bytes>`).
+fn _pr_split_segs (mod_path: bytes, out_segs: vec) -> i64 effects(read,write,alloc)
+  n = bytes_len mod_path
+  s = 0
+  for i in 0..(n + 1)
+    if i == n || mod_path[i] == '/'
+      seg = bytes_new (i - s + 1)
+      for k in s..i; bytes_push_u8 seg mod_path[k]; end
+      vec_push out_segs seg
+      s = i + 1
+    end
+  end
+  return vec_len out_segs
+end
+
+// Extracts the commit SHA from either a raw 7..40 hex SHA or a pseudo-version `v0.0.0-<ts14>-<12hex>`.
+// Returns empty bytes if `ver` is a normal tag.
+fn _pr_extract_sha (ver: bytes) -> bytes effects(read,write,alloc)
+  pv = pkg_ver_parse ver
+  if pv.ok != 0
+    if pv.is_pseudo != 0 && (bytes_len pv.pre) == 27
+      out = bytes_new 13
+      for i in 15..27; bytes_push_u8 out pv.pre[i]; end
+      return out
+    end
+    return bytes_new 1
+  end
+  sel = pkg_sel_parse ver
+  if sel.ok != 0 && sel.kind == PKG_SEL_SHA
+    return sel.sha
+  end
+  return bytes_new 1
+end
+
+fn _pr_push_direct_archive (mod_path: bytes, ver: bytes, urls: vec, strip_flags: vec) -> i64 effects(read,write,alloc)
+  segs = vec_new 4
+  ns = _pr_split_segs mod_path segs
+  if ns == 1 && (_pr_eq_str segs[0] "std") != 0
+    vec_push urls (fmt "https://github.com/leostera/ultralang/releases/download/{ver}/ultralang-std-{ver}.tar.gz")
+    vec_push strip_flags 1
+    return 1
+  end
+  if ns == 2 && (_pr_eq_str segs[0] "ultralang") != 0
+    pkg_name: bytes = segs[1]
+    vec_push urls (fmt "https://github.com/leostera/ultralang/releases/download/{ver}/ultralang-{pkg_name}-{ver}.tar.gz")
+    vec_push strip_flags 1
+    return 1
+  end
+  if ns < 3; return 0; end
+  host: bytes = segs[0]
+  owner: bytes = segs[1]
+  repo: bytes = segs[2]
+  sha = _pr_extract_sha ver
+
+  if (_pr_eq_str host "github.com") != 0
+    if (bytes_len sha) > 0
+      vec_push urls (fmt "https://codeload.github.com/{owner}/{repo}/tar.gz/{sha}")
+    else
+      vec_push urls (fmt "https://codeload.github.com/{owner}/{repo}/tar.gz/refs/tags/{ver}")
+    end
+    vec_push strip_flags 1
+    return 1
+  elif (_pr_eq_str host "gitlab.com") != 0
+    ref_v = if (bytes_len sha) > 0 then sha else ver end
+    vec_push urls (fmt "https://gitlab.com/{owner}/{repo}/-/archive/{ref_v}/{repo}-{ref_v}.tar.gz")
+    vec_push strip_flags 1
+    return 1
+  elif (_pr_eq_str host "codeberg.org") != 0
+    ref_v = if (bytes_len sha) > 0 then sha else ver end
+    vec_push urls (fmt "https://codeberg.org/{owner}/{repo}/archive/{ref_v}.tar.gz")
+    vec_push strip_flags 1
+    return 1
+  end
+  return 0
+end
+
+// Maps `(mod_path, ver)` to ordered fetch URLs: proxy first (unless `--proxy direct` or matched by `--direct`),
+// then direct origin (GitHub codeload / GitLab / Codeberg / GitHub Releases for `std`/`ultralang/*`).
+fn pkg_resolve_fetch_urls (cfg: PkgResolveCfg, mod_path: bytes, ver: bytes) -> PkgFetchPlan effects(read,write,alloc)
+  plan = alloc PkgFetchPlan
+  plan.ok = 0
+  plan.manifest_urls = vec_new 4
+  plan.archive_urls = vec_new 4
+  plan.info_urls = vec_new 4
+  plan.strip_top_flags = vec_new 4
+  plan.err = bytes_new 1
+
+  if cfg == 0 || mod_path == 0 || ver == 0 || (bytes_len mod_path) == 0 || (bytes_len ver) == 0
+    plan.err = fmt "invalid module path or version"
+    return plan
+  end
+  if cfg.offline != 0
+    plan.err = fmt "network disabled (--offline / --proxy off)"
+    return plan
+  end
+
+  bypass = pkg_is_direct_mod cfg mod_path
+  esc = pkg_escape_mod_path mod_path
+  if bypass == 0
+    np = vec_len cfg.proxy_urls
+    for i in 0..np
+      px: bytes = cfg.proxy_urls[i]
+      vec_push plan.manifest_urls (fmt "{px}/{esc}/@v/{ver}.ultra.json")
+      vec_push plan.archive_urls (fmt "{px}/{esc}/@v/{ver}.tar.gz")
+      vec_push plan.info_urls (fmt "{px}/{esc}/@v/{ver}.info")
+      vec_push plan.strip_top_flags 1
+    end
+  end
+
+  if bypass != 0 || cfg.allow_direct != 0
+    _pr_push_direct_archive mod_path ver plan.archive_urls plan.strip_top_flags
+  end
+
+  if (vec_len plan.archive_urls) == 0
+    plan.err = fmt "no fetch route available for {mod_path}@{ver}"
+    return plan
+  end
+  plan.ok = 1
+  return plan
+end
+
+// Maps a locked archive `sha256` hex digest to content-addressed proxy blob URLs (`/pkg/blobs/sha256/<hex>`).
+fn pkg_resolve_blob_urls (cfg: PkgResolveCfg, sha256_hex: bytes) -> vec effects(read,write,alloc)
+  out = vec_new 4
+  if cfg == 0 || cfg.offline != 0 || sha256_hex == 0 || (bytes_len sha256_hex) != 64
+    return out
+  end
+  np = vec_len cfg.proxy_urls
+  for i in 0..np
+    px: bytes = cfg.proxy_urls[i]
+    vec_push out (fmt "{px}/blobs/sha256/{sha256_hex}")
+  end
+  return out
+end
+
+// Maps `mod_path` to ordered version/tag discovery URLs for `@latest` / `@v1` resolution.
+fn pkg_resolve_tags_urls (cfg: PkgResolveCfg, mod_path: bytes) -> PkgTagPlan effects(read,write,alloc)
+  tp = alloc PkgTagPlan
+  tp.ok = 0
+  tp.urls = vec_new 4
+  tp.kinds = vec_new 4
+  tp.err = bytes_new 1
+
+  if cfg == 0 || mod_path == 0 || (bytes_len mod_path) == 0
+    tp.err = fmt "empty module path"
+    return tp
+  end
+  if cfg.offline != 0
+    tp.err = fmt "network disabled (--offline / --proxy off)"
+    return tp
+  end
+
+  bypass = pkg_is_direct_mod cfg mod_path
+  esc = pkg_escape_mod_path mod_path
+  if bypass == 0
+    np = vec_len cfg.proxy_urls
+    for i in 0..np
+      px: bytes = cfg.proxy_urls[i]
+      vec_push tp.urls (fmt "{px}/{esc}/@v/list")
+      vec_push tp.kinds PKG_TAG_SRC_PROXY_LIST
+      vec_push tp.urls (fmt "{px}/{esc}/@latest")
+      vec_push tp.kinds PKG_TAG_SRC_PROXY_LATEST
+    end
+  end
+
+  if bypass != 0 || cfg.allow_direct != 0
+    segs = vec_new 4
+    ns = _pr_split_segs mod_path segs
+    if ns >= 3
+      host: bytes = segs[0]
+      owner: bytes = segs[1]
+      repo: bytes = segs[2]
+      if (_pr_eq_str host "github.com") != 0
+        vec_push tp.urls (fmt "https://api.github.com/repos/{owner}/{repo}/tags?per_page=100")
+        vec_push tp.kinds PKG_TAG_SRC_GITHUB_API
+      elif (_pr_eq_str host "gitlab.com") != 0
+        vec_push tp.urls (fmt "https://gitlab.com/api/v4/projects/{owner}%2F{repo}/repository/tags")
+        vec_push tp.kinds PKG_TAG_SRC_GITLAB_API
+      elif (_pr_eq_str host "codeberg.org") != 0
+        vec_push tp.urls (fmt "https://codeberg.org/api/v1/repos/{owner}/{repo}/tags")
+        vec_push tp.kinds PKG_TAG_SRC_CODEBERG_API
+      end
+    end
+  end
+
+  if (vec_len tp.urls) == 0
+    tp.err = fmt "no tag discovery route available for {mod_path}"
+    return tp
+  end
+  tp.ok = 1
+  return tp
+end
+
+// Normalizes a `file://` URL or relative/absolute local `replace` path against `base_dir`
+// (collapsing `.` and `..` segments cleanly, pure string logic with zero FS I/O).
+fn pkg_resolve_local_path (base_dir: bytes, target: bytes) -> bytes effects(read,write,alloc)
+  if target == 0 || (bytes_len target) == 0; return bytes_new 1; end
+  raw = bytes_new ((bytes_len target) + 1)
+  if (_pr_starts_with target "file://") != 0
+    tl = bytes_len target
+    for i in 7..tl; bytes_push_u8 raw target[i]; end
+  else
+    bytes_push raw target
+  end
+  rl = bytes_len raw
+  if rl == 0; return bytes_new 1; end
+
+  joined = bytes_new ((if base_dir == 0 then 0 else bytes_len base_dir end) + rl + 4)
+  is_abs = if raw[0] == '/' then 1 else 0 end
+  if is_abs != 0
+    bytes_push joined raw
+  else
+    if base_dir != 0 && (bytes_len base_dir) > 0
+      bytes_push joined base_dir
+      if base_dir[(bytes_len base_dir) - 1] != '/'; bytes_push_u8 joined '/'; end
+      if base_dir[0] == '/'; is_abs = 1; end
+    end
+    bytes_push joined raw
+  end
+
+  // Normalize `.` and `..` segments.
+  stk = vec_new 16
+  jn = bytes_len joined
+  s = 0
+  for i in 0..(jn + 1)
+    if i == jn || joined[i] == '/'
+      sl = i - s
+      if sl > 0
+        if sl == 1 && joined[s] == '.'
+          // skip '.'
+        elif sl == 2 && joined[s] == '.' && joined[s + 1] == '.'
+          sn = vec_len stk
+          if sn > 0
+            top: bytes = stk[sn - 1]
+            if (_pr_eq_str top "..") == 0
+              vec_pop stk
+            elif is_abs == 0
+              vec_push stk (fmt "..")
+            end
+          elif is_abs == 0
+            vec_push stk (fmt "..")
+          end
+        else
+          seg = bytes_new (sl + 1)
+          for k in s..i; bytes_push_u8 seg joined[k]; end
+          vec_push stk seg
+        end
+      end
+      s = i + 1
+    end
+  end
+
+  out = bytes_new (jn + 4)
+  if is_abs != 0; bytes_push_u8 out '/'; end
+  sn = vec_len stk
+  for i in 0..sn
+    if i > 0; bytes_push_u8 out '/'; end
+    seg: bytes = stk[i]
+    bytes_push out seg
+  end
+  if (bytes_len out) == 0
+    bytes_push_u8 out (if is_abs != 0 then '/' else '.' end)
+  end
+  return out
+end
+
+// Classifies a `use <spec>` import path (splitting optional single-file inline `@ver`).
+// Returns `PkgImportSpec` with kind in {REL, STD, ULTRALANG, REMOTE}.
+fn pkg_split_import (spec: bytes) -> PkgImportSpec effects(read,write,alloc)
+  r = alloc PkgImportSpec
+  r.ok = 0
+  r.kind = PKG_IMP_INVALID
+  r.path = bytes_new 1
+  r.inline_ver = bytes_new 1
+  r.err = bytes_new 1
+
+  if spec == 0 || (bytes_len spec) == 0
+    r.err = fmt "empty import path"
+    return r
+  end
+
+  // Split optional `@ver`.
+  n = bytes_len spec
+  at_i = -1
+  for i in 0..n
+    if spec[i] == '@'
+      if at_i >= 0
+        r.err = fmt "multiple '@' in import '{spec}'"
+        return r
+      end
+      at_i = i
+    end
+  end
+
+  path_end = if at_i >= 0 then at_i else n end
+  p = bytes_new (path_end + 1)
+  for i in 0..path_end; bytes_push_u8 p spec[i]; end
+  if (bytes_len p) == 0
+    r.err = fmt "empty path before '@' in '{spec}'"
+    return r
+  end
+
+  if at_i >= 0
+    v = bytes_new (n - at_i)
+    for i in (at_i + 1)..n; bytes_push_u8 v spec[i]; end
+    if (bytes_len v) == 0
+      r.err = fmt "empty version after '@' in '{spec}'"
+      return r
+    end
+    if (_pr_eq_str v "latest") != 0
+      r.err = fmt "@latest is forbidden in source 'use' directives"
+      return r
+    end
+    // Must be an exact version or 12..40 hex commit SHA per RFD 0039 §3.2.
+    pv = pkg_ver_parse v
+    if pv.ok == 0
+      sel = pkg_sel_parse v
+      if sel.ok == 0 || sel.kind != PKG_SEL_SHA || (bytes_len sel.sha) < 12
+        r.err = fmt "inline import version must be exact tag or 12..40 hex sha, got '{v}'"
+        return r
+      end
+    end
+    r.inline_ver = v
+  end
+
+  r.path = p
+  if (_pr_starts_with p "./") != 0 || (_pr_starts_with p "../") != 0 || p[0] == '/'
+    if at_i >= 0
+      r.err = fmt "relative import cannot specify @version: '{spec}'"
+      return r
+    end
+    r.kind = PKG_IMP_REL
+    r.ok = 1
+    return r
+  end
+
+  // Inspect first segment.
+  first_slash = bytes_len p
+  for i in 0..(bytes_len p)
+    if p[i] == '/'; first_slash = i; break; end
+  end
+  if first_slash == 9 && (mem_eq (bytes_as_ptr p) "ultralang" 9) != 0 && first_slash < (bytes_len p)
+    r.kind = PKG_IMP_ULTRALANG
+    r.ok = 1
+    return r
+  end
+  has_dot = 0
+  for i in 0..first_slash
+    if p[i] == '.'; has_dot = 1; break; end
+  end
+  if has_dot != 0
+    r.kind = PKG_IMP_REMOTE
+    r.ok = 1
+    return r
+  end
+
+  r.kind = PKG_IMP_STD
+  r.ok = 1
+  return r
+end
