@@ -27,9 +27,14 @@ const UI_LINUX_RENDERER_AUTO   = 0 // prefer Vulkan GPU when available, else SW 
 const UI_LINUX_RENDERER_SW     = 1 // force pure software rasterizer (`sw.ultra`)
 const UI_LINUX_RENDERER_VULKAN = 2 // request Vulkan GPU (falls back to SW if unavailable)
 
+const UI_LINUX_BACKEND_NONE    = 0 // headless / neither Wayland nor X11 display available
+const UI_LINUX_BACKEND_X11     = 1 // X11 (`libX11.so.6`)
+const UI_LINUX_BACKEND_WAYLAND = 2 // Wayland (`libwayland-client.so.0`)
+
 struct UiLinuxRunner
   plat:                  UiLinuxPlatform
   wl_plat:               UiWaylandPlatform
+  backend:               i64      // UI_LINUX_BACKEND_*
   runner:                UiRunner
   win_ids:               vec      // parallel i64 win_id
   lin_wins:              vec      // parallel UiLinuxWindow (0 for Wayland windows)
@@ -92,6 +97,7 @@ fn __lr_init_base (p:UiLinuxPlatform, wp:UiWaylandPlatform, mode:i64) -> UiLinux
   lr = alloc UiLinuxRunner
   lr.plat                  = p
   lr.wl_plat               = wp
+  lr.backend               = if wp != 0 then UI_LINUX_BACKEND_WAYLAND elif p != 0 then UI_LINUX_BACKEND_X11 else UI_LINUX_BACKEND_NONE end
   lr.runner                = ui_runner_new 0
   lr.win_ids               = vec_new 8
   lr.lin_wins              = vec_new 8
@@ -145,11 +151,82 @@ fn __lr_attach_live_vulkan (lr:UiLinuxRunner, need_wayland:i64) -> i64 effects(r
   return 0
 end
 
+// Pure session-backend selector (`WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`, `DISPLAY`).
+// Prefers Wayland when `WAYLAND_DISPLAY` is set (unless `XDG_SESSION_TYPE == "x11"` with `DISPLAY`),
+// falls back to X11 when `DISPLAY` is set, and returns `UI_LINUX_BACKEND_NONE` on headless.
+fn ui_linux_select_display_backend (wl_p: i64, wl_l: i64, xdg_p: i64, xdg_l: i64, x11_p: i64, x11_l: i64) -> i64 effects(read)
+  has_wl  = if wl_p != 0 && wl_l > 0 then 1 else 0 end
+  has_x11 = if x11_p != 0 && x11_l > 0 then 1 else 0 end
+  is_xdg_x11 = if xdg_p != 0 && xdg_l == 3 && (mem_eq xdg_p "x11" 3) != 0 then 1 else 0 end
+  is_xdg_wl  = if xdg_p != 0 && xdg_l == 7 && (mem_eq xdg_p "wayland" 7) != 0 then 1 else 0 end
+  if is_xdg_x11 != 0 && has_x11 != 0
+    return UI_LINUX_BACKEND_X11
+  end
+  if has_wl != 0
+    return UI_LINUX_BACKEND_WAYLAND
+  end
+  if is_xdg_wl != 0 && has_x11 == 0
+    return UI_LINUX_BACKEND_WAYLAND
+  end
+  if has_x11 != 0
+    return UI_LINUX_BACKEND_X11
+  end
+  return UI_LINUX_BACKEND_NONE
+end
+
+// Detect the preferred live Linux display backend from process environment variables.
+fn ui_linux_detect_display_backend () -> i64 effects(read,alloc,io)
+  wd  = env_get "WAYLAND_DISPLAY"
+  xdg = env_get "XDG_SESSION_TYPE"
+  dp  = env_get "DISPLAY"
+  wp  = if wd != 0 then (bytes_ptr wd) else 0 end
+  wl  = if wd != 0 then (bytes_len wd) else 0 end
+  xp  = if xdg != 0 then (bytes_ptr xdg) else 0 end
+  xl  = if xdg != 0 then (bytes_len xdg) else 0 end
+  dpp = if dp != 0 then (bytes_ptr dp) else 0 end
+  dpl = if dp != 0 then (bytes_len dp) else 0 end
+  return ui_linux_select_display_backend wp wl xp xl dpp dpl
+end
+
+fn ui_linux_runner_backend (lr: UiLinuxRunner) -> i64 effects(read)
+  if lr == 0; return UI_LINUX_BACKEND_NONE; end
+  return lr.backend
+end
+
 // Pure mock X11 runner (SW mode, `effects(read,write,alloc)`, preserves headless unit tests).
 fn ui_linux_runner_new_with_ops (ops: UiX11MockOps) -> UiLinuxRunner effects(read,write,alloc)
   p = ui_linux_open_with_ops ops
   if p == 0; return 0; end
   return __lr_init_base p 0 UI_LINUX_RENDERER_SW
+end
+
+// Pure mock Wayland runner (SW mode, `effects(read,write,alloc)`).
+fn ui_linux_runner_new_wayland_with_ops (ops: UiWaylandMockOps) -> UiLinuxRunner effects(read,write,alloc)
+  wp = ui_wayland_open_with_ops ops
+  if wp == 0; return 0; end
+  return __lr_init_base 0 wp UI_LINUX_RENDERER_SW
+end
+
+// Pure mock auto-selecting runner: mirrors live Wayland-preferred / X11-fallback / fail-closed logic.
+fn ui_linux_runner_new_auto_mock (wl_p: i64, wl_l: i64, xdg_p: i64, xdg_l: i64, x11_p: i64, x11_l: i64, wl_ops: UiWaylandMockOps, x_ops: UiX11MockOps) -> UiLinuxRunner effects(read,write,alloc)
+  pref = ui_linux_select_display_backend wl_p wl_l xdg_p xdg_l x11_p x11_l
+  if pref == UI_LINUX_BACKEND_WAYLAND
+    if wl_ops != 0
+      lr = ui_linux_runner_new_wayland_with_ops wl_ops
+      if lr != 0; return lr; end
+    end
+    // Fallback to X11 if DISPLAY is available and X11 mock ops succeed
+    if x11_p != 0 && x11_l > 0 && x_ops != 0
+      return ui_linux_runner_new_with_ops x_ops
+    end
+    return 0
+  elif pref == UI_LINUX_BACKEND_X11
+    if x_ops != 0
+      return ui_linux_runner_new_with_ops x_ops
+    end
+    return 0
+  end
+  return 0
 end
 
 // Pure mock X11 + Vulkan runner for deterministic headless GPU default / SW fallback tests.
@@ -171,19 +248,13 @@ fn ui_linux_runner_new_with_vk_ops (x_ops: UiX11MockOps, vk_ops: UiVulkanMockOps
   return lr
 end
 
-// Open a live Linux X11 runner with explicit renderer mode (`UI_LINUX_RENDERER_*`).
-fn ui_linux_runner_new_with_renderer (mode: i64) -> UiLinuxRunner effects(read,write,alloc,io)
+// Open a live Linux X11 runner explicitly with `mode` (`UI_LINUX_RENDERER_*`).
+fn ui_linux_runner_new_x11 (mode: i64) -> UiLinuxRunner effects(read,write,alloc,io)
   p = ui_linux_open
   if p == 0; return 0; end
   lr = __lr_init_base p 0 mode
   __lr_attach_live_vulkan lr 0
   return lr
-end
-
-// Open a live Linux X11 runner (defaults to Vulkan GPU when available, respects `--renderer sw|vulkan`).
-fn ui_linux_runner_new () -> UiLinuxRunner effects(read,write,alloc,io)
-  mode = ui_linux_runner_parse_renderer_flag
-  return ui_linux_runner_new_with_renderer mode
 end
 
 // Open a live Linux Wayland runner (defaults to Vulkan `VK_KHR_wayland_surface` when available, else `wl_shm` SW).
@@ -193,6 +264,26 @@ fn ui_linux_runner_new_wayland (mode: i64) -> UiLinuxRunner effects(read,write,a
   lr = __lr_init_base 0 wp mode
   __lr_attach_live_vulkan lr 1
   return lr
+end
+
+// Auto-select live Linux display backend (`WAYLAND_DISPLAY`/`XDG_SESSION_TYPE` -> Wayland,
+// automatic X11 fallback if Wayland fails and `DISPLAY` is set, fail-closed `0` on headless).
+fn ui_linux_runner_new_with_renderer (mode: i64) -> UiLinuxRunner effects(read,write,alloc,io,state)
+  pref = ui_linux_detect_display_backend
+  if pref == UI_LINUX_BACKEND_WAYLAND
+    wl_lr = ui_linux_runner_new_wayland mode
+    if wl_lr != 0; return wl_lr; end
+    return ui_linux_runner_new_x11 mode
+  elif pref == UI_LINUX_BACKEND_X11
+    return ui_linux_runner_new_x11 mode
+  end
+  return 0
+end
+
+// Open a live Linux runner (auto-selects Wayland/X11, defaults to Vulkan GPU when available, respects `--renderer sw|vulkan`).
+fn ui_linux_runner_new () -> UiLinuxRunner effects(read,write,alloc,io,state)
+  mode = ui_linux_runner_parse_renderer_flag
+  return ui_linux_runner_new_with_renderer mode
 end
 
 fn __lr_find_idx (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read)
@@ -375,6 +466,38 @@ end
 fn ui_linux_runner_set_title (lr: UiLinuxRunner, win_id: i64, title_p: i64, title_l: i64) -> i64 effects(read,write,alloc)
   if lr == 0; return 0; end
   return ui_runner_set_title lr.runner win_id title_p title_l
+end
+
+// Set cursor shape on a runner window (routes to Wayland `wp_cursor_shape_v1` / `wl_cursor`).
+fn ui_linux_runner_set_cursor (lr: UiLinuxRunner, win_id: i64, cursor_kind: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return -1; end
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0
+    return ui_wayland_set_cursor ww cursor_kind
+  end
+  return 0
+end
+
+// Enable/disable IME (`zwp_text_input_v3`) and update cursor rectangle on a runner window.
+fn ui_linux_runner_ime_enable (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return -1; end
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0; return ui_wayland_ime_enable ww; end
+  return 0
+end
+
+fn ui_linux_runner_ime_disable (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return -1; end
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0; return ui_wayland_ime_disable ww; end
+  return 0
+end
+
+fn ui_linux_runner_ime_set_cursor_rect (lr: UiLinuxRunner, win_id: i64, x: i64, y: i64, w: i64, h: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return -1; end
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0; return ui_wayland_ime_set_cursor_rect ww x y w h; end
+  return 0
 end
 
 fn __lr_destroy_slot_resources (lr: UiLinuxRunner, idx: i64) -> i64 effects(read,write,alloc,io)
