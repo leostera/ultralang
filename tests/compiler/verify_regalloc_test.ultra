@@ -724,3 +724,117 @@ test verify_regalloc_slot_dom_zero_and_prologue_regz_clobber
   reg_of[3] = 14
   assert_eq (ultra_verify_regalloc_entry_regz u fid (TD_ARCH_X86_64) reg_of skip sdom ivlo reg_z_x 0) 0
 end
+
+// Helper with the #23 shape: `CONST t; MOV v3, t; MOV v4, t` (constant temp with 2 uses).
+fn _vra_const_two_uses_23 (p0:i64, p1:i64, p3:i64) -> i64 effects(pure)
+  v1 = 0
+  v3 = if v1 != 0 then 0 else 1 end
+  v4 = v3
+  p1 ^= p3
+  for i in 0..7
+    v4 += ((max p1 v3) & v4)
+    if (max p0 p3) > 0; continue; end
+  end
+  return v4
+
+test verify_regalloc_frame_defassign_and_fwd_slot_issue21_23
+  // 1. Live execution + real ARM64 & x86-64 emission of the #23 shape under --verify-regalloc.
+  assert_eq (_vra_const_two_uses_23 0 0 0) 2
+  assert_eq (_vra_const_two_uses_23 1 0 0) 2
+  src = bytes_new 512
+  bytes_push src "fn f23 (p0:i64, p1:i64, p3:i64) -> i64 effects(pure)\n"
+  bytes_push src "  v1 = 0\n"
+  bytes_push src "  v3 = if v1 != 0 then 0 else 1 end\n"
+  bytes_push src "  v4 = v3\n"
+  bytes_push src "  p1 ^= p3\n"
+  bytes_push src "  for i in 0..7\n"
+  bytes_push src "    v4 += ((max p1 v3) & v4)\n"
+  bytes_push src "    if (max p0 p3) > 0; continue; end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return v4\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n"
+  bytes_push src "  return f23 0 0 0\n"
+  u = _vra_compile src
+  ultra_set_verify_regalloc u 1
+  assert ((ultra_emit_native_arm64 u) != 0)
+  assert ((ultra_emit_native_x86_64 u) != 0)
+  fid = _vra_find_fn u "f23" 3
+  assert (fid >= 0)
+  fwd = array i64 32
+
+  // 2. #21 fail-closed proof: null fwd_slot rejected on ARM64 & x86-64.
+  c_nop = bytes_new 8
+  bytes_push_u8 c_nop 0xC3
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_X86_64) c_nop 0 1 0 0 1 0 0 16 0 0 0 0) 1
+  _vra_assert_err u "f23" 3 "forwarding table fwd_slot is null" 33
+  c_ret_a = bytes_new 8
+  arm64_ret c_ret_a
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_ARM64) c_ret_a 0 4 0 0 1 0 0 16 0 0 0 0) 1
+  _vra_assert_err u "f23" 3 "forwarding table fwd_slot is null" 33
+
+  // 3. #23 fail-closed proof (x86-64): `mov rax, [rbp + 0]` (48 8B 45 00) rejected immediately.
+  c_rbp0 = bytes_new 16
+  bytes_push_u8 c_rbp0 0x48; bytes_push_u8 c_rbp0 0x8B; bytes_push_u8 c_rbp0 0x45; bytes_push_u8 c_rbp0 0x00
+  bytes_push_u8 c_rbp0 0xC3
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_X86_64) c_rbp0 0 (bytes_len c_rbp0) 0 0 1 0 1 32 fwd 0 0 1) 1
+  _vra_assert_err u "f23" 3 "illegal frame load from [rbp+0]" 31
+
+  // 4. x86-64 definite-assignment proof #1: straight-line load from unwritten spill slot 0 ([rbp-8]) fails.
+  c_uninit_x = bytes_new 16
+  x64_load_i64 c_uninit_x (X64_RAX) (X64_RBP) (-8)
+  x64_ret c_uninit_x
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_X86_64) c_uninit_x 0 (bytes_len c_uninit_x) 0 0 1 0 1 32 fwd 0 0 1) 1
+  _vra_assert_err u "f23" 3 "frame load from unwritten spill slot 0" 38
+
+  // 5. x86-64 definite-assignment proof #2 (branching CFG): only fallthrough branch stores [rbp-8],
+  //    taken branch skips store -> merge load [rbp-8] MUST fail closed.
+  c_part_x = bytes_new 32
+  bytes_push_u8 c_part_x 0x74; bytes_push_u8 c_part_x 4 // je +4 (skips 4-byte store)
+  x64_store_i64 c_part_x (X64_RBP) (-8) (X64_RAX)       // 48 89 45 F8 (4 bytes)
+  x64_load_i64 c_part_x (X64_RAX) (X64_RBP) (-8)        // merge load
+  x64_ret c_part_x
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_X86_64) c_part_x 0 (bytes_len c_part_x) 0 0 1 0 1 32 fwd 0 0 1) 1
+  _vra_assert_err u "f23" 3 "frame load from unwritten spill slot 0" 38
+
+  // 6. x86-64 definite-assignment proof #3 (valid diamond): BOTH branches store [rbp-8] -> merge load PASSES.
+  c_ok_x = bytes_new 32
+  bytes_push_u8 c_ok_x 0x74; bytes_push_u8 c_ok_x 6     // je +6 (skip store + jmp)
+  x64_store_i64 c_ok_x (X64_RBP) (-8) (X64_RAX)         // 4 bytes
+  bytes_push_u8 c_ok_x 0xEB; bytes_push_u8 c_ok_x 4     // jmp +4 (skip else store)
+  x64_store_i64 c_ok_x (X64_RBP) (-8) (X64_RCX)         // 4 bytes
+  x64_load_i64 c_ok_x (X64_RAX) (X64_RBP) (-8)          // merge load
+  x64_ret c_ok_x
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_X86_64) c_ok_x 0 (bytes_len c_ok_x) 0 0 1 0 1 32 fwd 0 0 1) 0
+
+  // 7. ARM64 proofs: [x29+0] load fails, [sp+0] < out_args fails, partial branch fails, full diamond passes.
+  c_fp0_a = bytes_new 16
+  arm64_ldr c_fp0_a 0 29 0
+  arm64_ret c_fp0_a
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_ARM64) c_fp0_a 0 (bytes_len c_fp0_a) 0 0 1 0 1 32 fwd 0 0 1) 1
+  _vra_assert_err u "f23" 3 "illegal frame load from [x29+0]" 31
+
+  c_out_a = bytes_new 16
+  arm64_ldr c_out_a 0 31 0
+  arm64_ret c_out_a
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_ARM64) c_out_a 0 (bytes_len c_out_a) 0 0 1 16 1 32 fwd 0 0 1) 1
+  _vra_assert_err u "f23" 3 "illegal frame load from [sp+0]" 30
+
+  // ARM64 partial branch: cbz x0, +8 skips `str x0, [sp, #16]`; merge `ldr x0, [sp, #16]` fails.
+  c_part_a = bytes_new 32
+  arm64_cbz c_part_a 0 8
+  arm64_str c_part_a 0 31 16
+  arm64_ldr c_part_a 0 31 16
+  arm64_ret c_part_a
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_ARM64) c_part_a 0 (bytes_len c_part_a) 0 0 1 16 1 32 fwd 0 0 1) 1
+  _vra_assert_err u "f23" 3 "frame load from unwritten spill slot 0" 38
+
+  // ARM64 valid diamond: both branches store [sp, #16]; merge `ldr x0, [sp, #16]` passes.
+  c_ok_a = bytes_new 32
+  arm64_cbz c_ok_a 0 12
+  arm64_str c_ok_a 0 31 16
+  arm64_b c_ok_a 8
+  arm64_str c_ok_a 1 31 16
+  arm64_ldr c_ok_a 0 31 16
+  arm64_ret c_ok_a
+  assert_eq (ultra_verify_frame_defassign u fid (TD_ARCH_ARM64) c_ok_a 0 (bytes_len c_ok_a) 0 0 1 16 1 32 fwd 0 0 1) 0
+end

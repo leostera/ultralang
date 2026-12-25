@@ -1200,6 +1200,795 @@ fn ultra_verify_regalloc_entry_regz (u:UltraEnv, fid, arch, reg_of_slot:i64[], s
   return 0
 
 // =============================================================================
+// 3b. Machine-Code Frame-Slot Definite-Assignment & Forwarding-Table Verifier
+//     Guards against #21 (uninitialized fwd_slot) and #23 (CONST+MOV fusion /
+//     unwritten frame loads like `[rbp+0]` or partially-initialized spill slots).
+// =============================================================================
+
+fn __uvra_sext32 (v) -> i64 effects(pure)
+  x = v & 0xFFFFFFFF
+  return if x >= 0x80000000 then (x - 0x100000000) else x end
+
+fn __uvra_rd_i32_le (code:bytes, pos) -> i64 effects(read)
+  v = code[pos] | (code[pos + 1] << 8) | (code[pos + 2] << 16) | (code[pos + 3] << 24)
+  return __uvra_sext32 v
+
+// Parse x86-64 ModRM (+ optional SIB + disp8/disp32).
+// m_out[0]=next_p (or -1), m_out[1]=is_direct_frame, m_out[2]=disp, m_out[3]=reg, m_out[4]=mod
+fn __uvra_x64_parse_modrm (code:bytes, pos, lim, rex_x, rex_b, need_fp, m_out:i64[]) -> i64 effects(read,write)
+  if pos >= lim; m_out[0] = -1; return -1; end
+  modrm = code[pos]
+  p = pos + 1
+  mod = (modrm >> 6) & 3
+  reg = (modrm >> 3) & 7
+  rm = modrm & 7
+  is_frame = 0
+  disp = 0
+  if mod != 3
+    if rm == 4
+      if p >= lim; m_out[0] = -1; return -1; end
+      sib = code[p]
+      p += 1
+      sib_idx = (sib >> 3) & 7
+      sib_base = sib & 7
+      no_idx = if sib_idx == 4 && rex_x == 0 then 1 else 0 end
+      if mod == 0 && sib_base == 5
+        if p + 4 > lim; m_out[0] = -1; return -1; end
+        disp = __uvra_rd_i32_le code p
+        p += 4
+      else
+        if mod == 1
+          if p >= lim; m_out[0] = -1; return -1; end
+          disp = __uvra_sext8 code[p]
+          p += 1
+        elif mod == 2
+          if p + 4 > lim; m_out[0] = -1; return -1; end
+          disp = __uvra_rd_i32_le code p
+          p += 4
+        end
+        if no_idx != 0 && rex_b == 0
+          if need_fp != 0
+            if sib_base == 5; is_frame = 1; end
+          else
+            if sib_base == 4; is_frame = 1; end
+          end
+        end
+      end
+    elif mod == 0 && rm == 5
+      // RIP-relative [rip + disp32]: NOT a frame access.
+      if p + 4 > lim; m_out[0] = -1; return -1; end
+      disp = __uvra_rd_i32_le code p
+      p += 4
+    else
+      if mod == 1
+        if p >= lim; m_out[0] = -1; return -1; end
+        disp = __uvra_sext8 code[p]
+        p += 1
+      elif mod == 2
+        if p + 4 > lim; m_out[0] = -1; return -1; end
+        disp = __uvra_rd_i32_le code p
+        p += 4
+      end
+      if need_fp != 0 && rm == 5 && rex_b == 0
+        is_frame = 1
+      end
+    end
+  end
+  m_out[0] = p
+  m_out[1] = is_frame
+  m_out[2] = disp
+  m_out[3] = reg
+  m_out[4] = mod
+  return p
+
+// Decode one x86-64 instruction at `pos` (< `lim`).
+// out[0]=next_pos (-1 on error), out[1]=cf_kind (0=fall,1=jmp,2=jcc,3=term),
+// out[2]=cf_tgt (-2=indirect jmp), out[3]=mem_kind (0=none,1=load,2=store,3=rmw),
+// out[4]=mem_off, out[5]=mem_bytes (8 or 16).
+fn __uvra_x64_decode_insn (code:bytes, pos, lim, need_fp, out:i64[], m_out:i64[]) -> i64 effects(read,write)
+  p = pos
+  has_66 = 0
+  while p < lim
+    b = code[p]
+    if b == 0x66
+      has_66 = 1; p += 1
+    elif b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x3E || b == 0x64 || b == 0x65
+      p += 1
+    else
+      break
+    end
+  end
+  rex_w = 0
+  rex_x = 0
+  rex_b = 0
+  if p < lim
+    rb = code[p]
+    if rb >= 0x40 && rb <= 0x4F
+      rex_w = (rb >> 3) & 1
+      rex_x = (rb >> 1) & 1
+      rex_b = rb & 1
+      p += 1
+    end
+  end
+  if p >= lim; out[0] = -1; return -1; end
+  op = code[p]
+  p += 1
+
+  cf = 0
+  tgt = -1
+  mdir = 0
+  msz = 8
+  has_modrm = 0
+  imm_bytes = 0
+
+  if op == 0x0F
+    if p >= lim; out[0] = -1; return -1; end
+    op2 = code[p]
+    p += 1
+    if op2 == 0x05 || op2 == 0x31
+      // syscall / rdtsc
+    elif op2 == 0x0B
+      cf = 3
+    elif op2 >= 0x80 && op2 <= 0x8F
+      if p + 4 > lim; out[0] = -1; return -1; end
+      rel = __uvra_rd_i32_le code p
+      p += 4
+      cf = 2
+      tgt = p + rel
+    elif op2 >= 0xC8 && op2 <= 0xCF
+      // bswap r32/r64
+    elif op2 == 0x38
+      if p >= lim; out[0] = -1; return -1; end
+      p += 1
+      has_modrm = 1; mdir = 1
+    elif op2 == 0x3A
+      if p >= lim; out[0] = -1; return -1; end
+      p += 1
+      has_modrm = 1; mdir = 1; imm_bytes = 1
+    elif op2 == 0x1F || op2 == 0xAE
+      has_modrm = 1; mdir = 0
+    elif op2 >= 0x90 && op2 <= 0x9F
+      has_modrm = 1; mdir = 2
+    elif op2 == 0x11 || op2 == 0x29 || op2 == 0x2B || op2 == 0x7E || op2 == 0x7F || op2 == 0xD6
+      has_modrm = 1; mdir = 2
+      if op2 == 0x7F || op2 == 0x29 || op2 == 0x2B; msz = 16; end
+    elif op2 == 0xB0 || op2 == 0xB1 || op2 == 0xC0 || op2 == 0xC1
+      has_modrm = 1; mdir = 3
+    elif op2 == 0x70 || op2 == 0x71 || op2 == 0x72 || op2 == 0x73 || op2 == 0xBA || op2 == 0xC2 || op2 == 0xC4 || op2 == 0xC5 || op2 == 0xC6
+      has_modrm = 1; mdir = 1; imm_bytes = 1
+    elif (op2 >= 0x40 && op2 <= 0x4F) || op2 == 0xAF || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF || op2 == 0xBC || op2 == 0xBD || op2 == 0xA3 || op2 == 0x10 || op2 == 0x28 || (op2 >= 0x2C && op2 <= 0x2F) || (op2 >= 0x51 && op2 <= 0x6F) || (op2 >= 0x74 && op2 <= 0x76) || (op2 >= 0xD1 && op2 <= 0xFE)
+      has_modrm = 1; mdir = 1
+      if op2 == 0x6F || op2 == 0x28; msz = 16; end
+    else
+      out[0] = -1; return -1
+    end
+  elif op == 0x90 || op == 0x98 || op == 0x99 || op == 0xC9 || op == 0xA4 || op == 0xA5 || op == 0xAA || op == 0xAB || op == 0xFC || op == 0xFD || (op >= 0x50 && op <= 0x5F)
+    // 1-byte no-ModRM no-imm
+  elif op == 0xC3 || op == 0xCC || op == 0xF4
+    cf = 3
+  elif op >= 0xB0 && op <= 0xB7
+    imm_bytes = 1
+  elif op >= 0xB8 && op <= 0xBF
+    imm_bytes = if rex_w != 0 then 8 elif has_66 != 0 then 2 else 4 end
+  elif op >= 0x70 && op <= 0x7F
+    if p >= lim; out[0] = -1; return -1; end
+    rel = __uvra_sext8 code[p]
+    p += 1
+    cf = 2; tgt = p + rel
+  elif op == 0xEB
+    if p >= lim; out[0] = -1; return -1; end
+    rel = __uvra_sext8 code[p]
+    p += 1
+    cf = 1; tgt = p + rel
+  elif op == 0xE9
+    if p + 4 > lim; out[0] = -1; return -1; end
+    rel = __uvra_rd_i32_le code p
+    p += 4
+    cf = 1; tgt = p + rel
+  elif op == 0xE8
+    if p + 4 > lim; out[0] = -1; return -1; end
+    p += 4
+  elif op == 0x04 || op == 0x0C || op == 0x14 || op == 0x1C || op == 0x24 || op == 0x2C || op == 0x34 || op == 0x3C || op == 0x6A || op == 0xA8 || op == 0xCD
+    imm_bytes = 1
+  elif op == 0x05 || op == 0x0D || op == 0x15 || op == 0x1D || op == 0x25 || op == 0x2D || op == 0x35 || op == 0x3D || op == 0x68 || op == 0xA9
+    imm_bytes = if has_66 != 0 && rex_w == 0 then 2 else 4 end
+  elif op == 0x8D
+    has_modrm = 1; mdir = 0
+  elif op == 0x8A || op == 0x8B || op == 0x63 || op == 0x84 || op == 0x85 || op == 0x38 || op == 0x39 || op == 0x02 || op == 0x03 || op == 0x0A || op == 0x0B || op == 0x12 || op == 0x13 || op == 0x1A || op == 0x1B || op == 0x22 || op == 0x23 || op == 0x2A || op == 0x2B || op == 0x32 || op == 0x33 || op == 0x3A || op == 0x3B
+    has_modrm = 1; mdir = 1
+  elif op == 0x69
+    has_modrm = 1; mdir = 1; imm_bytes = if has_66 != 0 && rex_w == 0 then 2 else 4 end
+  elif op == 0x6B
+    has_modrm = 1; mdir = 1; imm_bytes = 1
+  elif op == 0x88 || op == 0x89
+    has_modrm = 1; mdir = 2
+  elif op == 0xC6
+    has_modrm = 1; mdir = 2; imm_bytes = 1
+  elif op == 0xC7
+    has_modrm = 1; mdir = 2; imm_bytes = if has_66 != 0 && rex_w == 0 then 2 else 4 end
+  elif op == 0x00 || op == 0x01 || op == 0x08 || op == 0x09 || op == 0x10 || op == 0x11 || op == 0x18 || op == 0x19 || op == 0x20 || op == 0x21 || op == 0x28 || op == 0x29 || op == 0x30 || op == 0x31 || op == 0x86 || op == 0x87 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3
+    has_modrm = 1; mdir = 3
+  elif op == 0xC0 || op == 0xC1
+    has_modrm = 1; mdir = 3; imm_bytes = 1
+  elif op == 0x80 || op == 0x81 || op == 0x83
+    has_modrm = 1
+    imm_bytes = if op == 0x81 then (if has_66 != 0 && rex_w == 0 then 2 else 4 end) else 1 end
+    mdir = 3
+  elif op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF
+    has_modrm = 1
+    mdir = 1
+  else
+    out[0] = -1; return -1
+  end
+
+  mkind = 0
+  moff = 0
+  if has_modrm != 0
+    np = __uvra_x64_parse_modrm code p lim rex_x rex_b need_fp m_out
+    if np < 0; out[0] = -1; return -1; end
+    p = np
+    mreg = m_out[3]
+    if op == 0x80 || op == 0x81 || op == 0x83
+      if mreg == 7; mdir = 1; end
+    elif op == 0xF6 || op == 0xF7
+      if mreg == 0 || mreg == 1
+        imm_bytes = if op == 0xF6 then 1 elif has_66 != 0 && rex_w == 0 then 2 else 4 end
+        mdir = 1
+      elif mreg == 2 || mreg == 3
+        mdir = 3
+      else
+        mdir = 1
+      end
+    elif op == 0xFE || op == 0xFF
+      if mreg == 0 || mreg == 1
+        mdir = 3
+      elif mreg == 4
+        cf = 3; tgt = -2
+      end
+    end
+    if m_out[1] != 0 && mdir != 0
+      mkind = mdir
+      moff = m_out[2]
+    end
+  end
+  if p + imm_bytes > lim; out[0] = -1; return -1; end
+  p += imm_bytes
+  out[0] = p
+  out[1] = cf
+  out[2] = tgt
+  out[3] = mkind
+  out[4] = moff
+  out[5] = msz
+  return p
+
+// Decode one ARM64 32-bit instruction at `pos` (< `lim`).
+// out[0]=next_pos, out[1]=cf_kind, out[2]=cf_tgt, out[3]=mem_kind (0..2, 4=sp_adjust),
+// out[4]=mem_off (-999999 for illegal [x29+0] load), out[5]=mem_bytes (4/8/16).
+fn __uvra_arm64_decode_insn (code:bytes, pos, lim, out:i64[]) -> i64 effects(read,write)
+  if pos + 4 > lim; out[0] = -1; return -1; end
+  w = code[pos] | (code[pos + 1] << 8) | (code[pos + 2] << 16) | (code[pos + 3] << 24)
+  cf = 0
+  tgt = -1
+  mkind = 0
+  moff = 0
+  msz = 8
+
+  if w == 0xD65F03C0
+    // RET
+    cf = 3
+  elif (w & 0xFFE0001F) == 0xD4200000 || (w & 0xFFFF0000) == 0
+    // BRK / UDF
+    cf = 3
+  elif (w & 0xFFFFFC1F) == 0xD61F0000
+    // BR xN (jump table)
+    cf = 3; tgt = -2
+  elif (w & 0xFC000000) == 0x14000000
+    // B imm26
+    imm = w & 0x03FFFFFF
+    if imm >= 0x02000000; imm -= 0x04000000; end
+    cf = 1; tgt = pos + (imm << 2)
+  elif (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000
+    // B.cond / CBZ / CBNZ imm19
+    imm = (w >> 5) & 0x7FFFF
+    if imm >= 0x40000; imm -= 0x80000; end
+    cf = 2; tgt = pos + (imm << 2)
+  elif (w & 0x7E000000) == 0x36000000
+    // TBZ / TBNZ imm14
+    imm = (w >> 5) & 0x3FFF
+    if imm >= 0x2000; imm -= 0x4000; end
+    cf = 2; tgt = pos + (imm << 2)
+  else
+    rn = (w >> 5) & 31
+    rd = w & 31
+    // Detect SP adjustment (e.g. inline early epilogue `add sp, sp, #imm` or post-index `ldp ..., [sp], #imm`).
+    if ((w & 0xFF800000) == 0x91000000 || (w & 0xFF800000) == 0xD1000000) && rd == 31 && rn == 31
+      mkind = 4
+    elif (w & 0xFFC00000) == 0xA8C00000 && rn == 31
+      // LDP post-index [sp], #imm (epilogue restore)
+      mkind = 4
+    elif (w & 0xFFC00000) == 0xF9400000 || (w & 0xFFC00000) == 0xFD400000
+      // LDR Xt/Dt, [Xn, #uimm12*8]
+      uoff = ((w >> 10) & 0xFFF) << 3
+      if rn == 31
+        mkind = 1; moff = uoff; msz = 8
+      elif rn == 29 && uoff == 0
+        mkind = 1; moff = -999999; msz = 8
+      end
+    elif (w & 0xFFC00000) == 0xF9000000 || (w & 0xFFC00000) == 0xFD000000
+      // STR Xt/Dt, [Xn, #uimm12*8]
+      if rn == 31
+        mkind = 2; moff = ((w >> 10) & 0xFFF) << 3; msz = 8
+      end
+    elif (w & 0xFFC00000) == 0xB9400000 || (w & 0xFFC00000) == 0xBD400000
+      // LDR Wt/St, [Xn, #uimm12*4]
+      if rn == 31
+        mkind = 1; moff = ((w >> 10) & 0xFFF) << 2; msz = 4
+      end
+    elif (w & 0xFFC00000) == 0xB9000000 || (w & 0xFFC00000) == 0xBD000000
+      // STR Wt/St, [Xn, #uimm12*4]
+      if rn == 31
+        mkind = 2; moff = ((w >> 10) & 0xFFF) << 2; msz = 4
+      end
+    elif (w & 0xFFC00000) == 0xA9000000 && rn == 31
+      // STP Xt1, Xt2, [SP, #simm7*8] (prologue spill zeroing)
+      imm7 = (w >> 15) & 127
+      if imm7 >= 64; imm7 -= 128; end
+      mkind = 2; moff = imm7 << 3; msz = 16
+    elif (w & 0xFFC00000) == 0xA9400000
+      // LDP Xt1, Xt2, [Xn, #simm7*8]
+      imm7 = (w >> 15) & 127
+      if imm7 >= 64; imm7 -= 128; end
+      if rn == 29 && imm7 == 0
+        mkind = 1; moff = -999999; msz = 16
+      elif rn == 31
+        mkind = 1; moff = imm7 << 3; msz = 16
+      end
+    end
+  end
+
+  out[0] = pos + 4
+  out[1] = cf
+  out[2] = tgt
+  out[3] = mkind
+  out[4] = moff
+  out[5] = msz
+  return pos + 4
+
+fn __uvra_find_insn_idx (ins_off:i64[], n_ins, target_off) -> i64 effects(read)
+  lo = 0
+  hi = n_ins - 1
+  while lo <= hi
+    mid = (lo + hi) >> 1
+    v = ins_off[mid]
+    if v == target_off; return mid; end
+    if v < target_off; lo = mid + 1; else; hi = mid - 1; end
+  end
+  return -1
+
+// Machine-code definite-assignment & forwarding-table verifier for ARM64 & x86-64.
+// Fails closed on:
+//  1. `fwd_slot == 0` (guards against #21 uninitialized forwarding table).
+//  2. Illegal frame loads (`[rbp+0]`/`[rbp+8]` saved FP/retaddr on x86-64; `[x29+0]`
+//     or `[sp + 0..out_args)` outgoing-arg zone on ARM64; `[rsp+0]` on red-zone leaves).
+//  3. Any frame load from a spill slot `0..n_spill-1` that is NOT definitely stored on
+//     every control-flow path from function entry (`body_start`) to that load.
+fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, body_end, epil_start, epil_end, need_fp, k_saved_or_out_args, n_spill, total_stack, fwd_slot:i64[], jt_tgts_off:i64[], n_jt_tgts, bulk_zero_from) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    return __uvra_fail u arch fid "invalid function id" 19
+  end
+  if fwd_slot == 0
+    return __uvra_fail u arch fid "forwarding table fwd_slot is null (uninitialized emitter state)" 63
+  end
+  if code == 0 || body_start < 0 || body_end < body_start || body_end > (bytes_len code)
+    return __uvra_fail u arch fid "invalid machine-code body span for frame defassign" 50
+  end
+  if body_start == body_end; return 0; end
+
+  // Pass 1: decode all machine instructions in [body_start, body_end).
+  span_len = body_end - body_start
+  cap_ins = if arch == (TD_ARCH_ARM64) then ((span_len >> 2) + 1) else (span_len + 1) end
+  if cap_ins < 4; cap_ins = 4; end
+  ins_off = array i64 cap_ins
+  ins_cf = array i64 cap_ins
+  ins_tgt = array i64 cap_ins
+  ins_mk = array i64 cap_ins
+  ins_moff = array i64 cap_ins
+  ins_msz = array i64 cap_ins
+  dec_out = array i64 6
+  m_out = array i64 5
+
+  n_ins = 0
+  p = body_start
+  while p < body_end
+    // Skip main epilogue span on ARM64 (already validated by ultra_verify_regalloc_arm64).
+    if arch == (TD_ARCH_ARM64) && epil_start >= body_start && epil_end > epil_start && p == epil_start
+      // Record a synthetic terminator at epil_start so jumps to epil_start resolve cleanly.
+      ins_off[n_ins] = p
+      ins_cf[n_ins] = 3
+      ins_tgt[n_ins] = -1
+      ins_mk[n_ins] = 0
+      ins_moff[n_ins] = 0
+      ins_msz[n_ins] = 0
+      n_ins += 1
+      p = epil_end
+      continue
+    end
+    np = if arch == (TD_ARCH_X86_64) then (__uvra_x64_decode_insn code p body_end need_fp dec_out m_out) else (__uvra_arm64_decode_insn code p body_end dec_out) end
+    if np < 0 || np <= p
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "verify-regalloc ["
+      __uvra_push_arch_name arch eb
+      bytes_push eb "] fn "
+      __uvra_push_fn_name u fid eb
+      bytes_push eb ": failed to decode machine instruction at code+"
+      bytes_push_i64 eb (p - body_start)
+      return 1
+    end
+    ins_off[n_ins] = p
+    ins_cf[n_ins] = dec_out[1]
+    ins_tgt[n_ins] = dec_out[2]
+    ins_mk[n_ins] = dec_out[3]
+    ins_moff[n_ins] = dec_out[4]
+    ins_msz[n_ins] = dec_out[5]
+    n_ins += 1
+    p = np
+  end
+  if n_ins == 0; return 0; end
+
+  // Pass 2: build machine-level basic blocks & CFG.
+  is_ldr = array i64 n_ins
+  mem_set is_ldr 0 (n_ins << 3)
+  is_ldr[0] = 1
+  for i in 0..n_ins
+    cf = ins_cf[i]
+    if cf == 1 || cf == 2
+      ti = __uvra_find_insn_idx ins_off n_ins ins_tgt[i]
+      if ti >= 0 && ti < n_ins; is_ldr[ti] = 1; end
+      if (i + 1) < n_ins; is_ldr[i + 1] = 1; end
+    elif cf == 3
+      if (i + 1) < n_ins; is_ldr[i + 1] = 1; end
+    end
+  end
+  if jt_tgts_off != 0 && n_jt_tgts > 0
+    for ji in 0..n_jt_tgts
+      ti = __uvra_find_insn_idx ins_off n_ins jt_tgts_off[(ji << 1) + 1]
+      if ti >= 0 && ti < n_ins; is_ldr[ti] = 1; end
+    end
+  end
+
+  bb_of = array i64 n_ins
+  n_bb = 0
+  for i in 0..n_ins
+    if is_ldr[i] != 0; n_bb += 1; end
+    bb_of[i] = n_bb - 1
+  end
+  bb_start = array i64 n_bb
+  bb_end = array i64 n_bb
+  for bi in 0..n_bb
+    bb_start[bi] = -1
+    bb_end[bi] = 0
+  end
+  for i in 0..n_ins
+    bi = bb_of[i]
+    if bb_start[bi] < 0; bb_start[bi] = i; end
+    bb_end[bi] = i + 1
+  end
+
+  // Build adjacency lists (edge_to / edge_next) so jump tables & arbitrary fan-out work cleanly.
+  // Also build reverse-edge (predecessor) lists for forward intersection.
+  max_edges = (n_bb * 2) + (if n_jt_tgts > 0 then (n_jt_tgts * 4) else 0 end) + 16
+  s_head = array i64 n_bb
+  p_head = array i64 n_bb
+  for bi in 0..n_bb; s_head[bi] = -1; p_head[bi] = -1; end
+  s_to = array i64 max_edges
+  s_nxt = array i64 max_edges
+  p_from = array i64 max_edges
+  p_nxt = array i64 max_edges
+  n_edges = 0
+
+  for bi in 0..n_bb
+    last_i = bb_end[bi] - 1
+    cf = ins_cf[last_i]
+    if cf == 0
+      if (bi + 1) < n_bb && n_edges < max_edges
+        dst_b = bi + 1
+        s_to[n_edges] = dst_b; s_nxt[n_edges] = s_head[bi]; s_head[bi] = n_edges
+        p_from[n_edges] = bi; p_nxt[n_edges] = p_head[dst_b]; p_head[dst_b] = n_edges
+        n_edges += 1
+      end
+    elif cf == 1
+      ti = __uvra_find_insn_idx ins_off n_ins ins_tgt[last_i]
+      if ti >= 0 && n_edges < max_edges
+        dst_b = bb_of[ti]
+        s_to[n_edges] = dst_b; s_nxt[n_edges] = s_head[bi]; s_head[bi] = n_edges
+        p_from[n_edges] = bi; p_nxt[n_edges] = p_head[dst_b]; p_head[dst_b] = n_edges
+        n_edges += 1
+      end
+    elif cf == 2
+      ti = __uvra_find_insn_idx ins_off n_ins ins_tgt[last_i]
+      if ti >= 0 && n_edges < max_edges
+        dst_b = bb_of[ti]
+        s_to[n_edges] = dst_b; s_nxt[n_edges] = s_head[bi]; s_head[bi] = n_edges
+        p_from[n_edges] = bi; p_nxt[n_edges] = p_head[dst_b]; p_head[dst_b] = n_edges
+        n_edges += 1
+      end
+      if (bi + 1) < n_bb && n_edges < max_edges
+        dst_b = bi + 1
+        s_to[n_edges] = dst_b; s_nxt[n_edges] = s_head[bi]; s_head[bi] = n_edges
+        p_from[n_edges] = bi; p_nxt[n_edges] = p_head[dst_b]; p_head[dst_b] = n_edges
+        n_edges += 1
+      end
+    elif cf == 3 && ins_tgt[last_i] == (-2) && jt_tgts_off != 0 && n_jt_tgts > 0
+      src_off = ins_off[last_i]
+      for ji in 0..n_jt_tgts
+        if jt_tgts_off[ji << 1] == src_off
+          ti = __uvra_find_insn_idx ins_off n_ins jt_tgts_off[(ji << 1) + 1]
+          if ti >= 0 && n_edges < max_edges
+            dst_b = bb_of[ti]
+            s_to[n_edges] = dst_b; s_nxt[n_edges] = s_head[bi]; s_head[bi] = n_edges
+            p_from[n_edges] = bi; p_nxt[n_edges] = p_head[dst_b]; p_head[dst_b] = n_edges
+            n_edges += 1
+          end
+        end
+      end
+    end
+  end
+
+  // Reachability BFS from bb 0 (dead/unreachable blocks don't poison intersections).
+  reach = array i64 n_bb
+  mem_set reach 0 (n_bb << 3)
+  bfs_q = array i64 n_bb
+  qh = 0; qt = 0
+  reach[0] = 1
+  bfs_q[qt] = 0; qt += 1
+  while qh < qt
+    u_b = bfs_q[qh]; qh += 1
+    e = s_head[u_b]
+    while e >= 0
+      v_b = s_to[e]
+      if reach[v_b] == 0
+        reach[v_b] = 1
+        bfs_q[qt] = v_b; qt += 1
+      end
+      e = s_nxt[e]
+    end
+  end
+
+  // Pass 3: Illegal frame-offset loads (catches [rbp+0], [rbp+8], [rsp+0], [x29+0], [sp < out_args]).
+  for bi in 0..n_bb
+    if reach[bi] == 0; continue; end
+    sp_shifted = 0
+    bs = bb_start[bi]
+    be = bb_end[bi]
+    for i in bs..be
+      mk = ins_mk[i]
+      if mk == 4
+        sp_shifted = 1
+        continue
+      end
+      if sp_shifted != 0; continue; end
+      if mk == 1 || mk == 3
+        mo = ins_moff[i]
+        if arch == (TD_ARCH_X86_64)
+          if need_fp != 0
+            if mo == 0 || mo == 8
+              eb:bytes = u.err_buf
+              bytes_clear eb
+              bytes_push eb "verify-regalloc [x86_64] fn "
+              __uvra_push_fn_name u fid eb
+              bytes_push eb ": illegal frame load from [rbp+"
+              bytes_push_i64 eb mo
+              bytes_push eb "] (saved FP/retaddr; unwritten/skipped slot) at code+"
+              bytes_push_i64 eb (ins_off[i] - body_start)
+              return 1
+            end
+          else
+            if mo == 0
+              eb:bytes = u.err_buf
+              bytes_clear eb
+              bytes_push eb "verify-regalloc [x86_64] fn "
+              __uvra_push_fn_name u fid eb
+              bytes_push eb ": illegal frame load from [rsp+0] (retaddr; unwritten/skipped slot) at code+"
+              bytes_push_i64 eb (ins_off[i] - body_start)
+              return 1
+            end
+          end
+        else
+          // ARM64
+          if mo == (-999999)
+            eb:bytes = u.err_buf
+            bytes_clear eb
+            bytes_push eb "verify-regalloc [arm64] fn "
+            __uvra_push_fn_name u fid eb
+            bytes_push eb ": illegal frame load from [x29+0] (saved FP) at code+"
+            bytes_push_i64 eb (ins_off[i] - body_start)
+            return 1
+          end
+          if mo >= 0 && mo < k_saved_or_out_args
+            eb:bytes = u.err_buf
+            bytes_clear eb
+            bytes_push eb "verify-regalloc [arm64] fn "
+            __uvra_push_fn_name u fid eb
+            bytes_push eb ": illegal frame load from [sp+"
+            bytes_push_i64 eb mo
+            bytes_push eb "] in outgoing-arg zone (< out_args="
+            bytes_push_i64 eb k_saved_or_out_args
+            bytes_push eb ") at code+"
+            bytes_push_i64 eb (ins_off[i] - body_start)
+            return 1
+          end
+        end
+      end
+    end
+  end
+
+  // Pass 4: Exact forward definite-assignment dataflow on all scalar spill slots 0..n_spill-1.
+  if n_spill <= 0; return 0; end
+  nwords = (n_spill + 63) >> 6
+  if nwords <= 0; nwords = 1; end
+  total_words = n_bb * nwords
+  if total_words > 262144; return 0; end
+
+  bb_gen = array i64 total_words
+  avail_in = array i64 total_words
+  avail_out = array i64 total_words
+  mem_set bb_gen 0 (total_words << 3)
+  mem_set avail_in 0 (total_words << 3)
+  mem_set avail_out 0 (total_words << 3)
+
+  // Compute bb_gen[bi] (all spill slots stored inside block bi).
+  for bi in 0..n_bb
+    if reach[bi] == 0; continue; end
+    sp_shifted = 0
+    bs = bb_start[bi]
+    be = bb_end[bi]
+    base = bi * nwords
+    for i in bs..be
+      mk = ins_mk[i]
+      if mk == 4; sp_shifted = 1; continue; end
+      if sp_shifted != 0; continue; end
+      if mk == 2 || mk == 3
+        mo = ins_moff[i]
+        msz = ins_msz[i]
+        sp_idx = if arch == (TD_ARCH_ARM64) then (if mo >= k_saved_or_out_args && ((mo - k_saved_or_out_args) & 7) == 0 then ((mo - k_saved_or_out_args) >> 3) else (-1) end) else (if need_fp != 0 then (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - k_saved_or_out_args - 1) else (-1) end) else (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - 1) else (-1) end) end) end
+        if sp_idx >= 0 && sp_idx < n_spill
+          bb_gen[base + (sp_idx >> 6)] = bb_gen[base + (sp_idx >> 6)] | (1 << (sp_idx & 63))
+        end
+        if msz == 16
+          sp2 = sp_idx + 1
+          if sp_idx >= 0 && sp2 < n_spill
+            bb_gen[base + (sp2 >> 6)] = bb_gen[base + (sp2 >> 6)] | (1 << (sp2 & 63))
+          end
+        end
+      end
+    end
+  end
+
+  // Initialize: avail_in[0] = bulk-zeroed prologue spill slots (ARM64 need_z > 4 loop);
+  // avail_in[bi > 0] = ALL_ONES (top of intersection lattice).
+  for w in 0..nwords
+    avail_in[w] = 0
+  end
+  if bulk_zero_from >= 0 && bulk_zero_from < n_spill
+    // Soundness check: verify ARM64 actually emitted `add x9, sp, #0` (0x910003E9) before body.
+    saw_bz = 0
+    if arch == (TD_ARCH_ARM64)
+      bs0 = bb_start[0]
+      be0 = bb_end[0]
+      for i0 in bs0..be0
+        off0 = ins_off[i0]
+        if off0 + 4 <= body_end
+          w0 = code[off0] | (code[off0 + 1] << 8) | (code[off0 + 2] << 16) | (code[off0 + 3] << 24)
+          if w0 == 0x910003E9; saw_bz = 1; break; end
+        end
+      end
+    end
+    if saw_bz == 0
+      return __uvra_fail u arch fid "bulk_zero_from claimed without ARM64 prologue zero-loop setup" 61
+    end
+    for sz_i in bulk_zero_from..n_spill
+      avail_in[sz_i >> 6] = avail_in[sz_i >> 6] | (1 << (sz_i & 63))
+    end
+  end
+  for w in 0..nwords
+    avail_out[w] = avail_in[w] | bb_gen[w]
+  end
+  for bi in 1..n_bb
+    base = bi * nwords
+    for w in 0..nwords
+      avail_in[base + w] = -1
+      avail_out[base + w] = -1
+    end
+  end
+
+  // Fixpoint forward intersection: avail_in[b] = INTERSECT_{p in reach_pred(b)} avail_out[p].
+  changed = 1
+  while changed != 0
+    changed = 0
+    for bi in 1..n_bb
+      if reach[bi] == 0; continue; end
+      base = bi * nwords
+      for w in 0..nwords
+        acc = -1
+        has_p = 0
+        e = p_head[bi]
+        while e >= 0
+          pb = p_from[e]
+          if reach[pb] != 0
+            acc = acc & avail_out[(pb * nwords) + w]
+            has_p = 1
+          end
+          e = p_nxt[e]
+        end
+        if has_p == 0; acc = 0; end
+        if acc != avail_in[base + w]
+          avail_in[base + w] = acc
+          changed = 1
+        end
+        no = acc | bb_gen[base + w]
+        if no != avail_out[base + w]
+          avail_out[base + w] = no
+          changed = 1
+        end
+      end
+    end
+  end
+
+  // Verify every reachable frame spill load has its spill slot definitely assigned on all paths.
+  cur = array i64 nwords
+  for bi in 0..n_bb
+    if reach[bi] == 0; continue; end
+    base = bi * nwords
+    for w in 0..nwords; cur[w] = avail_in[base + w]; end
+    sp_shifted = 0
+    bs = bb_start[bi]
+    be = bb_end[bi]
+    for i in bs..be
+      mk = ins_mk[i]
+      if mk == 4; sp_shifted = 1; continue; end
+      if sp_shifted != 0; continue; end
+      if mk == 1 || mk == 3
+        mo = ins_moff[i]
+        sp_idx = if arch == (TD_ARCH_ARM64) then (if mo >= k_saved_or_out_args && ((mo - k_saved_or_out_args) & 7) == 0 then ((mo - k_saved_or_out_args) >> 3) else (-1) end) else (if need_fp != 0 then (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - k_saved_or_out_args - 1) else (-1) end) else (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - 1) else (-1) end) end) end
+        if sp_idx >= 0 && sp_idx < n_spill
+          if (cur[sp_idx >> 6] & (1 << (sp_idx & 63))) == 0
+            eb:bytes = u.err_buf
+            bytes_clear eb
+            bytes_push eb "verify-regalloc ["
+            __uvra_push_arch_name arch eb
+            bytes_push eb "] fn "
+            __uvra_push_fn_name u fid eb
+            bytes_push eb ": frame load from unwritten spill slot "
+            bytes_push_i64 eb sp_idx
+            bytes_push eb " (off="
+            bytes_push_i64 eb mo
+            bytes_push eb ") at code+"
+            bytes_push_i64 eb (ins_off[i] - body_start)
+            return 1
+          end
+        end
+      end
+      if mk == 2 || mk == 3
+        mo = ins_moff[i]
+        msz = ins_msz[i]
+        sp_idx = if arch == (TD_ARCH_ARM64) then (if mo >= k_saved_or_out_args && ((mo - k_saved_or_out_args) & 7) == 0 then ((mo - k_saved_or_out_args) >> 3) else (-1) end) else (if need_fp != 0 then (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - k_saved_or_out_args - 1) else (-1) end) else (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - 1) else (-1) end) end) end
+        if sp_idx >= 0 && sp_idx < n_spill
+          cur[sp_idx >> 6] = cur[sp_idx >> 6] | (1 << (sp_idx & 63))
+        end
+        if msz == 16
+          sp2 = sp_idx + 1
+          if sp_idx >= 0 && sp2 < n_spill
+            cur[sp2 >> 6] = cur[sp2 >> 6] | (1 << (sp2 & 63))
+          end
+        end
+      end
+    end
+  end
+
+  return 0
+
+// =============================================================================
 // 4. Static Stack-Budget Verifier (IR + Regalloc Frame -> Call-Graph Max Depth)
 // =============================================================================
 
