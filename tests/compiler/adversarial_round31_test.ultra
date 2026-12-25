@@ -1,0 +1,195 @@
+use std/alloc
+use encoding/zlib
+use storage/wal
+use compiler/ir
+use compiler/lifetime
+use compiler/range
+use ui/platform/linux
+use ui/app/driver_linux
+use ui/app/runner
+
+fn r31_mock_open (_name:i64) -> i64 effects(pure)
+  return 0x1001
+end
+
+fn r31_mock_create_win (_dpy:i64, _w:i64, _h:i64) -> i64 effects(pure)
+  return 0x2001
+end
+
+fn r31_spray_stack (v:i64) -> i64 effects(read,write)
+  s = stack_array i64 64
+  for i in 0..64; s[i] = v + i; end
+  acc = 0
+  for i in 0..64; acc ^= s[i]; end
+  return acc
+end
+
+fn r31_init_mutated_step_full (k:i64) -> i64 effects(read,write)
+  arr = stack_array i64 8
+  step = 1
+  i = 0
+  while i < 8
+    arr[i] = k
+    i = i + step
+    step = 2
+  end
+  // Written: 0,1,3,5,7. Unwritten (MUST remain zero!): 2,4,6.
+  if arr[0] != k || arr[1] != k || arr[3] != k || arr[5] != k || arr[7] != k
+    return -1
+  end
+  return arr[2] + arr[4] + arr[6]
+end
+
+fn r31_init_mutated_step_partial (k:i64) -> i64 effects(read,write)
+  arr = stack_array i64 16
+  step = 1
+  i = 0
+  while i < 8
+    arr[i] = k
+    i = i + step
+    step = 2
+  end
+  if arr[0] != k || arr[1] != k || arr[3] != k || arr[5] != k || arr[7] != k
+    return -1
+  end
+  return arr[2] + arr[4] + arr[6] + arr[8] + arr[15]
+end
+
+struct R31FailCtx
+  inner: i64
+  allocs: i64
+  frees: i64
+  fail_after: i64
+end
+
+fn r31_f_alloc (ctx, size, align) effects(read,write,alloc)
+  c:R31FailCtx = ctx
+  if c.fail_after >= 0 && c.allocs >= c.fail_after
+    return 0
+  end
+  c.allocs += 1
+  return alloc_raw c.inner size align
+end
+
+fn r31_f_free (ctx, _ptr, _size) effects(read,write)
+  c:R31FailCtx = ctx
+  c.frees += 1
+  return 0
+end
+
+test r31_stack_arr_nozero_and_zero_range_mutated_step
+  // 1. Live stack-spray runtime verification
+  _ = r31_spray_stack 0x1122334455667700
+  assert_eq (r31_init_mutated_step_full 42) 0
+  _ = r31_spray_stack 0x2233445566778800
+  assert_eq (r31_init_mutated_step_partial 99) 0
+
+  // 2. Direct compiler-pass proof: neither ultra_fn_stack_arr_nozero nor
+  //    ultra_range_stack_arr_zero_range may elide/trim zeroing when `step` is mutated in loop body!
+  src = "fn f (k:i64) -> i64 effects(read,write)\n  arr = stack_array i64 8\n  step = 1\n  i = 0\n  while i < 8\n    arr[i] = k\n    i = i + step\n    step = 2\n  end\n  return arr[2]\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  fp:vec = u.fn_pc; fe:vec = u.fn_end_pc
+  ni = (fe[0] - fp[0]) >> 2
+  sa_sz = array i64 ni
+  nz = array i64 ni
+  zlo = array i64 ni
+  zhi = array i64 ni
+  assert ((ultra_fn_stack_arrays u 0 65536 sa_sz) > 0)
+  assert_eq (ultra_fn_stack_arr_nozero u 0 sa_sz nz) 0
+  assert_eq (ultra_range_stack_arr_zero_range u 0 sa_sz zlo zhi) 0
+end
+
+test r31_linux_runner_event_driven_zero_wait_nonblocking
+  ops = alloc UiX11MockOps
+  ops.fn_open_display  = fn_ref(r31_mock_open)
+  ops.fn_create_window = fn_ref(r31_mock_create_win)
+  lr:UiLinuxRunner = ui_linux_runner_new_with_ops ops
+  assert (lr != 0)
+  wid = ui_linux_runner_open_window lr "R31" 3 320 200 1
+  assert (wid > 0)
+  slot = ui_runner_find_window lr.runner wid
+  assert (slot != 0)
+  slot.dirty = 0
+  // Regression: max_wait_ms == 0 MUST be a non-blocking poll (idle_blocks_cnt stays 0, never poll(-1)!)
+  _ = ui_linux_runner_step_event_driven lr 0
+  assert_eq lr.idle_blocks_cnt 0
+  // Bounded positive wait still blocks once when idle
+  slot.dirty = 0
+  _ = ui_linux_runner_step_event_driven lr 10
+  assert_eq lr.idle_blocks_cnt 1
+  ui_linux_runner_free lr
+end
+
+test r31_custom_alloc_oom_compact_vec_bytes_map
+  for lim in 0..14
+    ar:Arena = arena_new 65536
+    ctx = alloc R31FailCtx
+    ctx.inner = arena_alloc ar
+    ctx.allocs = 0; ctx.frees = 0; ctx.fail_after = lim
+    a = alloc Alloc
+    a.alloc_fn = fn_ref r31_f_alloc
+    a.free_fn = fn_ref r31_f_free
+    a.mark_fn = 0; a.reset_fn = 0; a.ctx = ctx
+
+    prev = alloc_set a
+    b = bytes_new 8
+    if b != 0
+      for i in 0..32; bytes_push_u8 b (i & 255); end
+      bytes_free b
+    end
+    v16:Vec<u16> = vec_new 4
+    if v16 != 0
+      for i in 0..20; vec_push v16 (i & 65535); end
+      vec_free v16
+    end
+    v32:Vec<u32> = vec_new 4
+    if v32 != 0
+      for i in 0..20; vec_push v32 i; end
+      vec_free v32
+    end
+    m = map_new
+    if m != 0
+      map_set_i64 m "k1" 2 10
+      map_set_i64 m "k2" 2 20
+      map_set_i64 m "k3" 2 30
+      _ = map_get_i64 m "k1" 2 (-1)
+      map_free m
+    end
+    _ = alloc_set prev
+  end
+end
+
+test r31_regex_zlib_wal_adversarial_fuzz
+  // 1. Regex ReDoS & malformed syntax fail closed without hanging or crashing
+  r1 = re_compile "(a+)+$" 6
+  if r1 != 0; assert_eq (re_match r1 "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!" 29) 0; end
+  _ = re_compile "" 0
+  _ = re_compile "[" 1
+  _ = re_compile "(" 1
+  _ = re_compile "\\" 1
+  _ = re_compile "a{999999999}" 12
+
+  // 2. Zlib & Gzip bit-flip and truncation rejection
+  src = bytes_new 128
+  for i in 0..96; bytes_push_u8 src (65 + (i % 13)); end
+  comp_z = bytes_new 256
+  assert_eq (zlib_compress (bytes_as_ptr src) (bytes_len src) comp_z) 1
+  out = bytes_new 512
+  for tl in 0..(bytes_len comp_z)
+    bytes_clear out
+    assert_eq (zlib_decompress (bytes_as_ptr comp_z) tl out) 0
+  end
+  comp_z[(bytes_len comp_z) - 2] = comp_z[(bytes_len comp_z) - 2] ^ 1
+  bytes_clear out
+  assert_eq (zlib_decompress (bytes_as_ptr comp_z) (bytes_len comp_z) out) 0
+
+  // 3. WAL truncated / bogus length frame fails closed cleanly
+  bad_wal = bytes_new 64
+  for i in 0..40; bytes_push_u8 bad_wal 0; end
+  bad_wal[0] = 'U'; bad_wal[1] = 'W'; bad_wal[2] = 'A'; bad_wal[3] = 'L'
+  bad_wal[4] = 1
+  bad_wal[5] = 1
+  bad_wal[13] = 0xFF; bad_wal[14] = 0xFF; bad_wal[15] = 0xFF; bad_wal[16] = 0x7F
+  assert_eq (wal_verify_prefix bad_wal) 0
+end
