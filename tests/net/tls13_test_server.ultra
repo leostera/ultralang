@@ -43,6 +43,7 @@ const _TLS_REC_APPDATA    = 0x17
 
 const _TLS_HS_CH          = 0x01
 const _TLS_HS_SH          = 0x02
+const _TLS_HS_NST         = 0x04
 const _TLS_HS_EE          = 0x08
 const _TLS_HS_CERT        = 0x0B
 const _TLS_HS_CV          = 0x0F
@@ -51,25 +52,43 @@ const _TLS_HS_KEY_UPDATE  = 0x18
 
 const _TLS_MAX_PLAINTEXT  = 16384
 
+struct _TsSrvTicket
+  id:       bytes
+  psk:      bytes
+  suite:    i64
+  expired:  i64
+  age_add:  i64
+end
+
 struct TlsTestServerCfg
-  fault_mode:    i64
-  force_suite:   i64   // 0 = negotiate client preference (0x1301/0x1303), else force suite
-  deterministic: i64   // 1 = deterministic X25519 key & ServerHello random
-  seed:          i64
-  cert_der:      bytes
-  priv_key32:    bytes
+  fault_mode:        i64
+  force_suite:       i64   // 0 = negotiate client preference (0x1301/0x1303), else force suite
+  deterministic:     i64   // 1 = deterministic X25519 key & ServerHello random
+  seed:              i64
+  cert_der:          bytes
+  priv_key32:        bytes
+  enable_psk:        i64   // 1 = issue NewSessionTicket + accept PSK resumption
+  force_psk_ke:      i64   // 1 = choose psk_ke (no ServerHello key_share) when offered
+  ticket_lifetime_s: i64   // >0 = ticket lifetime advertised in NewSessionTicket (default 3600)
+  http_ka_mode:      i64   // 1 = HTTP/1.1 keep-alive responder (/cl, /chunked, /trailer, /close, /eof)
+  http_max_reqs:     i64   // >0 = close TLS connection cleanly after N HTTP requests
 end
 
 struct TlsTestServer
-  lfd:           i64
-  port:          i64
-  is_v6:         i64
-  stop:          i64
-  tid:           i64
-  handled:       i64
-  last_err:      i64
-  last_suite:    i64
-  cfg:           TlsTestServerCfg
+  lfd:              i64
+  port:             i64
+  is_v6:            i64
+  stop:             i64
+  tid:              i64
+  handled:          i64
+  last_err:         i64
+  last_suite:       i64
+  cfg:              TlsTestServerCfg
+  tickets:          vec
+  resumed_count:    i64
+  full_count:       i64
+  bad_binder_count: i64
+  http_reqs_served: i64
 end
 
 // =============================================================================
@@ -630,11 +649,28 @@ end
 // =============================================================================
 
 struct _TsParsedCH
-  ok:          i64
-  session_id:  bytes
-  suite:       i64
-  cli_x25519:  bytes
-  has_x25519:  i64
+  ok:             i64
+  session_id:     bytes
+  suite:          i64
+  cli_x25519:     bytes
+  has_x25519:     i64
+  psk_modes_mask: i64
+  has_psk:        i64
+  psk_id:         bytes
+  psk_obf_age:    i64
+  psk_binder:     bytes
+  trunc_ch_len:   i64
+end
+
+fn _ts_push_u32 (b:bytes, v:i64) effects(read,write,alloc)
+  bytes_push_u8 b ((v >> 24) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b (v & 255)
+end
+
+fn _ts_read_u32 (p: ptr u8, off:i64) -> i64 effects(read)
+  return (p[off] << 24) | (p[off + 1] << 16) | (p[off + 2] << 8) | p[off + 3]
 end
 
 fn _ts_parse_client_hello (ch:bytes, force_suite:i64) -> _TsParsedCH effects(read,write,alloc)
@@ -644,6 +680,12 @@ fn _ts_parse_client_hello (ch:bytes, force_suite:i64) -> _TsParsedCH effects(rea
   res.suite = 0
   res.cli_x25519 = bytes_new 32
   res.has_x25519 = 0
+  res.psk_modes_mask = 0
+  res.has_psk = 0
+  res.psk_id = bytes_new 64
+  res.psk_obf_age = 0
+  res.psk_binder = bytes_new 48
+  res.trunc_ch_len = 0
 
   n = bytes_len ch
   if n < 42; return res; end
@@ -691,7 +733,6 @@ fn _ts_parse_client_hello (ch:bytes, force_suite:i64) -> _TsParsedCH effects(rea
     pos += 4
     if pos + elen > ext_end; break; end
     if etype == 0x0033 && elen >= 2
-      // key_share extension
       ks_len = _ts_read_u16 p pos
       kp = pos + 2
       ke = kp + ks_len
@@ -709,16 +750,110 @@ fn _ts_parse_client_hello (ch:bytes, force_suite:i64) -> _TsParsedCH effects(rea
         end
         kp += klen
       end
+    elif etype == 0x002D && elen >= 2
+      mlen = p[pos]
+      if 1 + mlen <= elen
+        for mi in 0..mlen
+          m = p[pos + 1 + mi]
+          if m == 0; res.psk_modes_mask = res.psk_modes_mask | 1; end
+          if m == 1; res.psk_modes_mask = res.psk_modes_mask | 2; end
+        end
+      end
+    elif etype == 0x0029 && elen >= 10 && pos + elen == ext_end
+      ids_len = _ts_read_u16 p pos
+      if 2 + ids_len + 2 <= elen
+        id_off = pos + 2
+        if ids_len >= 6
+          id0_len = _ts_read_u16 p id_off
+          if 2 + id0_len + 4 <= ids_len
+            bytes_clear res.psk_id
+            bytes_push res.psk_id (ptr_add p (id_off + 2)) id0_len
+            res.psk_obf_age = _ts_read_u32 p (id_off + 2 + id0_len)
+            b_off = pos + 2 + ids_len
+            binders_len = _ts_read_u16 p b_off
+            if b_off + 2 + binders_len == ext_end && binders_len >= 33
+              b0_len = p[b_off + 2]
+              if 1 + b0_len <= binders_len
+                bytes_clear res.psk_binder
+                bytes_push res.psk_binder (ptr_add p (b_off + 3)) b0_len
+                res.trunc_ch_len = b_off
+                res.has_psk = 1
+              end
+            end
+          end
+        end
+      end
     end
     pos += elen
   end
 
-  if chosen == 0 || res.has_x25519 == 0
+  if chosen == 0 || (res.has_x25519 == 0 && res.has_psk == 0)
     return res
   end
   res.suite = chosen
   res.ok = 1
   return res
+end
+
+fn _ts_find_ticket (srv:TlsTestServer, id:bytes, suite:i64) -> _TsSrvTicket effects(read)
+  if srv == 0 || srv.tickets == 0 || id == 0; return 0; end
+  ilen = bytes_len id
+  ip = bytes_as_ptr id
+  n = vec_len srv.tickets
+  i = n - 1
+  while i >= 0
+    t:_TsSrvTicket = vec_get srv.tickets i
+    if t != 0 && t.suite == suite && (bytes_len t.id) == ilen
+      if (ct_eq_ptr (bytes_as_ptr t.id) ip ilen) != 0
+        return t
+      end
+    end
+    i -= 1
+  end
+  return 0
+end
+
+fn tls_test_server_expire_all_tickets (srv:TlsTestServer) effects(read,write)
+  if srv == 0 || srv.tickets == 0; return; end
+  n = vec_len srv.tickets
+  for i in 0..n
+    t:_TsSrvTicket = vec_get srv.tickets i
+    if t != 0; t.expired = 1; end
+  end
+end
+
+fn _ts_build_http_ka_reply (req:bytes, out:bytes, close_box:i64[]) effects(read,write,alloc)
+  bytes_clear out
+  close_box[0] = 0
+  rlen = bytes_len req
+  rp = bytes_as_ptr req
+  for ci in 0..(rlen - 16)
+    if (rp[ci] == 'C' || rp[ci] == 'c') && (rp[ci + 1] == 'o' || rp[ci + 1] == 'O') && (rp[ci + 10] == ':')
+      j = ci + 11
+      while j < rlen && rp[j] != '\r' && rp[j] != '\n'
+        if j + 5 <= rlen && (rp[j] == 'c' || rp[j] == 'C') && (rp[j + 1] == 'l' || rp[j + 1] == 'L') && (rp[j + 2] == 'o' || rp[j + 2] == 'O') && (rp[j + 3] == 's' || rp[j + 3] == 'S') && (rp[j + 4] == 'e' || rp[j + 4] == 'E')
+          close_box[0] = 1
+          break
+        end
+        j += 1
+      end
+    end
+  end
+  if rlen >= 12 && rp[4] == '/' && rp[5] == 'c' && rp[6] == 'h'
+    bytes_push out "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n7\r\nCHUNK1-\r\n7\r\nCHUNK2!\r\n0\r\n\r\n"
+  elif rlen >= 12 && rp[4] == '/' && rp[5] == 't' && rp[6] == 'r'
+    bytes_push out "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\na\r\nTRAILER-OK\r\n0\r\nX-Check: 1\r\n\r\n"
+  elif rlen >= 10 && rp[4] == '/' && rp[5] == 'c' && rp[6] == 'l' && rp[7] == 'o'
+    close_box[0] = 1
+    bytes_push out "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nCLOSING-NOW"
+  elif rlen >= 8 && rp[4] == '/' && rp[5] == 'e' && rp[6] == 'o'
+    close_box[0] = 1
+    bytes_push out "HTTP/1.1 200 OK\r\n\r\nEOF-BODY-ONLY"
+  elif rlen >= 7 && rp[4] == '/' && rp[5] == 'c' && rp[6] == 'l'
+    bytes_push out "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: keep-alive\r\n\r\nKEEPALIVE-CL-BODY!"
+  else
+    bytes_push out "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: keep-alive\r\n\r\nTLS-KA-HELLO"
+  end
 end
 
 fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,io,state)
@@ -742,6 +877,63 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
   suite = pch.suite
   srv.last_suite = suite
 
+  // Check PSK resumption candidate (RFC 8446 §4.2.11)
+  empty_hash = stack_array u8 32
+  _ = sha256_digest empty_hash "" 0
+  zeros32 = stack_array u8 32
+  for i in 0..32; zeros32[i] = 0; end
+
+  resumed = 0
+  use_dhe = 1
+  psk_ticket:_TsSrvTicket = 0
+  if cfg.enable_psk != 0 && pch.has_psk != 0
+    cand = _ts_find_ticket srv pch.psk_id suite
+    if cand != 0 && cand.expired == 0
+      b_early = stack_array u8 32
+      b_key = stack_array u8 32
+      b_fink = stack_array u8 32
+      b_th = stack_array u8 32
+      b_exp = stack_array u8 32
+      _ = hkdf_extract b_early 0 0 (bytes_as_ptr cand.psk) 32
+      _ = tls13_derive_secret b_key b_early "res binder" 10 empty_hash
+      _ = tls13_derive_finished_key b_fink b_key
+      _ = sha256_digest b_th (bytes_as_ptr ch) pch.trunc_ch_len
+      _ = tls13_verify_data b_exp b_fink b_th
+      if (bytes_len pch.psk_binder) != 32 || (ct_eq_ptr (bytes_as_ptr pch.psk_binder) b_exp 32) == 0
+        srv.bad_binder_count += 1
+        al = bytes_new 2
+        bytes_push_u8 al 2; bytes_push_u8 al 51
+        _ = _ts_send_plain_record cfd _TLS_REC_ALERT al
+        return -25
+      end
+      if cfg.force_psk_ke != 0 && (pch.psk_modes_mask & 1) != 0
+        resumed = 1
+        use_dhe = 0
+        psk_ticket = cand
+      elif (pch.psk_modes_mask & 2) != 0 && pch.has_x25519 != 0
+        resumed = 1
+        use_dhe = 1
+        psk_ticket = cand
+      elif (pch.psk_modes_mask & 1) != 0
+        resumed = 1
+        use_dhe = 0
+        psk_ticket = cand
+      end
+    end
+  end
+
+  if resumed != 0
+    srv.resumed_count += 1
+  else
+    srv.full_count += 1
+    if pch.has_x25519 == 0
+      al = bytes_new 2
+      bytes_push_u8 al 2; bytes_push_u8 al 40
+      _ = _ts_send_plain_record cfd _TLS_REC_ALERT al
+      return -11
+    end
+  end
+
   // Generate server X25519 ephemeral keypair & random
   srv_priv = stack_array u8 32
   srv_pub  = stack_array u8 32
@@ -759,11 +951,12 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
   end
 
   shared = stack_array u8 32
-  if (kx_x25519_agree shared srv_priv (bytes_as_ptr pch.cli_x25519)) != 0
+  for i in 0..32; shared[i] = 0; end
+  if use_dhe != 0 && (kx_x25519_agree shared srv_priv (bytes_as_ptr pch.cli_x25519)) != 0
     return -13
   end
 
-  // Build ServerHello
+  // Build ServerHello (extensions: supported_versions + optional key_share + optional pre_shared_key)
   sh_body = bytes_new 128
   bytes_push_u8 sh_body 0x03; bytes_push_u8 sh_body 0x03
   bytes_push sh_body srv_rnd 32
@@ -772,11 +965,16 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
   if sid_len > 0; bytes_push sh_body (bytes_as_ptr pch.session_id) sid_len; end
   _ts_push_u16 sh_body suite
   bytes_push_u8 sh_body 0 // compression_method = 0
-  // Extensions: supported_versions (6B) + key_share (40B) = 46B
-  _ts_push_u16 sh_body 46
+  ext_bytes = 6 + (if use_dhe != 0 then 40 else 0 end) + (if resumed != 0 then 6 else 0 end)
+  _ts_push_u16 sh_body ext_bytes
   _ts_push_u16 sh_body 0x002B; _ts_push_u16 sh_body 2; _ts_push_u16 sh_body 0x0304
-  _ts_push_u16 sh_body 0x0033; _ts_push_u16 sh_body 36; _ts_push_u16 sh_body 0x001D; _ts_push_u16 sh_body 32
-  bytes_push sh_body srv_pub 32
+  if use_dhe != 0
+    _ts_push_u16 sh_body 0x0033; _ts_push_u16 sh_body 36; _ts_push_u16 sh_body 0x001D; _ts_push_u16 sh_body 32
+    bytes_push sh_body srv_pub 32
+  end
+  if resumed != 0
+    _ts_push_u16 sh_body 0x0029; _ts_push_u16 sh_body 2; _ts_push_u16 sh_body 0
+  end
 
   sh = bytes_new (4 + (bytes_len sh_body))
   bytes_push_u8 sh _TLS_HS_SH
@@ -806,18 +1004,17 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
   ch_sh_hash = stack_array u8 32
   _ = sha256_digest ch_sh_hash (bytes_as_ptr transcript) (bytes_len transcript)
 
-  // Key schedule: Early -> Handshake -> c_hs / s_hs
-  empty_hash = stack_array u8 32
-  _ = sha256_digest empty_hash "" 0
-  zeros32 = stack_array u8 32
-  for i in 0..32; zeros32[i] = 0; end
-
+  // Key schedule: Early (PSK or 0) -> Handshake (DHE or 0) -> c_hs / s_hs
   early = stack_array u8 32
   derived = stack_array u8 32
   hs_sec = stack_array u8 32
   c_hs = stack_array u8 32
   s_hs = stack_array u8 32
-  _ = hkdf_extract early 0 0 zeros32 32
+  if resumed != 0
+    _ = hkdf_extract early 0 0 (bytes_as_ptr psk_ticket.psk) 32
+  else
+    _ = hkdf_extract early 0 0 zeros32 32
+  end
   _ = tls13_derive_secret derived early "derived" 7 empty_hash
   _ = hkdf_extract hs_sec derived 32 shared 32
   _ = tls13_derive_secret c_hs hs_sec "c hs traffic" 12 ch_sh_hash
@@ -830,51 +1027,51 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
   _ = tls13_derive_traffic_keys suite c_hs c_hs_k c_hs_iv
   _ = tls13_derive_traffic_keys suite s_hs s_hs_k s_hs_iv
 
-  // Build Server Flight: EncryptedExtensions + Certificate + CertificateVerify + Finished
+  // Build Server Flight: EE [+ Certificate + CertificateVerify if full] + Finished
   ee = bytes_new 6
   bytes_push_u8 ee _TLS_HS_EE
   _ts_push_u24 ee 2
   _ts_push_u16 ee 0
-
-  cert_der = cfg.cert_der
-  cdlen = bytes_len cert_der
-  // Certificate message: 1B ctx_len(0) + 3B list_len + 3B cert_len + cert_der + 2B ext_len(0)
-  cert_body = bytes_new (9 + cdlen)
-  bytes_push_u8 cert_body 0
-  _ts_push_u24 cert_body (5 + cdlen)
-  _ts_push_u24 cert_body cdlen
-  bytes_push cert_body (bytes_as_ptr cert_der) cdlen
-  _ts_push_u16 cert_body 0
-
-  cert_msg = bytes_new (4 + (bytes_len cert_body))
-  bytes_push_u8 cert_msg _TLS_HS_CERT
-  _ts_push_u24 cert_msg (bytes_len cert_body)
-  bytes_push cert_msg (bytes_as_ptr cert_body) (bytes_len cert_body)
-
   bytes_push transcript (bytes_as_ptr ee) (bytes_len ee)
-  bytes_push transcript (bytes_as_ptr cert_msg) (bytes_len cert_msg)
 
-  // CertificateVerify over 130B RFC 8446 §4.4.3 server context + SHA-256(transcript)
-  cv_hash = stack_array u8 32
-  _ = sha256_digest cv_hash (bytes_as_ptr transcript) (bytes_len transcript)
-  cv_in = bytes_new 130
-  for i in 0..64; bytes_push_u8 cv_in 0x20; end
-  bytes_push cv_in "TLS 1.3, server CertificateVerify"
-  bytes_push_u8 cv_in 0x00
-  bytes_push cv_in cv_hash 32
+  cert_msg = bytes_new 1
+  cv_msg = bytes_new 1
+  if resumed == 0
+    cert_der = cfg.cert_der
+    cdlen = bytes_len cert_der
+    cert_body = bytes_new (9 + cdlen)
+    bytes_push_u8 cert_body 0
+    _ts_push_u24 cert_body (5 + cdlen)
+    _ts_push_u24 cert_body cdlen
+    bytes_push cert_body (bytes_as_ptr cert_der) cdlen
+    _ts_push_u16 cert_body 0
 
-  sig_der = bytes_new 80
-  sig_len = tls_srv_ecdsa_p256_sign_der (bytes_as_ptr cfg.priv_key32) (bytes_as_ptr cv_in) (bytes_len cv_in) sig_der
-  if sig_len <= 0; return -15; end
+    cert_msg = bytes_new (4 + (bytes_len cert_body))
+    bytes_push_u8 cert_msg _TLS_HS_CERT
+    _ts_push_u24 cert_msg (bytes_len cert_body)
+    bytes_push cert_msg (bytes_as_ptr cert_body) (bytes_len cert_body)
+    bytes_push transcript (bytes_as_ptr cert_msg) (bytes_len cert_msg)
 
-  cv_msg = bytes_new (8 + sig_len)
-  bytes_push_u8 cv_msg _TLS_HS_CV
-  _ts_push_u24 cv_msg (4 + sig_len)
-  _ts_push_u16 cv_msg 0x0403 // ecdsa_secp256r1_sha256
-  _ts_push_u16 cv_msg sig_len
-  bytes_push cv_msg (bytes_as_ptr sig_der) sig_len
+    cv_hash = stack_array u8 32
+    _ = sha256_digest cv_hash (bytes_as_ptr transcript) (bytes_len transcript)
+    cv_in = bytes_new 130
+    for i in 0..64; bytes_push_u8 cv_in 0x20; end
+    bytes_push cv_in "TLS 1.3, server CertificateVerify"
+    bytes_push_u8 cv_in 0x00
+    bytes_push cv_in cv_hash 32
 
-  bytes_push transcript (bytes_as_ptr cv_msg) (bytes_len cv_msg)
+    sig_der = bytes_new 80
+    sig_len = tls_srv_ecdsa_p256_sign_der (bytes_as_ptr cfg.priv_key32) (bytes_as_ptr cv_in) (bytes_len cv_in) sig_der
+    if sig_len <= 0; return -15; end
+
+    cv_msg = bytes_new (8 + sig_len)
+    bytes_push_u8 cv_msg _TLS_HS_CV
+    _ts_push_u24 cv_msg (4 + sig_len)
+    _ts_push_u16 cv_msg 0x0403 // ecdsa_secp256r1_sha256
+    _ts_push_u16 cv_msg sig_len
+    bytes_push cv_msg (bytes_as_ptr sig_der) sig_len
+    bytes_push transcript (bytes_as_ptr cv_msg) (bytes_len cv_msg)
+  end
 
   // Server Finished
   sf_hash = stack_array u8 32
@@ -891,14 +1088,15 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
   bytes_push_u8 sf_msg _TLS_HS_FIN
   _ts_push_u24 sf_msg 32
   bytes_push sf_msg s_fin_vd 32
-
   bytes_push transcript (bytes_as_ptr sf_msg) (bytes_len sf_msg)
 
   // Coalesce Server Flight into one encrypted handshake record
   flight = bytes_new ((bytes_len ee) + (bytes_len cert_msg) + (bytes_len cv_msg) + 36)
   bytes_push flight (bytes_as_ptr ee) (bytes_len ee)
-  bytes_push flight (bytes_as_ptr cert_msg) (bytes_len cert_msg)
-  bytes_push flight (bytes_as_ptr cv_msg) (bytes_len cv_msg)
+  if resumed == 0
+    bytes_push flight (bytes_as_ptr cert_msg) (bytes_len cert_msg)
+    bytes_push flight (bytes_as_ptr cv_msg) (bytes_len cv_msg)
+  end
   bytes_push flight (bytes_as_ptr sf_msg) (bytes_len sf_msg)
 
   if cfg.fault_mode == TLS_FAULT_TRUNCATED_RECORD
@@ -952,12 +1150,59 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
     if (ct_eq_ptr (ptr_add (bytes_as_ptr pt) 4) exp_cfin 32) == 0
       return -19
     end
+    bytes_push transcript (bytes_as_ptr pt) 36
     got_cfin = 1
   end
 
-  // Post-handshake fault injections
+  // Post-handshake fault injections & NewSessionTicket issuance
   c_ap_seq = 0
   s_ap_seq = 0
+
+  if cfg.enable_psk != 0
+    ch_cf_hash = stack_array u8 32
+    _ = sha256_digest ch_cf_hash (bytes_as_ptr transcript) (bytes_len transcript)
+    res_master = stack_array u8 32
+    _ = tls13_derive_secret res_master master "res master" 10 ch_cf_hash
+
+    nonce_b = bytes_new 8
+    tid_b = bytes_new 16
+    h_id = srv.handled
+    for ni in 0..8; bytes_push_u8 nonce_b (((h_id + ni * 17) ^ 0xA5) & 255); end
+    for ti in 0..16; bytes_push_u8 tid_b (((h_id * 31 + ti * 13 + 7) ^ 0x5A) & 255); end
+
+    t_psk = bytes_new 32
+    for pi in 0..32; bytes_push_u8 t_psk 0; end
+    _ = hkdf_expand_label (bytes_as_ptr t_psk) 32 res_master 32 "resumption" 10 (bytes_as_ptr nonce_b) 8
+
+    life_s = if cfg.ticket_lifetime_s > 0 then cfg.ticket_lifetime_s else 3600 end
+    age_add = (0x12345678 + h_id * 97) & 0xFFFFFFFF
+
+    st = alloc _TsSrvTicket
+    st.id = tid_b
+    st.psk = t_psk
+    st.suite = suite
+    st.expired = 0
+    st.age_add = age_add
+    vec_push srv.tickets st
+
+    nst_body = bytes_new 64
+    _ts_push_u32 nst_body life_s
+    _ts_push_u32 nst_body age_add
+    bytes_push_u8 nst_body 8
+    bytes_push nst_body (bytes_as_ptr nonce_b) 8
+    _ts_push_u16 nst_body 16
+    bytes_push nst_body (bytes_as_ptr tid_b) 16
+    _ts_push_u16 nst_body 0
+
+    nst = bytes_new (4 + (bytes_len nst_body))
+    bytes_push_u8 nst _TLS_HS_NST
+    _ts_push_u24 nst (bytes_len nst_body)
+    bytes_push nst (bytes_as_ptr nst_body) (bytes_len nst_body)
+    if (_ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_HANDSHAKE nst 0) == 0
+      return -24
+    end
+    s_ap_seq += 1
+  end
 
   if cfg.fault_mode == TLS_FAULT_PLAINTEXT_AFTER_HS
     // Inject illegal unencrypted handshake record after handshake completion
@@ -975,8 +1220,12 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
     return 0
   end
 
-  // Application-data echo loop (+ KeyUpdate + close_notify)
+  // Application-data echo / HTTP/1.1 keep-alive loop (+ KeyUpdate + close_notify)
   ku_sent = 0
+  http_reqs = 0
+  http_acc = bytes_new 4096
+  http_reply = bytes_new 1024
+  close_box = stack_array i64 1
   while srv.stop == 0
     rt3 = _ts_recv_record cfd rec 2000
     if rt3 < 0
@@ -994,7 +1243,6 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
       return -21
     end
     if it3 == _TLS_REC_ALERT
-      // Respond to close_notify with close_notify and finish cleanly
       if (bytes_len pt) >= 2 && pt[1] == 0
         cn = bytes_new 2
         bytes_push_u8 cn 1; bytes_push_u8 cn 0
@@ -1002,14 +1250,12 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
       end
       break
     elif it3 == _TLS_REC_HANDSHAKE && (bytes_len pt) >= 5 && pt[0] == _TLS_HS_KEY_UPDATE
-      // Rotate client read traffic secret
       next_c = stack_array u8 32
       _ = tls13_update_traffic_secret next_c c_ap
       for i in 0..32; c_ap[i] = next_c[i]; end
       _ = tls13_derive_traffic_keys suite c_ap c_ap_k c_ap_iv
       c_ap_seq = 0
       if pt[4] == 1
-        // Client requested our KeyUpdate too
         ku = bytes_new 5
         bytes_push_u8 ku _TLS_HS_KEY_UPDATE; _ts_push_u24 ku 1; bytes_push_u8 ku 0
         _ = _ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_HANDSHAKE ku 0
@@ -1020,23 +1266,53 @@ fn _ts_handle_conn (srv:TlsTestServer, cfd:i64) -> i64 effects(read,write,alloc,
         s_ap_seq = 0
       end
     elif it3 == _TLS_REC_APPDATA
-      // Echo application data back
-      if (_ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_APPDATA pt 0) == 0
-        return -22
-      end
-      s_ap_seq += 1
-      if cfg.fault_mode == TLS_FAULT_KEY_UPDATE && ku_sent == 0
-        ku_sent = 1
-        ku = bytes_new 5
-        bytes_push_u8 ku _TLS_HS_KEY_UPDATE; _ts_push_u24 ku 1; bytes_push_u8 ku 0
-        if (_ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_HANDSHAKE ku 0) == 0
-          return -23
+      if cfg.http_ka_mode != 0
+        bytes_push http_acc (bytes_as_ptr pt) (bytes_len pt)
+        if (bytes_len http_acc) >= 4
+          end_pos = -1
+          ha_p = bytes_as_ptr http_acc
+          ha_n = bytes_len http_acc
+          for hi in 0..(ha_n - 3)
+            if ha_p[hi] == '\r' && ha_p[hi + 1] == '\n' && ha_p[hi + 2] == '\r' && ha_p[hi + 3] == '\n'
+              end_pos = hi + 4
+              break
+            end
+          end
+          if end_pos >= 0
+            _ts_build_http_ka_reply http_acc http_reply close_box
+            bytes_clear http_acc
+            if (_ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_APPDATA http_reply 0) == 0
+              return -22
+            end
+            s_ap_seq += 1
+            http_reqs += 1
+            srv.http_reqs_served += 1
+            if close_box[0] != 0 || (cfg.http_max_reqs > 0 && http_reqs >= cfg.http_max_reqs)
+              cn = bytes_new 2
+              bytes_push_u8 cn 1; bytes_push_u8 cn 0
+              _ = _ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_ALERT cn 0
+              break
+            end
+          end
         end
-        next_s = stack_array u8 32
-        _ = tls13_update_traffic_secret next_s s_ap
-        for i in 0..32; s_ap[i] = next_s[i]; end
-        _ = tls13_derive_traffic_keys suite s_ap s_ap_k s_ap_iv
-        s_ap_seq = 0
+      else
+        if (_ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_APPDATA pt 0) == 0
+          return -22
+        end
+        s_ap_seq += 1
+        if cfg.fault_mode == TLS_FAULT_KEY_UPDATE && ku_sent == 0
+          ku_sent = 1
+          ku = bytes_new 5
+          bytes_push_u8 ku _TLS_HS_KEY_UPDATE; _ts_push_u24 ku 1; bytes_push_u8 ku 0
+          if (_ts_send_enc_record cfd suite s_ap_k s_ap_iv s_ap_seq _TLS_REC_HANDSHAKE ku 0) == 0
+            return -23
+          end
+          next_s = stack_array u8 32
+          _ = tls13_update_traffic_secret next_s s_ap
+          for i in 0..32; s_ap[i] = next_s[i]; end
+          _ = tls13_derive_traffic_keys suite s_ap s_ap_k s_ap_iv
+          s_ap_seq = 0
+        end
       end
     end
   end
@@ -1080,6 +1356,11 @@ fn tls_test_cfg_for_fault (fault_mode:i64, force_suite:i64) -> TlsTestServerCfg 
     cfg.cert_der = tls_test_load_pem_der "tests/net/fixtures/leaf_cert.pem" 32
   end
   cfg.priv_key32 = tls_test_load_leaf_key
+  cfg.enable_psk = 0
+  cfg.force_psk_ke = 0
+  cfg.ticket_lifetime_s = 3600
+  cfg.http_ka_mode = 0
+  cfg.http_max_reqs = 0
   return cfg
 end
 
@@ -1109,6 +1390,8 @@ fn tls_test_server_start (cfg:TlsTestServerCfg, start_port:i64) -> TlsTestServer
   srv = alloc TlsTestServer
   srv.lfd = -1; srv.port = 0; srv.is_v6 = 0; srv.stop = 0; srv.tid = 0
   srv.handled = 0; srv.last_err = 0; srv.last_suite = 0; srv.cfg = cfg
+  srv.tickets = vec_new 16
+  srv.resumed_count = 0; srv.full_count = 0; srv.bad_binder_count = 0; srv.http_reqs_served = 0
   for p in start_port..(start_port + 80)
     fd = tcp_listen p
     if fd >= 0
@@ -1131,6 +1414,8 @@ fn tls_test_server_start_v6 (cfg:TlsTestServerCfg, start_port:i64) -> TlsTestSer
   srv = alloc TlsTestServer
   srv.lfd = -1; srv.port = 0; srv.is_v6 = 1; srv.stop = 0; srv.tid = 0
   srv.handled = 0; srv.last_err = 0; srv.last_suite = 0; srv.cfg = cfg
+  srv.tickets = vec_new 16
+  srv.resumed_count = 0; srv.full_count = 0; srv.bad_binder_count = 0; srv.http_reqs_served = 0
 
   tgt = native_image_target
   if tgt != 0 && tgt != 3 && tgt != 4; return srv; end

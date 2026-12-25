@@ -4,6 +4,7 @@
 // zero-allocation hot-path crypto delegation to Track T1 `lib/crypto/provider`.
 
 use crypto/provider
+use ./psk_ct
 
 effect net
 
@@ -54,10 +55,12 @@ enum TlsHandshakeType {
 
 // Cipher suites (RFC 8446 §B.4)
 const TLS13_CS_AES_128_GCM_SHA256 = 0x1301
+const TLS13_CS_AES_256_GCM_SHA384 = 0x1302
 const TLS13_CS_CHACHA20_POLY1305_SHA256 = 0x1303
 
 const TLS13_CIPHER_AES128 = 1
 const TLS13_CIPHER_CHACHA20 = 2
+const TLS13_CIPHER_AES256 = 4
 const TLS13_CIPHER_ALL = 3
 
 // NamedGroup (RFC 8446 §4.2.7)
@@ -72,9 +75,25 @@ const TLS13_EXT_SERVER_NAME = 0x0000
 const TLS13_EXT_SUPPORTED_GROUPS = 0x000A
 const TLS13_EXT_SIG_ALGS = 0x000D
 const TLS13_EXT_ALPN = 0x0010
+const TLS13_EXT_PRE_SHARED_KEY = 0x0029
+const TLS13_EXT_EARLY_DATA = 0x002A
 const TLS13_EXT_SUPPORTED_VERSIONS = 0x002B
 const TLS13_EXT_COOKIE = 0x002C
+const TLS13_EXT_PSK_KEY_EXCHANGE_MODES = 0x002D
 const TLS13_EXT_KEY_SHARE = 0x0033
+
+// PSK key exchange modes (RFC 8446 §4.2.9)
+const TLS13_PSK_KE = 0
+const TLS13_PSK_DHE_KE = 1
+
+const TLS13_PSK_MODE_NONE = 0
+const TLS13_PSK_MODE_DHE_ONLY = 1
+const TLS13_PSK_MODE_PSK_ONLY = 2
+const TLS13_PSK_MODE_BOTH = 3
+
+// Bounded session ticket cache defaults (RFC 8446 §4.6.1)
+const TLS13_MAX_TICKET_LIFETIME = 604800
+const TLS13_TICKET_STORE_CAP = 32
 
 // Alert descriptions (RFC 8446 §6.2)
 const TLS13_ALERT_CLOSE_NOTIFY = 0
@@ -83,6 +102,7 @@ const TLS13_ALERT_BAD_RECORD_MAC = 20
 const TLS13_ALERT_HANDSHAKE_FAILURE = 40
 const TLS13_ALERT_BAD_CERTIFICATE = 42
 const TLS13_ALERT_DECODE_ERROR = 50
+const TLS13_ALERT_DECRYPT_ERROR = 51
 
 enum TlsAlertDescription {
   CloseNotify = 0,
@@ -152,6 +172,9 @@ fn tls_provider_suite_allowed (p:TlsCryptoProvider, suite:i64) -> i64 effects(re
   if suite == TLS13_CS_AES_128_GCM_SHA256 && (mask & TLS13_CIPHER_AES128) != 0
     return 1
   end
+  if suite == TLS13_CS_AES_256_GCM_SHA384 && (mask & TLS13_CIPHER_AES256) != 0
+    return 1
+  end
   if suite == TLS13_CS_CHACHA20_POLY1305_SHA256 && (mask & TLS13_CIPHER_CHACHA20) != 0
     return 1
   end
@@ -197,6 +220,9 @@ fn tls_u16_be (b:bytes, off:i64) -> i64 effects(read)
 fn tls_u24_be (b:bytes, off:i64) -> i64 effects(read)
   return (b[off] << 16) | (b[off + 1] << 8) | b[off + 2]
 
+fn tls_u32_be (b:bytes, off:i64) -> i64 effects(read)
+  return (b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]
+
 fn tls_push_u16_be (out:bytes, v:i64) -> i64 effects(read,write,alloc)
   bytes_push_u8 out ((v >> 8) & 255)
   bytes_push_u8 out (v & 255)
@@ -207,6 +233,13 @@ fn tls_push_u24_be (out:bytes, v:i64) -> i64 effects(read,write,alloc)
   bytes_push_u8 out ((v >> 8) & 255)
   bytes_push_u8 out (v & 255)
   return 3
+
+fn tls_push_u32_be (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out ((v >> 24) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 4
 
 fn tls_push_u64_le (out:bytes, v:i64) -> i64 effects(read,write,alloc)
   bytes_push_u8 out (v & 255)
@@ -261,3 +294,156 @@ fn tls_rand_bytes (out:bytes, n:i64) -> i64 effects(read,write,alloc,io)
     ctr += 1
   end
   return n
+
+// =============================================================================
+// 4. Bounded TLS 1.3 Session Ticket Store (RFC 8446 §4.6.1 / §C.4)
+// =============================================================================
+
+struct TlsSessionTicket
+  host:i64
+  suite:i64
+  ticket:i64
+  psk:i64
+  resumption_master:i64
+  age_add:i64
+  lifetime_s:i64
+  max_early_data:i64
+  received_ns:i64
+end
+
+struct TlsSessionCache
+  entries:vec
+  cap:i64
+  hits:i64
+  misses:i64
+  expired_drops:i64
+  stores:i64
+end
+
+fn tls_ticket_zeroize (t:TlsSessionTicket) effects(read,write)
+  if t == 0; return; end
+  if t.psk != 0
+    pb:bytes = t.psk
+    pl = bytes_len pb
+    if pl == 32; _ = tls_ct_zero32 (bytes_as_ptr pb)
+    elif pl == 48; _ = tls_ct_zero48 (bytes_as_ptr pb)
+    elif pl > 0; _ = ct_zero_ptr (bytes_as_ptr pb) pl; end
+  end
+  if t.resumption_master != 0
+    rb:bytes = t.resumption_master
+    rl = bytes_len rb
+    if rl == 32; _ = tls_ct_zero32 (bytes_as_ptr rb)
+    elif rl == 48; _ = tls_ct_zero48 (bytes_as_ptr rb)
+    elif rl > 0; _ = ct_zero_ptr (bytes_as_ptr rb) rl; end
+  end
+end
+
+fn tls_ticket_is_expired (t:TlsSessionTicket, now_ns:i64) -> i64 effects(read)
+  if t == 0 || t.lifetime_s <= 0 || t.lifetime_s > TLS13_MAX_TICKET_LIFETIME; return 1; end
+  if now_ns < t.received_ns; return 1; end
+  age_s = (now_ns - t.received_ns) / 1000000000
+  return if age_s >= t.lifetime_s then 1 else 0 end
+end
+
+fn tls_ticket_obfuscated_age (t:TlsSessionTicket, now_ns:i64) -> i64 effects(read)
+  if t == 0 || now_ns < t.received_ns; return tls_ct_obfuscate_age 0 t.age_add; end
+  age_ms = (now_ns - t.received_ns) / 1000000
+  return tls_ct_obfuscate_age age_ms t.age_add
+end
+
+fn tls13_session_cache_new_cap (cap:i64) -> TlsSessionCache effects(read,write,alloc)
+  c = alloc TlsSessionCache
+  eff = if cap <= 0 then 1 elif cap > TLS13_TICKET_STORE_CAP then TLS13_TICKET_STORE_CAP else cap end
+  c.entries = vec_new eff
+  c.cap = eff
+  c.hits = 0
+  c.misses = 0
+  c.expired_drops = 0
+  c.stores = 0
+  return c
+end
+
+fn tls13_session_cache_new () -> TlsSessionCache effects(read,write,alloc)
+  return tls13_session_cache_new_cap TLS13_TICKET_STORE_CAP
+end
+
+fn tls13_session_cache_count (cache:TlsSessionCache) -> i64 effects(read)
+  if cache == 0 || cache.entries == 0; return 0; end
+  return vec_len cache.entries
+end
+
+fn tls13_session_cache_clear (cache:TlsSessionCache) effects(read,write)
+  if cache == 0 || cache.entries == 0; return; end
+  n = vec_len cache.entries
+  for i in 0..n
+    t:TlsSessionTicket = vec_get cache.entries i
+    tls_ticket_zeroize t
+  end
+  vec_clear cache.entries
+end
+
+fn _tls_cache_remove_at (v:vec, idx:i64) effects(read,write)
+  n = vec_len v
+  if idx < 0 || idx >= n; return; end
+  for i in idx..(n - 1)
+    vec_set v i (vec_get v (i + 1))
+  end
+  _ = vec_pop v
+end
+
+fn tls13_session_cache_put (cache:TlsSessionCache, t:TlsSessionTicket) -> i64 effects(read,write,alloc)
+  if cache == 0 || t == 0 || t.host == 0 || t.ticket == 0 || t.psk == 0; return 0; end
+  tb:bytes = t.ticket
+  pb:bytes = t.psk
+  hb:bytes = t.host
+  if (bytes_len hb) == 0 || (bytes_len tb) == 0 || (bytes_len pb) <= 0; return 0; end
+  if t.lifetime_s <= 0 || t.lifetime_s > TLS13_MAX_TICKET_LIFETIME; return 0; end
+  hl = tls13_cipher_hash_len t.suite
+  if hl <= 0 || (bytes_len pb) != hl; return 0; end
+
+  // Evict oldest entry when at capacity (zeroizing secrets)
+  while (vec_len cache.entries) >= cache.cap
+    old:TlsSessionTicket = vec_get cache.entries 0
+    tls_ticket_zeroize old
+    _tls_cache_remove_at cache.entries 0
+  end
+  vec_push cache.entries t
+  cache.stores += 1
+  return 1
+end
+
+fn _tls_suite_matches_mask (suite:i64, cipher_mask:i64) -> i64 effects(pure)
+  m = if cipher_mask == 0 then TLS13_CIPHER_ALL else cipher_mask end
+  if suite == TLS13_CS_AES_128_GCM_SHA256; return if (m & TLS13_CIPHER_AES128) != 0 then 1 else 0 end; end
+  if suite == TLS13_CS_AES_256_GCM_SHA384; return if (m & TLS13_CIPHER_AES256) != 0 then 1 else 0 end; end
+  if suite == TLS13_CS_CHACHA20_POLY1305_SHA256; return if (m & TLS13_CIPHER_CHACHA20) != 0 then 1 else 0 end; end
+  return 0
+end
+
+// Pops and returns the newest non-expired ticket matching `host` and `cipher_mask`.
+// Purges and zeroizes expired tickets encountered. Single-use pop prevents replay (RFC 8446 §C.4).
+fn tls13_session_cache_take (cache:TlsSessionCache, host:bytes, cipher_mask:i64, now_ns:i64) -> TlsSessionTicket effects(read,write)
+  if cache == 0 || host == 0 || (bytes_len host) == 0; return 0; end
+  hlen = bytes_len host
+  hptr = bytes_as_ptr host
+  i = (vec_len cache.entries) - 1
+  while i >= 0
+    t:TlsSessionTicket = vec_get cache.entries i
+    if (tls_ticket_is_expired t now_ns) != 0
+      tls_ticket_zeroize t
+      _tls_cache_remove_at cache.entries i
+      cache.expired_drops += 1
+      i -= 1
+      continue
+    end
+    th:bytes = t.host
+    if (bytes_len th) == hlen && (mem_cmp_ci (bytes_as_ptr th) hlen hptr hlen) == 0 && (_tls_suite_matches_mask t.suite cipher_mask) != 0
+      _tls_cache_remove_at cache.entries i
+      cache.hits += 1
+      return t
+    end
+    i -= 1
+  end
+  cache.misses += 1
+  return 0
+end

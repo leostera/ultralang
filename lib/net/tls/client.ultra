@@ -26,6 +26,9 @@ struct Tls13Config
   insecure_skip_verify:i64
   provider:TlsCryptoProvider
   verifier:TlsCertVerifier
+  session_cache:TlsSessionCache
+  psk_modes:i64
+  test_corrupt_binder:i64
 end
 
 fn tls13_config_default () -> Tls13Config effects(read,write,alloc)
@@ -41,6 +44,9 @@ fn tls13_config_default () -> Tls13Config effects(read,write,alloc)
   cfg.insecure_skip_verify = 0
   cfg.provider = tls_crypto_provider_default
   cfg.verifier = 0
+  cfg.session_cache = 0
+  cfg.psk_modes = TLS13_PSK_MODE_BOTH
+  cfg.test_corrupt_binder = 0
   return cfg
 
 // =============================================================================
@@ -65,6 +71,11 @@ struct Tls13Conn
   cert_chain_len:i64
   key_updates_rx:i64
   key_updates_tx:i64
+  resumed:i64
+  psk_mode_used:i64
+  tickets_rx:i64
+  host_name:i64
+  session_cache:TlsSessionCache
   handshake_ns:i64
   hs_bytes_tx:i64
   hs_bytes_rx:i64
@@ -92,6 +103,11 @@ fn tls13_conn_new () -> Tls13Conn effects(read,write,alloc)
   c.cert_chain_len = 0
   c.key_updates_rx = 0
   c.key_updates_tx = 0
+  c.resumed = 0
+  c.psk_mode_used = -1
+  c.tickets_rx = 0
+  c.host_name = 0
+  c.session_cache = 0
   c.handshake_ns = 0
   c.hs_bytes_tx = 0
   c.hs_bytes_rx = 0
@@ -139,25 +155,43 @@ fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn
   t0 = clock_ns
   conn.transport = tr
   conn.timeout_ms = if eff_cfg.timeout_ms > 0 then eff_cfg.timeout_ms else 15000 end
+  conn.session_cache = eff_cfg.session_cache
+  if host != 0 && (bytes_len host) > 0
+    hn = bytes_new (bytes_len host)
+    bytes_push hn (bytes_as_ptr host) (bytes_len host)
+    conn.host_name = hn
+  end
   deadline = if conn.timeout_ms > 0 then (t0 + conn.timeout_ms * 1000000) else 0 end
   rd = conn.reader
   wr = conn.writer
   ks = tls_ks_new TLS13_CS_AES_128_GCM_SHA256
   conn.ks = ks
 
+  // Look up non-expired PSK session ticket for `host` if resumption is enabled
+  eff_psk_modes = eff_cfg.psk_modes
+  cand_ticket:TlsSessionTicket = 0
+  if eff_cfg.session_cache != 0 && eff_psk_modes != TLS13_PSK_MODE_NONE && host != 0
+    cand_ticket = tls13_session_cache_take eff_cfg.session_cache host prov.cipher_mask t0
+  end
+
   // State: Start -> generate ephemeral X25519 keypair + randoms, emit ClientHello
   rand32 = bytes_new 32; _ = tls_rand_bytes rand32 32
   sid32 = bytes_new 32; _ = tls_rand_bytes sid32 32
   priv32 = bytes_new 32; pub32 = bytes_new 32
   if (tls_provider_x25519_keypair priv32 pub32) != 0
+    tls_ticket_zeroize cand_ticket
     return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
   end
 
   alpn_b:bytes = eff_cfg.alpn
-  ch = tls_build_client_hello host rand32 sid32 pub32 prov alpn_b 0
+  ch = tls_build_client_hello_psk host rand32 sid32 pub32 prov alpn_b 0 cand_ticket eff_psk_modes t0 eff_cfg.test_corrupt_binder
   _ = tls_ks_transcript_update ks (bytes_as_ptr ch) (bytes_len ch)
   rc = tls_record_write tr wr TLS13_REC_HANDSHAKE (bytes_as_ptr ch) (bytes_len ch) deadline
-  if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+  if rc != TLS13_OK
+    _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+    tls_ticket_zeroize cand_ticket
+    return _tls13_sync_conn_stats conn rc
+  end
   // RFC 8446 §5: middlebox CCS permitted between first ClientHello and server Finished.
   _ = tls_record_reader_set_allow_ccs rd 1
   conn.state = TlsHandshakeState.ExpectServerHello
@@ -188,6 +222,9 @@ fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn
           return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
         end
         _ = tls_ks_apply_hrr_transcript ks msg
+        // Drop PSK offer on HRR fallback so CH2 cannot carry a stale binder
+        tls_ticket_zeroize cand_ticket
+        cand_ticket = 0
         ck:bytes = shi.cookie
         ch2 = tls_build_client_hello host rand32 sid32 pub32 prov alpn_b ck
         _ = tls_ks_transcript_update ks (bytes_as_ptr ch2) (bytes_len ch2)
@@ -197,16 +234,68 @@ fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn
         continue
       end
 
-      // Real ServerHello: update transcript, compute X25519 shared secret, install HS keys
+      // Real ServerHello: update transcript, handle PSK resumption or full ECDHE handshake
       _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
       conn.cipher = shi.cipher
-      shared = bytes_new 32
-      spub:bytes = shi.server_pub
-      if (tls_provider_x25519_agree shared priv32 spub) != 0
-        return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
+      if shi.has_psk != 0
+        // Fail closed if server sent pre_shared_key without a valid matching client offer
+        if cand_ticket == 0 || shi.psk_selected != 0 || shi.cipher != cand_ticket.suite
+          _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+          tls_ticket_zeroize cand_ticket
+          return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE
+        end
+        cand_psk:bytes = cand_ticket.psk
+        if shi.server_pub != 0
+          if (eff_psk_modes & TLS13_PSK_MODE_DHE_ONLY) == 0
+            _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+            tls_ticket_zeroize cand_ticket
+            return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE
+          end
+          shared = bytes_new 32
+          spub:bytes = shi.server_pub
+          if (tls_provider_x25519_agree shared priv32 spub) != 0
+            _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+            tls_ticket_zeroize cand_ticket
+            return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
+          end
+          rc = tls_ks_advance_handshake_psk ks conn.cipher cand_psk shared
+          _ = ct_zero_ptr (bytes_as_ptr shared) 32
+          conn.psk_mode_used = TLS13_PSK_DHE_KE
+        else
+          if (eff_psk_modes & TLS13_PSK_MODE_PSK_ONLY) == 0
+            _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+            tls_ticket_zeroize cand_ticket
+            return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE
+          end
+          rc = tls_ks_advance_handshake_psk ks conn.cipher cand_psk 0
+          conn.psk_mode_used = TLS13_PSK_KE
+        end
+        _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+        tls_ticket_zeroize cand_ticket
+        cand_ticket = 0
+        if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+        conn.resumed = 1
+      else
+        // Full 1-RTT handshake (or graceful unknown-ticket fallback)
+        tls_ticket_zeroize cand_ticket
+        cand_ticket = 0
+        if shi.server_pub == 0
+          _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+          return _tls13_sync_conn_stats conn TLS13_ERR_HANDSHAKE
+        end
+        shared = bytes_new 32
+        spub:bytes = shi.server_pub
+        if (tls_provider_x25519_agree shared priv32 spub) != 0
+          _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+          return _tls13_sync_conn_stats conn TLS13_ERR_CRYPTO
+        end
+        _ = ct_zero_ptr (bytes_as_ptr priv32) 32
+        rc = tls_ks_advance_handshake_psk ks conn.cipher 0 shared
+        _ = ct_zero_ptr (bytes_as_ptr shared) 32
+        if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+        conn.resumed = 0
+        conn.psk_mode_used = -1
       end
-      rc = tls_ks_advance_handshake ks conn.cipher shared
-      if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
 
       shs:bytes = ks.s_hs_secret
       chs:bytes = ks.c_hs_secret
@@ -222,7 +311,12 @@ fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn
       rc = tls_parse_encrypted_extensions msg alpn_sel
       if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
       _ = tls_ks_transcript_update ks (bytes_as_ptr msg) (bytes_len msg)
-      conn.state = TlsHandshakeState.ExpectCertificate
+      // RFC 8446 §2.2: PSK resumption skips Certificate & CertificateVerify -> ExpectFinished
+      if conn.resumed != 0
+        conn.state = TlsHandshakeState.ExpectFinished
+      else
+        conn.state = TlsHandshakeState.ExpectCertificate
+      end
 
     elif st == TlsHandshakeState.ExpectCertificate
       mtype = tls_record_read_handshake tr rd msg deadline
@@ -275,6 +369,10 @@ fn tls13_connect_transport (tr:Tls13Transport, host:bytes, cfg:Tls13Config, conn
       cf_msg = tls_build_finished_msg cf_mac
       rc = tls_record_write tr wr TLS13_REC_HANDSHAKE (bytes_as_ptr cf_msg) (bytes_len cf_msg) deadline
       if rc != TLS13_OK; return _tls13_sync_conn_stats conn rc; end
+
+      // Update transcript with Client Finished and derive resumption_master_secret (RFC 8446 §7.1)
+      _ = tls_ks_transcript_update ks (bytes_as_ptr cf_msg) (bytes_len cf_msg)
+      _ = tls_ks_derive_resumption_master ks
 
       // Install Application Traffic keys for both reader and writer;
       // RFC 8446 §5: middlebox CCS is strictly forbidden once handshake finishes.
@@ -397,6 +495,37 @@ fn tls13_read (conn:Tls13Conn, out_buf:bytes, max_len:i64) -> i64 effects(read,w
           return TLS13_ERR_HANDSHAKE
         end
         if mtype == TLS13_HS_NEW_SESSION_TICKET
+          if conn.session_cache != 0 && conn.host_name != 0 && conn.ks != 0 && conn.ks.resumption_master != 0
+            nst_msg = tls_bytes_slice rec pos (4 + mlen)
+            nst = alloc TlsNewSessionTicket
+            if (tls_parse_new_session_ticket nst_msg nst) == TLS13_OK
+              rm_b:bytes = conn.ks.resumption_master
+              nonce_b:bytes = nst.nonce
+              psk_b = bytes_new (conn.ks.hash_len)
+              if (tls_ks_derive_resumption_psk conn.cipher rm_b nonce_b psk_b) == TLS13_OK
+                st_ent = alloc TlsSessionTicket
+                hn_src:bytes = conn.host_name
+                hn_copy = bytes_new (bytes_len hn_src)
+                bytes_push hn_copy (bytes_as_ptr hn_src) (bytes_len hn_src)
+                rm_copy = bytes_new (bytes_len rm_b)
+                bytes_push rm_copy (bytes_as_ptr rm_b) (bytes_len rm_b)
+                st_ent.host = hn_copy
+                st_ent.suite = conn.cipher
+                st_ent.ticket = nst.ticket
+                st_ent.psk = psk_b
+                st_ent.resumption_master = rm_copy
+                st_ent.age_add = nst.age_add
+                st_ent.lifetime_s = nst.lifetime_s
+                st_ent.max_early_data = nst.max_early_data
+                st_ent.received_ns = clock_ns
+                if (tls13_session_cache_put conn.session_cache st_ent) != 0
+                  conn.tickets_rx += 1
+                else
+                  tls_ticket_zeroize st_ent
+                end
+              end
+            end
+          end
           pos += 4 + mlen
           continue
         elif mtype == TLS13_HS_KEY_UPDATE

@@ -5,6 +5,7 @@
 // CertificateVerify, and Finished (zero TLS 1.2 fallback).
 
 use ./suites
+use ./key_schedule
 
 // =============================================================================
 // 1. Explicit Handshake State Machine Enum (`rustls::client::hs` / `tls13` style)
@@ -29,6 +30,16 @@ struct TlsServerHelloInfo
   hrr_group:i64
   server_pub:i64
   cookie:i64
+  has_psk:i64
+  psk_selected:i64
+end
+
+struct TlsNewSessionTicket
+  lifetime_s:i64
+  age_add:i64
+  nonce:i64
+  ticket:i64
+  max_early_data:i64
 end
 
 struct TlsCertVerifyInfo
@@ -72,8 +83,8 @@ fn _tls_host_is_ipv4 (host:bytes) -> i64 effects(read)
   end
   return if parts == 3 && digits > 0 && oct <= 255 then 1 else 0 end
 
-fn tls_build_client_hello (host:bytes, rand32:bytes, sid32:bytes, x25519_pub:bytes, provider:TlsCryptoProvider, alpn:bytes, cookie:bytes) -> bytes effects(read,write,alloc)
-  body = bytes_new 512
+fn tls_build_client_hello_psk (host:bytes, rand32:bytes, sid32:bytes, x25519_pub:bytes, provider:TlsCryptoProvider, alpn:bytes, cookie:bytes, ticket:TlsSessionTicket, psk_modes:i64, now_ns:i64, corrupt_binder:i64) -> bytes effects(read,write,alloc)
+  body = bytes_new 768
   _ = tls_push_u16_be body TLS13_VER_LEGACY
   bytes_push body (bytes_as_ptr rand32) 32
   bytes_push_u8 body 32
@@ -82,6 +93,7 @@ fn tls_build_client_hello (host:bytes, rand32:bytes, sid32:bytes, x25519_pub:byt
   cmask = if provider != 0 && provider.cipher_mask != 0 then provider.cipher_mask else TLS13_CIPHER_ALL end
   cs = bytes_new 8
   if (cmask & TLS13_CIPHER_AES128) != 0; _ = tls_push_u16_be cs TLS13_CS_AES_128_GCM_SHA256; end
+  if (cmask & TLS13_CIPHER_AES256) != 0; _ = tls_push_u16_be cs TLS13_CS_AES_256_GCM_SHA384; end
   if (cmask & TLS13_CIPHER_CHACHA20) != 0; _ = tls_push_u16_be cs TLS13_CS_CHACHA20_POLY1305_SHA256; end
   if (bytes_len cs) == 0; _ = tls_push_u16_be cs TLS13_CS_AES_128_GCM_SHA256; end
   _ = tls_push_u16_be body (bytes_len cs)
@@ -91,7 +103,7 @@ fn tls_build_client_hello (host:bytes, rand32:bytes, sid32:bytes, x25519_pub:byt
   bytes_push_u8 body 1
   bytes_push_u8 body 0
 
-  exts = bytes_new 320
+  exts = bytes_new 512
 
   // 1. SNI (RFC 6066 §3: DNS names only, never IP literals)
   if host != 0 && (bytes_len host) > 0 && (_tls_host_is_ipv4 host) == 0
@@ -155,6 +167,43 @@ fn tls_build_client_hello (host:bytes, rand32:bytes, sid32:bytes, x25519_pub:byt
     bytes_push exts (bytes_as_ptr cookie) clen
   end
 
+  // 8. psk_key_exchange_modes (RFC 8446 §4.2.9): advertise whenever PSK resumption
+  //    is enabled (including initial full ClientHello so OpenSSL/BoringSSL emit NewSessionTicket).
+  use_psk = if ticket != 0 && ticket.ticket != 0 && ticket.psk != 0 && psk_modes != TLS13_PSK_MODE_NONE then 1 else 0 end
+  if psk_modes != TLS13_PSK_MODE_NONE
+    m_buf = bytes_new 2
+    if (psk_modes & TLS13_PSK_MODE_DHE_ONLY) != 0; bytes_push_u8 m_buf TLS13_PSK_DHE_KE; end
+    if (psk_modes & TLS13_PSK_MODE_PSK_ONLY) != 0; bytes_push_u8 m_buf TLS13_PSK_KE; end
+    if (bytes_len m_buf) == 0; bytes_push_u8 m_buf TLS13_PSK_DHE_KE; end
+    mlen = bytes_len m_buf
+    _ = tls_push_u16_be exts TLS13_EXT_PSK_KEY_EXCHANGE_MODES
+    _ = tls_push_u16_be exts (mlen + 1)
+    bytes_push_u8 exts mlen
+    bytes_push exts (bytes_as_ptr m_buf) mlen
+  end
+
+  // 9. pre_shared_key (RFC 8446 §4.2.11: MUST be the final extension in ClientHello)
+  binder_len = 0
+  if use_psk != 0
+    tb:bytes = ticket.ticket
+    pb:bytes = ticket.psk
+    tlen = bytes_len tb
+    binder_len = bytes_len pb
+    id_entry_len = 2 + tlen + 4
+    binders_list_len = 1 + binder_len
+    psk_ext_len = 2 + id_entry_len + 2 + binders_list_len
+    obf_age = tls_ticket_obfuscated_age ticket now_ns
+    _ = tls_push_u16_be exts TLS13_EXT_PRE_SHARED_KEY
+    _ = tls_push_u16_be exts psk_ext_len
+    _ = tls_push_u16_be exts id_entry_len
+    _ = tls_push_u16_be exts tlen
+    bytes_push exts (bytes_as_ptr tb) tlen
+    _ = tls_push_u32_be exts obf_age
+    _ = tls_push_u16_be exts binders_list_len
+    bytes_push_u8 exts binder_len
+    for bi in 0..binder_len; bytes_push_u8 exts 0; end
+  end
+
   _ = tls_push_u16_be body (bytes_len exts)
   bytes_push body (bytes_as_ptr exts) (bytes_len exts)
 
@@ -162,7 +211,30 @@ fn tls_build_client_hello (host:bytes, rand32:bytes, sid32:bytes, x25519_pub:byt
   bytes_push_u8 msg TLS13_HS_CLIENT_HELLO
   _ = tls_push_u24_be msg (bytes_len body)
   bytes_push msg (bytes_as_ptr body) (bytes_len body)
+
+  if use_psk != 0
+    // Hash truncated ClientHello (everything up to binders vector length prefix)
+    binders_section = 2 + 1 + binder_len
+    trunc_len = (bytes_len msg) - binders_section
+    binder_off = (bytes_len msg) - binder_len
+    pb2:bytes = ticket.psk
+    binder = bytes_new binder_len
+    _ = tls_ks_compute_binder ticket.suite pb2 (bytes_as_ptr msg) trunc_len binder
+    if corrupt_binder != 0 && (bytes_len binder) > 0
+      binder[0] = binder[0] ^ 0xFF
+    end
+    mp = bytes_as_ptr msg
+    bp = bytes_as_ptr binder
+    for bi in 0..binder_len
+      mp[binder_off + bi] = bp[bi]
+    end
+  end
   return msg
+end
+
+fn tls_build_client_hello (host:bytes, rand32:bytes, sid32:bytes, x25519_pub:bytes, provider:TlsCryptoProvider, alpn:bytes, cookie:bytes) -> bytes effects(read,write,alloc)
+  return tls_build_client_hello_psk host rand32 sid32 x25519_pub provider alpn cookie 0 TLS13_PSK_MODE_NONE 0 0
+end
 
 // =============================================================================
 // 3. ServerHello / HRR, EncryptedExtensions, Certificate, CertVerify, Finished
@@ -197,6 +269,8 @@ fn tls_parse_server_hello (msg:bytes, expected_sid:bytes, provider:TlsCryptoProv
   out.server_pub = 0
   out.cookie = 0
   out.hrr_group = 0
+  out.has_psk = 0
+  out.psk_selected = -1
   end_ext = pos + ext_len
   while pos + 4 <= end_ext
     et = tls_u16_be msg pos; pos += 2
@@ -220,6 +294,10 @@ fn tls_parse_server_hello (msg:bytes, expected_sid:bytes, provider:TlsCryptoProv
         end
         out.server_pub = tls_bytes_slice msg (pos + 4) 32
       end
+    elif et == TLS13_EXT_PRE_SHARED_KEY
+      if out.is_hrr != 0 || el != 2 || out.has_psk != 0; return TLS13_ERR_HANDSHAKE; end
+      out.has_psk = 1
+      out.psk_selected = tls_u16_be msg pos
     elif et == TLS13_EXT_COOKIE
       if el < 2; return TLS13_ERR_HANDSHAKE; end
       clen = tls_u16_be msg pos
@@ -229,7 +307,8 @@ fn tls_parse_server_hello (msg:bytes, expected_sid:bytes, provider:TlsCryptoProv
     pos += el
   end
   if got_ver13 == 0; return TLS13_ERR_UNSUPPORTED_VERSION; end
-  if out.is_hrr == 0 && out.server_pub == 0; return TLS13_ERR_HANDSHAKE; end
+  // key_share may be omitted ONLY when ServerHello selects pre_shared_key (psk_ke mode)
+  if out.is_hrr == 0 && out.server_pub == 0 && out.has_psk == 0; return TLS13_ERR_HANDSHAKE; end
   return TLS13_OK
 
 fn tls_parse_encrypted_extensions (msg:bytes, out_alpn:bytes) -> i64 effects(read,write,alloc)
@@ -295,3 +374,43 @@ fn tls_build_finished_msg (verify_data:bytes) -> bytes effects(read,write,alloc)
   _ = tls_push_u24_be msg vlen
   bytes_push msg (bytes_as_ptr verify_data) vlen
   return msg
+
+// RFC 8446 §4.6.1 NewSessionTicket parser (expects complete 4B-header handshake message).
+fn tls_parse_new_session_ticket (msg:bytes, out:TlsNewSessionTicket) -> i64 effects(read,write,alloc)
+  if msg == 0 || out == 0; return TLS13_ERR_HANDSHAKE; end
+  mlen = bytes_len msg
+  if mlen < 4 + 13 || msg[0] != TLS13_HS_NEW_SESSION_TICKET; return TLS13_ERR_HANDSHAKE; end
+  pos = 4
+  lt = tls_u32_be msg pos; pos += 4
+  age_add = tls_u32_be msg pos; pos += 4
+  nlen = msg[pos]; pos += 1
+  if pos + nlen + 2 > mlen; return TLS13_ERR_HANDSHAKE; end
+  nonce = tls_bytes_slice msg pos nlen
+  pos += nlen
+  tlen = tls_u16_be msg pos; pos += 2
+  if tlen == 0 || pos + tlen + 2 > mlen; return TLS13_ERR_HANDSHAKE; end
+  ticket = tls_bytes_slice msg pos tlen
+  pos += tlen
+  ext_len = tls_u16_be msg pos; pos += 2
+  if pos + ext_len != mlen; return TLS13_ERR_HANDSHAKE; end
+
+  max_ed = 0
+  end_ext = pos + ext_len
+  while pos + 4 <= end_ext
+    et = tls_u16_be msg pos; pos += 2
+    el = tls_u16_be msg pos; pos += 2
+    if pos + el > end_ext; return TLS13_ERR_HANDSHAKE; end
+    if et == TLS13_EXT_EARLY_DATA && el == 4
+      max_ed = tls_u32_be msg pos
+    end
+    pos += el
+  end
+  if pos != end_ext; return TLS13_ERR_HANDSHAKE; end
+  if lt <= 0 || lt > TLS13_MAX_TICKET_LIFETIME; return TLS13_ERR_HANDSHAKE; end
+  out.lifetime_s = lt
+  out.age_add = age_add
+  out.nonce = nonce
+  out.ticket = ticket
+  out.max_early_data = max_ed
+  return TLS13_OK
+end

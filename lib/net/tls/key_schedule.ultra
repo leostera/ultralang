@@ -23,6 +23,7 @@ struct TlsKeySchedule
   s_hs_secret:i64
   c_ap_secret:i64
   s_ap_secret:i64
+  resumption_master:i64
 end
 
 fn tls_ks_new (suite:i64) -> TlsKeySchedule effects(read,write,alloc)
@@ -45,6 +46,7 @@ fn tls_ks_new (suite:i64) -> TlsKeySchedule effects(read,write,alloc)
   ks.s_hs_secret = 0
   ks.c_ap_secret = 0
   ks.s_ap_secret = 0
+  ks.resumption_master = 0
   return ks
 
 fn tls_ks_transcript_update (ks:TlsKeySchedule, data: ptr? u8, len:i64) -> i64 effects(read,write)
@@ -75,25 +77,45 @@ fn tls_ks_apply_hrr_transcript (ks:TlsKeySchedule, hrr_msg:bytes) -> i64 effects
   end
   return 0
 
-// Advances `Early -> Handshake` using the ECDHE shared secret and derives
-// `c hs traffic` and `s hs traffic` secrets from the current transcript (`CH || SH`).
-fn tls_ks_advance_handshake (ks:TlsKeySchedule, suite:i64, shared_secret:bytes) -> i64 effects(read,write,alloc)
-  if ks == 0 || ks.stage != TlsKeyScheduleStage.Early || shared_secret == 0
+// Advances `Early -> Handshake` supporting full ECDHE (`psk == 0, shared != 0`),
+// `psk_dhe_ke` (`psk != 0, shared != 0`), and `psk_ke` (`psk != 0, shared == 0`).
+fn tls_ks_advance_handshake_psk (ks:TlsKeySchedule, suite:i64, psk:bytes, shared_secret:bytes) -> i64 effects(read,write,alloc)
+  if ks == 0 || ks.stage != TlsKeyScheduleStage.Early
     return TLS13_ERR_CRYPTO
   end
-  ks.suite = suite
+  if psk == 0 && shared_secret == 0; return TLS13_ERR_CRYPTO; end
   hl = tls13_cipher_hash_len suite
+  if hl <= 0; return TLS13_ERR_CRYPTO; end
+  if psk != 0 && (bytes_len psk) != hl; return TLS13_ERR_CRYPTO; end
+  ks.suite = suite
   ks.hash_len = hl
+
+  z = stack_array u8 48
+  for i in 0..48; z[i] = 0; end
+
+  // Re-derive Early Secret for `suite` (PSK if resuming, else 0^hl)
+  early = stack_array u8 48
+  if psk != 0
+    _ = tls13_hkdf_extract_suite suite early z hl (bytes_as_ptr psk) hl
+  else
+    _ = tls13_hkdf_extract_suite suite early z hl z hl
+  end
 
   empty_h = stack_array u8 48
   _ = tls13_transcript_empty_hash suite empty_h
   derived = stack_array u8 48
-  cur:bytes = ks.current_secret
-  _ = tls13_derive_secret_suite suite derived (bytes_as_ptr cur) "derived" 7 empty_h
+  _ = tls13_derive_secret_suite suite derived early "derived" 7 empty_h
 
   hs = bytes_new hl
   for i in 0..hl; bytes_push_u8 hs 0; end
-  _ = tls13_hkdf_extract_suite suite (bytes_as_ptr hs) derived hl (bytes_as_ptr shared_secret) (bytes_len shared_secret)
+  if shared_secret != 0
+    _ = tls13_hkdf_extract_suite suite (bytes_as_ptr hs) derived hl (bytes_as_ptr shared_secret) (bytes_len shared_secret)
+  else
+    // RFC 8446 §7.1: psk_ke uses 0^Hash.length when no (EC)DHE shared secret is established
+    _ = tls13_hkdf_extract_suite suite (bytes_as_ptr hs) derived hl z hl
+  end
+  _ = ct_zero_ptr early 48
+  _ = ct_zero_ptr derived 48
   ks.current_secret = hs
 
   th = stack_array u8 48
@@ -108,6 +130,14 @@ fn tls_ks_advance_handshake (ks:TlsKeySchedule, suite:i64, shared_secret:bytes) 
   ks.s_hs_secret = shs
   ks.stage = TlsKeyScheduleStage.Handshake
   return TLS13_OK
+end
+
+// Advances `Early -> Handshake` using the ECDHE shared secret and derives
+// `c hs traffic` and `s hs traffic` secrets from the current transcript (`CH || SH`).
+fn tls_ks_advance_handshake (ks:TlsKeySchedule, suite:i64, shared_secret:bytes) -> i64 effects(read,write,alloc)
+  if shared_secret == 0; return TLS13_ERR_CRYPTO; end
+  return tls_ks_advance_handshake_psk ks suite 0 shared_secret
+end
 
 // Advances `Handshake -> Master -> Traffic` after Server Finished, deriving
 // `c ap traffic` and `s ap traffic` from the current transcript (`CH..SF`).
@@ -152,7 +182,79 @@ fn tls_ks_finished_verify_data (ks:TlsKeySchedule, base_secret:bytes, out_mac:by
   bytes_clear out_mac
   for i in 0..hl; bytes_push_u8 out_mac 0; end
   _ = tls13_verify_data_suite ks.suite (bytes_as_ptr out_mac) fk th
+  _ = ct_zero_ptr fk 48
   return hl
+end
+
+// RFC 8446 §7.1: `resumption_master_secret = Derive-Secret(master_secret, "res master", Hash(CH..CF))`.
+// Must be called after Client Finished has been hashed into `ks.transcript`.
+fn tls_ks_derive_resumption_master (ks:TlsKeySchedule) -> bytes effects(read,write,alloc)
+  if ks == 0 || ks.stage != TlsKeyScheduleStage.Traffic || ks.current_secret == 0
+    return 0
+  end
+  hl = ks.hash_len
+  th = stack_array u8 48
+  _ = tls13_transcript_snapshot ks.transcript th
+  rm = bytes_new hl
+  for i in 0..hl; bytes_push_u8 rm 0; end
+  master:bytes = ks.current_secret
+  _ = tls13_derive_secret_suite ks.suite (bytes_as_ptr rm) (bytes_as_ptr master) "res master" 10 th
+  ks.resumption_master = rm
+  return rm
+end
+
+// RFC 8446 §4.6.1: `PSK = HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, Hash.length)`.
+fn tls_ks_derive_resumption_psk (suite:i64, res_master:bytes, nonce:bytes, out_psk:bytes) -> i64 effects(read,write,alloc)
+  hl = tls13_cipher_hash_len suite
+  if hl <= 0 || res_master == 0 || out_psk == 0 || (bytes_len res_master) != hl
+    return TLS13_ERR_CRYPTO
+  end
+  bytes_clear out_psk
+  for i in 0..hl; bytes_push_u8 out_psk 0; end
+  np:ptr? u8 = if nonce != 0 && (bytes_len nonce) > 0 then (bytes_as_ptr nonce) else ptr_cast(u8, 0) end
+  nl = if nonce != 0 then (bytes_len nonce) else 0 end
+  if (tls13_hkdf_expand_label_suite suite (bytes_as_ptr out_psk) hl (bytes_as_ptr res_master) "resumption" 10 np nl) != hl
+    return TLS13_ERR_CRYPTO
+  end
+  return TLS13_OK
+end
+
+// RFC 8446 §4.2.11.2: Computes resumption PSK binder over truncated ClientHello bytes.
+//   early      = HKDF-Extract(0, PSK)
+//   binder_key = Derive-Secret(early, "res binder", Hash(""))
+//   fin_key    = HKDF-Expand-Label(binder_key, "finished", "", Hash.length)
+//   binder     = HMAC(fin_key, Hash(truncated_CH))
+fn tls_ks_compute_binder (suite:i64, psk:bytes, trunc_ch_p: ptr u8, trunc_ch_len:i64, out_binder:bytes) -> i64 effects(read,write,alloc)
+  hl = tls13_cipher_hash_len suite
+  if hl <= 0 || psk == 0 || out_binder == 0 || (bytes_len psk) != hl || trunc_ch_len <= 0
+    return TLS13_ERR_CRYPTO
+  end
+  z = stack_array u8 48
+  for i in 0..48; z[i] = 0; end
+  early = stack_array u8 48
+  empty_h = stack_array u8 48
+  bkey = stack_array u8 48
+  fkey = stack_array u8 48
+  th = stack_array u8 48
+  tr = stack_array i64 27
+
+  _ = tls13_hkdf_extract_suite suite early z hl (bytes_as_ptr psk) hl
+  _ = tls13_transcript_empty_hash suite empty_h
+  _ = tls13_derive_secret_suite suite bkey early "res binder" 10 empty_h
+  _ = tls13_derive_finished_key_suite suite fkey bkey
+  _ = tls13_transcript_init tr suite
+  _ = tls13_transcript_update tr trunc_ch_p trunc_ch_len
+  _ = tls13_transcript_final tr th
+
+  bytes_clear out_binder
+  for i in 0..hl; bytes_push_u8 out_binder 0; end
+  _ = tls13_verify_data_suite suite (bytes_as_ptr out_binder) fkey th
+
+  _ = ct_zero_ptr early 48
+  _ = ct_zero_ptr bkey 48
+  _ = ct_zero_ptr fkey 48
+  return TLS13_OK
+end
 
 // =============================================================================
 // Public RFC 8448 Vector / Standalone Key-Schedule Helpers (bytes-returning)

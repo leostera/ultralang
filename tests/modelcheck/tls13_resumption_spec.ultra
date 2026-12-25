@@ -1,0 +1,228 @@
+// Formal Model Spec: RFC 8446 TLS 1.3 PSK Session Resumption State Machine
+// Mirrors `lib/net/tls/{suites,key_schedule,handshake,client}.ultra`:
+//   - 0-RTT strictly disabled (`early_data_used == 0`)
+//   - Bounded single-use ticket store (`store_len` in 0..2)
+//   - `psk_dhe_ke` (with `key_share`) & `psk_ke` (PSK-only, without `key_share`)
+//   - Binder verification fail-closed (known non-expired bad binder -> `decrypt_error` alert -> ClosedErr)
+//   - Unknown or expired ticket -> fallback to full 1-RTT handshake
+//   - HelloRetryRequest drops PSK offer so CH2 never carries a stale binder
+//
+// Verified exhaustively by Ultra's built-in COI-sliced BFS model checker:
+//   ultrac check tests/modelcheck/tls13_resumption_spec.ultra
+//
+// Negative-mutation test: removing `binder_ok == 1` from `SRV_ACCEPT_PSK_DHE`
+// MUST violate `inv no_accept_without_valid_binder` and `inv bad_binder_never_traffic`.
+
+state Tls13Resumption
+// Client handshake phase:
+//   0 = Start, 1 = WaitSH, 2 = WaitSH_AfterHRR, 3 = WaitEE,
+//   4 = WaitCert, 5 = WaitCV, 6 = WaitFin, 7 = Traffic, 8 = ClosedErr
+reg phase 0..8 0
+
+// Client PSK offer & ticket validity flags:
+reg psk_offered 0..1 0
+reg ticket_known 0..1 0
+reg ticket_expired 0..1 0
+reg binder_ok 0..1 0
+reg suite_match 0..1 0
+
+// Allowed PSK key-exchange mode mask: 1=psk_ke, 2=psk_dhe_ke, 3=both
+reg allowed_modes 1..3 3
+// Server chosen mode: 0=none(full), 1=psk_ke, 2=psk_dhe_ke
+reg chosen_mode 0..2 0
+reg server_has_key_share 0..1 0
+reg psk_accepted 0..1 0
+
+// Authentication, HRR, 0-RTT & bounded store state:
+reg cert_verified 0..1 0
+reg cv_verified 0..1 0
+reg fin_verified 0..1 0
+reg early_data_used 0..1 0
+reg hrr_seen 0..1 0
+reg store_len 0..2 0
+reg alert_decrypt_err 0..1 0
+
+// --- Safety Invariants (10 total) ---
+inv phase_valid reg_bound phase <= 8
+inv zero_rtt_always_off expr early_data_used == 0
+inv no_accept_without_valid_binder expr psk_accepted == 0 || (psk_offered == 1 && ticket_known == 1 && ticket_expired == 0 && binder_ok == 1 && suite_match == 1)
+inv hrr_drops_psk_offer expr hrr_seen == 0 || (psk_offered == 0 && psk_accepted == 0)
+inv psk_mode_discipline expr psk_accepted == 0 || ((chosen_mode == 2 && server_has_key_share == 1 && (allowed_modes == 2 || allowed_modes == 3)) || (chosen_mode == 1 && (allowed_modes == 1 || allowed_modes == 3)))
+inv full_hs_requires_key_share expr phase < 3 || phase == 8 || psk_accepted == 1 || server_has_key_share == 1
+inv traffic_requires_auth expr phase != 7 || (fin_verified == 1 && (psk_accepted == 1 || (cert_verified == 1 && cv_verified == 1)))
+inv bad_binder_never_traffic expr phase != 7 || psk_accepted == 0 || binder_ok == 1
+inv decrypt_err_is_terminal expr alert_decrypt_err == 0 || phase == 8
+inv store_bounded reg_bound store_len <= 2
+
+// --- Client Start & Mode Config Transactions ---
+
+tx CFG_MODE_PSK_ONLY () effects(state)
+  guard phase == 0
+  allowed_modes = 1
+
+tx CFG_MODE_DHE_ONLY () effects(state)
+  guard phase == 0
+  allowed_modes = 2
+
+tx CFG_MODE_BOTH () effects(state)
+  guard phase == 0
+  allowed_modes = 3
+
+tx CLI_SEND_CH_FULL () effects(state)
+  guard phase == 0
+  phase = 1
+  psk_offered = 0
+  ticket_known = 0
+  ticket_expired = 0
+  binder_ok = 0
+  suite_match = 0
+  chosen_mode = 0
+  psk_accepted = 0
+
+tx CLI_SEND_CH_PSK_VALID () effects(state)
+  guard phase == 0 && store_len > 0
+  store_len = store_len - 1
+  phase = 1
+  psk_offered = 1
+  ticket_known = 1
+  ticket_expired = 0
+  binder_ok = 1
+  suite_match = 1
+  chosen_mode = 0
+  psk_accepted = 0
+
+tx CLI_SEND_CH_PSK_BAD_BINDER () effects(state)
+  guard phase == 0 && store_len > 0
+  store_len = store_len - 1
+  phase = 1
+  psk_offered = 1
+  ticket_known = 1
+  ticket_expired = 0
+  binder_ok = 0
+  suite_match = 1
+  chosen_mode = 0
+  psk_accepted = 0
+
+tx CLI_SEND_CH_PSK_UNKNOWN () effects(state)
+  guard phase == 0 && store_len > 0
+  store_len = store_len - 1
+  phase = 1
+  psk_offered = 1
+  ticket_known = 0
+  ticket_expired = 0
+  binder_ok = 0
+  suite_match = 1
+  chosen_mode = 0
+  psk_accepted = 0
+
+tx CLI_SEND_CH_PSK_EXPIRED () effects(state)
+  guard phase == 0 && store_len > 0
+  store_len = store_len - 1
+  phase = 1
+  psk_offered = 1
+  ticket_known = 1
+  ticket_expired = 1
+  binder_ok = 1
+  suite_match = 1
+  chosen_mode = 0
+  psk_accepted = 0
+
+// --- HelloRetryRequest drops PSK offer ---
+
+tx RECV_HRR_DROP_PSK () effects(state)
+  guard phase == 1 && hrr_seen == 0
+  hrr_seen = 1
+  psk_offered = 0
+  ticket_known = 0
+  ticket_expired = 0
+  binder_ok = 0
+  suite_match = 0
+  psk_accepted = 0
+  chosen_mode = 0
+  phase = 2
+
+// --- ServerHello: PSK Resumption vs Full Fallback vs Bad-Binder Alert ---
+
+tx SRV_ACCEPT_PSK_DHE () effects(state)
+  guard phase == 1 && psk_offered == 1 && ticket_known == 1 && ticket_expired == 0 && binder_ok == 1 && suite_match == 1 && (allowed_modes == 2 || allowed_modes == 3)
+  psk_accepted = 1
+  chosen_mode = 2
+  server_has_key_share = 1
+  phase = 3
+
+tx SRV_ACCEPT_PSK_ONLY () effects(state)
+  guard phase == 1 && psk_offered == 1 && ticket_known == 1 && ticket_expired == 0 && binder_ok == 1 && suite_match == 1 && (allowed_modes == 1 || allowed_modes == 3)
+  psk_accepted = 1
+  chosen_mode = 1
+  server_has_key_share = 0
+  phase = 3
+
+tx SRV_REJECT_BAD_BINDER () effects(state)
+  guard phase == 1 && psk_offered == 1 && ticket_known == 1 && ticket_expired == 0 && binder_ok == 0
+  alert_decrypt_err = 1
+  psk_accepted = 0
+  phase = 8
+
+tx SRV_FULL_SH () effects(state)
+  guard (phase == 1 || phase == 2) && (psk_offered == 0 || ticket_known == 0 || ticket_expired == 1 || binder_ok == 1)
+  psk_accepted = 0
+  chosen_mode = 0
+  server_has_key_share = 1
+  phase = 3
+
+tx CLI_REJECT_INVALID_SH () effects(state)
+  guard phase == 1 || phase == 2
+  psk_accepted = 0
+  phase = 8
+
+// --- EncryptedExtensions / Certificate / CertVerify / Finished ---
+
+tx RECV_EE_RESUMED () effects(state)
+  guard phase == 3 && psk_accepted == 1
+  phase = 6
+
+tx RECV_EE_FULL () effects(state)
+  guard phase == 3 && psk_accepted == 0
+  phase = 4
+
+tx RECV_CERT_OK () effects(state)
+  guard phase == 4 && psk_accepted == 0
+  cert_verified = 1
+  phase = 5
+
+tx RECV_CV_OK () effects(state)
+  guard phase == 5 && psk_accepted == 0 && cert_verified == 1
+  cv_verified = 1
+  phase = 6
+
+tx RECV_FINISHED_OK () effects(state)
+  guard phase == 6 && (psk_accepted == 1 || (cert_verified == 1 && cv_verified == 1))
+  fin_verified = 1
+  phase = 7
+
+// --- Post-handshake NewSessionTicket & Next Connection ---
+
+tx RECV_NEW_SESSION_TICKET () effects(state)
+  guard phase == 7 && store_len < 2
+  store_len = store_len + 1
+
+tx START_NEXT_CONNECTION () effects(state)
+  guard phase == 7 || phase == 8
+  phase = 0
+  psk_offered = 0
+  ticket_known = 0
+  ticket_expired = 0
+  binder_ok = 0
+  suite_match = 0
+  chosen_mode = 0
+  server_has_key_share = 0
+  psk_accepted = 0
+  cert_verified = 0
+  cv_verified = 0
+  fin_verified = 0
+  early_data_used = 0
+  hrr_seen = 0
+  alert_decrypt_err = 0
+
+fn main () -> i64 effects(pure)
+  return 0

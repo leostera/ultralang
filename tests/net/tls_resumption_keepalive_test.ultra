@@ -1,0 +1,517 @@
+// UltraLang Network Integration Tests: tests/net/tls_resumption_keepalive_test.ultra
+// Exercises:
+//   1. RFC 8446 TLS 1.3 PSK Session Resumption (0-RTT off, psk_dhe_ke & psk_ke,
+//      constant-time binder verification, bad-binder decrypt_error rejection,
+//      expired-ticket rejection/fallback, unknown-ticket fallback, bounded ticket store)
+//   2. HTTP/1.1 Persistent Connection Reuse (`HttpPool` / `http_get_pooled`):
+//      Content-Length + chunked + trailers reuse on a single TLS socket,
+//      `Connection: close` honored + automatic TLS PSK resumption on redial,
+//      `max_reqs_per_conn`, EOF-delimited never reused, and stale-EOF retry recovery.
+
+use net/tls13
+use net/http1
+use net/win_tcp
+use crypto/provider
+use ./tls13_test_server
+
+fn _rk_bytes (s: ptr u8, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if n > 0 then n else 1 end)
+  if n > 0; bytes_push b s n; end
+  return b
+end
+
+fn _rk_url (port:i64, path: ptr u8, path_len:i64) -> bytes effects(read,write,alloc)
+  u = bytes_new 64
+  bytes_push u "https://127.0.0.1:"
+  bytes_push_i64 u port
+  bytes_push u path path_len
+  return u
+end
+
+fn _rk_tls_cfg (cipher_mask:i64, cache:TlsSessionCache, psk_modes:i64) -> Tls13Config effects(read,write,alloc)
+  cfg = tls13_config_default
+  cfg.timeout_ms = 3000
+  cfg.cipher_mask = cipher_mask
+  cfg.ca_path = _rk_bytes "tests/net/fixtures/ca_cert.pem" 30
+  cfg.now_unix = 1780272000
+  cfg.session_cache = cache
+  cfg.psk_modes = psk_modes
+  return cfg
+end
+
+fn _rk_connect_local (port:i64, cfg:Tls13Config, conn:Tls13Conn) -> i64 effects(read,write,alloc,io,net,state,trap)
+  addr = _rk_bytes "127.0.0.1" 9
+  fd = net_tcp_connect_any addr port 2000
+  if fd < 0; return TLS13_ERR_IO; end
+  host = _rk_bytes "localhost" 9
+  rc = tls13_connect_fd fd host cfg conn
+  if rc != TLS13_OK
+    _ = net_tcp_close fd
+    conn.fd = -1
+    conn.closed = 1
+  end
+  return rc
+end
+
+fn _rk_echo_once (conn:Tls13Conn, msg: ptr u8, n:i64) -> i64 effects(read,write,alloc,io,net,state,trap)
+  wrc = tls13_write conn msg n
+  if wrc != n; return wrc; end
+  rb = bytes_new 128
+  got = tls13_read conn rb 128
+  if got != n; return -99; end
+  if (mem_eq (bytes_as_ptr rb) msg n) == 0; return -98; end
+  return TLS13_OK
+end
+
+// =============================================================================
+// 1. Constant-Time PSK Primitives & Bounded Ticket Store Unit Tests
+// =============================================================================
+
+test psk_ct_primitives_and_ticket_store_bounds
+  a = stack_array u8 48
+  b = stack_array u8 48
+  for i in 0..48
+    a[i] = (i * 7 + 3) & 255
+    b[i] = a[i]
+  end
+  assert_eq (tls_ct_binder_eq32 a b) 1
+  assert_eq (tls_ct_binder_eq48 a b) 1
+  b[31] = (b[31] ^ 1) & 255
+  assert_eq (tls_ct_binder_eq32 a b) 0
+  assert_eq (tls_ct_binder_eq48 a b) 0
+  b[31] = a[31]
+  b[47] = (b[47] ^ 0x80) & 255
+  assert_eq (tls_ct_binder_eq32 a b) 1
+  assert_eq (tls_ct_binder_eq48 a b) 0
+
+  _ = tls_ct_zero32 a
+  sum32 = 0
+  for i in 0..32; sum32 += a[i]; end
+  assert_eq sum32 0
+  _ = tls_ct_zero48 b
+  sum48 = 0
+  for i in 0..48; sum48 += b[i]; end
+  assert_eq sum48 0
+
+  // Obfuscated age wraps modulo 2^32
+  assert_eq (tls_ct_obfuscate_age 1000 0xFFFFFFF0) 984
+
+  // Bounded ticket store (cap=2): FIFO eviction, single-use take, expiry filtering
+  cache = tls13_session_cache_new_cap 2
+  now = 1000000000000
+  for k in 0..3
+    t = alloc TlsSessionTicket
+    t.host = _rk_bytes "example.test" 12
+    t.suite = TLS13_CS_AES_128_GCM_SHA256
+    t.ticket = _rk_bytes "TICKET-ID-01234" 15
+    tk_b:bytes = t.ticket
+    bytes_push_u8 tk_b (('0' + k) & 255)
+    t.psk = bytes_new 32
+    for pi in 0..32; bytes_push_u8 t.psk ((k + pi + 1) & 255); end
+    t.resumption_master = bytes_new 32
+    for ri in 0..32; bytes_push_u8 t.resumption_master 0x42; end
+    t.age_add = 12345
+    t.lifetime_s = 60
+    t.max_early_data = 0
+    t.received_ns = now
+    assert_eq (tls13_session_cache_put cache t) 1
+  end
+  assert_eq (tls13_session_cache_count cache) 2
+
+  host = _rk_bytes "example.test" 12
+  // Single-use LIFO take pops k=2 then k=1
+  t2 = tls13_session_cache_take cache host TLS13_CIPHER_ALL (now + 1000000000)
+  assert (t2 != 0)
+  t2k:bytes = t2.ticket
+  assert_eq t2k[15] '2'
+  assert_eq (tls13_session_cache_count cache) 1
+  tls_ticket_zeroize t2
+
+  // Asking at now + 120s (> lifetime 60s) purges expired ticket and returns 0
+  texp = tls13_session_cache_take cache host TLS13_CIPHER_ALL (now + 120000000000)
+  assert_eq texp 0
+  assert_eq (tls13_session_cache_count cache) 0
+end
+
+// =============================================================================
+// 2. TLS 1.3 PSK Resumption: Full -> Resumed (psk_dhe_ke, 0-RTT off)
+// =============================================================================
+
+test tls13_psk_dhe_ke_full_then_resumed_0rtt_off
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg.enable_psk = 1
+  srv = tls_test_server_start scfg 19500
+  assert (srv.lfd >= 0)
+
+  cache = tls13_session_cache_new
+  cfg = _rk_tls_cfg TLS13_CIPHER_AES128 cache TLS13_PSK_MODE_BOTH
+
+  // Connection 1: full 1-RTT handshake; read app echo so NewSessionTicket is ingested
+  c1 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c1) TLS13_OK
+  assert_eq c1.resumed 0
+  assert_eq c1.cert_chain_len 1
+  assert_eq (_rk_echo_once c1 "FIRST-FULL-HS" 13) TLS13_OK
+  assert (c1.tickets_rx >= 1)
+  assert (tls13_session_cache_count cache >= 1)
+  full_hs_rx = c1.hs_bytes_rx
+  _ = tls13_close c1
+
+  // Connection 2: resumes using stored PSK ticket via psk_dhe_ke (0-RTT off)
+  c2 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c2) TLS13_OK
+  assert_eq c2.resumed 1
+  assert_eq c2.psk_mode_used TLS13_PSK_DHE_KE
+  assert_eq c2.cert_chain_len 0
+  assert (c2.hs_bytes_rx < full_hs_rx)
+  assert_eq (_rk_echo_once c2 "SECOND-RESUMED-DHE" 18) TLS13_OK
+  assert (c2.tickets_rx >= 1)
+  _ = tls13_close c2
+
+  assert_eq srv.full_count 1
+  assert_eq srv.resumed_count 1
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 3. TLS 1.3 PSK Resumption: psk_ke (no server key_share)
+// =============================================================================
+
+test tls13_psk_ke_resumption_without_server_key_share
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg.enable_psk = 1
+  scfg.force_psk_ke = 1
+  srv = tls_test_server_start scfg 19510
+  assert (srv.lfd >= 0)
+
+  cache = tls13_session_cache_new
+  cfg = _rk_tls_cfg TLS13_CIPHER_AES128 cache TLS13_PSK_MODE_BOTH
+
+  c1 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c1) TLS13_OK
+  assert_eq c1.resumed 0
+  assert_eq (_rk_echo_once c1 "SEED-PSK-KE" 11) TLS13_OK
+  assert (c1.tickets_rx >= 1)
+  _ = tls13_close c1
+
+  // Server prefers psk_ke -> omits ServerHello key_share; client resumes via psk_ke
+  c2 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c2) TLS13_OK
+  assert_eq c2.resumed 1
+  assert_eq c2.psk_mode_used TLS13_PSK_KE
+  assert_eq (_rk_echo_once c2 "RESUMED-PSK-KE-ONLY" 19) TLS13_OK
+  _ = tls13_close c2
+
+  // If client restricts to DHE-only, server respects psk_key_exchange_modes -> psk_dhe_ke
+  cfg_dhe = _rk_tls_cfg TLS13_CIPHER_AES128 cache TLS13_PSK_MODE_DHE_ONLY
+  c3 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg_dhe c3) TLS13_OK
+  assert_eq c3.resumed 1
+  assert_eq c3.psk_mode_used TLS13_PSK_DHE_KE
+  assert_eq (_rk_echo_once c3 "FORCED-DHE-MODE" 15) TLS13_OK
+  _ = tls13_close c3
+
+  assert_eq srv.full_count 1
+  assert_eq srv.resumed_count 2
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 4. Bad PSK Binder Rejected Fail-Closed (decrypt_error alert 51)
+// =============================================================================
+
+test tls13_psk_bad_binder_rejected_decrypt_error
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg.enable_psk = 1
+  srv = tls_test_server_start scfg 19520
+  assert (srv.lfd >= 0)
+
+  cache = tls13_session_cache_new
+  cfg = _rk_tls_cfg TLS13_CIPHER_AES128 cache TLS13_PSK_MODE_BOTH
+
+  c1 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c1) TLS13_OK
+  assert_eq (_rk_echo_once c1 "GET-TICKET" 10) TLS13_OK
+  assert (c1.tickets_rx >= 1)
+  _ = tls13_close c1
+
+  // Flip 1 bit in PSK binder -> server MUST fail closed with fatal decrypt_error (51)
+  cfg_bad = _rk_tls_cfg TLS13_CIPHER_AES128 cache TLS13_PSK_MODE_BOTH
+  cfg_bad.test_corrupt_binder = 1
+  c2 = tls13_conn_new
+  rc2 = _rk_connect_local srv.port cfg_bad c2
+  assert_eq rc2 TLS13_ERR_ALERT
+  assert_eq c2.last_alert TLS13_ALERT_DECRYPT_ERROR
+  assert_eq c2.established 0
+  assert_eq c2.resumed 0
+  assert_eq srv.bad_binder_count 1
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 5. Expired Ticket & Unknown Ticket -> Graceful Fallback to Full Handshake
+// =============================================================================
+
+test tls13_psk_expired_and_unknown_ticket_fallback_to_full
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg.enable_psk = 1
+  srv = tls_test_server_start scfg 19530
+  assert (srv.lfd >= 0)
+
+  cache = tls13_session_cache_new
+  cfg = _rk_tls_cfg TLS13_CIPHER_AES128 cache TLS13_PSK_MODE_BOTH
+
+  // Conn 1: get valid ticket
+  c1 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c1) TLS13_OK
+  assert_eq (_rk_echo_once c1 "SEED-EXP" 8) TLS13_OK
+  assert (c1.tickets_rx >= 1)
+  _ = tls13_close c1
+
+  // Server marks its issued tickets expired -> client offers ticket, server falls back to full 1-RTT
+  tls_test_server_expire_all_tickets srv
+  c2 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c2) TLS13_OK
+  assert_eq c2.resumed 0
+  assert_eq c2.cert_chain_len 1
+  assert_eq (_rk_echo_once c2 "EXPIRED-FALLBACK-OK" 19) TLS13_OK
+  _ = tls13_close c2
+
+  // Clear cache and inject a synthetic unknown ticket -> server ignores PSK & completes full 1-RTT
+  tls13_session_cache_clear cache
+  unk = alloc TlsSessionTicket
+  unk.host = _rk_bytes "localhost" 9
+  unk.suite = TLS13_CS_AES_128_GCM_SHA256
+  unk.ticket = _rk_bytes "UNKNOWN-TICKET!!" 16
+  unk.psk = bytes_new 32
+  for pi in 0..32; bytes_push_u8 unk.psk ((0xC0 + pi) & 255); end
+  unk.resumption_master = bytes_new 32
+  for ri in 0..32; bytes_push_u8 unk.resumption_master 0x11; end
+  unk.age_add = 999
+  unk.lifetime_s = 3600
+  unk.max_early_data = 0
+  unk.received_ns = clock_ns
+  assert_eq (tls13_session_cache_put cache unk) 1
+
+  c3 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c3) TLS13_OK
+  assert_eq c3.resumed 0
+  assert_eq c3.cert_chain_len 1
+  assert_eq (_rk_echo_once c3 "UNKNOWN-FALLBACK-OK" 19) TLS13_OK
+  _ = tls13_close c3
+
+  assert_eq srv.resumed_count 0
+  assert_eq srv.full_count 3
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 6. ChaCha20-Poly1305 (0x1303) PSK Resumption
+// =============================================================================
+
+test tls13_psk_chacha20_poly1305_resumption
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_CHACHA20_POLY1305_SHA256
+  scfg.enable_psk = 1
+  srv = tls_test_server_start scfg 19540
+  assert (srv.lfd >= 0)
+
+  cache = tls13_session_cache_new
+  cfg = _rk_tls_cfg TLS13_CIPHER_CHACHA20 cache TLS13_PSK_MODE_BOTH
+
+  c1 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c1) TLS13_OK
+  assert_eq c1.cipher TLS13_CS_CHACHA20_POLY1305_SHA256
+  assert_eq c1.resumed 0
+  assert_eq (_rk_echo_once c1 "CHACHA-FULL" 11) TLS13_OK
+  _ = tls13_close c1
+
+  c2 = tls13_conn_new
+  assert_eq (_rk_connect_local srv.port cfg c2) TLS13_OK
+  assert_eq c2.cipher TLS13_CS_CHACHA20_POLY1305_SHA256
+  assert_eq c2.resumed 1
+  assert_eq (_rk_echo_once c2 "CHACHA-RESUMED" 14) TLS13_OK
+  _ = tls13_close c2
+
+  assert_eq srv.full_count 1
+  assert_eq srv.resumed_count 1
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 7. HTTP/1.1 Keep-Alive Pool over HTTPS: CL + Chunked + Trailers on 1 Socket
+// =============================================================================
+
+test http1_keepalive_https_cl_chunked_trailers_reuse
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg.enable_psk = 1
+  scfg.http_ka_mode = 1
+  srv = tls_test_server_start scfg 19550
+  assert (srv.lfd >= 0)
+
+  pool = http_pool_new
+  opts = http_opts_default
+  tcfg = tls13_config_default
+  tcfg.timeout_ms = 3000
+  tcfg.insecure_skip_verify = 1
+  opts.tls_cfg = tcfg
+
+  r1 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/cl" 3) r1 opts) HTTP1_OK
+  assert_eq r1.status 200
+  assert_eq r1.conn_reused 0
+  assert_eq r1.body_bytes 18
+  b1:bytes = r1.body
+  assert_eq (mem_eq (bytes_as_ptr b1) "KEEPALIVE-CL-BODY!" 18) 1
+  assert_eq (http_pool_idle_count pool) 1
+
+  r2 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/chunked" 8) r2 opts) HTTP1_OK
+  assert_eq r2.status 200
+  assert_eq r2.conn_reused 1
+  assert_eq r2.body_bytes 14
+  b2:bytes = r2.body
+  assert_eq (mem_eq (bytes_as_ptr b2) "CHUNK1-CHUNK2!" 14) 1
+
+  r3 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/trailer" 8) r3 opts) HTTP1_OK
+  assert_eq r3.status 200
+  assert_eq r3.conn_reused 1
+  assert_eq r3.body_bytes 10
+  b3:bytes = r3.body
+  assert_eq (mem_eq (bytes_as_ptr b3) "TRAILER-OK" 10) 1
+
+  r4 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/cl" 3) r4 opts) HTTP1_OK
+  assert_eq r4.status 200
+  assert_eq r4.conn_reused 1
+  assert_eq r4.body_bytes 18
+  b4:bytes = r4.body
+  assert_eq (mem_eq (bytes_as_ptr b4) (bytes_as_ptr b1) 18) 1
+
+  // All 4 requests served over ONE single TLS connection!
+  assert_eq srv.handled 1
+  assert_eq srv.http_reqs_served 4
+  assert_eq pool.reuse_hits 3
+
+  http_pool_close pool
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 8. HTTP/1.1 Keep-Alive: Connection: close Honored + Automatic TLS PSK Resume
+// =============================================================================
+
+test http1_keepalive_honors_connection_close_and_resumes_tls
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg.enable_psk = 1
+  scfg.http_ka_mode = 1
+  srv = tls_test_server_start scfg 19560
+  assert (srv.lfd >= 0)
+
+  pool = http_pool_new
+  opts = http_opts_default
+  tcfg = tls13_config_default
+  tcfg.timeout_ms = 3000
+  tcfg.insecure_skip_verify = 1
+  opts.tls_cfg = tcfg
+
+  // Req 1: fresh dial, receives NewSessionTicket into pool.tls_cache
+  r1 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/cl" 3) r1 opts) HTTP1_OK
+  assert_eq r1.conn_reused 0
+  assert_eq r1.tls_resumed 0
+
+  // Req 2: reuses socket, server sends Connection: close -> pool MUST NOT keep socket
+  r2 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/close" 6) r2 opts) HTTP1_OK
+  assert_eq r2.conn_reused 1
+  assert_eq r2.body_bytes 11
+  b2:bytes = r2.body
+  assert_eq (mem_eq (bytes_as_ptr b2) "CLOSING-NOW" 11) 1
+  assert_eq (http_pool_idle_count pool) 0
+
+  // Req 3: fresh TCP dial, automatically resumes TLS 1.3 via pool.tls_cache!
+  r3 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/cl" 3) r3 opts) HTTP1_OK
+  assert_eq r3.conn_reused 0
+  assert_eq r3.tls_resumed 1
+  assert_eq r3.body_bytes 18
+  assert_eq srv.full_count 1
+  assert_eq srv.resumed_count 1
+
+  http_pool_close pool
+  tls_test_server_stop srv
+end
+
+// =============================================================================
+// 9. HTTP/1.1 Keep-Alive: max_reqs_per_conn, EOF-Delimited, & Stale-EOF Retry
+// =============================================================================
+
+test http1_keepalive_max_reqs_and_eof_and_stale_retry
+  // Part A: max_reqs_per_conn = 2
+  scfg = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg.enable_psk = 1
+  scfg.http_ka_mode = 1
+  srv = tls_test_server_start scfg 19570
+  assert (srv.lfd >= 0)
+
+  pool = http_pool_new_cap 4 2 30000
+  opts = http_opts_default
+  tcfg = tls13_config_default
+  tcfg.timeout_ms = 3000
+  tcfg.insecure_skip_verify = 1
+  opts.tls_cfg = tcfg
+
+  r1 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/cl" 3) r1 opts) HTTP1_OK
+  assert_eq r1.conn_reused 0
+  assert_eq (http_pool_idle_count pool) 1
+
+  r2 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/cl" 3) r2 opts) HTTP1_OK
+  assert_eq r2.conn_reused 1
+  // Hit max_reqs_per_conn == 2 -> socket closed, not returned to pool
+  assert_eq (http_pool_idle_count pool) 0
+
+  r3 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/cl" 3) r3 opts) HTTP1_OK
+  assert_eq r3.conn_reused 0
+  assert_eq r3.tls_resumed 1
+
+  // EOF-delimited response (/eof) must never be pooled
+  r4 = http_resp_new
+  assert_eq (http_get_pooled pool (_rk_url srv.port "/eof" 4) r4 opts) HTTP1_OK
+  assert_eq r4.body_bytes 13
+  b4:bytes = r4.body
+  assert_eq (mem_eq (bytes_as_ptr b4) "EOF-BODY-ONLY" 13) 1
+  assert_eq (http_pool_idle_count pool) 0
+
+  http_pool_close pool
+  tls_test_server_stop srv
+
+  // Part B: server closes keep-alive socket after 1 request (stale-EOF retry recovery)
+  scfg2 = tls_test_cfg_for_fault TLS_FAULT_NONE TLS13_AES_128_GCM_SHA256
+  scfg2.enable_psk = 1
+  scfg2.http_ka_mode = 1
+  scfg2.http_max_reqs = 1
+  srv2 = tls_test_server_start scfg2 19580
+  assert (srv2.lfd >= 0)
+
+  pool2 = http_pool_new
+  rs1 = http_resp_new
+  assert_eq (http_get_pooled pool2 (_rk_url srv2.port "/cl" 3) rs1 opts) HTTP1_OK
+  assert_eq rs1.conn_reused 0
+  assert_eq (http_pool_idle_count pool2) 1
+
+  // Server has closed that socket; next pooled request detects clean EOF and retries cleanly!
+  rs2 = http_resp_new
+  assert_eq (http_get_pooled pool2 (_rk_url srv2.port "/cl" 3) rs2 opts) HTTP1_OK
+  assert_eq rs2.status 200
+  assert_eq rs2.body_bytes 18
+  bs2:bytes = rs2.body
+  assert_eq (mem_eq (bytes_as_ptr bs2) "KEEPALIVE-CL-BODY!" 18) 1
+  assert (pool2.stale_retries >= 1)
+
+  http_pool_close pool2
+  tls_test_server_stop srv2
+end
