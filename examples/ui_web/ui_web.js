@@ -1047,7 +1047,10 @@ export async function mountUltraUi({
     if (typeof ex.ui_web_io_scratch_ptr !== 'function') return [0, 0];
     const cap = typeof ex.ui_web_io_scratch_cap === 'function' ? Number(ex.ui_web_io_scratch_cap()) : 4096;
     const enc = textEncoder.encode(str || '');
-    const n = Math.min(enc.length, cap);
+    let n = Math.min(enc.length, cap);
+    if (n < enc.length) {
+      while (n > 0 && (enc[n] & 0xC0) === 0x80) n--;
+    }
     const sp = Number(ex.ui_web_io_scratch_ptr());
     if (sp > 0 && n > 0) new Uint8Array(ex.memory.buffer, sp, n).set(enc.subarray(0, n));
     return [sp, n];
