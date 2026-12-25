@@ -1,28 +1,37 @@
-// Pure-UltraLang BigInt Montgomery Arithmetic + RSA Verify (`lib/crypto/rsa.ultra`, RFD0039 Track T2)
+// Pure-UltraLang Fast BigInt Montgomery Arithmetic + RSA Verify (`lib/crypto/rsa.ultra`, RFD0039 Track T2)
 //
 // Verify-only RSA PKCS#1 v1.5 (RFC 8017 §8.2.2) & RSA-PSS (RFC 8017 §8.1.2)
 // supporting SHA-256, SHA-384, and SHA-512 for 2048..4096-bit keys.
-// Uses overflow-free base-2^28 CIOS Montgomery multiplication (`ext:0`, native + Wasm/WASI).
+//
+// Performance features (`ext:0`, stateless `effects(read,write,alloc)`, native + Wasm/WASI):
+//   - Overflow-free base-2^28 Montgomery multiplication & dedicated symmetric squaring (`bn_mont_sqr`)
+//   - Fast `R^2 mod m` construction via Montgomery squaring (~11 sqr vs 4,144 doublings for RSA-2048)
+//   - Fast `e = 65537` exponentiation (16 squarings + 1 multiply) + 5-bit sliding window (`bn_modexp_win5`)
+//   - Direct Montgomery reduction (`bn_from_mont`) without dummy multiply-by-1
+//   - Binary extended GCD modular inversion (`bn_modinv_odd`) for public values (ECDSA verify)
 
 use crypto/sha256
 use crypto/sha512
 
 const BN_LIMB_BITS = 28
 const BN_LIMB_MASK = 0xFFFFFFF
+const BN_LIMB_BASE = 0x10000000
 const BN_MAX_LIMBS = 160 // 4480 bits (covers P-256, P-384, RSA-2048/3072/4096)
 
 const RSA_HASH_SHA256 = 1
 const RSA_HASH_SHA384 = 2
 const RSA_HASH_SHA512 = 3
 
-// ---- Base-2^28 Unsigned BigInt & CIOS Montgomery Arithmetic ----
+// ---- Base-2^28 Unsigned BigInt & Montgomery Arithmetic ----
 
 struct BnMontCtx
-  n:      i64
-  m0_inv: i64
-  mod_l:  i64[]
-  r2_l:   i64[]
-  tmp:    i64[]
+  n:        i64
+  mod_bits: i64
+  m0_inv:   i64
+  mod_l:    i64[]
+  one_m:    i64[]
+  r2_l:     i64[]
+  tmp:      i64[] // 2*n + 2 limbs (shared by mul, sqr, reduce)
 end
 
 fn bn_zero (a: i64[], n: i64) -> i64 effects(write)
@@ -42,12 +51,21 @@ fn bn_is_zero (a: i64[], n: i64) -> i64 effects(read)
   return 1
 end
 
+fn bn_is_one (a: i64[], n: i64) -> i64 effects(read)
+  if a[0] != 1; return 0; end
+  for i in 1..n
+    if a[i] != 0; return 0; end
+  end
+  return 1
+end
+
 // Compare a[0..n) vs b[0..n): returns -1 if a < b, 0 if a == b, 1 if a > b.
 fn bn_cmp (a: i64[], b: i64[], n: i64) -> i64 effects(read)
   i = n - 1
   while i >= 0
-    if a[i] < b[i]; return -1; end
-    if a[i] > b[i]; return 1; end
+    ai = a[i]; bi = b[i]
+    if ai < bi; return -1; end
+    if ai > bi; return 1; end
     i = i - 1
   end
   return 0
@@ -70,7 +88,7 @@ fn bn_sub (out: i64[], a: i64[], b: i64[], n: i64) -> i64 effects(read,write)
   for i in 0..n
     d = a[i] - b[i] - bw
     if d < 0
-      out[i] = d + (BN_LIMB_MASK + 1)
+      out[i] = d + BN_LIMB_BASE
       bw = 1
     else
       out[i] = d
@@ -80,18 +98,29 @@ fn bn_sub (out: i64[], a: i64[], b: i64[], n: i64) -> i64 effects(read,write)
   return bw
 end
 
+// In-place right-shift by 1 bit with incoming top carry bit `carry_in` (0 or 1).
+fn _bn_shr1_carry (a: i64[], n: i64, carry_in: i64) -> i64 effects(read,write)
+  c = carry_in & 1
+  i = n - 1
+  while i >= 0
+    v = a[i]
+    a[i] = (v >> 1) | (c << (BN_LIMB_BITS - 1))
+    c = v & 1
+    i = i - 1
+  end
+  return 0
+end
+
 // Load big-endian unsigned bytes `be[0..be_len]` into `n` base-2^28 limbs `out`.
 // Returns 1 on success, 0 if value does not fit in `n` limbs.
 fn bn_from_be (out: i64[], n: i64, be: ptr? u8, be_len: i64) -> i64 effects(read,write)
   _ = bn_zero out n
   if be == 0 || be_len <= 0; return 1; end
   p:ptr u8 = be
-  // Skip leading zeros
   s = 0
   while s < be_len && p[s] == 0; s = s + 1; end
   rem = be_len - s
   if rem <= 0; return 1; end
-  // Check bit length fits in n * 28 bits
   top_b = p[s]
   top_bits = 0
   tb = top_b
@@ -149,16 +178,266 @@ fn bn_bit_len (a: i64[], n: i64) -> i64 effects(read)
   return 0
 end
 
+// Fast binary extended GCD modular inverse for odd modulus `m`:
+// Computes `out = a^(-1) mod m` (`0 < a < m`, public values). Returns 1 on success, 0 if gcd != 1.
+fn bn_modinv_odd (out: i64[], a: i64[], m: i64[], n: i64) -> i64 effects(read,write,alloc)
+  if (bn_is_zero a n) != 0 || (m[0] & 1) == 0; return 0; end
+  u  = array i64 n
+  v  = array i64 n
+  x1 = array i64 n
+  x2 = array i64 n
+  _ = bn_copy u a n
+  _ = bn_copy v m n
+  _ = bn_zero x1 n; x1[0] = 1
+  _ = bn_zero x2 n
+
+  // Loop terminates in <= 2 * bitlen(m) iterations
+  while (bn_is_one u n) == 0 && (bn_is_one v n) == 0
+    while (u[0] & 1) == 0
+      _ = _bn_shr1_carry u n 0
+      if (x1[0] & 1) != 0
+        c1 = bn_add x1 x1 m n
+        _ = _bn_shr1_carry x1 n c1
+      else
+        _ = _bn_shr1_carry x1 n 0
+      end
+    end
+    while (v[0] & 1) == 0
+      _ = _bn_shr1_carry v n 0
+      if (x2[0] & 1) != 0
+        c2 = bn_add x2 x2 m n
+        _ = _bn_shr1_carry x2 n c2
+      else
+        _ = _bn_shr1_carry x2 n 0
+      end
+    end
+    cmp = bn_cmp u v n
+    if cmp == 0
+      return 0 // gcd(a, m) == u > 1
+    elif cmp > 0
+      _ = bn_sub u u v n
+      bw = bn_sub x1 x1 x2 n
+      if bw != 0; _ = bn_add x1 x1 m n; end
+    else
+      _ = bn_sub v v u n
+      bw = bn_sub x2 x2 x1 n
+      if bw != 0; _ = bn_add x2 x2 m n; end
+    end
+  end
+
+  if (bn_is_one u n) != 0
+    _ = bn_copy out x1 n
+  else
+    _ = bn_copy out x2 n
+  end
+  return 1
+end
+
+// ---- Montgomery Context Construction, Multiplication, Squaring & Direct Reduction ----
+
+// CIOS Montgomery multiplication: `out = a * b * R^(-1) mod m` (`out` may alias `a` or `b`).
+// 4x-unrolled inner loops minimize branch overhead for 2048..4096-bit RSA moduli.
+fn bn_mont_mul (ctx: BnMontCtx, out: i64[], a: i64[], b: i64[]) -> i64 effects(read,write)
+  n = ctx.n
+  m = ctx.mod_l
+  m0_inv = ctx.m0_inv
+  t = ctx.tmp
+  for k in 0..(n + 2); t[k] = 0; end
+
+  n4 = n - 3
+  for i in 0..n
+    ai = a[i]
+    c = 0
+    j = 0
+    while j < n4
+      p0 = t[j]     + (ai * b[j])     + c; t[j]     = p0 & BN_LIMB_MASK; c = p0 >> BN_LIMB_BITS
+      p1 = t[j + 1] + (ai * b[j + 1]) + c; t[j + 1] = p1 & BN_LIMB_MASK; c = p1 >> BN_LIMB_BITS
+      p2 = t[j + 2] + (ai * b[j + 2]) + c; t[j + 2] = p2 & BN_LIMB_MASK; c = p2 >> BN_LIMB_BITS
+      p3 = t[j + 3] + (ai * b[j + 3]) + c; t[j + 3] = p3 & BN_LIMB_MASK; c = p3 >> BN_LIMB_BITS
+      j = j + 4
+    end
+    while j < n
+      prod = t[j] + (ai * b[j]) + c
+      t[j] = prod & BN_LIMB_MASK
+      c = prod >> BN_LIMB_BITS
+      j = j + 1
+    end
+    s = t[n] + c
+    t[n] = s & BN_LIMB_MASK
+    t[n + 1] = s >> BN_LIMB_BITS
+
+    q = (t[0] * m0_inv) & BN_LIMB_MASK
+    c = (t[0] + (q * m[0])) >> BN_LIMB_BITS
+    j = 1
+    while j < n4
+      r0 = t[j]     + (q * m[j])     + c; t[j - 1] = r0 & BN_LIMB_MASK; c = r0 >> BN_LIMB_BITS
+      r1 = t[j + 1] + (q * m[j + 1]) + c; t[j]     = r1 & BN_LIMB_MASK; c = r1 >> BN_LIMB_BITS
+      r2 = t[j + 2] + (q * m[j + 2]) + c; t[j + 1] = r2 & BN_LIMB_MASK; c = r2 >> BN_LIMB_BITS
+      r3 = t[j + 3] + (q * m[j + 3]) + c; t[j + 2] = r3 & BN_LIMB_MASK; c = r3 >> BN_LIMB_BITS
+      j = j + 4
+    end
+    while j < n
+      prod = t[j] + (q * m[j]) + c
+      t[j - 1] = prod & BN_LIMB_MASK
+      c = prod >> BN_LIMB_BITS
+      j = j + 1
+    end
+    s2 = t[n] + c
+    t[n - 1] = s2 & BN_LIMB_MASK
+    t[n] = t[n + 1] + (s2 >> BN_LIMB_BITS)
+  end
+
+  if t[n] != 0 || (bn_cmp t m n) >= 0
+    _ = bn_sub out t m n
+  else
+    _ = bn_copy out t n
+  end
+  return 0
+end
+
+// Dedicated symmetric Montgomery squaring: `out = a * a * R^(-1) mod m` (`out` may alias `a`).
+// Computes off-diagonal products `i < j` once (shifted << 1), adds diagonals `a[i]^2`,
+// then performs 4x-unrolled indexed SOS Montgomery reduction with zero array shifts.
+fn bn_mont_sqr (ctx: BnMontCtx, out: i64[], a: i64[]) -> i64 effects(read,write)
+  n = ctx.n
+  m = ctx.mod_l
+  m0_inv = ctx.m0_inv
+  t = ctx.tmp
+  n2 = n * 2
+  n4 = n - 3
+  for k in 0..(n2 + 2); t[k] = 0; end
+
+  // 1. Off-diagonal terms: 2 * a[i] * a[j] for i < j (4x unrolled)
+  for i in 0..n
+    ai = a[i]
+    if ai == 0; continue; end
+    ai2 = ai << 1
+    c = 0
+    j = i + 1
+    while j < n4
+      ij = i + j
+      s0 = t[ij]     + (ai2 * a[j])     + c; t[ij]     = s0 & BN_LIMB_MASK; c = s0 >> BN_LIMB_BITS
+      s1 = t[ij + 1] + (ai2 * a[j + 1]) + c; t[ij + 1] = s1 & BN_LIMB_MASK; c = s1 >> BN_LIMB_BITS
+      s2 = t[ij + 2] + (ai2 * a[j + 2]) + c; t[ij + 2] = s2 & BN_LIMB_MASK; c = s2 >> BN_LIMB_BITS
+      s3 = t[ij + 3] + (ai2 * a[j + 3]) + c; t[ij + 3] = s3 & BN_LIMB_MASK; c = s3 >> BN_LIMB_BITS
+      j = j + 4
+    end
+    while j < n
+      s = t[i + j] + (ai2 * a[j]) + c
+      t[i + j] = s & BN_LIMB_MASK
+      c = s >> BN_LIMB_BITS
+      j = j + 1
+    end
+    idx = i + n
+    while c != 0
+      s = t[idx] + c
+      t[idx] = s & BN_LIMB_MASK
+      c = s >> BN_LIMB_BITS
+      idx = idx + 1
+    end
+  end
+
+  // 2. Diagonal terms: a[i] * a[i] at 2*i
+  c = 0
+  for i in 0..n
+    ai = a[i]
+    d = ai * ai
+    i2 = i << 1
+    s0 = t[i2] + (d & BN_LIMB_MASK) + c
+    t[i2] = s0 & BN_LIMB_MASK
+    s1 = t[i2 + 1] + (d >> BN_LIMB_BITS) + (s0 >> BN_LIMB_BITS)
+    t[i2 + 1] = s1 & BN_LIMB_MASK
+    c = s1 >> BN_LIMB_BITS
+  end
+  if c != 0; t[n2] = t[n2] + c; end
+
+  // 3. 4x-unrolled indexed SOS Montgomery reduction (n steps, result lands in t[n..n2])
+  for i in 0..n
+    q = (t[i] * m0_inv) & BN_LIMB_MASK
+    c = (t[i] + (q * m[0])) >> BN_LIMB_BITS
+    j = 1
+    while j < n4
+      ij = i + j
+      s0 = t[ij]     + (q * m[j])     + c; t[ij]     = s0 & BN_LIMB_MASK; c = s0 >> BN_LIMB_BITS
+      s1 = t[ij + 1] + (q * m[j + 1]) + c; t[ij + 1] = s1 & BN_LIMB_MASK; c = s1 >> BN_LIMB_BITS
+      s2 = t[ij + 2] + (q * m[j + 2]) + c; t[ij + 2] = s2 & BN_LIMB_MASK; c = s2 >> BN_LIMB_BITS
+      s3 = t[ij + 3] + (q * m[j + 3]) + c; t[ij + 3] = s3 & BN_LIMB_MASK; c = s3 >> BN_LIMB_BITS
+      j = j + 4
+    end
+    while j < n
+      s = t[i + j] + (q * m[j]) + c
+      t[i + j] = s & BN_LIMB_MASK
+      c = s >> BN_LIMB_BITS
+      j = j + 1
+    end
+    idx = i + n
+    while c != 0
+      s = t[idx] + c
+      t[idx] = s & BN_LIMB_MASK
+      c = s >> BN_LIMB_BITS
+      idx = idx + 1
+    end
+  end
+
+  for i in 0..n; out[i] = t[n + i]; end
+  if t[n2] != 0 || (bn_cmp out m n) >= 0
+    _ = bn_sub out out m n
+  end
+  return 0
+end
+
+// Direct Montgomery reduction: `out = a * R^(-1) mod m` (`out` may alias `a`).
+// Avoids dummy `n^2` multiply-by-1; only runs `n` reduction steps.
+fn bn_from_mont (ctx: BnMontCtx, out: i64[], a: i64[]) -> i64 effects(read,write)
+  n = ctx.n
+  m = ctx.mod_l
+  m0_inv = ctx.m0_inv
+  t = ctx.tmp
+  n2 = n * 2
+  for i in 0..n; t[i] = a[i]; end
+  for i in n..(n2 + 2); t[i] = 0; end
+
+  for i in 0..n
+    q = (t[i] * m0_inv) & BN_LIMB_MASK
+    c = (t[i] + (q * m[0])) >> BN_LIMB_BITS
+    for j in 1..n
+      s = t[i + j] + (q * m[j]) + c
+      t[i + j] = s & BN_LIMB_MASK
+      c = s >> BN_LIMB_BITS
+    end
+    idx = i + n
+    while c != 0
+      s = t[idx] + c
+      t[idx] = s & BN_LIMB_MASK
+      c = s >> BN_LIMB_BITS
+      idx = idx + 1
+    end
+  end
+
+  for i in 0..n; out[i] = t[n + i]; end
+  if t[n2] != 0 || (bn_cmp out m n) >= 0
+    _ = bn_sub out out m n
+  end
+  return 0
+end
+
+// Convert `a` into Montgomery domain: `out = a * R mod m`.
+fn bn_to_mont (ctx: BnMontCtx, out: i64[], a: i64[]) -> i64 effects(read,write)
+  return bn_mont_mul ctx out a ctx.r2_l
+end
+
 // Build a Montgomery context for odd modulus `mod_limbs[0..n)` with precomputed `r2_limbs = R^2 mod m`.
 fn bn_mont_new_with_r2 (mod_limbs: i64[], r2_limbs: i64[], n: i64) -> BnMontCtx effects(read,write,alloc)
   if n <= 0 || n > BN_MAX_LIMBS; return 0; end
   m0 = mod_limbs[0]
   if (m0 & 1) == 0; return 0; end
   ctx = alloc BnMontCtx
-  ctx.n = n
-  ctx.mod_l = array i64 n
-  ctx.r2_l  = array i64 n
-  ctx.tmp   = array i64 (n + 2)
+  ctx.n        = n
+  ctx.mod_bits = bn_bit_len mod_limbs n
+  ctx.mod_l    = array i64 n
+  ctx.one_m    = array i64 n
+  ctx.r2_l     = array i64 n
+  ctx.tmp      = array i64 ((n * 2) + 2)
   _ = bn_copy ctx.mod_l mod_limbs n
   _ = bn_copy ctx.r2_l  r2_limbs  n
   inv = 1
@@ -170,149 +449,191 @@ fn bn_mont_new_with_r2 (mod_limbs: i64[], r2_limbs: i64[], n: i64) -> BnMontCtx 
 end
 
 // Build a Montgomery context for odd modulus `mod_limbs[0..n)`.
-// Returns null if `n <= 0 || n > BN_MAX_LIMBS` or modulus is even.
+// Computes `R mod m` in <= 28 doublings, then `R^2 mod m` in only `log2(28*n)` (~11..12) squarings!
 fn bn_mont_new (mod_limbs: i64[], n: i64) -> BnMontCtx effects(read,write,alloc)
   if n <= 0 || n > BN_MAX_LIMBS; return 0; end
   m0 = mod_limbs[0]
   if (m0 & 1) == 0; return 0; end
+  mbits = bn_bit_len mod_limbs n
+  if mbits <= 1; return 0; end
+
   ctx = alloc BnMontCtx
-  ctx.n = n
-  ctx.mod_l = array i64 n
-  ctx.r2_l  = array i64 n
-  ctx.tmp   = array i64 (n + 2)
+  ctx.n        = n
+  ctx.mod_bits = mbits
+  ctx.mod_l    = array i64 n
+  ctx.one_m    = array i64 n
+  ctx.r2_l     = array i64 n
+  ctx.tmp      = array i64 ((n * 2) + 2)
   _ = bn_copy ctx.mod_l mod_limbs n
 
-  // inv = m0^(-1) mod 2^28 via 5 Newton iterations; m0_inv = -inv mod 2^28
   inv = 1
   for k in 0..5
     inv = (inv * ((2 - ((m0 * inv) & BN_LIMB_MASK)) & BN_LIMB_MASK)) & BN_LIMB_MASK
   end
   ctx.m0_inv = (0 - inv) & BN_LIMB_MASK
 
-  // Compute R^2 mod m = 2^(2 * 28 * n) mod m by modular doubling
-  r2 = ctx.r2_l
-  _ = bn_zero r2 n
-  r2[0] = 1
-  total_shifts = 2 * BN_LIMB_BITS * n
-  for s in 0..total_shifts
-    c = bn_add r2 r2 r2 n
-    if c != 0 || (bn_cmp r2 ctx.mod_l n) >= 0
-      _ = bn_sub r2 r2 ctx.mod_l n
+  // Step 1: Compute `one_m = R mod m = 2^(28*n) mod m` starting from `2^(mbits - 1) < m`
+  // Takes at most 28 modular doublings!
+  one_m = ctx.one_m
+  _ = bn_zero one_m n
+  start_bit = mbits - 1
+  one_m[start_bit / BN_LIMB_BITS] = 1 << (start_bit - ((start_bit / BN_LIMB_BITS) * BN_LIMB_BITS))
+  total_bits = BN_LIMB_BITS * n
+  rem_dbl = total_bits - start_bit
+  for s in 0..rem_dbl
+    c = bn_add one_m one_m one_m n
+    if c != 0 || (bn_cmp one_m ctx.mod_l n) >= 0
+      _ = bn_sub one_m one_m ctx.mod_l n
     end
+  end
+
+  // Step 2: Compute `r2 = 2^total_bits * R mod m = R^2 mod m` via binary square-and-double
+  // in Montgomery domain: `acc` starts at `1*R`, each `bn_mont_sqr` squares plain `v -> v^2`,
+  // each modular doubling doubles `v -> 2*v`. Only ~11..12 squarings for 2048..4096-bit RSA!
+  r2 = ctx.r2_l
+  _ = bn_copy r2 one_m n
+  hb = 30
+  while hb >= 0 && ((total_bits >> hb) & 1) == 0
+    hb = hb - 1
+  end
+  while hb >= 0
+    _ = bn_mont_sqr ctx r2 r2
+    if ((total_bits >> hb) & 1) != 0
+      c = bn_add r2 r2 r2 n
+      if c != 0 || (bn_cmp r2 ctx.mod_l n) >= 0
+        _ = bn_sub r2 r2 ctx.mod_l n
+      end
+    end
+    hb = hb - 1
   end
   return ctx
 end
 
-// CIOS Montgomery multiplication: `out = a * b * R^(-1) mod m` (`out` may alias `a` or `b`).
-fn bn_mont_mul (ctx: BnMontCtx, out: i64[], a: i64[], b: i64[]) -> i64 effects(read,write)
-  n = ctx.n
-  m = ctx.mod_l
-  m0_inv = ctx.m0_inv
-  t = ctx.tmp
-  for k in 0..(n + 2); t[k] = 0; end
-
-  for i in 0..n
-    ai = a[i]
-    c = 0
-    for j in 0..n
-      prod = t[j] + (ai * b[j]) + c
-      t[j] = prod & BN_LIMB_MASK
-      c = prod >> BN_LIMB_BITS
-    end
-    s = t[n] + c
-    t[n] = s & BN_LIMB_MASK
-    t[n + 1] = s >> BN_LIMB_BITS
-
-    q = (t[0] * m0_inv) & BN_LIMB_MASK
-    prod0 = t[0] + (q * m[0])
-    c = prod0 >> BN_LIMB_BITS
-    for j in 1..n
-      prod = t[j] + (q * m[j]) + c
-      t[j - 1] = prod & BN_LIMB_MASK
-      c = prod >> BN_LIMB_BITS
-    end
-    s2 = t[n] + c
-    t[n - 1] = s2 & BN_LIMB_MASK
-    t[n] = t[n + 1] + (s2 >> BN_LIMB_BITS)
-  end
-
-  if t[n] != 0 || (bn_cmp t m n) >= 0
-    _ = bn_sub t t m n
-  end
-  _ = bn_copy out t n
-  return 0
-end
-
-// Convert `a` into Montgomery domain: `out = a * R mod m`.
-fn bn_to_mont (ctx: BnMontCtx, out: i64[], a: i64[]) -> i64 effects(read,write)
-  return bn_mont_mul ctx out a ctx.r2_l
-end
-
-// Convert `a` out of Montgomery domain: `out = a * R^(-1) mod m`.
-fn bn_from_mont (ctx: BnMontCtx, out: i64[], a: i64[]) -> i64 effects(read,write,alloc)
-  one = array i64 ctx.n
-  _ = bn_zero one ctx.n
-  one[0] = 1
-  return bn_mont_mul ctx out a one
-end
-
-// Modular exponentiation `out = base^exp_val mod m` for small positive exponent `exp_val` (e.g. 65537).
+// Modular exponentiation `out = base^exp_val mod m` for small positive exponent `exp_val`.
+// Specialized fast path for `e = 65537` (16 `bn_mont_sqr` + 1 `bn_mont_mul`).
 fn bn_modexp_u64 (ctx: BnMontCtx, out: i64[], base: i64[], exp_val: i64) -> i64 effects(read,write,alloc)
   n = ctx.n
-  bm = array i64 n
+  bm  = array i64 n
   acc = array i64 n
-  one = array i64 n
-  _ = bn_zero one n
-  one[0] = 1
   _ = bn_to_mont ctx bm base
-  _ = bn_to_mont ctx acc one
 
-  // Find highest set bit of exp_val
+  if exp_val == 65537
+    _ = bn_copy acc bm n
+    for s in 0..16
+      _ = bn_mont_sqr ctx acc acc
+    end
+    _ = bn_mont_mul ctx acc acc bm
+    _ = bn_from_mont ctx out acc
+    return 0
+  end
+
   hb = 62
   while hb >= 0 && ((exp_val >> hb) & 1) == 0
     hb = hb - 1
   end
+  if hb < 0
+    _ = bn_zero out n; out[0] = 1
+    return 0
+  end
+  // Start at MSB = 1: acc = bm
+  _ = bn_copy acc bm n
+  hb = hb - 1
   while hb >= 0
-    _ = bn_mont_mul ctx acc acc acc
+    _ = bn_mont_sqr ctx acc acc
     if ((exp_val >> hb) & 1) != 0
       _ = bn_mont_mul ctx acc acc bm
     end
     hb = hb - 1
   end
-  _ = bn_mont_mul ctx out acc one
+  _ = bn_from_mont ctx out acc
   return 0
 end
 
-// Modular exponentiation `out = base^exp_limbs mod m` for arbitrary big-endian exponent `exp_be`.
-fn bn_modexp_be (ctx: BnMontCtx, out: i64[], base: i64[], exp_be: ptr? u8, exp_len: i64) -> i64 effects(read,write,alloc)
+fn _bn_be_get_bit (ep: ptr u8, exp_len: i64, bit_from_lsb: i64) -> i64 effects(read)
+  bi = exp_len - 1 - (bit_from_lsb >> 3)
+  if bi < 0 || bi >= exp_len; return 0; end
+  return (ep[bi] >> (bit_from_lsb & 7)) & 1
+end
+
+// 5-bit sliding-window modular exponentiation `out = base^exp_be mod m` for arbitrary big-endian exponents.
+// Precomputes 16 odd powers `bm^1, bm^3, ..., bm^31` (1 sqr + 15 muls) and scans up to 5-bit odd windows.
+fn bn_modexp_win5 (ctx: BnMontCtx, out: i64[], base: i64[], exp_be: ptr? u8, exp_len: i64) -> i64 effects(read,write,alloc)
   n = ctx.n
-  bm = array i64 n
-  acc = array i64 n
-  one = array i64 n
-  _ = bn_zero one n
-  one[0] = 1
+  if exp_be == 0 || exp_len <= 0
+    _ = bn_zero out n; out[0] = 1
+    return 0
+  end
+  ep:ptr u8 = exp_be
+  // Find highest set bit
+  total_bits = exp_len * 8
+  hb = total_bits - 1
+  while hb >= 0 && (_bn_be_get_bit ep exp_len hb) == 0
+    hb = hb - 1
+  end
+  if hb < 0
+    _ = bn_zero out n; out[0] = 1
+    return 0
+  end
+
+  // Precompute odd powers tbl[k] = bm^(2*k + 1) for k = 0..15
+  tbl = vec_new 16
+  bm  = array i64 n
+  bm2 = array i64 n
   _ = bn_to_mont ctx bm base
-  _ = bn_to_mont ctx acc one
-  if exp_be != 0 && exp_len > 0
-    ep:ptr u8 = exp_be
-    started = 0
-    for bi in 0..exp_len
-      bv = ep[bi]
-      bit = 7
-      while bit >= 0
-        if started != 0
-          _ = bn_mont_mul ctx acc acc acc
-        end
-        if ((bv >> bit) & 1) != 0
-          started = 1
-          _ = bn_mont_mul ctx acc acc bm
-        end
-        bit = bit - 1
+  _ = bn_mont_sqr ctx bm2 bm
+  vec_push tbl bm
+  for k in 1..16
+    prev:i64[] = tbl[k - 1]
+    nxt = array i64 n
+    _ = bn_mont_mul ctx nxt prev bm2
+    vec_push tbl nxt
+  end
+
+  acc = array i64 n
+  started = 0
+  bit = hb
+  while bit >= 0
+    if (_bn_be_get_bit ep exp_len bit) == 0
+      if started != 0
+        _ = bn_mont_sqr ctx acc acc
       end
+      bit = bit - 1
+    else
+      // Read up to 5 bits starting at `bit` down to `lo`
+      lo = bit - 4
+      if lo < 0; lo = 0; end
+      while lo < bit && (_bn_be_get_bit ep exp_len lo) == 0
+        lo = lo + 1
+      end
+      wlen = bit - lo + 1
+      wval = 0
+      k = bit
+      while k >= lo
+        wval = (wval << 1) | (_bn_be_get_bit ep exp_len k)
+        k = k - 1
+      end
+      if started == 0
+        p0:i64[] = tbl[wval >> 1]
+        _ = bn_copy acc p0 n
+        started = 1
+      else
+        for s in 0..wlen
+          _ = bn_mont_sqr ctx acc acc
+        end
+        pk:i64[] = tbl[wval >> 1]
+        _ = bn_mont_mul ctx acc acc pk
+      end
+      bit = lo - 1
     end
   end
-  _ = bn_mont_mul ctx out acc one
+
+  _ = bn_from_mont ctx out acc
   return 0
+end
+
+// Alias for backwards compatibility with existing callers
+fn bn_modexp_be (ctx: BnMontCtx, out: i64[], base: i64[], exp_be: ptr? u8, exp_len: i64) -> i64 effects(read,write,alloc)
+  return bn_modexp_win5 ctx out base exp_be exp_len
 end
 
 // ---- RSA Hash & MGF1 Helpers ----
@@ -366,22 +687,36 @@ fn _rsa_mgf1 (hash_id: i64, seed: ptr u8, seed_len: i64, mask_len: i64, out_mask
   return 1
 end
 
-// Core RSA raw public operation: validate modulus (2048..4096 bits, odd), exponent (>= 3, odd),
-// signature (< n), compute `EM = sig^e mod n` into `out_em` (k bytes). Returns k > 0, or 0 on error.
-fn _rsa_raw_verify_em (n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, sig_be: ptr? u8, sig_len: i64, out_em: bytes, out_mod_bits: i64[]) -> i64 effects(read,write,alloc)
-  if n_be == 0 || e_be == 0 || sig_be == 0 || n_len <= 0 || e_len <= 0 || sig_len <= 0; return 0; end
+// Build a reusable Montgomery context for an RSA modulus `n_be[0..n_len]` (2048..4096-bit odd).
+// Returns null if invalid.
+fn rsa_mont_ctx_from_be (n_be: ptr? u8, n_len: i64) -> BnMontCtx effects(read,write,alloc)
+  if n_be == 0 || n_len <= 0; return 0; end
   np:ptr u8 = n_be
-  ep:ptr u8 = e_be
-  // Strip leading zeros on modulus
   ns = 0
   while ns < n_len && np[ns] == 0; ns = ns + 1; end
   n_eff = n_len - ns
-  // Enforce >= 2048-bit (256 B) and <= 4096-bit (512 B) RSA modulus
   if n_eff < 256 || n_eff > 512; return 0; end
-  // Modulus must be odd
+  if (np[n_len - 1] & 1) == 0; return 0; end
+  n_limbs = ((n_eff * 8) + BN_LIMB_BITS - 1) / BN_LIMB_BITS
+  if n_limbs > BN_MAX_LIMBS; return 0; end
+  m_l = array i64 n_limbs
+  if (bn_from_be m_l n_limbs (ptr_add np ns) n_eff) == 0; return 0; end
+  mbits = bn_bit_len m_l n_limbs
+  if mbits < 2048 || mbits > 4096; return 0; end
+  return bn_mont_new m_l n_limbs
+end
+
+// Core RSA raw public operation using an optional prebuilt `BnMontCtx` (built on demand if null).
+fn _rsa_raw_verify_em_ctx (ctx_in: BnMontCtx, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, sig_be: ptr? u8, sig_len: i64, out_em: bytes, out_mod_bits: i64[]) -> i64 effects(read,write,alloc)
+  if n_be == 0 || e_be == 0 || sig_be == 0 || n_len <= 0 || e_len <= 0 || sig_len <= 0; return 0; end
+  np:ptr u8 = n_be
+  ep:ptr u8 = e_be
+  ns = 0
+  while ns < n_len && np[ns] == 0; ns = ns + 1; end
+  n_eff = n_len - ns
+  if n_eff < 256 || n_eff > 512; return 0; end
   if (np[n_len - 1] & 1) == 0; return 0; end
 
-  // Strip leading zeros on exponent; must be odd and >= 3, max 8 bytes
   es = 0
   while es < e_len && ep[es] == 0; es = es + 1; end
   e_eff = e_len - es
@@ -392,45 +727,36 @@ fn _rsa_raw_verify_em (n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, sig
     e_val = (e_val << 8) | ep[i]
   end
   if e_val < 3; return 0; end
-
-  // Signature must not exceed modulus byte length
   if sig_len > n_eff; return 0; end
 
-  n_limbs = ((n_eff * 8) + BN_LIMB_BITS - 1) / BN_LIMB_BITS
-  if n_limbs > BN_MAX_LIMBS; return 0; end
-  m_l = array i64 n_limbs
+  ctx:BnMontCtx = ctx_in
+  if ctx == 0
+    ctx = rsa_mont_ctx_from_be (ptr_add np ns) n_eff
+    if ctx == 0; return 0; end
+  end
+  n_limbs = ctx.n
   s_l = array i64 n_limbs
   r_l = array i64 n_limbs
-  if (bn_from_be m_l n_limbs (ptr_add np ns) n_eff) == 0; return 0; end
   if (bn_from_be s_l n_limbs sig_be sig_len) == 0; return 0; end
-  // Reject sig >= n
-  if (bn_cmp s_l m_l n_limbs) >= 0; return 0; end
+  if (bn_cmp s_l ctx.mod_l n_limbs) >= 0; return 0; end
+  if out_mod_bits != 0; out_mod_bits[0] = ctx.mod_bits; end
 
-  mbits = bn_bit_len m_l n_limbs
-  if mbits < 2048 || mbits > 4096; return 0; end
-  if out_mod_bits != 0; out_mod_bits[0] = mbits; end
-
-  ctx = bn_mont_new m_l n_limbs
-  if ctx == 0; return 0; end
   _ = bn_modexp_u64 ctx r_l s_l e_val
   _ = bn_to_be r_l n_limbs out_em n_eff
   return n_eff
 end
 
-// Strict RSA PKCS#1 v1.5 signature verification (RFC 8017 §8.2.2).
-// Returns 1 if valid, 0 if invalid.
-fn rsa_verify_pkcs1v15 (hash_id: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, msg: ptr? u8, msg_len: i64, sig_be: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
+// Strict RSA PKCS#1 v1.5 verification with optional prebuilt `BnMontCtx`.
+fn rsa_verify_pkcs1v15_ctx (ctx: BnMontCtx, hash_id: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, msg: ptr? u8, msg_len: i64, sig_be: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
   hlen = _rsa_hash_len hash_id
   if hlen <= 0; return 0; end
   em = bytes_new 512
-  k = _rsa_raw_verify_em n_be n_len e_be e_len sig_be sig_len em 0
+  k = _rsa_raw_verify_em_ctx ctx n_be n_len e_be e_len sig_be sig_len em 0
   if k <= 0; return 0; end
 
-  // Compute digest of message
   dg = bytes_new 64
   if (_rsa_hash_raw hash_id msg msg_len dg) != hlen; return 0; end
 
-  // Build exact RFC 8017 §9.2 DigestInfo prefix (19 bytes for SHA-256/384/512)
   di = bytes_new 84
   bytes_push_u8 di 0x30
   if hash_id == RSA_HASH_SHA256; bytes_push_u8 di 0x31
@@ -452,7 +778,6 @@ fn rsa_verify_pkcs1v15 (hash_id: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, 
   ps_len = k - t_len - 3
   if ps_len < 8; return 0; end
 
-  // Constant-time exact comparison of EM against 0x00 || 0x01 || 0xFF*ps_len || 0x00 || DigestInfo
   diff = em[0] | (em[1] ^ 0x01)
   for i in 0..ps_len
     diff = diff | (em[2 + i] ^ 0xFF)
@@ -465,9 +790,13 @@ fn rsa_verify_pkcs1v15 (hash_id: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, 
   return if diff == 0 then 1 else 0 end
 end
 
-// Strict RSA-PSS signature verification (RFC 8017 §8.1.2 / §9.1.2, MGF1 with matching hash).
-// Pass `salt_len < 0` to default to `h_len`. Returns 1 if valid, 0 if invalid.
-fn rsa_verify_pss (hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, msg: ptr? u8, msg_len: i64, sig_be: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
+// Strict RSA PKCS#1 v1.5 signature verification (RFC 8017 §8.2.2). Returns 1 if valid, 0 if invalid.
+fn rsa_verify_pkcs1v15 (hash_id: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, msg: ptr? u8, msg_len: i64, sig_be: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
+  return rsa_verify_pkcs1v15_ctx 0 hash_id n_be n_len e_be e_len msg msg_len sig_be sig_len
+end
+
+// Strict RSA-PSS verification with optional prebuilt `BnMontCtx`.
+fn rsa_verify_pss_ctx (ctx: BnMontCtx, hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, msg: ptr? u8, msg_len: i64, sig_be: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
   hlen = _rsa_hash_len hash_id
   if hlen <= 0; return 0; end
   slen = if salt_len_in < 0 then hlen else salt_len_in end
@@ -475,19 +804,17 @@ fn rsa_verify_pss (hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_
 
   em = bytes_new 512
   mb = array i64 1
-  k = _rsa_raw_verify_em n_be n_len e_be e_len sig_be sig_len em mb
+  k = _rsa_raw_verify_em_ctx ctx n_be n_len e_be e_len sig_be sig_len em mb
   if k <= 0; return 0; end
 
   em_bits = mb[0] - 1
   em_len = (em_bits + 7) / 8
-  // If em_len == k - 1, top byte em[0] must be 0 and we slice em[1..k]
   base_off = k - em_len
   if base_off < 0 || base_off > 1; return 0; end
   if base_off == 1 && em[0] != 0; return 0; end
   if em_len < hlen + slen + 2; return 0; end
   if em[base_off + em_len - 1] != 0xBC; return 0; end
 
-  // Check top unused bits of first octet are 0
   top_zeros = (8 * em_len) - em_bits
   if top_zeros > 0
     top_mask = (0xFF << (8 - top_zeros)) & 0xFF
@@ -497,11 +824,9 @@ fn rsa_verify_pss (hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_
   db_len = em_len - hlen - 1
   h_off = base_off + db_len
 
-  // Compute dbMask = MGF1(H, db_len)
   db_mask = bytes_new db_len
   if (_rsa_mgf1 hash_id (ptr_add (bytes_as_ptr em) h_off) hlen db_len db_mask) == 0; return 0; end
 
-  // DB = maskedDB XOR dbMask; clear top unused bits
   db = bytes_new db_len
   for i in 0..db_len
     bytes_push_u8 db (em[base_off + i] ^ db_mask[i])
@@ -511,7 +836,6 @@ fn rsa_verify_pss (hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_
     db[0] = db[0] & keep_mask
   end
 
-  // Verify DB = 0x00*(db_len - slen - 1) || 0x01 || salt
   ps_len = db_len - slen - 1
   if ps_len < 0; return 0; end
   for i in 0..ps_len
@@ -519,7 +843,6 @@ fn rsa_verify_pss (hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_
   end
   if db[ps_len] != 0x01; return 0; end
 
-  // Compute mHash = Hash(msg) and H' = Hash(0x00*8 || mHash || salt)
   m_hash = bytes_new 64
   if (_rsa_hash_raw hash_id msg msg_len m_hash) != hlen; return 0; end
   m_prime = bytes_new (8 + hlen + slen)
@@ -538,24 +861,32 @@ fn rsa_verify_pss (hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_
   return if diff == 0 then 1 else 0 end
 end
 
+// Strict RSA-PSS signature verification (RFC 8017 §8.1.2 / §9.1.2, MGF1 with matching hash).
+fn rsa_verify_pss (hash_id: i64, salt_len_in: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, msg: ptr? u8, msg_len: i64, sig_be: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
+  return rsa_verify_pss_ctx 0 hash_id salt_len_in n_be n_len e_be e_len msg msg_len sig_be sig_len
+end
+
 // ---- Inline Unit Tests ----
 
 test rsa_montgomery_modexp_correctness
-  // Verify Montgomery modexp against small known odd modulus: 7^65537 mod 1000000007
-  // 1000000007 = 0x3B9ACA07
+  // 1. Verify Montgomery modexp (e=65537 fast path + win5) and modinv against 1000000007
   m_be = bytes_new 4
   bytes_push_u8 m_be 0x3B; bytes_push_u8 m_be 0x9A; bytes_push_u8 m_be 0xCA; bytes_push_u8 m_be 0x07
   b_be = bytes_new 1
   bytes_push_u8 b_be 7
+  e_be = bytes_new 3
+  bytes_push_u8 e_be 0x01; bytes_push_u8 e_be 0x00; bytes_push_u8 e_be 0x01
   m_l = array i64 2
   b_l = array i64 2
   r_l = array i64 2
+  r2_l = array i64 2
+  inv_l = array i64 2
   assert_eq (bn_from_be m_l 2 (bytes_as_ptr m_be) 4) 1
   assert_eq (bn_from_be b_l 2 (bytes_as_ptr b_be) 1) 1
   ctx = bn_mont_new m_l 2
   assert ctx != 0
   _ = bn_modexp_u64 ctx r_l b_l 65537
-  // Direct reference in i64: 7^65537 mod 1000000007
+  _ = bn_modexp_win5 ctx r2_l b_l (bytes_as_ptr e_be) 3
   ref = 1
   base = 7
   e = 65537
@@ -565,5 +896,12 @@ test rsa_montgomery_modexp_correctness
     e = e >> 1
   end
   got = r_l[0] | (r_l[1] << 28)
+  got2 = r2_l[0] | (r2_l[1] << 28)
   assert_eq got ref
+  assert_eq got2 ref
+
+  // 2. Verify bn_modinv_odd: 7 * inv == 1 (mod 1000000007)
+  assert_eq (bn_modinv_odd inv_l b_l m_l 2) 1
+  iv = inv_l[0] | (inv_l[1] << 28)
+  assert_eq ((7 * iv) % 1000000007) 1
 end

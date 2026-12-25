@@ -186,6 +186,7 @@ struct X509Cert
   ski_len:         i64
   aki_off:         i64
   aki_len:         i64
+  rsa_mont:        BnMontCtx // lazily populated for RSA issuers (effects(read,write,alloc), zero global state)
 end
 
 // ---- Trust Store (collection of parsed trusted root CA certs) ----
@@ -586,15 +587,12 @@ fn _x509_parse_extensions (ext_seq_c: Asn1Cursor, cert: X509Cert) -> i64 effects
   return X509_OK
 end
 
-// Parse a DER-encoded X.509 certificate into a newly allocated `X509Cert`.
-// Writes `X509_OK` or negative error code into `out_err[0]` if non-null; returns null on error.
-fn x509_parse_der (der_p: ptr? u8, der_len: i64, out_err: i64[]) -> X509Cert effects(read,write,alloc)
+// Internal core parser over an existing `bytes` buffer `own` (zero-copy when caller owns `own`).
+fn _x509_parse_der_into (own: bytes, out_err: i64[]) -> X509Cert effects(read,write,alloc)
   if out_err != 0; out_err[0] = X509_ERR_PARSE; end
-  if der_p == 0 || der_len <= 0; return 0; end
-
-  // Copy DER bytes into owned buffer on `X509Cert`
-  own = bytes_new der_len
-  bytes_push own der_p der_len
+  if own == 0; return 0; end
+  der_len = bytes_len own
+  if der_len <= 0; return 0; end
   d = bytes_as_ptr own
 
   cert = alloc X509Cert
@@ -604,9 +602,11 @@ fn x509_parse_der (der_p: ptr? u8, der_len: i64, out_err: i64[]) -> X509Cert eff
   cert.pathlen      = -1
   cert.san_dns      = vec_new 4
   cert.san_ips      = vec_new 2
+  cert.rsa_mont     = 0
 
   root = alloc Asn1Cursor
   top = alloc Asn1Cursor
+  sub_c = alloc Asn1Cursor
   e = alloc Asn1Elem
   if (asn1_cursor_init root d 0 der_len) != ASN1_OK; return 0; end
   if (asn1_read_seq root e top) != ASN1_OK; return 0; end
@@ -614,53 +614,47 @@ fn x509_parse_der (der_p: ptr? u8, der_len: i64, out_err: i64[]) -> X509Cert eff
   if (asn1_cursor_at_end root) == 0; return 0; end
 
   // 1. tbsCertificate SEQUENCE
-  tbs_e = alloc Asn1Elem
   tbs = alloc Asn1Cursor
-  if (asn1_read_seq top tbs_e tbs) != ASN1_OK; return 0; end
-  cert.tbs_off = tbs_e.hdr_off
-  cert.tbs_len = tbs_e.total_len
+  if (asn1_read_seq top e tbs) != ASN1_OK; return 0; end
+  cert.tbs_off = e.hdr_off
+  cert.tbs_len = e.total_len
 
   // 1a. Optional [0] EXPLICIT version (DEFAULT v1 = 0)
-  v_c = alloc Asn1Cursor
-  has_v = asn1_read_opt_ctx_c tbs 0 e v_c
+  tmp1 = array i64 1
+  has_v = asn1_read_opt_ctx_c tbs 0 e sub_c
   if has_v < 0; return 0; end
   if has_v == 1
-    if (asn1_read_int v_c e) != ASN1_OK || (asn1_cursor_at_end v_c) == 0; return 0; end
-    vv = array i64 1
-    if (asn1_int_to_i64 d e vv) != ASN1_OK; return 0; end
-    if vv[0] < 0 || vv[0] > 2; return 0; end
-    cert.version = vv[0]
+    if (asn1_read_int sub_c e) != ASN1_OK || (asn1_cursor_at_end sub_c) == 0; return 0; end
+    if (asn1_int_to_i64 d e tmp1) != ASN1_OK; return 0; end
+    if tmp1[0] < 0 || tmp1[0] > 2; return 0; end
+    cert.version = tmp1[0]
   end
 
   // 1b. serialNumber INTEGER
   if (asn1_read_int tbs e) != ASN1_OK; return 0; end
 
   // 1c. tbsCertificate.signature AlgorithmIdentifier
-  tbs_salt = array i64 1
-  tbs_sig_alg = _x509_parse_sig_alg tbs tbs_salt
+  tbs_sig_alg = _x509_parse_sig_alg tbs tmp1
   if tbs_sig_alg < 0; return 0; end
+  tbs_salt_val = tmp1[0]
 
   // 1d. issuer Name SEQUENCE
-  iss_e = alloc Asn1Elem
-  if (asn1_read_tag tbs ASN1_TAG_SEQUENCE iss_e) != ASN1_OK; return 0; end
-  cert.issuer_off = iss_e.hdr_off
-  cert.issuer_len = iss_e.total_len
+  if (asn1_read_tag tbs ASN1_TAG_SEQUENCE e) != ASN1_OK; return 0; end
+  cert.issuer_off = e.hdr_off
+  cert.issuer_len = e.total_len
 
   // 1e. validity SEQUENCE { notBefore Time, notAfter Time }
-  val_c = alloc Asn1Cursor
-  if (asn1_read_seq tbs e val_c) != ASN1_OK; return 0; end
-  t_out = array i64 1
-  if (asn1_read_time val_c e t_out) != ASN1_OK; return 0; end
-  cert.not_before = t_out[0]
-  if (asn1_read_time val_c e t_out) != ASN1_OK; return 0; end
-  cert.not_after = t_out[0]
-  if (asn1_cursor_at_end val_c) == 0; return 0; end
+  if (asn1_read_seq tbs e sub_c) != ASN1_OK; return 0; end
+  if (asn1_read_time sub_c e tmp1) != ASN1_OK; return 0; end
+  cert.not_before = tmp1[0]
+  if (asn1_read_time sub_c e tmp1) != ASN1_OK; return 0; end
+  cert.not_after = tmp1[0]
+  if (asn1_cursor_at_end sub_c) == 0; return 0; end
 
   // 1f. subject Name SEQUENCE
-  sub_e = alloc Asn1Elem
-  if (asn1_read_tag tbs ASN1_TAG_SEQUENCE sub_e) != ASN1_OK; return 0; end
-  cert.subject_off = sub_e.hdr_off
-  cert.subject_len = sub_e.total_len
+  if (asn1_read_tag tbs ASN1_TAG_SEQUENCE e) != ASN1_OK; return 0; end
+  cert.subject_off = e.hdr_off
+  cert.subject_len = e.total_len
 
   // 1g. subjectPublicKeyInfo SEQUENCE
   spki_rc = _x509_parse_spki tbs cert
@@ -678,13 +672,12 @@ fn x509_parse_der (der_p: ptr? u8, der_len: i64, out_err: i64[]) -> X509Cert eff
   end
 
   // 1i. Optional [3] EXPLICIT extensions SEQUENCE
-  ext_wrap = alloc Asn1Cursor
-  has_ext = asn1_read_opt_ctx_c tbs 3 e ext_wrap
+  has_ext = asn1_read_opt_ctx_c tbs 3 e sub_c
   if has_ext < 0; return 0; end
   if has_ext == 1
     if cert.version != 2; return 0; end
     ext_seq = alloc Asn1Cursor
-    if (asn1_read_seq ext_wrap e ext_seq) != ASN1_OK || (asn1_cursor_at_end ext_wrap) == 0; return 0; end
+    if (asn1_read_seq sub_c e ext_seq) != ASN1_OK || (asn1_cursor_at_end sub_c) == 0; return 0; end
     erc = _x509_parse_extensions ext_seq cert
     if erc != X509_OK
       if out_err != 0; out_err[0] = erc; end
@@ -694,23 +687,30 @@ fn x509_parse_der (der_p: ptr? u8, der_len: i64, out_err: i64[]) -> X509Cert eff
   if (asn1_cursor_at_end tbs) == 0; return 0; end
 
   // 2. Outer signatureAlgorithm AlgorithmIdentifier (must match tbsCertificate.signature!)
-  out_salt = array i64 1
-  outer_sig_alg = _x509_parse_sig_alg top out_salt
+  outer_sig_alg = _x509_parse_sig_alg top tmp1
   if outer_sig_alg < 0; return 0; end
-  if outer_sig_alg != tbs_sig_alg || out_salt[0] != tbs_salt[0]; return 0; end
+  if outer_sig_alg != tbs_sig_alg || tmp1[0] != tbs_salt_val; return 0; end
   cert.sig_alg      = outer_sig_alg
-  cert.sig_pss_salt = out_salt[0]
+  cert.sig_pss_salt = tmp1[0]
 
   // 3. signatureValue BIT STRING (unused bits must be 0)
-  sig_e = alloc Asn1Elem
-  un = array i64 1
-  if (asn1_read_bit_string top sig_e un) != ASN1_OK; return 0; end
-  if un[0] != 0 || (asn1_cursor_at_end top) == 0; return 0; end
-  cert.sig_off = sig_e.val_off
-  cert.sig_len = sig_e.val_len
+  if (asn1_read_bit_string top e tmp1) != ASN1_OK; return 0; end
+  if tmp1[0] != 0 || (asn1_cursor_at_end top) == 0; return 0; end
+  cert.sig_off = e.val_off
+  cert.sig_len = e.val_len
 
   if out_err != 0; out_err[0] = X509_OK; end
   return cert
+end
+
+// Parse a DER-encoded X.509 certificate into a newly allocated `X509Cert` (copies raw pointer).
+// Writes `X509_OK` or negative error code into `out_err[0]` if non-null; returns null on error.
+fn x509_parse_der (der_p: ptr? u8, der_len: i64, out_err: i64[]) -> X509Cert effects(read,write,alloc)
+  if out_err != 0; out_err[0] = X509_ERR_PARSE; end
+  if der_p == 0 || der_len <= 0; return 0; end
+  own = bytes_new der_len
+  bytes_push own der_p der_len
+  return _x509_parse_der_into own out_err
 end
 
 // ---- Hostname Matching (RFC 6125 SAN dNSName Only, Strict Single-Label Wildcard) ----
@@ -935,56 +935,75 @@ fn x509_default_verify_sig (alg_spec: i64, spki_der: bytes, msg: bytes, sig: byt
   return 0
 end
 
+// Lazily construct and cache `BnMontCtx` on an RSA `X509Cert` issuer (pure `effects(read,write,alloc)`).
+fn _x509_get_rsa_mont (issuer: X509Cert) -> BnMontCtx effects(read,write,alloc)
+  if issuer.rsa_mont != 0; return issuer.rsa_mont; end
+  id = bytes_as_ptr issuer.der
+  ctx = rsa_mont_ctx_from_be (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len
+  issuer.rsa_mont = ctx
+  return ctx
+end
+
+// Shared verification over raw message & signature pointers using parsed `issuer` (reuses `issuer.rsa_mont`).
+fn _x509_verify_sig_raw (issuer: X509Cert, sig_alg: i64, pss_salt: i64, msg_p: ptr? u8, msg_len: i64, sig_p: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
+  if issuer == 0 || msg_p == 0 || sig_p == 0; return 0; end
+  id = bytes_as_ptr issuer.der
+
+  if sig_alg == X509_SIG_ECDSA_SHA256
+    if issuer.key_alg == X509_KEY_EC_P256
+      return ecdsa_p256_verify_der (ptr_add id issuer.pub_off) issuer.pub_len msg_p msg_len sig_p sig_len
+    elif issuer.key_alg == X509_KEY_EC_P384
+      dg = bytes_new 32
+      if (crypto_sha256_raw msg_p msg_len dg) != 32; return 0; end
+      return ecdsa_p384_verify_hash_der (ptr_add id issuer.pub_off) issuer.pub_len (bytes_as_ptr dg) 32 sig_p sig_len
+    end
+    return 0
+  elif sig_alg == X509_SIG_ECDSA_SHA384
+    if issuer.key_alg == X509_KEY_EC_P384
+      return ecdsa_p384_verify_der (ptr_add id issuer.pub_off) issuer.pub_len msg_p msg_len sig_p sig_len
+    elif issuer.key_alg == X509_KEY_EC_P256
+      dg = bytes_new 48
+      if (sha384_raw msg_p msg_len dg) != 48; return 0; end
+      return ecdsa_p256_verify_hash_der (ptr_add id issuer.pub_off) issuer.pub_len (bytes_as_ptr dg) 48 sig_p sig_len
+    end
+    return 0
+  elif sig_alg == X509_SIG_ED25519
+    if issuer.key_alg != X509_KEY_ED25519; return 0; end
+    return ed25519_verify (ptr_add id issuer.pub_off) issuer.pub_len msg_p msg_len sig_p sig_len
+  elif sig_alg == X509_SIG_RSA_SHA256
+    if issuer.key_alg != X509_KEY_RSA; return 0; end
+    ctx = _x509_get_rsa_mont issuer
+    return rsa_verify_pkcs1v15_ctx ctx RSA_HASH_SHA256 (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len msg_p msg_len sig_p sig_len
+  elif sig_alg == X509_SIG_RSA_SHA384
+    if issuer.key_alg != X509_KEY_RSA; return 0; end
+    ctx = _x509_get_rsa_mont issuer
+    return rsa_verify_pkcs1v15_ctx ctx RSA_HASH_SHA384 (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len msg_p msg_len sig_p sig_len
+  elif sig_alg == X509_SIG_RSA_SHA512
+    if issuer.key_alg != X509_KEY_RSA; return 0; end
+    ctx = _x509_get_rsa_mont issuer
+    return rsa_verify_pkcs1v15_ctx ctx RSA_HASH_SHA512 (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len msg_p msg_len sig_p sig_len
+  elif sig_alg == X509_SIG_RSA_PSS_SHA256
+    if issuer.key_alg != X509_KEY_RSA; return 0; end
+    ctx = _x509_get_rsa_mont issuer
+    return rsa_verify_pss_ctx ctx RSA_HASH_SHA256 pss_salt (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len msg_p msg_len sig_p sig_len
+  elif sig_alg == X509_SIG_RSA_PSS_SHA384
+    if issuer.key_alg != X509_KEY_RSA; return 0; end
+    ctx = _x509_get_rsa_mont issuer
+    return rsa_verify_pss_ctx ctx RSA_HASH_SHA384 pss_salt (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len msg_p msg_len sig_p sig_len
+  elif sig_alg == X509_SIG_RSA_PSS_SHA512
+    if issuer.key_alg != X509_KEY_RSA; return 0; end
+    ctx = _x509_get_rsa_mont issuer
+    return rsa_verify_pss_ctx ctx RSA_HASH_SHA512 pss_salt (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len msg_p msg_len sig_p sig_len
+  end
+  return 0
+end
+
 // ---- Cryptographic Signature Verification (child signed by issuer) ----
 
 fn x509_verify_sig (child: X509Cert, issuer: X509Cert) -> i64 effects(read,write,alloc)
   if child == 0 || issuer == 0; return 0; end
   cd = bytes_as_ptr child.der
-  id = bytes_as_ptr issuer.der
-  tbs_p = ptr_add cd child.tbs_off
-  sig_p = ptr_add cd child.sig_off
-
-  if child.sig_alg == X509_SIG_ECDSA_SHA256
-    if issuer.key_alg == X509_KEY_EC_P256
-      return ecdsa_p256_verify_der (ptr_add id issuer.pub_off) issuer.pub_len tbs_p child.tbs_len sig_p child.sig_len
-    elif issuer.key_alg == X509_KEY_EC_P384
-      dg = bytes_new 32
-      if (crypto_sha256_raw tbs_p child.tbs_len dg) != 32; return 0; end
-      return ecdsa_p384_verify_hash_der (ptr_add id issuer.pub_off) issuer.pub_len (bytes_as_ptr dg) 32 sig_p child.sig_len
-    end
-    return 0
-  elif child.sig_alg == X509_SIG_ECDSA_SHA384
-    if issuer.key_alg == X509_KEY_EC_P384
-      return ecdsa_p384_verify_der (ptr_add id issuer.pub_off) issuer.pub_len tbs_p child.tbs_len sig_p child.sig_len
-    elif issuer.key_alg == X509_KEY_EC_P256
-      dg = bytes_new 48
-      if (sha384_raw tbs_p child.tbs_len dg) != 48; return 0; end
-      return ecdsa_p256_verify_hash_der (ptr_add id issuer.pub_off) issuer.pub_len (bytes_as_ptr dg) 48 sig_p child.sig_len
-    end
-    return 0
-  elif child.sig_alg == X509_SIG_ED25519
-    if issuer.key_alg != X509_KEY_ED25519; return 0; end
-    return ed25519_verify (ptr_add id issuer.pub_off) issuer.pub_len tbs_p child.tbs_len sig_p child.sig_len
-  elif child.sig_alg == X509_SIG_RSA_SHA256
-    if issuer.key_alg != X509_KEY_RSA; return 0; end
-    return rsa_verify_pkcs1v15 RSA_HASH_SHA256 (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len tbs_p child.tbs_len sig_p child.sig_len
-  elif child.sig_alg == X509_SIG_RSA_SHA384
-    if issuer.key_alg != X509_KEY_RSA; return 0; end
-    return rsa_verify_pkcs1v15 RSA_HASH_SHA384 (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len tbs_p child.tbs_len sig_p child.sig_len
-  elif child.sig_alg == X509_SIG_RSA_SHA512
-    if issuer.key_alg != X509_KEY_RSA; return 0; end
-    return rsa_verify_pkcs1v15 RSA_HASH_SHA512 (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len tbs_p child.tbs_len sig_p child.sig_len
-  elif child.sig_alg == X509_SIG_RSA_PSS_SHA256
-    if issuer.key_alg != X509_KEY_RSA; return 0; end
-    return rsa_verify_pss RSA_HASH_SHA256 child.sig_pss_salt (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len tbs_p child.tbs_len sig_p child.sig_len
-  elif child.sig_alg == X509_SIG_RSA_PSS_SHA384
-    if issuer.key_alg != X509_KEY_RSA; return 0; end
-    return rsa_verify_pss RSA_HASH_SHA384 child.sig_pss_salt (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len tbs_p child.tbs_len sig_p child.sig_len
-  elif child.sig_alg == X509_SIG_RSA_PSS_SHA512
-    if issuer.key_alg != X509_KEY_RSA; return 0; end
-    return rsa_verify_pss RSA_HASH_SHA512 child.sig_pss_salt (ptr_add id issuer.rsa_n_off) issuer.rsa_n_len (ptr_add id issuer.rsa_e_off) issuer.rsa_e_len tbs_p child.tbs_len sig_p child.sig_len
-  end
-  return 0
+  return _x509_verify_sig_raw issuer child.sig_alg child.sig_pss_salt (ptr_add cd child.tbs_off) child.tbs_len (ptr_add cd child.sig_off) child.sig_len
 end
 
 // ---- SPKI SHA-256 Pinning Hook ----
@@ -1168,7 +1187,7 @@ fn server_verifier_verify_server_cert (v: ServerVerifier, end_entity: bytes, int
   if v == 0 || v.roots == 0 || end_entity == 0; return CertificateError.Malformed; end
 
   err = array i64 1
-  leaf = x509_parse_der (bytes_as_ptr end_entity) (bytes_len end_entity) err
+  leaf = _x509_parse_der_into end_entity err
   if leaf == 0; return _x509_parse_err_to_cert_err err[0]; end
 
   // 1. Reject CA certificates misused as end-entity server certs (`webpki::Error::CaUsedAsEndEntity`)
@@ -1210,7 +1229,7 @@ fn server_verifier_verify_server_cert (v: ServerVerifier, end_entity: bytes, int
   for i in 0..n_inter
     used[i] = 0
     id_b:bytes = intermediates[i]
-    ic = x509_parse_der (bytes_as_ptr id_b) (bytes_len id_b) err
+    ic = _x509_parse_der_into id_b err
     if ic == 0; return _x509_parse_err_to_cert_err err[0]; end
     vec_push parsed_inter ic
   end
@@ -1300,16 +1319,16 @@ fn server_verifier_verify_tls13_sig (v: ServerVerifier, scheme: i64, end_entity:
   sig_alg = x509_tls13_scheme_to_sig_alg scheme
   if sig_alg == X509_SIG_UNKNOWN; return CertificateError.UnsupportedAlgorithm; end
   err = array i64 1
-  leaf = x509_parse_der (bytes_as_ptr end_entity) (bytes_len end_entity) err
+  leaf = _x509_parse_der_into end_entity err
   if leaf == 0; return _x509_parse_err_to_cert_err err[0]; end
 
-  alg_spec = x509_pack_alg_spec sig_alg -1
-  spki_b   = _x509_slice_bytes leaf.der leaf.spki_off leaf.spki_len
   ok = 0
   if v.verify_sig_cb != 0
+    alg_spec = x509_pack_alg_spec sig_alg -1
+    spki_b   = _x509_slice_bytes leaf.der leaf.spki_off leaf.spki_len
     ok = call_ind v.verify_sig_cb alg_spec spki_b msg sig
   else
-    ok = x509_default_verify_sig alg_spec spki_b msg sig
+    ok = _x509_verify_sig_raw leaf sig_alg -1 (bytes_as_ptr msg) (bytes_len msg) (bytes_as_ptr sig) (bytes_len sig)
   end
   return if ok != 0 then CertificateError.Ok else CertificateError.BadSignature end
 end

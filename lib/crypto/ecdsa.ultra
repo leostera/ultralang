@@ -1,85 +1,584 @@
-// Pure-UltraLang ECDSA (P-256, P-384) & Ed25519 Signature Verification (`lib/crypto/ecdsa.ultra`, RFD0039 Track T2)
+// Pure-UltraLang High-Speed ECDSA (P-256, P-384) & Ed25519 Verification (`lib/crypto/ecdsa.ultra`, RFD0039 Track T2)
 //
-// Verify-only pure UltraLang implementation (`ext:0`, native + Wasm/WASI):
-//   - ECDSA secp256r1 (P-256) with SHA-256 (DER & raw r||s)
-//   - ECDSA secp384r1 (P-384) with SHA-384 (DER & raw r||s)
-//   - Ed25519 (RFC 8032 §5.1.7) with SHA-512
-// Shares overflow-free base-2^28 Montgomery arithmetic from `crypto/rsa`.
+// Verify-only implementations (`ext:0`, stateless `effects(read,write,alloc)`, `fn_ref`-compatible):
+//   - ECDSA P-256 (NIST secp256r1) + SHA-256 / prehash (`ecdsa_p256_verify_der`, `ecdsa_p256_verify_hash_der`)
+//   - ECDSA P-384 (NIST secp384r1) + SHA-384 / prehash (`ecdsa_p384_verify_der`, `ecdsa_p384_verify_hash_der`)
+//   - Ed25519 (RFC 8032 §5.1.7) (`ed25519_verify`)
+//
+// Performance architecture:
+//   - Base-2^28 Comba column-accumulated multiplication & symmetric squaring (register-unrolled for 10-limb P-256 & Ed25519)
+//   - Zero-multiply FIPS 186-4 Solinas modular reduction for P-256 (§D.2.3) and P-384 (§D.2.4); *19 fold for Ed25519 (2^255-19)
+//   - Hardcoded precomputed affine base-point wNAF-5 tables (`1G, 3G, ..., 15G` for P-256/P-384; `1B..15B` for Ed25519)
+//   - Dynamic wNAF-4 public-key tables (`1Q, 3Q, 5Q, 7Q`) converted to affine via Montgomery batch inversion
+//   - Simultaneous Straus/Shamir wNAF (`u1*G + u2*Q` and `[s]B + [k](-A)`), mixed Jacobian-Affine add (`madd-2007-bl`),
+//     `a=-3` doubling (`dbl-2001-b`), binary extended GCD modular inverse (`bn_modinv_odd`) for public `s^-1` & `Z^-1`.
 
 use crypto/asn1
 use crypto/rsa
 use crypto/sha256
 use crypto/sha512
 
-// ---- Helpers: Hex -> Bytes & Modular Field Add/Sub/Neg/Mul ----
+const _M28 = 0xFFFFFFF
+const _M32 = 0xFFFFFFFF
 
-fn _ec_hex_val (c: i64) -> i64 effects(pure)
-  if c >= 48 && c <= 57; return c - 48; end
-  if c >= 65 && c <= 70; return 10 + (c - 65); end
-  if c >= 97 && c <= 102; return 10 + (c - 97); end
-  return 0
-end
+// ---- Curve Constants (Normal Base-2^28 Limbs) ----
 
-fn _ec_hex_to_bytes (hex: ptr u8, hex_len: i64) -> bytes effects(read,write,alloc)
-  n = hex_len / 2
-  out = bytes_new n
-  for i in 0..n
-    hi = _ec_hex_val hex[i * 2]
-    lo = _ec_hex_val hex[i * 2 + 1]
-    bytes_push_u8 out ((hi << 4) | lo)
-  end
-  return out
-end
+const _P256_P   = [268435455, 268435455, 268435455, 4095, 0, 0, 16777216, 0, 268435455, 15]
+const _P256_B   = [131227723, 216253410, 61929019, 7015621, 113009949, 89614728, 129231805, 178497854, 180762072, 5]
+const _P256_N   = [207824209, 194817071, 127829235, 262855281, 268418278, 268435455, 16777215, 0, 268435455, 15]
+const _P256_R2N = [263416102, 133939788, 57309930, 168459142, 30493014, 151481013, 32266593, 139083019, 62200862, 8]
 
-fn _ec_mod_add (out: i64[], a: i64[], b: i64[], m: i64[], n: i64) -> i64 effects(read,write)
+const _P384_P   = [268435455, 15, 0, 268431360, 268369919, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 1048575]
+const _P384_B   = [65809135, 140283613, 248618282, 60348578, 123389526, 150274360, 33756168, 266867729, 136158318, 260231569, 235236323, 243157384, 262660670, 733970]
+const _P384_N   = [214247795, 247568044, 10975980, 14361739, 232740890, 136266610, 264725325, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 1048575]
+const _P384_R2N = [101596340, 56610963, 151958624, 121392658, 267574226, 70937309, 47277294, 30170096, 152521387, 157106388, 170403432, 66782647, 188333857, 974866]
+
+const _ED_P     = [268435437, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 7]
+const _ED_D     = [56195235, 246733985, 30976885, 10802196, 144179312, 127367070, 59557696, 45547495, 33778926, 5]
+const _ED_D2    = [112390489, 225032514, 61953771, 21604392, 19923168, 254734141, 119115392, 91094990, 67557852, 2]
+const _ED_SQ    = [168730800, 249672308, 266631364, 25193170, 128397123, 160686013, 187387136, 83631600, 193143936, 2]
+const _ED_L     = [217437165, 19280293, 127719000, 262007343, 5342, 0, 0, 0, 0, 1]
+const _ED_R2L   = [260244907, 146138915, 52712162, 250729967, 128139024, 96877225, 96363979, 121446783, 171822828, 0]
+
+// Precomputed affine odd multiples of P-256 G: [1G, 3G, 5G, 7G, 9G, 11G, 13G, 15G] (normal base-2^28)
+const _P256_G_WNAF5 = [
+  144229014, 169055325, 187932916, 131601118, 15890179, 240532036, 133741798, 236110884, 186110450, 6,
+  129978869, 191104643, 22990539, 53835443, 236334030, 78102777, 193914859, 266446841, 266552034, 4,
+  115866988, 68575676, 229213691, 192028410, 23455430, 156357823, 80279535, 174272676, 248243409, 5,
+  41766962, 127603322, 263732634, 184771460, 49076266, 216114762, 238504710, 77172727, 120873996, 8,
+  63976429, 89432284, 199566369, 137351669, 266334092, 90211944, 47678664, 85267469, 22612858, 5,
+  228683172, 218870863, 134777041, 49286477, 153488641, 57407655, 227205567, 151299879, 12680616, 14,
+  25670307, 6457091, 267344688, 260803200, 190873337, 107462687, 103136048, 168556468, 240335727, 8,
+  32768180, 98674796, 68886981, 56835248, 21447, 138047321, 107808415, 235090307, 65740221, 7,
+  9740000, 166241465, 234402775, 213435078, 141729290, 223467295, 25659704, 267251895, 174643126, 14,
+  231753978, 94512292, 243417064, 83798605, 13127025, 157591786, 126288202, 120365006, 170345673, 2,
+  79438289, 54074679, 4767555, 49087061, 215619188, 165350433, 151402551, 142849221, 248583095, 3,
+  136984384, 261025742, 143252194, 5088745, 109709581, 184176460, 35964995, 214715530, 10035354, 9,
+  101133313, 236313044, 181766808, 42251870, 50100526, 254641646, 174162013, 235586709, 125600634, 1,
+  264749016, 71024174, 189658012, 21772831, 242362094, 182141172, 144851089, 82569813, 62609613, 6,
+  94084447, 107529790, 168751459, 184102371, 40218115, 144283784, 128842551, 158444462, 4541894, 15,
+  218320694, 240766432, 100286279, 35448667, 65415739, 240253284, 256796052, 93512401, 96026339, 11
+]
+
+// Precomputed affine odd multiples of P-384 G: [1G, 3G, 5G, 7G, 9G, 11G, 13G, 15G] (normal base-2^28)
+const _P384_G_WNAF5 = [
+  41290423, 88466311, 86600762, 254139381, 171463938, 235414850, 140113729, 146438585, 236796770, 34264902, 29826803, 5470443, 170049163, 698492,
+  15339103, 70375369, 243375482, 186442199, 146803296, 20668171, 216652337, 42574151, 150216125, 153993887, 244891538, 46593497, 239769126, 221565,
+  83937329, 226385008, 106433794, 196797698, 229028872, 67974502, 113157362, 33742032, 194853136, 231201164, 154959455, 262227527, 30695535, 30628,
+  170860017, 99780096, 97687734, 198622795, 246202954, 15581457, 100100172, 139531690, 86029340, 178243992, 197039618, 69744592, 130681612, 825695,
+  57509052, 198032440, 43509258, 49586634, 61880200, 213800536, 89089633, 201300220, 34137373, 39732863, 212623008, 209155443, 77775441, 73186,
+  113340730, 71387838, 150680344, 109498542, 183185783, 54225153, 143431781, 88956398, 139150455, 949330, 137881866, 261279989, 113734720, 588393,
+  263639265, 15752008, 166441476, 86439259, 206605061, 165652401, 170744012, 264152575, 225438103, 82706410, 261013283, 75009833, 225666510, 164801,
+  85127052, 107269548, 126852708, 82699050, 39203032, 218225618, 165267756, 249010546, 174184551, 23659633, 49273740, 28871589, 160457188, 608092,
+  7934347, 90063969, 45699932, 86556654, 237093768, 237526966, 180800286, 31915323, 35059497, 39549170, 254392496, 213118747, 161744027, 585891,
+  208030456, 47861658, 85682214, 66055677, 50503284, 88796571, 112682888, 171720716, 177945980, 205166489, 206197538, 1926226, 236206262, 404599,
+  95739352, 56030133, 193058342, 191292335, 260851529, 21533395, 72796669, 92503095, 266941933, 75590743, 250528400, 194612641, 115506599, 39173,
+  147185851, 98281491, 184497533, 223422010, 52778086, 255964458, 222560147, 234632767, 264564440, 207487894, 84235338, 179922568, 203640368, 189632,
+  190627047, 253534691, 161422250, 256121533, 202612453, 220139281, 258107324, 251787379, 103989241, 265054905, 183828527, 245742333, 177714810, 677499,
+  116664780, 37360243, 25853284, 213395234, 224819051, 235239511, 8794779, 74003180, 25516368, 23391429, 239159215, 53577284, 145987743, 909747,
+  101090827, 143065513, 104348491, 89628939, 245147721, 259893188, 5972473, 268370370, 44646742, 20260178, 22811096, 1071308, 264811307, 736531,
+  66567522, 97880275, 78598296, 38767400, 265913229, 70729211, 75813137, 30886319, 247121057, 23376318, 77276470, 103440816, 166190993, 86673
+]
+
+// Precomputed extended odd multiples of Ed25519 B: [1B, 3B, ..., 15B] (x, y, t=x*y mod p, z=1)
+const _ED25519_B_WNAF5 = [
+  254137626, 90363400, 94876361, 209062226, 207382828, 52419949, 247506146, 215409983, 23672531, 2,
+  107374168, 107374182, 107374182, 107374182, 107374182, 107374182, 107374182, 107374182, 107374182, 6,
+  95935907, 233351994, 22213997, 167249781, 58532080, 149310142, 90630734, 226015078, 126312207, 6,
+  66642524, 103056893, 38307500, 159488022, 138044227, 121892268, 153089198, 36251892, 128883786, 6,
+  150320340, 204899463, 67306498, 247559794, 251109142, 149291625, 195110561, 125757082, 40350161, 1,
+  145990682, 261132199, 117197517, 56147889, 86465575, 138075025, 15462199, 186505553, 172819036, 2,
+  36631091, 67750915, 199337361, 27235297, 98458664, 259855066, 201125756, 182334855, 167618366, 4,
+  108447981, 220330045, 51076368, 49064084, 107360552, 21535012, 266349678, 160426726, 256386482, 5,
+  65536464, 26545103, 153534308, 82333696, 133803961, 84439916, 204562666, 163943380, 73160236, 7,
+  84820231, 89751983, 30315864, 10435519, 17269736, 26522072, 250209262, 265243604, 72779397, 1,
+  255877816, 206326617, 200424722, 45379450, 222425224, 109957994, 260558436, 45382994, 29713379, 3,
+  92794139, 198464869, 178578448, 103981545, 179589780, 207134043, 194766893, 30500321, 27162545, 1,
+  25522524, 235024485, 235050195, 15057636, 45647576, 235338050, 85717814, 209717014, 92064112, 3,
+  86176192, 82069573, 239349959, 151073334, 50143096, 244674349, 78823164, 204329183, 255665090, 7,
+  145945701, 62097144, 3309148, 222957431, 225712051, 182416508, 165373558, 245923007, 208731208, 5,
+  8188875, 50146322, 64312063, 173747289, 70833025, 148727570, 129421063, 22330945, 82127025, 1,
+  167982867, 150133814, 207148080, 93438921, 265163352, 238292976, 123367292, 66198201, 227574321, 2,
+  190574292, 140309229, 264779755, 1957400, 230643968, 200221034, 37341862, 134279818, 182887781, 5,
+  130047981, 135137083, 45594679, 238979282, 5212227, 251822803, 215692205, 224343660, 7612384, 1,
+  171974528, 251534062, 170337159, 217784969, 163067712, 36515240, 74991200, 248854711, 47951885, 1,
+  148778835, 47041758, 244251730, 178593458, 54024980, 102552930, 12959965, 24897094, 19400377, 4,
+  111250881, 102233062, 25807760, 20399984, 27187555, 261476868, 98327238, 247655491, 253111786, 4,
+  221142239, 114609226, 177906068, 183601689, 53587173, 1461545, 89219831, 5239343, 46922541, 1,
+  210943785, 14152501, 182842644, 191430208, 232979043, 35919712, 27993341, 57374537, 238284814, 5
+]
+
+// ---- Generic Prime-Field Helpers (mod `p_l`, `n` limbs) ----
+
+fn _fp_add_m (out: i64[], a: i64[], b: i64[], p_l: i64[], n: i64) -> i64 effects(read,write)
   c = bn_add out a b n
-  if c != 0 || (bn_cmp out m n) >= 0
-    _ = bn_sub out out m n
+  if c != 0 || (bn_cmp out p_l n) >= 0
+    _ = bn_sub out out p_l n
   end
   return 0
 end
 
-fn _ec_mod_sub (out: i64[], a: i64[], b: i64[], m: i64[], n: i64) -> i64 effects(read,write)
+fn _fp_sub_m (out: i64[], a: i64[], b: i64[], p_l: i64[], n: i64) -> i64 effects(read,write)
   bw = bn_sub out a b n
   if bw != 0
-    _ = bn_add out out m n
+    _ = bn_add out out p_l n
   end
   return 0
 end
 
-fn _ec_mod_neg (out: i64[], a: i64[], m: i64[], n: i64) -> i64 effects(read,write)
+fn _fp_neg_m (out: i64[], a: i64[], p_l: i64[], n: i64) -> i64 effects(read,write)
   if (bn_is_zero a n) != 0
     _ = bn_zero out n
-    return 0
+  else
+    _ = bn_sub out p_l a n
   end
-  _ = bn_sub out m a n
   return 0
 end
 
-// ---- Short-Weierstrass Curve (a = -3 mod p: P-256 & P-384) ----
-
-struct EcCurve
-  n_limbs:     i64
-  coord_bytes: i64
-  fp:          BnMontCtx
-  fn_ctx:      BnMontCtx
-  p_m2_be:     bytes
-  n_m2_be:     bytes
-  b_m:         i64[]
-  gx_m:        i64[]
-  gy_m:        i64[]
-  one_m:       i64[]
+fn _fp_dbl_m (out: i64[], a: i64[], p_l: i64[], n: i64) -> i64 effects(read,write)
+  return _fp_add_m out a a p_l n
 end
 
-struct EcJacPt
+fn _fp_eq (a: i64[], b: i64[], n: i64) -> i64 effects(read)
+  for i in 0..n
+    if a[i] != b[i]; return 0; end
+  end
+  return 1
+end
+
+// ---- P-256: Register-Unrolled 10x28 Comba Multiply/Square + Zero-Multiply FIPS 186-4 §D.2.3 Solinas ----
+
+fn _p256_solinas_reduce (out: i64[], p: i64[], p_l: i64[]) -> i64 effects(read,write)
+  p0 = p[0];   p1 = p[1];   p2 = p[2];   p3 = p[3];   p4 = p[4]
+  p5 = p[5];   p6 = p[6];   p7 = p[7];   p8 = p[8];   p9 = p[9]
+  p10 = p[10]; p11 = p[11]; p12 = p[12]; p13 = p[13]; p14 = p[14]
+  p15 = p[15]; p16 = p[16]; p17 = p[17]; p18 = p[18]
+
+  c0  = (p0 | (p1 << 28)) & _M32
+  c1  = ((p1 >> 4) | (p2 << 24)) & _M32
+  c2  = ((p2 >> 8) | (p3 << 20)) & _M32
+  c3  = ((p3 >> 12) | (p4 << 16)) & _M32
+  c4  = ((p4 >> 16) | (p5 << 12)) & _M32
+  c5  = ((p5 >> 20) | (p6 << 8)) & _M32
+  c6  = ((p6 >> 24) | (p7 << 4)) & _M32
+  c7  = (p8 | (p9 << 28)) & _M32
+  c8  = ((p9 >> 4) | (p10 << 24)) & _M32
+  c9  = ((p10 >> 8) | (p11 << 20)) & _M32
+  c10 = ((p11 >> 12) | (p12 << 16)) & _M32
+  c11 = ((p12 >> 16) | (p13 << 12)) & _M32
+  c12 = ((p13 >> 20) | (p14 << 8)) & _M32
+  c13 = ((p14 >> 24) | (p15 << 4)) & _M32
+  c14 = (p16 | (p17 << 28)) & _M32
+  c15 = ((p17 >> 4) | (p18 << 24)) & _M32
+
+  s = c0 + c8 + c9 - c11 - c12 - c13 - c14;                      w0 = s & _M32; cy = s >> 32
+  s = c1 + c9 + c10 - c12 - c13 - c14 - c15 + cy;                w1 = s & _M32; cy = s >> 32
+  s = c2 + c10 + c11 - c13 - c14 - c15 + cy;                     w2 = s & _M32; cy = s >> 32
+  s = c3 + (c11 << 1) + (c12 << 1) + c13 - c15 - c8 - c9 + cy;   w3 = s & _M32; cy = s >> 32
+  s = c4 + (c12 << 1) + (c13 << 1) + c14 - c9 - c10 + cy;        w4 = s & _M32; cy = s >> 32
+  s = c5 + (c13 << 1) + (c14 << 1) + c15 - c10 - c11 + cy;       w5 = s & _M32; cy = s >> 32
+  s = c6 + (c14 << 1) + (c15 << 1) + c14 + c13 - c8 - c9 + cy;   w6 = s & _M32; cy = s >> 32
+  s = c7 + (c15 << 1) + c15 + c8 - c10 - c11 - c12 - c13 + cy;   w7 = s & _M32; cy = s >> 32
+
+  for k in 0..2
+    if cy != 0
+      cf = cy
+      s = w0 + cf;      w0 = s & _M32; cy = s >> 32
+      s = w1 + cy;      w1 = s & _M32; cy = s >> 32
+      s = w2 + cy;      w2 = s & _M32; cy = s >> 32
+      s = w3 - cf + cy; w3 = s & _M32; cy = s >> 32
+      s = w4 + cy;      w4 = s & _M32; cy = s >> 32
+      s = w5 + cy;      w5 = s & _M32; cy = s >> 32
+      s = w6 - cf + cy; w6 = s & _M32; cy = s >> 32
+      s = w7 + cf + cy; w7 = s & _M32; cy = s >> 32
+    end
+  end
+  if cy < 0
+    s = w0 + _M32;      w0 = s & _M32; cy = s >> 32
+    s = w1 + _M32 + cy; w1 = s & _M32; cy = s >> 32
+    s = w2 + _M32 + cy; w2 = s & _M32; cy = s >> 32
+    s = w3 + cy;        w3 = s & _M32; cy = s >> 32
+    s = w4 + cy;        w4 = s & _M32; cy = s >> 32
+    s = w5 + cy;        w5 = s & _M32; cy = s >> 32
+    s = w6 + 1 + cy;    w6 = s & _M32; cy = s >> 32
+    s = w7 + _M32 + cy; w7 = s & _M32
+  elif cy > 0
+    s = w0 + 1;         w0 = s & _M32; cy = s >> 32
+    s = w1 + cy;        w1 = s & _M32; cy = s >> 32
+    s = w2 + cy;        w2 = s & _M32; cy = s >> 32
+    s = w3 - 1 + cy;    w3 = s & _M32; cy = s >> 32
+    s = w4 + cy;        w4 = s & _M32; cy = s >> 32
+    s = w5 + cy;        w5 = s & _M32; cy = s >> 32
+    s = w6 - 1 + cy;    w6 = s & _M32; cy = s >> 32
+    s = w7 + 1 + cy;    w7 = s & _M32
+  end
+
+  out[0] = w0 & _M28
+  out[1] = ((w0 >> 28) | (w1 << 4)) & _M28
+  out[2] = ((w1 >> 24) | (w2 << 8)) & _M28
+  out[3] = ((w2 >> 20) | (w3 << 12)) & _M28
+  out[4] = ((w3 >> 16) | (w4 << 16)) & _M28
+  out[5] = ((w4 >> 12) | (w5 << 20)) & _M28
+  out[6] = ((w5 >> 8)  | (w6 << 24)) & _M28
+  out[7] = (w6 >> 4) & _M28
+  out[8] = w7 & _M28
+  o9 = w7 >> 28
+  out[9] = o9
+  if o9 >= 15 && (bn_cmp out p_l 10) >= 0
+    _ = bn_sub out out p_l 10
+  end
+  return 0
+end
+
+// Register-unrolled 10x28 Comba product + P-256 Solinas reduction (`out` may alias `a` or `b`).
+fn _p256_fp_mul (out: i64[], a: i64[], b: i64[], p_l: i64[], tmp: i64[]) -> i64 effects(read,write)
+  a0 = a[0]; a1 = a[1]; a2 = a[2]; a3 = a[3]; a4 = a[4]
+  a5 = a[5]; a6 = a[6]; a7 = a[7]; a8 = a[8]; a9 = a[9]
+  b0 = b[0]; b1 = b[1]; b2 = b[2]; b3 = b[3]; b4 = b[4]
+  b5 = b[5]; b6 = b[6]; b7 = b[7]; b8 = b[8]; b9 = b[9]
+
+  s = (a0 * b0);                                                                                           tmp[0]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b1) + (a1 * b0);                                                                          tmp[1]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b2) + (a1 * b1) + (a2 * b0);                                                              tmp[2]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b3) + (a1 * b2) + (a2 * b1) + (a3 * b0);                                                  tmp[3]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b4) + (a1 * b3) + (a2 * b2) + (a3 * b1) + (a4 * b0);                                      tmp[4]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b5) + (a1 * b4) + (a2 * b3) + (a3 * b2) + (a4 * b1) + (a5 * b0);                          tmp[5]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b6) + (a1 * b5) + (a2 * b4) + (a3 * b3) + (a4 * b2) + (a5 * b1) + (a6 * b0);              tmp[6]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b7) + (a1 * b6) + (a2 * b5) + (a3 * b4) + (a4 * b3) + (a5 * b2) + (a6 * b1) + (a7 * b0);  tmp[7]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b8) + (a1 * b7) + (a2 * b6) + (a3 * b5) + (a4 * b4) + (a5 * b3) + (a6 * b2) + (a7 * b1) + (a8 * b0); tmp[8] = s & _M28; cy = s >> 28
+  s = cy + (a0 * b9) + (a1 * b8) + (a2 * b7) + (a3 * b6) + (a4 * b5) + (a5 * b4) + (a6 * b3) + (a7 * b2) + (a8 * b1) + (a9 * b0); tmp[9] = s & _M28; cy = s >> 28
+  s = cy + (a1 * b9) + (a2 * b8) + (a3 * b7) + (a4 * b6) + (a5 * b5) + (a6 * b4) + (a7 * b3) + (a8 * b2) + (a9 * b1); tmp[10] = s & _M28; cy = s >> 28
+  s = cy + (a2 * b9) + (a3 * b8) + (a4 * b7) + (a5 * b6) + (a6 * b5) + (a7 * b4) + (a8 * b3) + (a9 * b2);  tmp[11] = s & _M28; cy = s >> 28
+  s = cy + (a3 * b9) + (a4 * b8) + (a5 * b7) + (a6 * b6) + (a7 * b5) + (a8 * b4) + (a9 * b3);              tmp[12] = s & _M28; cy = s >> 28
+  s = cy + (a4 * b9) + (a5 * b8) + (a6 * b7) + (a7 * b6) + (a8 * b5) + (a9 * b4);                          tmp[13] = s & _M28; cy = s >> 28
+  s = cy + (a5 * b9) + (a6 * b8) + (a7 * b7) + (a8 * b6) + (a9 * b5);                                      tmp[14] = s & _M28; cy = s >> 28
+  s = cy + (a6 * b9) + (a7 * b8) + (a8 * b7) + (a9 * b6);                                                  tmp[15] = s & _M28; cy = s >> 28
+  s = cy + (a7 * b9) + (a8 * b8) + (a9 * b7);                                                              tmp[16] = s & _M28; cy = s >> 28
+  s = cy + (a8 * b9) + (a9 * b8);                                                                          tmp[17] = s & _M28; cy = s >> 28
+  s = cy + (a9 * b9);                                                                                      tmp[18] = s & _M28
+  return _p256_solinas_reduce out tmp p_l
+end
+
+// Register-unrolled 10x28 symmetric Comba squaring (55 muls!) + P-256 Solinas reduction.
+fn _p256_fp_sqr (out: i64[], a: i64[], p_l: i64[], tmp: i64[]) -> i64 effects(read,write)
+  a0 = a[0]; a1 = a[1]; a2 = a[2]; a3 = a[3]; a4 = a[4]
+  a5 = a[5]; a6 = a[6]; a7 = a[7]; a8 = a[8]; a9 = a[9]
+
+  s = (a0 * a0);                                                                                           tmp[0]  = s & _M28; cy = s >> 28
+  s = cy + ((a0 * a1) << 1);                                                                               tmp[1]  = s & _M28; cy = s >> 28
+  s = cy + ((a0 * a2) << 1) + (a1 * a1);                                                                   tmp[2]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a3) + (a1 * a2)) << 1);                                                                 tmp[3]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a4) + (a1 * a3)) << 1) + (a2 * a2);                                                     tmp[4]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a5) + (a1 * a4) + (a2 * a3)) << 1);                                                     tmp[5]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a6) + (a1 * a5) + (a2 * a4)) << 1) + (a3 * a3);                                         tmp[6]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a7) + (a1 * a6) + (a2 * a5) + (a3 * a4)) << 1);                                         tmp[7]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a8) + (a1 * a7) + (a2 * a6) + (a3 * a5)) << 1) + (a4 * a4);                             tmp[8]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a9) + (a1 * a8) + (a2 * a7) + (a3 * a6) + (a4 * a5)) << 1);                             tmp[9]  = s & _M28; cy = s >> 28
+  s = cy + (((a1 * a9) + (a2 * a8) + (a3 * a7) + (a4 * a6)) << 1) + (a5 * a5);                             tmp[10] = s & _M28; cy = s >> 28
+  s = cy + (((a2 * a9) + (a3 * a8) + (a4 * a7) + (a5 * a6)) << 1);                                         tmp[11] = s & _M28; cy = s >> 28
+  s = cy + (((a3 * a9) + (a4 * a8) + (a5 * a7)) << 1) + (a6 * a6);                                         tmp[12] = s & _M28; cy = s >> 28
+  s = cy + (((a4 * a9) + (a5 * a8) + (a6 * a7)) << 1);                                                     tmp[13] = s & _M28; cy = s >> 28
+  s = cy + (((a5 * a9) + (a6 * a8)) << 1) + (a7 * a7);                                                     tmp[14] = s & _M28; cy = s >> 28
+  s = cy + (((a6 * a9) + (a7 * a8)) << 1);                                                                 tmp[15] = s & _M28; cy = s >> 28
+  s = cy + ((a7 * a9) << 1) + (a8 * a8);                                                                   tmp[16] = s & _M28; cy = s >> 28
+  s = cy + ((a8 * a9) << 1);                                                                               tmp[17] = s & _M28; cy = s >> 28
+  s = cy + (a9 * a9);                                                                                      tmp[18] = s & _M28
+  return _p256_solinas_reduce out tmp p_l
+end
+
+// ---- P-384: 14x28 Comba Multiply/Square + Zero-Multiply FIPS 186-4 §D.2.4 Solinas ----
+
+fn _p384_solinas_reduce (out: i64[], p: i64[], p_l: i64[]) -> i64 effects(read,write)
+  // Pack 28 x 28-bit limbs -> 24 x 32-bit words (exact 8-limb = 7-word cycle, zero loop!)
+  c0  = (p[0] | (p[1] << 28)) & _M32
+  c1  = ((p[1] >> 4) | (p[2] << 24)) & _M32
+  c2  = ((p[2] >> 8) | (p[3] << 20)) & _M32
+  c3  = ((p[3] >> 12) | (p[4] << 16)) & _M32
+  c4  = ((p[4] >> 16) | (p[5] << 12)) & _M32
+  c5  = ((p[5] >> 20) | (p[6] << 8)) & _M32
+  c6  = ((p[6] >> 24) | (p[7] << 4)) & _M32
+  c7  = (p[8] | (p[9] << 28)) & _M32
+  c8  = ((p[9] >> 4) | (p[10] << 24)) & _M32
+  c9  = ((p[10] >> 8) | (p[11] << 20)) & _M32
+  c10 = ((p[11] >> 12) | (p[12] << 16)) & _M32
+  c11 = ((p[12] >> 16) | (p[13] << 12)) & _M32
+  c12 = ((p[13] >> 20) | (p[14] << 8)) & _M32
+  c13 = ((p[14] >> 24) | (p[15] << 4)) & _M32
+  c14 = (p[16] | (p[17] << 28)) & _M32
+  c15 = ((p[17] >> 4) | (p[18] << 24)) & _M32
+  c16 = ((p[18] >> 8) | (p[19] << 20)) & _M32
+  c17 = ((p[19] >> 12) | (p[20] << 16)) & _M32
+  c18 = ((p[20] >> 16) | (p[21] << 12)) & _M32
+  c19 = ((p[21] >> 20) | (p[22] << 8)) & _M32
+  c20 = ((p[22] >> 24) | (p[23] << 4)) & _M32
+  c21 = (p[24] | (p[25] << 28)) & _M32
+  c22 = ((p[25] >> 4) | (p[26] << 24)) & _M32
+  c23 = ((p[26] >> 8) | (p[27] << 20)) & _M32
+
+  s = c0  + c12 + c21 + c20 - c23;                                                      w0  = s & _M32; cy = s >> 32
+  s = c1  + c13 + c22 + c23 - c12 - c20 + cy;                                           w1  = s & _M32; cy = s >> 32
+  s = c2  + c14 + c23 - c13 - c21 + cy;                                                 w2  = s & _M32; cy = s >> 32
+  s = c3  + c15 + c12 + c20 + c21 - c14 - c22 - c23 + cy;                               w3  = s & _M32; cy = s >> 32
+  s = c4  + (c21 << 1) + c16 + c13 + c12 + c20 + c22 - c15 - (c23 << 1) + cy;           w4  = s & _M32; cy = s >> 32
+  s = c5  + (c22 << 1) + c17 + c14 + c13 + c21 + c23 - c16 + cy;                        w5  = s & _M32; cy = s >> 32
+  s = c6  + (c23 << 1) + c18 + c15 + c14 + c22 - c17 + cy;                              w6  = s & _M32; cy = s >> 32
+  s = c7  + c19 + c16 + c15 + c23 - c18 + cy;                                           w7  = s & _M32; cy = s >> 32
+  s = c8  + c20 + c17 + c16 - c19 + cy;                                                 w8  = s & _M32; cy = s >> 32
+  s = c9  + c21 + c18 + c17 - c20 + cy;                                                 w9  = s & _M32; cy = s >> 32
+  s = c10 + c22 + c19 + c18 - c21 + cy;                                                 w10 = s & _M32; cy = s >> 32
+  s = c11 + c23 + c20 + c19 - c22 + cy;                                                 w11 = s & _M32; cy = s >> 32
+
+  for k in 0..2
+    if cy != 0
+      cf = cy
+      s = w0  + cf;      w0  = s & _M32; cy = s >> 32
+      s = w1  - cf + cy; w1  = s & _M32; cy = s >> 32
+      s = w2  + cy;      w2  = s & _M32; cy = s >> 32
+      s = w3  + cf + cy; w3  = s & _M32; cy = s >> 32
+      s = w4  + cf + cy; w4  = s & _M32; cy = s >> 32
+      s = w5  + cy;      w5  = s & _M32; cy = s >> 32
+      s = w6  + cy;      w6  = s & _M32; cy = s >> 32
+      s = w7  + cy;      w7  = s & _M32; cy = s >> 32
+      s = w8  + cy;      w8  = s & _M32; cy = s >> 32
+      s = w9  + cy;      w9  = s & _M32; cy = s >> 32
+      s = w10 + cy;      w10 = s & _M32; cy = s >> 32
+      s = w11 + cy;      w11 = s & _M32; cy = s >> 32
+    end
+  end
+  if cy < 0
+    s = w0  + _M32;        w0  = s & _M32; cy = s >> 32
+    s = w1  + cy;          w1  = s & _M32; cy = s >> 32
+    s = w2  + cy;          w2  = s & _M32; cy = s >> 32
+    s = w3  + _M32 + cy;   w3  = s & _M32; cy = s >> 32
+    s = w4  + (_M32 - 1) + cy; w4 = s & _M32; cy = s >> 32
+    s = w5  + _M32 + cy;   w5  = s & _M32; cy = s >> 32
+    s = w6  + _M32 + cy;   w6  = s & _M32; cy = s >> 32
+    s = w7  + _M32 + cy;   w7  = s & _M32; cy = s >> 32
+    s = w8  + _M32 + cy;   w8  = s & _M32; cy = s >> 32
+    s = w9  + _M32 + cy;   w9  = s & _M32; cy = s >> 32
+    s = w10 + _M32 + cy;   w10 = s & _M32; cy = s >> 32
+    s = w11 + _M32 + cy;   w11 = s & _M32
+  elif cy > 0
+    s = w0  + 1;           w0  = s & _M32; cy = s >> 32
+    s = w1  - 1 + cy;      w1  = s & _M32; cy = s >> 32
+    s = w2  + cy;          w2  = s & _M32; cy = s >> 32
+    s = w3  + 1 + cy;      w3  = s & _M32; cy = s >> 32
+    s = w4  + 1 + cy;      w4  = s & _M32; cy = s >> 32
+    s = w5  + cy;          w5  = s & _M32; cy = s >> 32
+    s = w6  + cy;          w6  = s & _M32; cy = s >> 32
+    s = w7  + cy;          w7  = s & _M32; cy = s >> 32
+    s = w8  + cy;          w8  = s & _M32; cy = s >> 32
+    s = w9  + cy;          w9  = s & _M32; cy = s >> 32
+    s = w10 + cy;          w10 = s & _M32; cy = s >> 32
+    s = w11 + cy;          w11 = s & _M32
+  end
+
+  // Unpack 12 x 32-bit words -> 14 x 28-bit limbs
+  out[0]  = w0 & _M28
+  out[1]  = ((w0 >> 28) | (w1 << 4)) & _M28
+  out[2]  = ((w1 >> 24) | (w2 << 8)) & _M28
+  out[3]  = ((w2 >> 20) | (w3 << 12)) & _M28
+  out[4]  = ((w3 >> 16) | (w4 << 16)) & _M28
+  out[5]  = ((w4 >> 12) | (w5 << 20)) & _M28
+  out[6]  = ((w5 >> 8)  | (w6 << 24)) & _M28
+  out[7]  = (w6 >> 4) & _M28
+  out[8]  = w7 & _M28
+  out[9]  = ((w7 >> 28) | (w8 << 4)) & _M28
+  out[10] = ((w8 >> 24) | (w9 << 8)) & _M28
+  out[11] = ((w9 >> 20) | (w10 << 12)) & _M28
+  out[12] = ((w10 >> 16) | (w11 << 16)) & _M28
+  o13 = (w11 >> 12) & _M28
+  out[13] = o13
+  if o13 >= 1048575 && (bn_cmp out p_l 14) >= 0
+    _ = bn_sub out out p_l 14
+  end
+  return 0
+end
+
+// 14x28 Comba column-accumulated multiply + P-384 Solinas reduction.
+fn _p384_fp_mul (out: i64[], a: i64[], b: i64[], p_l: i64[], tmp: i64[]) -> i64 effects(read,write)
+  cy = 0
+  for k in 0..28
+    s = cy
+    lo = if k > 13 then (k - 13) else 0 end
+    hi = if k < 13 then k else 13 end
+    i = lo
+    while i <= hi
+      s = s + (a[i] * b[k - i])
+      i = i + 1
+    end
+    tmp[k] = s & _M28
+    cy = s >> 28
+  end
+  return _p384_solinas_reduce out tmp p_l
+end
+
+// 14x28 symmetric Comba squaring + P-384 Solinas reduction.
+fn _p384_fp_sqr (out: i64[], a: i64[], p_l: i64[], tmp: i64[]) -> i64 effects(read,write)
+  cy = 0
+  for k in 0..28
+    s = cy
+    lo = if k > 13 then (k - 13) else 0 end
+    hi = if k < 13 then k else 13 end
+    off_sum = 0
+    i = lo
+    j = k - i
+    while i < j
+      off_sum = off_sum + (a[i] * a[j])
+      i = i + 1
+      j = j - 1
+    end
+    s = s + (off_sum << 1)
+    if i == j
+      ai = a[i]
+      s = s + (ai * ai)
+    end
+    tmp[k] = s & _M28
+    cy = s >> 28
+  end
+  return _p384_solinas_reduce out tmp p_l
+end
+
+// ---- Ed25519: Register-Unrolled 10x28 Comba + *19 Solinas Fold (mod 2^255 - 19) ----
+
+fn _ed_reduce19 (out: i64[], p: i64[], p_l: i64[]) -> i64 effects(read,write)
+  c = 0
+  for k in 0..9
+    hk = (p[k + 9] >> 3) | ((p[k + 10] & 7) << 25)
+    s = p[k] + (hk * 19) + c
+    out[k] = s & _M28
+    c = s >> 28
+  end
+  s = (p[9] & 7) + ((p[18] >> 3) * 19) + c
+  out[9] = s & 7
+  hi = s >> 3
+  if hi != 0
+    s0 = out[0] + (hi * 19)
+    out[0] = s0 & _M28
+    c = s0 >> 28
+    k = 1
+    while c != 0 && k < 10
+      sk = out[k] + c
+      out[k] = sk & _M28
+      c = sk >> 28
+      k = k + 1
+    end
+  end
+  if out[9] == 7 && out[8] == _M28 && (bn_cmp out p_l 10) >= 0
+    _ = bn_sub out out p_l 10
+  end
+  return 0
+end
+
+fn _ed_fp_mul (out: i64[], a: i64[], b: i64[], p_l: i64[], tmp: i64[]) -> i64 effects(read,write)
+  a0 = a[0]; a1 = a[1]; a2 = a[2]; a3 = a[3]; a4 = a[4]
+  a5 = a[5]; a6 = a[6]; a7 = a[7]; a8 = a[8]; a9 = a[9]
+  b0 = b[0]; b1 = b[1]; b2 = b[2]; b3 = b[3]; b4 = b[4]
+  b5 = b[5]; b6 = b[6]; b7 = b[7]; b8 = b[8]; b9 = b[9]
+
+  s = (a0 * b0);                                                                                           tmp[0]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b1) + (a1 * b0);                                                                          tmp[1]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b2) + (a1 * b1) + (a2 * b0);                                                              tmp[2]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b3) + (a1 * b2) + (a2 * b1) + (a3 * b0);                                                  tmp[3]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b4) + (a1 * b3) + (a2 * b2) + (a3 * b1) + (a4 * b0);                                      tmp[4]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b5) + (a1 * b4) + (a2 * b3) + (a3 * b2) + (a4 * b1) + (a5 * b0);                          tmp[5]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b6) + (a1 * b5) + (a2 * b4) + (a3 * b3) + (a4 * b2) + (a5 * b1) + (a6 * b0);              tmp[6]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b7) + (a1 * b6) + (a2 * b5) + (a3 * b4) + (a4 * b3) + (a5 * b2) + (a6 * b1) + (a7 * b0);  tmp[7]  = s & _M28; cy = s >> 28
+  s = cy + (a0 * b8) + (a1 * b7) + (a2 * b6) + (a3 * b5) + (a4 * b4) + (a5 * b3) + (a6 * b2) + (a7 * b1) + (a8 * b0); tmp[8] = s & _M28; cy = s >> 28
+  s = cy + (a0 * b9) + (a1 * b8) + (a2 * b7) + (a3 * b6) + (a4 * b5) + (a5 * b4) + (a6 * b3) + (a7 * b2) + (a8 * b1) + (a9 * b0); tmp[9] = s & _M28; cy = s >> 28
+  s = cy + (a1 * b9) + (a2 * b8) + (a3 * b7) + (a4 * b6) + (a5 * b5) + (a6 * b4) + (a7 * b3) + (a8 * b2) + (a9 * b1); tmp[10] = s & _M28; cy = s >> 28
+  s = cy + (a2 * b9) + (a3 * b8) + (a4 * b7) + (a5 * b6) + (a6 * b5) + (a7 * b4) + (a8 * b3) + (a9 * b2);  tmp[11] = s & _M28; cy = s >> 28
+  s = cy + (a3 * b9) + (a4 * b8) + (a5 * b7) + (a6 * b6) + (a7 * b5) + (a8 * b4) + (a9 * b3);              tmp[12] = s & _M28; cy = s >> 28
+  s = cy + (a4 * b9) + (a5 * b8) + (a6 * b7) + (a7 * b6) + (a8 * b5) + (a9 * b4);                          tmp[13] = s & _M28; cy = s >> 28
+  s = cy + (a5 * b9) + (a6 * b8) + (a7 * b7) + (a8 * b6) + (a9 * b5);                                      tmp[14] = s & _M28; cy = s >> 28
+  s = cy + (a6 * b9) + (a7 * b8) + (a8 * b7) + (a9 * b6);                                                  tmp[15] = s & _M28; cy = s >> 28
+  s = cy + (a7 * b9) + (a8 * b8) + (a9 * b7);                                                              tmp[16] = s & _M28; cy = s >> 28
+  s = cy + (a8 * b9) + (a9 * b8);                                                                          tmp[17] = s & _M28; cy = s >> 28
+  s = cy + (a9 * b9);                                                                                      tmp[18] = s & _M28
+  return _ed_reduce19 out tmp p_l
+end
+
+fn _ed_fp_sqr (out: i64[], a: i64[], p_l: i64[], tmp: i64[]) -> i64 effects(read,write)
+  a0 = a[0]; a1 = a[1]; a2 = a[2]; a3 = a[3]; a4 = a[4]
+  a5 = a[5]; a6 = a[6]; a7 = a[7]; a8 = a[8]; a9 = a[9]
+
+  s = (a0 * a0);                                                                                           tmp[0]  = s & _M28; cy = s >> 28
+  s = cy + ((a0 * a1) << 1);                                                                               tmp[1]  = s & _M28; cy = s >> 28
+  s = cy + ((a0 * a2) << 1) + (a1 * a1);                                                                   tmp[2]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a3) + (a1 * a2)) << 1);                                                                 tmp[3]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a4) + (a1 * a3)) << 1) + (a2 * a2);                                                     tmp[4]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a5) + (a1 * a4) + (a2 * a3)) << 1);                                                     tmp[5]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a6) + (a1 * a5) + (a2 * a4)) << 1) + (a3 * a3);                                         tmp[6]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a7) + (a1 * a6) + (a2 * a5) + (a3 * a4)) << 1);                                         tmp[7]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a8) + (a1 * a7) + (a2 * a6) + (a3 * a5)) << 1) + (a4 * a4);                             tmp[8]  = s & _M28; cy = s >> 28
+  s = cy + (((a0 * a9) + (a1 * a8) + (a2 * a7) + (a3 * a6) + (a4 * a5)) << 1);                             tmp[9]  = s & _M28; cy = s >> 28
+  s = cy + (((a1 * a9) + (a2 * a8) + (a3 * a7) + (a4 * a6)) << 1) + (a5 * a5);                             tmp[10] = s & _M28; cy = s >> 28
+  s = cy + (((a2 * a9) + (a3 * a8) + (a4 * a7) + (a5 * a6)) << 1);                                         tmp[11] = s & _M28; cy = s >> 28
+  s = cy + (((a3 * a9) + (a4 * a8) + (a5 * a7)) << 1) + (a6 * a6);                                         tmp[12] = s & _M28; cy = s >> 28
+  s = cy + (((a4 * a9) + (a5 * a8) + (a6 * a7)) << 1);                                                     tmp[13] = s & _M28; cy = s >> 28
+  s = cy + (((a5 * a9) + (a6 * a8)) << 1) + (a7 * a7);                                                     tmp[14] = s & _M28; cy = s >> 28
+  s = cy + (((a6 * a9) + (a7 * a8)) << 1);                                                                 tmp[15] = s & _M28; cy = s >> 28
+  s = cy + ((a7 * a9) << 1) + (a8 * a8);                                                                   tmp[16] = s & _M28; cy = s >> 28
+  s = cy + ((a8 * a9) << 1);                                                                               tmp[17] = s & _M28; cy = s >> 28
+  s = cy + (a9 * a9);                                                                                      tmp[18] = s & _M28
+  return _ed_reduce19 out tmp p_l
+end
+
+// ---- Short Weierstrass Curve Context & Jacobian Point Ops (Normal Domain, a = -3) ----
+
+struct EcCurve
+  n_limbs:   i64
+  coord_len: i64
+  is_p256:   i64
+  p_l:       i64[]
+  fn_ctx:    BnMontCtx
+  b_l:       i64[]
+  one_l:     i64[]
+  tmp:       i64[]
+end
+
+struct EcJacPoint
   x:   i64[]
   y:   i64[]
   z:   i64[]
   inf: i64
 end
 
-fn _ec_pt_new (n: i64) -> EcJacPt effects(read,write,alloc)
-  pt = alloc EcJacPt
+struct EcScratch
+  t0: i64[]
+  t1: i64[]
+  t2: i64[]
+  t3: i64[]
+  t4: i64[]
+  t5: i64[]
+  t6: i64[]
+  t7: i64[]
+  t8: i64[]
+  t9: i64[]
+  px: i64[]
+  py: i64[]
+end
+
+fn _ec_fp_mul (c: EcCurve, out: i64[], a: i64[], b: i64[]) -> i64 effects(read,write)
+  if c.is_p256 != 0; return _p256_fp_mul out a b c.p_l c.tmp; end
+  return _p384_fp_mul out a b c.p_l c.tmp
+end
+
+fn _ec_fp_sqr (c: EcCurve, out: i64[], a: i64[]) -> i64 effects(read,write)
+  if c.is_p256 != 0; return _p256_fp_sqr out a c.p_l c.tmp; end
+  return _p384_fp_sqr out a c.p_l c.tmp
+end
+
+fn _ec_scratch_new (n: i64) -> EcScratch effects(write,alloc)
+  s = alloc EcScratch
+  s.t0 = array i64 n; s.t1 = array i64 n; s.t2 = array i64 n; s.t3 = array i64 n; s.t4 = array i64 n
+  s.t5 = array i64 n; s.t6 = array i64 n; s.t7 = array i64 n; s.t8 = array i64 n; s.t9 = array i64 n
+  s.px = array i64 n; s.py = array i64 n
+  return s
+end
+
+fn _ec_pt_new (n: i64) -> EcJacPoint effects(write,alloc)
+  pt = alloc EcJacPoint
   pt.x = array i64 n
   pt.y = array i64 n
   pt.z = array i64 n
@@ -87,7 +586,7 @@ fn _ec_pt_new (n: i64) -> EcJacPt effects(read,write,alloc)
   return pt
 end
 
-fn _ec_pt_copy (dst: EcJacPt, src: EcJacPt, n: i64) -> i64 effects(read,write)
+fn _ec_pt_copy (dst: EcJacPoint, src: EcJacPoint, n: i64) -> i64 effects(read,write)
   _ = bn_copy dst.x src.x n
   _ = bn_copy dst.y src.y n
   _ = bn_copy dst.z src.z n
@@ -95,410 +594,461 @@ fn _ec_pt_copy (dst: EcJacPt, src: EcJacPt, n: i64) -> i64 effects(read,write)
   return 0
 end
 
-fn _ec_curve_build (n_limbs: i64, coord_bytes: i64, p_hex: ptr u8, r2p_hex: ptr u8, pm2_hex: ptr u8, n_hex: ptr u8, r2n_hex: ptr u8, nm2_hex: ptr u8, b_hex: ptr u8, gx_hex: ptr u8, gy_hex: ptr u8) -> EcCurve effects(read,write,alloc)
-  hl = coord_bytes * 2
-  p_b   = _ec_hex_to_bytes p_hex hl
-  r2p_b = _ec_hex_to_bytes r2p_hex hl
-  n_b   = _ec_hex_to_bytes n_hex hl
-  r2n_b = _ec_hex_to_bytes r2n_hex hl
-  b_b   = _ec_hex_to_bytes b_hex hl
-  gx_b  = _ec_hex_to_bytes gx_hex hl
-  gy_b  = _ec_hex_to_bytes gy_hex hl
-
-  p_l   = array i64 n_limbs
-  r2p_l = array i64 n_limbs
-  n_l   = array i64 n_limbs
-  r2n_l = array i64 n_limbs
-  b_l   = array i64 n_limbs
-  gx_l  = array i64 n_limbs
-  gy_l  = array i64 n_limbs
-  one   = array i64 n_limbs
-
-  _ = bn_from_be p_l   n_limbs (bytes_as_ptr p_b)   coord_bytes
-  _ = bn_from_be r2p_l n_limbs (bytes_as_ptr r2p_b) coord_bytes
-  _ = bn_from_be n_l   n_limbs (bytes_as_ptr n_b)   coord_bytes
-  _ = bn_from_be r2n_l n_limbs (bytes_as_ptr r2n_b) coord_bytes
-  _ = bn_from_be b_l   n_limbs (bytes_as_ptr b_b)   coord_bytes
-  _ = bn_from_be gx_l  n_limbs (bytes_as_ptr gx_b)  coord_bytes
-  _ = bn_from_be gy_l  n_limbs (bytes_as_ptr gy_b)  coord_bytes
-  _ = bn_zero one n_limbs; one[0] = 1
-
-  c = alloc EcCurve
-  c.n_limbs     = n_limbs
-  c.coord_bytes = coord_bytes
-  c.fp          = bn_mont_new_with_r2 p_l r2p_l n_limbs
-  c.fn_ctx      = bn_mont_new_with_r2 n_l r2n_l n_limbs
-  c.p_m2_be     = _ec_hex_to_bytes pm2_hex hl
-  c.n_m2_be     = _ec_hex_to_bytes nm2_hex hl
-  c.b_m         = array i64 n_limbs
-  c.gx_m        = array i64 n_limbs
-  c.gy_m        = array i64 n_limbs
-  c.one_m       = array i64 n_limbs
-  _ = bn_to_mont c.fp c.b_m   b_l
-  _ = bn_to_mont c.fp c.gx_m  gx_l
-  _ = bn_to_mont c.fp c.gy_m  gy_l
-  _ = bn_to_mont c.fp c.one_m one
-  return c
-end
-
-fn _ec_curve_p256 () -> EcCurve effects(read,write,alloc)
-  p_h   = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
-  r2p_h = "0002fffffffafffffffefffffffbfffffffa0000000000000003000000050000"
-  pm2_h = "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd"
-  n_h   = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
-  r2n_h = "83b51c1e84a3d0b1ec59619076ab51d14956a0a7b8636a7aea7fbc24cfb36926"
-  nm2_h = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"
-  b_h   = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
-  gx_h  = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-  gy_h  = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-  return _ec_curve_build 10 32 p_h r2p_h pm2_h n_h r2n_h nm2_h b_h gx_h gy_h
-end
-
-fn _ec_curve_p384 () -> EcCurve effects(read,write,alloc)
-  p_h   = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"
-  r2p_h = "00000000000000000000000000010000000200000000fffffffe000000000000000200000000fffffffe000000010000"
-  pm2_h = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffd"
-  n_h   = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
-  r2n_h = "ee012b39bf213fb05b7a28266895d40d49174aab1cc5bf02d164ee43a6addff2dbd273c4e1290eb46035fd09360e3cb4"
-  nm2_h = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52971"
-  b_h   = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"
-  gx_h  = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
-  gy_h  = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
-  return _ec_curve_build 14 48 p_h r2p_h pm2_h n_h r2n_h nm2_h b_h gx_h gy_h
-end
-
-struct EcScratch
-  s0:  i64[]
-  s1:  i64[]
-  s2:  i64[]
-  s3:  i64[]
-  s4:  i64[]
-  s5:  i64[]
-  s6:  i64[]
-  s7:  i64[]
-  s8:  i64[]
-  s9:  i64[]
-  s10: i64[]
-  s11: i64[]
-end
-
-fn _ec_scratch_new (n: i64) -> EcScratch effects(read,write,alloc)
-  sc = alloc EcScratch
-  sc.s0  = array i64 n; sc.s1  = array i64 n; sc.s2  = array i64 n; sc.s3  = array i64 n
-  sc.s4  = array i64 n; sc.s5  = array i64 n; sc.s6  = array i64 n; sc.s7  = array i64 n
-  sc.s8  = array i64 n; sc.s9  = array i64 n; sc.s10 = array i64 n; sc.s11 = array i64 n
-  return sc
-end
-
-// Jacobian doubling (dbl-2001-b for a = -3 mod p). `out` may alias `p`.
-fn _ec_jac_double (c: EcCurve, out: EcJacPt, p: EcJacPt, sc: EcScratch) -> i64 effects(read,write)
-  if p.inf != 0 || (bn_is_zero p.y c.n_limbs) != 0
+// Jacobian doubling for a = -3 (`dbl-2001-b`): 3M + 5S (`out` may alias `p`).
+fn _ec_jac_double (c: EcCurve, out: EcJacPoint, p: EcJacPoint, sc: EcScratch) -> i64 effects(read,write)
+  n = c.n_limbs
+  p_l = c.p_l
+  if p.inf != 0 || (bn_is_zero p.y n) != 0
     out.inf = 1
     return 0
   end
-  n = c.n_limbs
-  fp = c.fp
-  m = fp.mod_l
-  delta = sc.s0
-  gamma = sc.s1
-  beta  = sc.s2
-  t1    = sc.s3
-  t2    = sc.s4
-  alpha = sc.s5
-  x3    = sc.s6
-  z3    = sc.s7
+  delta = sc.t0; gamma = sc.t1; beta = sc.t2; alpha = sc.t3
+  t1 = sc.t4; t2 = sc.t5; x3 = sc.t6; y3 = sc.t7; z3 = sc.t8
 
-  _ = bn_mont_mul fp delta p.z p.z         // delta = Z1^2
-  _ = bn_mont_mul fp gamma p.y p.y         // gamma = Y1^2
-  _ = bn_mont_mul fp beta  p.x gamma       // beta  = X1 * gamma
+  _ = _ec_fp_sqr c delta p.z                // delta = Z1^2
+  _ = _ec_fp_sqr c gamma p.y                // gamma = Y1^2
+  _ = _ec_fp_mul c beta p.x gamma           // beta = X1 * gamma
 
-  _ = _ec_mod_sub t1 p.x delta m n         // X1 - delta
-  _ = _ec_mod_add t2 p.x delta m n         // X1 + delta
-  _ = bn_mont_mul fp alpha t1 t2           // (X1 - delta)(X1 + delta)
-  _ = _ec_mod_add t1 alpha alpha m n       // 2 * ...
-  _ = _ec_mod_add alpha t1 alpha m n       // alpha = 3*(X1 - delta)(X1 + delta)
+  _ = _fp_sub_m t1 p.x delta p_l n
+  _ = _fp_add_m t2 p.x delta p_l n
+  _ = _ec_fp_mul c alpha t1 t2
+  _ = _fp_dbl_m t1 alpha p_l n
+  _ = _fp_add_m alpha alpha t1 p_l n        // alpha = 3*(X1-delta)*(X1+delta)
 
-  _ = bn_mont_mul fp x3 alpha alpha        // alpha^2
-  _ = _ec_mod_add t1 beta beta m n         // 2*beta
-  _ = _ec_mod_add t1 t1 t1 m n             // 4*beta
-  _ = _ec_mod_add t2 t1 t1 m n             // 8*beta
-  _ = _ec_mod_sub x3 x3 t2 m n             // X3 = alpha^2 - 8*beta
+  _ = _ec_fp_sqr c x3 alpha
+  _ = _fp_dbl_m t1 beta p_l n               // 2*beta
+  _ = _fp_dbl_m t2 t1 p_l n                 // 4*beta
+  _ = _fp_dbl_m t1 t2 p_l n                 // 8*beta
+  _ = _fp_sub_m x3 x3 t1 p_l n              // X3 = alpha^2 - 8*beta
 
-  _ = _ec_mod_add t2 p.y p.z m n           // Y1 + Z1
-  _ = bn_mont_mul fp z3 t2 t2              // (Y1 + Z1)^2
-  _ = _ec_mod_sub z3 z3 gamma m n
-  _ = _ec_mod_sub z3 z3 delta m n          // Z3 = (Y1 + Z1)^2 - gamma - delta
+  _ = _fp_add_m t1 p.y p.z p_l n
+  _ = _ec_fp_sqr c z3 t1
+  _ = _fp_sub_m z3 z3 gamma p_l n
+  _ = _fp_sub_m z3 z3 delta p_l n           // Z3 = (Y1+Z1)^2 - gamma - delta
 
-  _ = _ec_mod_sub t1 t1 x3 m n             // 4*beta - X3
-  _ = bn_mont_mul fp t2 alpha t1           // alpha*(4*beta - X3)
-  _ = bn_mont_mul fp t1 gamma gamma        // gamma^2
-  _ = _ec_mod_add t1 t1 t1 m n             // 2*gamma^2
-  _ = _ec_mod_add t1 t1 t1 m n             // 4*gamma^2
-  _ = _ec_mod_add t1 t1 t1 m n             // 8*gamma^2
-  _ = _ec_mod_sub out.y t2 t1 m n          // Y3 = alpha*(4*beta - X3) - 8*gamma^2
+  _ = _fp_sub_m t1 t2 x3 p_l n              // 4*beta - X3
+  _ = _ec_fp_mul c y3 alpha t1
+  _ = _ec_fp_sqr c t1 gamma                 // gamma^2
+  _ = _fp_dbl_m t1 t1 p_l n
+  _ = _fp_dbl_m t1 t1 p_l n
+  _ = _fp_dbl_m t1 t1 p_l n                 // 8*gamma^2
+  _ = _fp_sub_m y3 y3 t1 p_l n
 
   _ = bn_copy out.x x3 n
+  _ = bn_copy out.y y3 n
   _ = bn_copy out.z z3 n
   out.inf = 0
   return 0
 end
 
-// Complete Jacobian addition: `out = p + q` (`out` may alias `p` or `q`).
-fn _ec_jac_add (c: EcCurve, out: EcJacPt, p: EcJacPt, q: EcJacPt, sc: EcScratch) -> i64 effects(read,write)
+// Full Jacobian + Jacobian addition (`add-2007-bl`): 11M + 5S (used only for Q table precompute).
+fn _ec_jac_add (c: EcCurve, out: EcJacPoint, p: EcJacPoint, q: EcJacPoint, sc: EcScratch) -> i64 effects(read,write)
   n = c.n_limbs
+  p_l = c.p_l
   if p.inf != 0; return _ec_pt_copy out q n; end
   if q.inf != 0; return _ec_pt_copy out p n; end
-  fp = c.fp
-  m = fp.mod_l
 
-  z1z1 = sc.s0
-  z2z2 = sc.s1
-  u1   = sc.s2
-  u2   = sc.s3
-  s1   = sc.s4
-  s2   = sc.s5
-  h    = sc.s6
-  ii   = sc.s7
-  jj   = sc.s8
-  rr   = sc.s9
-  vv   = sc.s10
-  tmp  = sc.s11
+  z1z1 = sc.t0; z2z2 = sc.t1; u1 = sc.t2; u2 = sc.t3
+  s1 = sc.t4; s2 = sc.t5; h = sc.t6; rr = sc.t7; i_v = sc.t8; j_v = sc.t9
 
-  _ = bn_mont_mul fp z1z1 p.z p.z
-  _ = bn_mont_mul fp z2z2 q.z q.z
-  _ = bn_mont_mul fp u1 p.x z2z2
-  _ = bn_mont_mul fp u2 q.x z1z1
-  _ = bn_mont_mul fp tmp q.z z2z2
-  _ = bn_mont_mul fp s1 p.y tmp
-  _ = bn_mont_mul fp tmp p.z z1z1
-  _ = bn_mont_mul fp s2 q.y tmp
+  _ = _ec_fp_sqr c z1z1 p.z
+  _ = _ec_fp_sqr c z2z2 q.z
+  _ = _ec_fp_mul c u1 p.x z2z2
+  _ = _ec_fp_mul c u2 q.x z1z1
+  _ = _ec_fp_mul c h q.z z2z2
+  _ = _ec_fp_mul c s1 p.y h
+  _ = _ec_fp_mul c h p.z z1z1
+  _ = _ec_fp_mul c s2 q.y h
 
-  if (bn_cmp u1 u2 n) == 0
-    if (bn_cmp s1 s2 n) == 0
+  if (_fp_eq u1 u2 n) != 0
+    if (_fp_eq s1 s2 n) != 0
       return _ec_jac_double c out p sc
     end
     out.inf = 1
     return 0
   end
 
-  _ = _ec_mod_sub h u2 u1 m n              // H = U2 - U1
-  _ = _ec_mod_add tmp h h m n              // 2*H
-  _ = bn_mont_mul fp ii tmp tmp            // I = (2*H)^2
-  _ = bn_mont_mul fp jj h ii               // J = H * I
-  _ = _ec_mod_sub tmp s2 s1 m n            // S2 - S1
-  _ = _ec_mod_add rr tmp tmp m n           // r = 2*(S2 - S1)
-  _ = bn_mont_mul fp vv u1 ii              // V = U1 * I
+  _ = _fp_sub_m h u2 u1 p_l n
+  _ = _fp_dbl_m i_v h p_l n
+  _ = _ec_fp_sqr c i_v i_v
+  _ = _ec_fp_mul c j_v h i_v
+  _ = _fp_sub_m rr s2 s1 p_l n
+  _ = _fp_dbl_m rr rr p_l n
+  _ = _ec_fp_mul c u2 u1 i_v
 
-  // X3 = r^2 - J - 2*V (store in u1)
-  _ = bn_mont_mul fp u1 rr rr
-  _ = _ec_mod_sub u1 u1 jj m n
-  _ = _ec_mod_add tmp vv vv m n
-  _ = _ec_mod_sub u1 u1 tmp m n
+  _ = _ec_fp_sqr c u1 rr
+  _ = _fp_sub_m u1 u1 j_v p_l n
+  _ = _fp_sub_m u1 u1 u2 p_l n
+  _ = _fp_sub_m u1 u1 u2 p_l n
 
-  // Y3 = r*(V - X3) - 2*S1*J (store in u2)
-  _ = _ec_mod_sub tmp vv u1 m n
-  _ = bn_mont_mul fp u2 rr tmp
-  _ = bn_mont_mul fp tmp s1 jj
-  _ = _ec_mod_add tmp tmp tmp m n
-  _ = _ec_mod_sub u2 u2 tmp m n
+  _ = _fp_sub_m u2 u2 u1 p_l n
+  _ = _ec_fp_mul c i_v rr u2
+  _ = _ec_fp_mul c u2 s1 j_v
+  _ = _fp_dbl_m u2 u2 p_l n
+  _ = _fp_sub_m i_v i_v u2 p_l n
 
-  // Z3 = ((Z1 + Z2)^2 - Z1Z1 - Z2Z2) * H (store in s2)
-  _ = _ec_mod_add tmp p.z q.z m n
-  _ = bn_mont_mul fp s2 tmp tmp
-  _ = _ec_mod_sub s2 s2 z1z1 m n
-  _ = _ec_mod_sub s2 s2 z2z2 m n
-  _ = bn_mont_mul fp s2 s2 h
+  _ = _fp_add_m rr p.z q.z p_l n
+  _ = _ec_fp_sqr c rr rr
+  _ = _fp_sub_m rr rr z1z1 p_l n
+  _ = _fp_sub_m rr rr z2z2 p_l n
+  _ = _ec_fp_mul c j_v rr h
 
   _ = bn_copy out.x u1 n
-  _ = bn_copy out.y u2 n
-  _ = bn_copy out.z s2 n
+  _ = bn_copy out.y i_v n
+  _ = bn_copy out.z j_v n
   out.inf = 0
   return 0
 end
 
-// Decode uncompressed SEC1 point `0x04 || X || Y` and verify `Y^2 == X^3 - 3*X + b (mod p)`.
-fn _ec_decode_pubkey (c: EcCurve, pub_p: ptr? u8, pub_len: i64, out_q: EcJacPt) -> i64 effects(read,write,alloc)
-  cb = c.coord_bytes
+// Mixed Jacobian + Affine addition (`madd-2007-bl`, `Z2 = 1`): ONLY 7M + 4S!
+fn _ec_jac_madd (c: EcCurve, p: EcJacPoint, qx: i64[], qy: i64[], sc: EcScratch) -> i64 effects(read,write)
   n = c.n_limbs
-  if pub_p == 0 || pub_len != (1 + cb * 2); return 0; end
-  p:ptr u8 = pub_p
-  if p[0] != 0x04; return 0; end
+  p_l = c.p_l
+  if p.inf != 0
+    _ = bn_copy p.x qx n
+    _ = bn_copy p.y qy n
+    _ = bn_copy p.z c.one_l n
+    p.inf = 0
+    return 0
+  end
 
-  qx = array i64 n
-  qy = array i64 n
-  if (bn_from_be qx n (ptr_add p 1) cb) == 0; return 0; end
-  if (bn_from_be qy n (ptr_add p (1 + cb)) cb) == 0; return 0; end
-  if (bn_cmp qx c.fp.mod_l n) >= 0; return 0; end
-  if (bn_cmp qy c.fp.mod_l n) >= 0; return 0; end
+  z1z1 = sc.t0; u2 = sc.t1; s2 = sc.t2; h = sc.t3
+  hh = sc.t4; i_v = sc.t5; j_v = sc.t6; rr = sc.t7; v_v = sc.t8; x3 = sc.t9
 
-  // Convert to Montgomery form and check curve equation: y^2 == x^3 - 3x + b
-  xm = array i64 n
-  ym = array i64 n
-  lhs = array i64 n
-  rhs = array i64 n
-  t3x = array i64 n
-  _ = bn_to_mont c.fp xm qx
-  _ = bn_to_mont c.fp ym qy
-  _ = bn_mont_mul c.fp lhs ym ym          // y^2
-  _ = bn_mont_mul c.fp rhs xm xm          // x^2
-  _ = bn_mont_mul c.fp rhs rhs xm         // x^3
-  _ = _ec_mod_add t3x xm xm c.fp.mod_l n
-  _ = _ec_mod_add t3x t3x xm c.fp.mod_l n // 3*x
-  _ = _ec_mod_sub rhs rhs t3x c.fp.mod_l n
-  _ = _ec_mod_add rhs rhs c.b_m c.fp.mod_l n
-  if (bn_cmp lhs rhs n) != 0; return 0; end
+  _ = _ec_fp_sqr c z1z1 p.z                 // Z1Z1 = Z1^2
+  _ = _ec_fp_mul c u2 qx z1z1               // U2 = X2 * Z1Z1
+  _ = _ec_fp_mul c s2 qy p.z
+  _ = _ec_fp_mul c s2 s2 z1z1               // S2 = Y2 * Z1 * Z1Z1
 
-  _ = bn_copy out_q.x xm n
-  _ = bn_copy out_q.y ym n
-  _ = bn_copy out_q.z c.one_m n
-  out_q.inf = 0
-  return 1
+  if (_fp_eq u2 p.x n) != 0
+    if (_fp_eq s2 p.y n) != 0
+      return _ec_jac_double c p p sc
+    end
+    p.inf = 1
+    return 0
+  end
+
+  _ = _fp_sub_m h u2 p.x p_l n              // H = U2 - X1
+  _ = _ec_fp_sqr c hh h                     // HH = H^2
+  _ = _fp_dbl_m i_v hh p_l n
+  _ = _fp_dbl_m i_v i_v p_l n               // I = 4 * HH
+  _ = _ec_fp_mul c j_v h i_v                // J = H * I
+  _ = _fp_sub_m rr s2 p.y p_l n
+  _ = _fp_dbl_m rr rr p_l n                 // r = 2 * (S2 - Y1)
+  _ = _ec_fp_mul c v_v p.x i_v              // V = X1 * I
+
+  _ = _ec_fp_sqr c x3 rr
+  _ = _fp_sub_m x3 x3 j_v p_l n
+  _ = _fp_sub_m x3 x3 v_v p_l n
+  _ = _fp_sub_m x3 x3 v_v p_l n             // X3 = r^2 - J - 2*V
+
+  _ = _fp_add_m u2 p.z h p_l n
+  _ = _ec_fp_sqr c u2 u2
+  _ = _fp_sub_m u2 u2 z1z1 p_l n
+  _ = _fp_sub_m u2 u2 hh p_l n              // Z3 = (Z1 + H)^2 - Z1Z1 - HH
+
+  _ = _fp_sub_m v_v v_v x3 p_l n
+  _ = _ec_fp_mul c s2 rr v_v
+  _ = _ec_fp_mul c i_v p.y j_v
+  _ = _fp_dbl_m i_v i_v p_l n
+  _ = _fp_sub_m s2 s2 i_v p_l n             // Y3 = r*(V - X3) - 2*Y1*J
+
+  _ = bn_copy p.x x3 n
+  _ = bn_copy p.y s2 n
+  _ = bn_copy p.z u2 n
+  p.inf = 0
+  return 0
 end
 
-fn _ec_bn_get_bit (a: i64[], bit: i64) -> i64 effects(read)
-  limb = bit / BN_LIMB_BITS
-  sh = bit - (limb * BN_LIMB_BITS)
-  return (a[limb] >> sh) & 1
+// ---- Width-w Non-Adjacent Form (wNAF) Scalar Encoder ----
+
+fn _ec_wnaf (naf: i64[], k: i64[], n: i64, w: i64, max_len: i64) -> i64 effects(read,write,alloc)
+  for i in 0..max_len; naf[i] = 0; end
+  t = array i64 (n + 1)
+  for i in 0..n; t[i] = k[i]; end
+  t[n] = 0
+
+  mod_w  = 1 << w
+  half_w = 1 << (w - 1)
+  mask_w = mod_w - 1
+  pos = 0
+  while pos < max_len && (bn_is_zero t (n + 1)) == 0
+    if (t[0] & 1) != 0
+      d = t[0] & mask_w
+      if d >= half_w
+        d = d - mod_w
+        carry = 0 - d
+        idx = 0
+        while carry != 0 && idx <= n
+          s = t[idx] + carry
+          t[idx] = s & _M28
+          carry = s >> 28
+          idx = idx + 1
+        end
+      else
+        t[0] = t[0] - d
+      end
+      naf[pos] = d
+    end
+    c = 0
+    i = n
+    while i >= 0
+      v = t[i]
+      t[i] = (v >> 1) | (c << 27)
+      c = v & 1
+      i = i - 1
+    end
+    pos = pos + 1
+  end
+  return pos
 end
 
-// Core ECDSA verify over raw big-endian hash `z_be`, raw `(r_be, s_be)`, and uncompressed `pub_p`.
-fn _ecdsa_verify_raw (c: EcCurve, pub_p: ptr? u8, pub_len: i64, z_be: ptr u8, z_len: i64, r_be: ptr? u8, r_len: i64, s_be: ptr? u8, s_len: i64) -> i64 effects(read,write,alloc)
+// ---- Stateless Curve Constructors ----
+
+fn _ec_curve_p256 () -> EcCurve effects(read,write,alloc)
+  p_l = array i64 10; n_l = array i64 10; r2n = array i64 10
+  b_l = array i64 10; o_l = array i64 10
+  for i in 0..10
+    p_l[i] = _P256_P[i]; b_l[i] = _P256_B[i]
+    n_l[i] = _P256_N[i]; r2n[i] = _P256_R2N[i]
+    o_l[i] = 0
+  end
+  o_l[0] = 1
+  c = alloc EcCurve
+  c.n_limbs   = 10
+  c.coord_len = 32
+  c.is_p256   = 1
+  c.p_l       = p_l
+  c.fn_ctx    = bn_mont_new_with_r2 n_l r2n 10
+  c.b_l       = b_l
+  c.one_l     = o_l
+  c.tmp       = array i64 20
+  return c
+end
+
+fn _ec_curve_p384 () -> EcCurve effects(read,write,alloc)
+  p_l = array i64 14; n_l = array i64 14; r2n = array i64 14
+  b_l = array i64 14; o_l = array i64 14
+  for i in 0..14
+    p_l[i] = _P384_P[i]; b_l[i] = _P384_B[i]
+    n_l[i] = _P384_N[i]; r2n[i] = _P384_R2N[i]
+    o_l[i] = 0
+  end
+  o_l[0] = 1
+  c = alloc EcCurve
+  c.n_limbs   = 14
+  c.coord_len = 48
+  c.is_p256   = 0
+  c.p_l       = p_l
+  c.fn_ctx    = bn_mont_new_with_r2 n_l r2n 14
+  c.b_l       = b_l
+  c.one_l     = o_l
+  c.tmp       = array i64 28
+  return c
+end
+
+// ---- Shared Strict ECDSA DER Verification (Simultaneous wNAF-5(G) + wNAF-4(Q) + Solinas Field) ----
+
+fn _ecdsa_verify_hash_der_curve (c: EcCurve, pub_p: ptr? u8, pub_len: i64, hash_p: ptr? u8, hash_len: i64, sig_der_p: ptr? u8, sig_der_len: i64) -> i64 effects(read,write,alloc)
+  clen = c.coord_len
   n = c.n_limbs
-  cb = c.coord_bytes
-  if r_be == 0 || s_be == 0 || r_len <= 0 || s_len <= 0 || r_len > cb || s_len > cb; return 0; end
+  p256 = c.is_p256
+  p_l = c.p_l
+  if pub_p == 0 || hash_p == 0 || sig_der_p == 0 || sig_der_len <= 0; return 0; end
+  if pub_len != 1 + (2 * clen); return 0; end
+  pp:ptr u8 = pub_p
+  if pp[0] != 0x04; return 0; end // uncompressed SEC1 point only
 
-  q_pt = _ec_pt_new n
-  if (_ec_decode_pubkey c pub_p pub_len q_pt) == 0; return 0; end
+  // 1. Parse and validate public key Q = (qx, qy) on curve y^2 == x^3 - 3x + b (mod p)
+  qx = array i64 n; qy = array i64 n
+  if (bn_from_be qx n (ptr_add pp 1) clen) == 0; return 0; end
+  if (bn_from_be qy n (ptr_add pp (1 + clen)) clen) == 0; return 0; end
+  if (bn_cmp qx p_l n) >= 0 || (bn_cmp qy p_l n) >= 0; return 0; end
 
-  r_l = array i64 n
-  s_l = array i64 n
-  z_l = array i64 n
-  if (bn_from_be r_l n r_be r_len) == 0; return 0; end
-  if (bn_from_be s_l n s_be s_len) == 0; return 0; end
-  // Check 1 <= r < N and 1 <= s < N
+  sc = _ec_scratch_new n
+  lhs = sc.t0; rhs = sc.t1; t3x = sc.t2
+  _ = _ec_fp_sqr c lhs qy
+  _ = _ec_fp_sqr c rhs qx
+  _ = _ec_fp_mul c rhs rhs qx
+  _ = _fp_dbl_m t3x qx p_l n
+  _ = _fp_add_m t3x t3x qx p_l n
+  _ = _fp_sub_m rhs rhs t3x p_l n
+  _ = _fp_add_m rhs rhs c.b_l p_l n
+  if (_fp_eq lhs rhs n) == 0; return 0; end
+
+  // 2. Strict DER SEQUENCE { INTEGER r, INTEGER s } with zero trailing bytes
+  cur = alloc Asn1Cursor
+  seq_cur = alloc Asn1Cursor
+  e_s = alloc Asn1Elem
+  r_el = alloc Asn1Elem
+  s_el = alloc Asn1Elem
+  if (asn1_cursor_init cur sig_der_p 0 sig_der_len) != ASN1_OK; return 0; end
+  if (asn1_read_seq cur e_s seq_cur) != ASN1_OK; return 0; end
+  if (asn1_cursor_at_end cur) == 0; return 0; end
+  if (asn1_read_int seq_cur r_el) != ASN1_OK; return 0; end
+  if (asn1_read_int seq_cur s_el) != ASN1_OK; return 0; end
+  if (asn1_cursor_at_end seq_cur) == 0; return 0; end
+
+  r_span = array i64 2
+  s_span = array i64 2
+  if (asn1_int_unsigned_span sig_der_p r_el r_span) != ASN1_OK; return 0; end
+  if (asn1_int_unsigned_span sig_der_p s_el s_span) != ASN1_OK; return 0; end
+  if r_span[1] == 0 || r_span[1] > clen || s_span[1] == 0 || s_span[1] > clen; return 0; end
+
+  sp:ptr u8 = sig_der_p
+  r_l = array i64 n; s_l = array i64 n
+  if (bn_from_be r_l n (ptr_add sp r_span[0]) r_span[1]) == 0; return 0; end
+  if (bn_from_be s_l n (ptr_add sp s_span[0]) s_span[1]) == 0; return 0; end
   if (bn_is_zero r_l n) != 0 || (bn_cmp r_l c.fn_ctx.mod_l n) >= 0; return 0; end
   if (bn_is_zero s_l n) != 0 || (bn_cmp s_l c.fn_ctx.mod_l n) >= 0; return 0; end
 
-  // Truncate hash to leftmost `coord_bytes` bytes and reduce mod N
-  zl = if z_len > cb then cb else z_len end
-  if (bn_from_be z_l n z_be zl) == 0; return 0; end
+  // 3. Truncate/reduce hash z mod N
+  z_len = if hash_len > clen then clen else hash_len end
+  if z_len <= 0; return 0; end
+  z_l = array i64 n
+  if (bn_from_be z_l n hash_p z_len) == 0; return 0; end
   if (bn_cmp z_l c.fn_ctx.mod_l n) >= 0
     _ = bn_sub z_l z_l c.fn_ctx.mod_l n
   end
 
-  // w = s^(-1) mod N = s^(N - 2) mod N
+  // 4. Compute w = s^(-1) mod N via binary extended GCD (public s), then u1 = z*w, u2 = r*w mod N
   w_l = array i64 n
-  _ = bn_modexp_be c.fn_ctx w_l s_l (bytes_as_ptr c.n_m2_be) cb
+  if (bn_modinv_odd w_l s_l c.fn_ctx.mod_l n) == 0; return 0; end
+  w_m = array i64 n; z_m = array i64 n; r_m = array i64 n
+  u1_l = array i64 n; u2_l = array i64 n
+  _ = bn_to_mont c.fn_ctx w_m w_l
+  _ = bn_to_mont c.fn_ctx z_m z_l
+  _ = bn_to_mont c.fn_ctx r_m r_l
+  _ = bn_mont_mul c.fn_ctx u1_l z_m w_m
+  _ = bn_mont_mul c.fn_ctx u2_l r_m w_m
+  _ = bn_from_mont c.fn_ctx u1_l u1_l
+  _ = bn_from_mont c.fn_ctx u2_l u2_l
 
-  // u1 = z * w mod N, u2 = r * w mod N
-  wm  = array i64 n
-  zm  = array i64 n
-  rm  = array i64 n
-  u1m = array i64 n
-  u2m = array i64 n
-  u1  = array i64 n
-  u2  = array i64 n
-  one = array i64 n
-  _ = bn_zero one n; one[0] = 1
-  _ = bn_to_mont c.fn_ctx wm w_l
-  _ = bn_to_mont c.fn_ctx zm z_l
-  _ = bn_to_mont c.fn_ctx rm r_l
-  _ = bn_mont_mul c.fn_ctx u1m zm wm
-  _ = bn_mont_mul c.fn_ctx u2m rm wm
-  _ = bn_mont_mul c.fn_ctx u1 u1m one
-  _ = bn_mont_mul c.fn_ctx u2 u2m one
+  // 5. Build affine wNAF-4 table for Q: [1Q, 3Q, 5Q, 7Q] using 1 dbl + 3 adds + 1 batch inversion
+  q1 = _ec_pt_new n
+  _ = bn_copy q1.x qx n; _ = bn_copy q1.y qy n; _ = bn_copy q1.z c.one_l n; q1.inf = 0
+  q2 = _ec_pt_new n; q3 = _ec_pt_new n; q5 = _ec_pt_new n; q7 = _ec_pt_new n
+  _ = _ec_jac_double c q2 q1 sc
+  _ = _ec_jac_add c q3 q2 q1 sc
+  _ = _ec_jac_add c q5 q3 q2 sc
+  _ = _ec_jac_add c q7 q5 q2 sc
 
-  // Shamir's trick: R = u1*G + u2*Q
-  g_pt = _ec_pt_new n
-  _ = bn_copy g_pt.x c.gx_m n
-  _ = bn_copy g_pt.y c.gy_m n
-  _ = bn_copy g_pt.z c.one_m n
-  g_pt.inf = 0
+  if q3.inf != 0 || q5.inf != 0 || q7.inf != 0; return 0; end
+  if (bn_is_zero q3.z n) != 0 || (bn_is_zero q5.z n) != 0 || (bn_is_zero q7.z n) != 0; return 0; end
 
-  sc = _ec_scratch_new n
-  gpq = _ec_pt_new n
-  _ = _ec_jac_add c gpq g_pt q_pt sc
+  bp2 = array i64 n; bp3 = array i64 n; binv = array i64 n
+  z3i = array i64 n; z5i = array i64 n; z7i = array i64 n
+  _ = _ec_fp_mul c bp2 q3.z q5.z
+  _ = _ec_fp_mul c bp3 bp2 q7.z
+  if (bn_modinv_odd binv bp3 p_l n) == 0; return 0; end
+
+  _ = _ec_fp_mul c z7i binv bp2
+  _ = _ec_fp_mul c binv binv q7.z
+  _ = _ec_fp_mul c z5i binv q3.z
+  _ = _ec_fp_mul c z3i binv q5.z
+
+  q_tbl = array i64 (8 * n)
+  for i in 0..n
+    q_tbl[i]     = qx[i]
+    q_tbl[n + i] = qy[i]
+  end
+  zi2 = sc.t0; zi3 = sc.t1; ax = sc.t2; ay = sc.t3
+  _ = _ec_fp_sqr c zi2 z3i; _ = _ec_fp_mul c zi3 zi2 z3i
+  _ = _ec_fp_mul c ax q3.x zi2; _ = _ec_fp_mul c ay q3.y zi3
+  for i in 0..n; q_tbl[(2 * n) + i] = ax[i]; q_tbl[(3 * n) + i] = ay[i]; end
+
+  _ = _ec_fp_sqr c zi2 z5i; _ = _ec_fp_mul c zi3 zi2 z5i
+  _ = _ec_fp_mul c ax q5.x zi2; _ = _ec_fp_mul c ay q5.y zi3
+  for i in 0..n; q_tbl[(4 * n) + i] = ax[i]; q_tbl[(5 * n) + i] = ay[i]; end
+
+  _ = _ec_fp_sqr c zi2 z7i; _ = _ec_fp_mul c zi3 zi2 z7i
+  _ = _ec_fp_mul c ax q7.x zi2; _ = _ec_fp_mul c ay q7.y zi3
+  for i in 0..n; q_tbl[(6 * n) + i] = ax[i]; q_tbl[(7 * n) + i] = ay[i]; end
+
+  // 6. Simultaneous Straus/Shamir wNAF-5(G) + wNAF-4(Q): R = u1*G + u2*Q
+  max_bits = (clen * 8) + 2
+  naf1 = array i64 max_bits
+  naf2 = array i64 max_bits
+  len1 = _ec_wnaf naf1 u1_l n 5 max_bits
+  len2 = _ec_wnaf naf2 u2_l n 4 max_bits
+  top  = if len1 > len2 then len1 else len2 end
+  if top <= 0; return 0; end
 
   acc = _ec_pt_new n
-  acc.inf = 1
-  bit = (cb * 8) - 1
+  px = sc.px; py = sc.py
+  bit = top - 1
   while bit >= 0
     if acc.inf == 0
       _ = _ec_jac_double c acc acc sc
     end
-    b1 = _ec_bn_get_bit u1 bit
-    b2 = _ec_bn_get_bit u2 bit
-    if b1 != 0 && b2 != 0
-      _ = _ec_jac_add c acc acc gpq sc
-    elif b1 != 0
-      _ = _ec_jac_add c acc acc g_pt sc
-    elif b2 != 0
-      _ = _ec_jac_add c acc acc q_pt sc
+    d1 = naf1[bit]
+    if d1 != 0
+      neg1 = if d1 < 0 then 1 else 0 end
+      abs1 = if neg1 != 0 then (0 - d1) else d1 end
+      off1 = ((abs1 - 1) >> 1) * (2 * n)
+      if p256 != 0
+        for i in 0..10
+          px[i] = _P256_G_WNAF5[off1 + i]
+          py[i] = _P256_G_WNAF5[off1 + 10 + i]
+        end
+      else
+        for i in 0..14
+          px[i] = _P384_G_WNAF5[off1 + i]
+          py[i] = _P384_G_WNAF5[off1 + 14 + i]
+        end
+      end
+      if neg1 != 0; _ = _fp_neg_m py py p_l n; end
+      _ = _ec_jac_madd c acc px py sc
+    end
+    d2 = naf2[bit]
+    if d2 != 0
+      neg2 = if d2 < 0 then 1 else 0 end
+      abs2 = if neg2 != 0 then (0 - d2) else d2 end
+      off2 = ((abs2 - 1) >> 1) * (2 * n)
+      for i in 0..n
+        px[i] = q_tbl[off2 + i]
+        py[i] = q_tbl[off2 + n + i]
+      end
+      if neg2 != 0; _ = _fp_neg_m py py p_l n; end
+      _ = _ec_jac_madd c acc px py sc
     end
     bit = bit - 1
   end
 
   if acc.inf != 0 || (bn_is_zero acc.z n) != 0; return 0; end
 
-  // Convert R.x to affine: x = X * (Z^2)^(-1) mod p
-  z2_m  = array i64 n
-  z2_pl = array i64 n
-  z2_inv = array i64 n
-  z2_inv_m = array i64 n
-  x_aff_m = array i64 n
-  x_aff = array i64 n
-  _ = bn_mont_mul c.fp z2_m acc.z acc.z
-  _ = bn_mont_mul c.fp z2_pl z2_m one
-  _ = bn_modexp_be c.fp z2_inv z2_pl (bytes_as_ptr c.p_m2_be) cb
-  _ = bn_to_mont c.fp z2_inv_m z2_inv
-  _ = bn_mont_mul c.fp x_aff_m acc.x z2_inv_m
-  _ = bn_mont_mul c.fp x_aff x_aff_m one
-
-  // Reduce x_aff mod N and compare with r_l
+  // 7. Single final inversion: x_aff = X / Z^2 mod p, check x_aff mod N == r
+  z2 = sc.t0; z2_inv = sc.t1; x_aff = sc.t2
+  _ = _ec_fp_sqr c z2 acc.z
+  if (bn_modinv_odd z2_inv z2 p_l n) == 0; return 0; end
+  _ = _ec_fp_mul c x_aff acc.x z2_inv
   if (bn_cmp x_aff c.fn_ctx.mod_l n) >= 0
     _ = bn_sub x_aff x_aff c.fn_ctx.mod_l n
   end
-  return if (bn_cmp x_aff r_l n) == 0 then 1 else 0 end
+  return _fp_eq x_aff r_l n
 end
 
-// Parse strict ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` and verify ECDSA signature.
-fn _ecdsa_verify_der (c: EcCurve, pub_p: ptr? u8, pub_len: i64, z_be: ptr u8, z_len: i64, der_sig: ptr? u8, der_len: i64) -> i64 effects(read,write,alloc)
-  if der_sig == 0 || der_len <= 0; return 0; end
-  cur = alloc Asn1Cursor
-  seq = alloc Asn1Cursor
-  e_s = alloc Asn1Elem
-  e_r = alloc Asn1Elem
-  e_t = alloc Asn1Elem
-  if (asn1_cursor_init cur der_sig 0 der_len) != ASN1_OK; return 0; end
-  if (asn1_read_seq cur e_s seq) != ASN1_OK; return 0; end
-  if (asn1_cursor_at_end cur) == 0; return 0; end
-  if (asn1_read_int seq e_r) != ASN1_OK; return 0; end
-  if (asn1_read_int seq e_t) != ASN1_OK; return 0; end
-  if (asn1_cursor_at_end seq) == 0; return 0; end
-
-  r_span = array i64 2
-  s_span = array i64 2
-  if (asn1_int_unsigned_span der_sig e_r r_span) != ASN1_OK; return 0; end
-  if (asn1_int_unsigned_span der_sig e_t s_span) != ASN1_OK; return 0; end
-  sp:ptr u8 = der_sig
-  return _ecdsa_verify_raw c pub_p pub_len z_be z_len (ptr_add sp r_span[0]) r_span[1] (ptr_add sp s_span[0]) s_span[1]
+// Verify ECDSA P-256 over a pre-computed digest `hash_p[0..hash_len]` (e.g. 32-byte SHA-256).
+fn ecdsa_p256_verify_hash_der (pub_p: ptr? u8, pub_len: i64, hash_p: ptr? u8, hash_len: i64, sig_der_p: ptr? u8, sig_der_len: i64) -> i64 effects(read,write,alloc)
+  c = _ec_curve_p256
+  return _ecdsa_verify_hash_der_curve c pub_p pub_len hash_p hash_len sig_der_p sig_der_len
 end
 
-// Verify ECDSA P-256 + SHA-256 signature (DER-encoded `SEQUENCE { r, s }`) over `msg`.
-fn ecdsa_p256_verify_der (pub_p: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i64, der_sig: ptr? u8, der_len: i64) -> i64 effects(read,write,alloc)
+// Verify ECDSA P-256 over message `msg[0..msg_len]` using SHA-256.
+fn ecdsa_p256_verify_der (pub_p: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i64, sig_der_p: ptr? u8, sig_der_len: i64) -> i64 effects(read,write,alloc)
   dg = bytes_new 32
   if (crypto_sha256_raw msg msg_len dg) != 32; return 0; end
-  return _ecdsa_verify_der (_ec_curve_p256) pub_p pub_len (bytes_as_ptr dg) 32 der_sig der_len
+  return ecdsa_p256_verify_hash_der pub_p pub_len (bytes_as_ptr dg) 32 sig_der_p sig_der_len
 end
 
-// Verify ECDSA P-256 over a pre-computed digest of `hash_len` bytes (32 or 48, truncated per FIPS 186-4).
-fn ecdsa_p256_verify_hash_der (pub_p: ptr? u8, pub_len: i64, hash_p: ptr? u8, hash_len: i64, der_sig: ptr? u8, der_len: i64) -> i64 effects(read,write,alloc)
-  if hash_p == 0 || hash_len <= 0; return 0; end
-  return _ecdsa_verify_der (_ec_curve_p256) pub_p pub_len hash_p hash_len der_sig der_len
+// Verify ECDSA P-384 over a pre-computed digest `hash_p[0..hash_len]` (e.g. 48-byte SHA-384).
+fn ecdsa_p384_verify_hash_der (pub_p: ptr? u8, pub_len: i64, hash_p: ptr? u8, hash_len: i64, sig_der_p: ptr? u8, sig_der_len: i64) -> i64 effects(read,write,alloc)
+  c = _ec_curve_p384
+  return _ecdsa_verify_hash_der_curve c pub_p pub_len hash_p hash_len sig_der_p sig_der_len
 end
 
-// Verify ECDSA P-384 + SHA-384 signature (DER-encoded `SEQUENCE { r, s }`) over `msg`.
-fn ecdsa_p384_verify_der (pub_p: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i64, der_sig: ptr? u8, der_len: i64) -> i64 effects(read,write,alloc)
+// Verify ECDSA P-384 over message `msg[0..msg_len]` using SHA-384.
+fn ecdsa_p384_verify_der (pub_p: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i64, sig_der_p: ptr? u8, sig_der_len: i64) -> i64 effects(read,write,alloc)
   dg = bytes_new 48
   if msg == 0
     tmp = bytes_new 1
@@ -506,290 +1056,440 @@ fn ecdsa_p384_verify_der (pub_p: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i
   else
     if (sha384_raw msg msg_len dg) != 48; return 0; end
   end
-  return _ecdsa_verify_der (_ec_curve_p384) pub_p pub_len (bytes_as_ptr dg) 48 der_sig der_len
+  return ecdsa_p384_verify_hash_der pub_p pub_len (bytes_as_ptr dg) 48 sig_der_p sig_der_len
 end
 
-// Verify ECDSA P-384 over a pre-computed digest of `hash_len` bytes (32 or 48, FIPS 186-4).
-fn ecdsa_p384_verify_hash_der (pub_p: ptr? u8, pub_len: i64, hash_p: ptr? u8, hash_len: i64, der_sig: ptr? u8, der_len: i64) -> i64 effects(read,write,alloc)
-  if hash_p == 0 || hash_len <= 0; return 0; end
-  return _ecdsa_verify_der (_ec_curve_p384) pub_p pub_len hash_p hash_len der_sig der_len
+// ---- Ed25519 Verification (RFC 8032 §5.1.7) — Solinas *19 + Simultaneous wNAF-5(B) + wNAF-4(-A) ----
+
+struct EdCtx
+  p_l:   i64[]
+  fl:    BnMontCtx
+  d_l:   i64[]
+  d2_l:  i64[]
+  one_l: i64[]
+  sq_l:  i64[]
+  tmp:   i64[]
 end
 
-// ---- Ed25519 Verification (RFC 8032 §5.1.7, Twisted Edwards Extended Coordinates) ----
-
-struct Ed25519Ctx
-  fp:       BnMontCtx // p = 2^255 - 19 (10 limbs)
-  fl:       BnMontCtx // L = 2^252 + 27742317777372353535851937790883648493 (10 limbs)
-  p_m5d8:   bytes     // (p - 5) / 8 (32 B BE)
-  d_m:      i64[]     // d = -121665 / 121666 mod p (Montgomery)
-  d2_m:     i64[]     // 2 * d mod p (Montgomery)
-  sqrtm1_m: i64[]     // 2^((p-1)/4) mod p (Montgomery)
-  one_m:    i64[]
-  bx_m:     i64[]
-  by_m:     i64[]
-  bt_m:     i64[]
-end
-
-struct EdExtPt
+struct EdPoint
   x: i64[]
   y: i64[]
   z: i64[]
   t: i64[]
 end
 
-fn _ed_pt_new () -> EdExtPt effects(read,write,alloc)
-  pt = alloc EdExtPt
-  pt.x = array i64 10
-  pt.y = array i64 10
-  pt.z = array i64 10
-  pt.t = array i64 10
-  return pt
+fn _ed_pt_new () -> EdPoint effects(write,alloc)
+  p = alloc EdPoint
+  p.x = array i64 10; p.y = array i64 10; p.z = array i64 10; p.t = array i64 10
+  return p
 end
 
-fn _ed25519_ctx () -> Ed25519Ctx effects(read,write,alloc)
-  p_b   = _ec_hex_to_bytes "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed" 64
-  r2p_b = _ec_hex_to_bytes "00000000000000000000000000000000000000000000000005a4000000000000" 64
-  l_b   = _ec_hex_to_bytes "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed" 64
-  r2l_b = _ec_hex_to_bytes "0a3dceec73d217f5be65cb5c63aa97a33f10ef1d5ef32452e28b5e723f8305ab" 64
-  pm58  = _ec_hex_to_bytes "0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd" 64
-  d_b   = _ec_hex_to_bytes "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3" 64
-  sq_b  = _ec_hex_to_bytes "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0" 64
-  bx_b  = _ec_hex_to_bytes "216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a" 64
-  by_b  = _ec_hex_to_bytes "6666666666666666666666666666666666666666666666666666666666666658" 64
-
-  p_l = array i64 10; r2p_l = array i64 10; l_l = array i64 10; r2l_l = array i64 10
-  d_l = array i64 10; sq_l = array i64 10; bx_l = array i64 10; by_l = array i64 10; one = array i64 10
-  _ = bn_from_be p_l   10 (bytes_as_ptr p_b)   32
-  _ = bn_from_be r2p_l 10 (bytes_as_ptr r2p_b) 32
-  _ = bn_from_be l_l   10 (bytes_as_ptr l_b)   32
-  _ = bn_from_be r2l_l 10 (bytes_as_ptr r2l_b) 32
-  _ = bn_from_be d_l   10 (bytes_as_ptr d_b)   32
-  _ = bn_from_be sq_l  10 (bytes_as_ptr sq_b)  32
-  _ = bn_from_be bx_l  10 (bytes_as_ptr bx_b)  32
-  _ = bn_from_be by_l  10 (bytes_as_ptr by_b)  32
-  _ = bn_zero one 10; one[0] = 1
-
-  c = alloc Ed25519Ctx
-  c.fp       = bn_mont_new_with_r2 p_l r2p_l 10
-  c.fl       = bn_mont_new_with_r2 l_l r2l_l 10
-  c.p_m5d8   = pm58
-  c.d_m      = array i64 10
-  c.d2_m     = array i64 10
-  c.sqrtm1_m = array i64 10
-  c.one_m    = array i64 10
-  c.bx_m     = array i64 10
-  c.by_m     = array i64 10
-  c.bt_m     = array i64 10
-  _ = bn_to_mont c.fp c.d_m      d_l
-  _ = _ec_mod_add c.d2_m c.d_m c.d_m c.fp.mod_l 10
-  _ = bn_to_mont c.fp c.sqrtm1_m sq_l
-  _ = bn_to_mont c.fp c.one_m    one
-  _ = bn_to_mont c.fp c.bx_m     bx_l
-  _ = bn_to_mont c.fp c.by_m     by_l
-  _ = bn_mont_mul c.fp c.bt_m c.bx_m c.by_m
-  return c
-end
-
-// Unified Twisted Edwards extended addition (works for doubling too, a = -1 mod p).
-fn _ed_add (c: Ed25519Ctx, out: EdExtPt, p: EdExtPt, q: EdExtPt, sc: EcScratch) -> i64 effects(read,write)
-  fp = c.fp
-  m = fp.mod_l
-  a  = sc.s0
-  b  = sc.s1
-  cc = sc.s2
-  dd = sc.s3
-  e  = sc.s4
-  f  = sc.s5
-  g  = sc.s6
-  h  = sc.s7
-  t1 = sc.s8
-  t2 = sc.s9
-
-  _ = _ec_mod_sub t1 p.y p.x m 10
-  _ = _ec_mod_sub t2 q.y q.x m 10
-  _ = bn_mont_mul fp a t1 t2
-  _ = _ec_mod_add t1 p.y p.x m 10
-  _ = _ec_mod_add t2 q.y q.x m 10
-  _ = bn_mont_mul fp b t1 t2
-  _ = bn_mont_mul fp t1 p.t q.t
-  _ = bn_mont_mul fp cc t1 c.d2_m
-  _ = bn_mont_mul fp t1 p.z q.z
-  _ = _ec_mod_add dd t1 t1 m 10
-  _ = _ec_mod_sub e b a m 10
-  _ = _ec_mod_sub f dd cc m 10
-  _ = _ec_mod_add g dd cc m 10
-  _ = _ec_mod_add h b a m 10
-  _ = bn_mont_mul fp out.x e f
-  _ = bn_mont_mul fp out.y g h
-  _ = bn_mont_mul fp out.t e h
-  _ = bn_mont_mul fp out.z f g
+fn _ed_pt_ident (ctx: EdCtx, p: EdPoint) -> i64 effects(read,write)
+  _ = bn_zero p.x 10
+  _ = bn_copy p.y ctx.one_l 10
+  _ = bn_copy p.z ctx.one_l 10
+  _ = bn_zero p.t 10
   return 0
 end
 
-// Decode 32-byte little-endian Ed25519 compressed point into extended Montgomery coordinates.
-fn _ed_decode_pt (c: Ed25519Ctx, enc: ptr u8, out: EdExtPt) -> i64 effects(read,write,alloc)
-  fp = c.fp
-  m = fp.mod_l
-  y_be = bytes_new 32
-  for i in 0..32
-    bytes_push_u8 y_be enc[31 - i]
+fn _ed25519_ctx () -> EdCtx effects(read,write,alloc)
+  p_l = array i64 10; l_l = array i64 10; r2l = array i64 10
+  dl  = array i64 10; d2l = array i64 10; ol  = array i64 10; sql = array i64 10
+  for i in 0..10
+    p_l[i] = _ED_P[i]; l_l[i] = _ED_L[i]; r2l[i] = _ED_R2L[i]
+    dl[i]  = _ED_D[i]; d2l[i] = _ED_D2[i]; sql[i] = _ED_SQ[i]
+    ol[i]  = 0
   end
-  sign = (y_be[0] >> 7) & 1
-  y_be[0] = y_be[0] & 0x7F
+  ol[0] = 1
+  ctx = alloc EdCtx
+  ctx.p_l   = p_l
+  ctx.fl    = bn_mont_new_with_r2 l_l r2l 10
+  ctx.d_l   = dl
+  ctx.d2_l  = d2l
+  ctx.one_l = ol
+  ctx.sq_l  = sql
+  ctx.tmp   = array i64 20
+  return ctx
+end
 
-  y_l = array i64 10
-  _ = bn_from_be y_l 10 (bytes_as_ptr y_be) 32
-  // Strict canonical encoding: y < p
-  if (bn_cmp y_l m 10) >= 0; return 0; end
-
-  ym = array i64 10; y2 = array i64 10
-  u = array i64 10; v = array i64 10
-  v2 = array i64 10; v3 = array i64 10; v7 = array i64 10
-  uv3 = array i64 10; uv7 = array i64 10; uv7_pl = array i64 10
-  pw = array i64 10; pw_m = array i64 10; xm = array i64 10
-  vx2 = array i64 10; neg_u = array i64 10; x_pl = array i64 10
-  one = array i64 10
-  _ = bn_zero one 10; one[0] = 1
-
-  _ = bn_to_mont fp ym y_l
-  _ = bn_mont_mul fp y2 ym ym
-  _ = _ec_mod_sub u y2 c.one_m m 10          // u = y^2 - 1
-  _ = bn_mont_mul fp v c.d_m y2
-  _ = _ec_mod_add v v c.one_m m 10           // v = d*y^2 + 1
-
-  _ = bn_mont_mul fp v2 v v
-  _ = bn_mont_mul fp v3 v2 v
-  _ = bn_mont_mul fp v7 v3 v3
-  _ = bn_mont_mul fp v7 v7 v                 // v^7
-  _ = bn_mont_mul fp uv3 u v3                // u*v^3
-  _ = bn_mont_mul fp uv7 u v7                // u*v^7
-  _ = bn_mont_mul fp uv7_pl uv7 one          // plain u*v^7
-  _ = bn_modexp_be fp pw uv7_pl (bytes_as_ptr c.p_m5d8) 32
-  _ = bn_to_mont fp pw_m pw
-  _ = bn_mont_mul fp xm uv3 pw_m             // candidate x
-
-  // Check v*x^2 == u or v*x^2 == -u
-  _ = bn_mont_mul fp vx2 xm xm
-  _ = bn_mont_mul fp vx2 vx2 v
-  if (bn_cmp vx2 u 10) != 0
-    _ = _ec_mod_neg neg_u u m 10
-    if (bn_cmp vx2 neg_u 10) != 0; return 0; end
-    _ = bn_mont_mul fp xm xm c.sqrtm1_m
+fn _bn_from_le (out: i64[], n: i64, le: ptr u8, le_len: i64) -> i64 effects(read,write)
+  _ = bn_zero out n
+  for i in 0..le_len
+    b = le[i]
+    bit_pos = i * 8
+    limb = bit_pos / 28
+    sh = bit_pos - (limb * 28)
+    if limb < n
+      out[limb] = out[limb] | ((b << sh) & _M28)
+      if sh + 8 > 28 && limb + 1 < n
+        out[limb + 1] = out[limb + 1] | (b >> (28 - sh))
+      end
+    end
   end
-
-  _ = bn_mont_mul fp x_pl xm one
-  if (bn_is_zero x_pl 10) != 0 && sign != 0; return 0; end
-  if (x_pl[0] & 1) != sign
-    _ = _ec_mod_neg xm xm m 10
-  end
-
-  _ = bn_copy out.x xm 10
-  _ = bn_copy out.y ym 10
-  _ = bn_copy out.z c.one_m 10
-  _ = bn_mont_mul fp out.t xm ym
   return 1
 end
 
-fn _ed_scalar_mul (c: Ed25519Ctx, out: EdExtPt, s_l: i64[], base: EdExtPt, sc: EcScratch) -> i64 effects(read,write)
-  // Identity point (0, 1, 1, 0) in Montgomery form
-  _ = bn_zero out.x 10
-  _ = bn_copy out.y c.one_m 10
-  _ = bn_copy out.z c.one_m 10
-  _ = bn_zero out.t 10
-  bit = 255
+fn _ed_mod_l_from_le64 (ctx: EdCtx, out: i64[], le64: ptr u8) -> i64 effects(read,write,alloc)
+  lo = array i64 10; hi = array i64 10; sh = array i64 10
+  _ = _bn_from_le lo 10 le64 32
+  _ = _bn_from_le hi 10 (ptr_add le64 32) 32
+  while (bn_cmp lo ctx.fl.mod_l 10) >= 0; _ = bn_sub lo lo ctx.fl.mod_l 10; end
+  while (bn_cmp hi ctx.fl.mod_l 10) >= 0; _ = bn_sub hi hi ctx.fl.mod_l 10; end
+  _ = bn_zero sh 10; sh[0] = 1
+  for b in 0..256
+    c = bn_add sh sh sh 10
+    if c != 0 || (bn_cmp sh ctx.fl.mod_l 10) >= 0; _ = bn_sub sh sh ctx.fl.mod_l 10; end
+  end
+  hi_m = array i64 10; sh_m = array i64 10; prod = array i64 10
+  _ = bn_to_mont ctx.fl hi_m hi
+  _ = bn_to_mont ctx.fl sh_m sh
+  _ = bn_mont_mul ctx.fl prod hi_m sh_m
+  _ = bn_from_mont ctx.fl prod prod
+  _ = _fp_add_m out lo prod ctx.fl.mod_l 10
+  return 0
+end
+
+// Optimal addition chain for `out = x^(2^252 - 3) mod (2^255 - 19)`: 251 squarings + 11 multiplies!
+fn _ed_pow252m3 (ctx: EdCtx, out: i64[], x: i64[]) -> i64 effects(read,write,alloc)
+  p_l = ctx.p_l; tmp = ctx.tmp
+  t = array i64 10; a2 = array i64 10; a4 = array i64 10; a5 = array i64 10
+  a10 = array i64 10; a20 = array i64 10; a40 = array i64 10; a50 = array i64 10
+  a100 = array i64 10; a200 = array i64 10
+
+  _ = _ed_fp_sqr t x p_l tmp
+  _ = _ed_fp_mul a2 t x p_l tmp             // 2^2 - 1
+
+  _ = _ed_fp_sqr t a2 p_l tmp; _ = _ed_fp_sqr t t p_l tmp
+  _ = _ed_fp_mul a4 t a2 p_l tmp            // 2^4 - 1
+
+  _ = _ed_fp_sqr t a4 p_l tmp
+  _ = _ed_fp_mul a5 t x p_l tmp             // 2^5 - 1
+
+  _ = bn_copy t a5 10
+  for k in 0..5; _ = _ed_fp_sqr t t p_l tmp; end
+  _ = _ed_fp_mul a10 t a5 p_l tmp           // 2^10 - 1
+
+  _ = bn_copy t a10 10
+  for k in 0..10; _ = _ed_fp_sqr t t p_l tmp; end
+  _ = _ed_fp_mul a20 t a10 p_l tmp          // 2^20 - 1
+
+  _ = bn_copy t a20 10
+  for k in 0..20; _ = _ed_fp_sqr t t p_l tmp; end
+  _ = _ed_fp_mul a40 t a20 p_l tmp          // 2^40 - 1
+
+  _ = bn_copy t a40 10
+  for k in 0..10; _ = _ed_fp_sqr t t p_l tmp; end
+  _ = _ed_fp_mul a50 t a10 p_l tmp          // 2^50 - 1
+
+  _ = bn_copy t a50 10
+  for k in 0..50; _ = _ed_fp_sqr t t p_l tmp; end
+  _ = _ed_fp_mul a100 t a50 p_l tmp         // 2^100 - 1
+
+  _ = bn_copy t a100 10
+  for k in 0..100; _ = _ed_fp_sqr t t p_l tmp; end
+  _ = _ed_fp_mul a200 t a100 p_l tmp        // 2^200 - 1
+
+  _ = bn_copy t a200 10
+  for k in 0..50; _ = _ed_fp_sqr t t p_l tmp; end
+  _ = _ed_fp_mul t t a50 p_l tmp            // 2^250 - 1
+
+  _ = _ed_fp_sqr t t p_l tmp
+  _ = _ed_fp_sqr t t p_l tmp                // 2^252 - 4
+  _ = _ed_fp_mul out t x p_l tmp            // 2^252 - 3
+  return 0
+end
+
+// Dedicated Ed25519 extended point doubling (`dbl-2008-hwcd`, a = -1): 4M + 4S.
+fn _ed_dbl (ctx: EdCtx, out: EdPoint, p: EdPoint, sc: EcScratch) -> i64 effects(read,write)
+  p_l = ctx.p_l; tmp = ctx.tmp
+  a = sc.t0; b = sc.t1; c = sc.t2; d = sc.t3; e = sc.t4; g = sc.t5; f = sc.t6; h = sc.t7
+  _ = _ed_fp_sqr a p.x p_l tmp
+  _ = _ed_fp_sqr b p.y p_l tmp
+  _ = _ed_fp_sqr c p.z p_l tmp
+  _ = _fp_dbl_m c c p_l 10
+  _ = _fp_neg_m d a p_l 10
+  _ = _fp_add_m e p.x p.y p_l 10
+  _ = _ed_fp_sqr e e p_l tmp
+  _ = _fp_sub_m e e a p_l 10
+  _ = _fp_sub_m e e b p_l 10
+  _ = _fp_add_m g d b p_l 10
+  _ = _fp_sub_m f g c p_l 10
+  _ = _fp_sub_m h d b p_l 10
+  _ = _ed_fp_mul out.x e f p_l tmp
+  _ = _ed_fp_mul out.y g h p_l tmp
+  _ = _ed_fp_mul out.t e h p_l tmp
+  _ = _ed_fp_mul out.z f g p_l tmp
+  return 0
+end
+
+fn _ed_add (ctx: EdCtx, out: EdPoint, p: EdPoint, q: EdPoint, sc: EcScratch) -> i64 effects(read,write)
+  p_l = ctx.p_l; tmp = ctx.tmp
+  a = sc.t0; b = sc.t1; c = sc.t2; d = sc.t3
+  e = sc.t4; f = sc.t5; g = sc.t6; h = sc.t7; t1 = sc.t8; t2 = sc.t9
+
+  _ = _fp_sub_m t1 p.y p.x p_l 10
+  _ = _fp_sub_m t2 q.y q.x p_l 10
+  _ = _ed_fp_mul a t1 t2 p_l tmp
+  _ = _fp_add_m t1 p.y p.x p_l 10
+  _ = _fp_add_m t2 q.y q.x p_l 10
+  _ = _ed_fp_mul b t1 t2 p_l tmp
+  _ = _ed_fp_mul t1 p.t q.t p_l tmp
+  _ = _ed_fp_mul c t1 ctx.d2_l p_l tmp
+  _ = _ed_fp_mul t1 p.z q.z p_l tmp
+  _ = _fp_dbl_m d t1 p_l 10
+  _ = _fp_sub_m e b a p_l 10
+  _ = _fp_sub_m f d c p_l 10
+  _ = _fp_add_m g d c p_l 10
+  _ = _fp_add_m h b a p_l 10
+  _ = _ed_fp_mul out.x e f p_l tmp
+  _ = _ed_fp_mul out.y g h p_l tmp
+  _ = _ed_fp_mul out.t e h p_l tmp
+  _ = _ed_fp_mul out.z f g p_l tmp
+  return 0
+end
+
+fn _ed_madd (ctx: EdCtx, out: EdPoint, p: EdPoint, qx: i64[], qy: i64[], qt: i64[], sc: EcScratch) -> i64 effects(read,write)
+  p_l = ctx.p_l; tmp = ctx.tmp
+  a = sc.t0; b = sc.t1; c = sc.t2; d = sc.t3
+  e = sc.t4; f = sc.t5; g = sc.t6; h = sc.t7; t1 = sc.t8; t2 = sc.t9
+
+  _ = _fp_sub_m t1 p.y p.x p_l 10
+  _ = _fp_sub_m t2 qy qx p_l 10
+  _ = _ed_fp_mul a t1 t2 p_l tmp
+  _ = _fp_add_m t1 p.y p.x p_l 10
+  _ = _fp_add_m t2 qy qx p_l 10
+  _ = _ed_fp_mul b t1 t2 p_l tmp
+  _ = _ed_fp_mul t1 p.t qt p_l tmp
+  _ = _ed_fp_mul c t1 ctx.d2_l p_l tmp
+  _ = _fp_dbl_m d p.z p_l 10
+  _ = _fp_sub_m e b a p_l 10
+  _ = _fp_sub_m f d c p_l 10
+  _ = _fp_add_m g d c p_l 10
+  _ = _fp_add_m h b a p_l 10
+  _ = _ed_fp_mul out.x e f p_l tmp
+  _ = _ed_fp_mul out.y g h p_l tmp
+  _ = _ed_fp_mul out.t e h p_l tmp
+  _ = _ed_fp_mul out.z f g p_l tmp
+  return 0
+end
+
+fn _ed_decode_point (ctx: EdCtx, out: EdPoint, enc: ptr u8) -> i64 effects(read,write,alloc)
+  p_l = ctx.p_l; tmp = ctx.tmp
+  y_bytes = bytes_new 32
+  for i in 0..32; bytes_push_u8 y_bytes enc[i]; end
+  x_sign = (y_bytes[31] >> 7) & 1
+  y_bytes[31] = y_bytes[31] & 0x7F
+
+  y = array i64 10
+  _ = _bn_from_le y 10 (bytes_as_ptr y_bytes) 32
+  if (bn_cmp y p_l 10) >= 0; return 0; end
+
+  y2 = array i64 10; u = array i64 10; v = array i64 10
+  _ = _ed_fp_sqr y2 y p_l tmp
+  _ = _fp_sub_m u y2 ctx.one_l p_l 10
+  _ = _ed_fp_mul v ctx.d_l y2 p_l tmp
+  _ = _fp_add_m v v ctx.one_l p_l 10
+
+  v2 = array i64 10; v3 = array i64 10; v7 = array i64 10; uv7 = array i64 10
+  _ = _ed_fp_sqr v2 v p_l tmp
+  _ = _ed_fp_mul v3 v2 v p_l tmp
+  _ = _ed_fp_sqr v7 v2 p_l tmp
+  _ = _ed_fp_mul v7 v7 v3 p_l tmp
+  _ = _ed_fp_mul uv7 u v7 p_l tmp
+
+  pow_v = array i64 10
+  _ = _ed_pow252m3 ctx pow_v uv7
+
+  x = array i64 10; t1 = array i64 10; chk = array i64 10
+  _ = _ed_fp_mul t1 u v3 p_l tmp
+  _ = _ed_fp_mul x t1 pow_v p_l tmp
+
+  _ = _ed_fp_sqr chk x p_l tmp
+  _ = _ed_fp_mul chk chk v p_l tmp
+  if (_fp_eq chk u 10) == 0
+    _ = _fp_neg_m t1 u p_l 10
+    if (_fp_eq chk t1 10) == 0; return 0; end
+    _ = _ed_fp_mul x x ctx.sq_l p_l tmp
+  end
+
+  if (bn_is_zero x 10) != 0 && x_sign != 0; return 0; end
+  if (x[0] & 1) != x_sign
+    _ = _fp_neg_m x x p_l 10
+  end
+
+  _ = bn_copy out.x x 10
+  _ = bn_copy out.y y 10
+  _ = bn_copy out.z ctx.one_l 10
+  _ = _ed_fp_mul out.t x y p_l tmp
+  return 1
+end
+
+// All 8 canonical Ed25519 small-order (order 1, 2, 4, 8) encodings (8 x 32 = 256 bytes).
+const _ED_SMALL_ORDER = [
+  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+  0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+  0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
+  0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+  0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0xfa,
+  0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+  0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
+  0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+  0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x85
+]
+
+fn _ed_is_small_order (pt32: ptr u8) -> i64 effects(read)
+  found = 0
+  for k in 0..8
+    base = k << 5
+    diff = 0
+    for i in 0..32
+      diff = diff | ((pt32[i] & 255) ^ _ED_SMALL_ORDER[base + i])
+    end
+    eq = ((ushr (diff | (0 - diff)) 63) ^ 1) & 1
+    found = found | eq
+  end
+  return found
+end
+
+// Verify an Ed25519 signature per RFC 8032 §5.1.7 with strict small-order torsion rejection on A and R.
+// Returns 1 if valid, 0 if invalid.
+fn ed25519_verify (pub_p: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i64, sig_p: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
+  if pub_p == 0 || sig_p == 0 || pub_len != 32 || sig_len != 64; return 0; end
+  pp:ptr u8 = pub_p
+  sp:ptr u8 = sig_p
+  // Strictly reject all 8 small-order torsion points on both public key A and commitment R
+  if (_ed_is_small_order pp) != 0 || (_ed_is_small_order sp) != 0; return 0; end
+  ctx = _ed25519_ctx
+  p_l = ctx.p_l; tmp = ctx.tmp
+
+  s_l = array i64 10
+  _ = _bn_from_le s_l 10 (ptr_add sp 32) 32
+  if (bn_cmp s_l ctx.fl.mod_l 10) >= 0; return 0; end
+
+  pt_a = _ed_pt_new
+  pt_r = _ed_pt_new
+  if (_ed_decode_point ctx pt_a pp) == 0; return 0; end
+  if (_ed_decode_point ctx pt_r sp) == 0; return 0; end
+
+  h_in = bytes_new (64 + (if msg_len > 0 then msg_len else 0 end))
+  bytes_push h_in sp 32
+  bytes_push h_in pp 32
+  if msg != 0 && msg_len > 0
+    bytes_push h_in msg msg_len
+  end
+  h_dg = bytes_new 64
+  if (sha512_raw (bytes_as_ptr h_in) (bytes_len h_in) h_dg) != 64; return 0; end
+  k_l = array i64 10
+  _ = _ed_mod_l_from_le64 ctx k_l (bytes_as_ptr h_dg)
+
+  sc = _ec_scratch_new 10
+  na1 = _ed_pt_new
+  _ = _fp_neg_m na1.x pt_a.x p_l 10
+  _ = bn_copy na1.y pt_a.y 10
+  _ = bn_copy na1.z pt_a.z 10
+  _ = _fp_neg_m na1.t pt_a.t p_l 10
+
+  na2 = _ed_pt_new; na3 = _ed_pt_new; na5 = _ed_pt_new; na7 = _ed_pt_new
+  _ = _ed_dbl ctx na2 na1 sc
+  _ = _ed_add ctx na3 na2 na1 sc
+  _ = _ed_add ctx na5 na3 na2 sc
+  _ = _ed_add ctx na7 na5 na2 sc
+  na_tbl = vec_new 4
+  vec_push na_tbl na1; vec_push na_tbl na3; vec_push na_tbl na5; vec_push na_tbl na7
+
+  naf_s = array i64 258
+  naf_k = array i64 258
+  len_s = _ec_wnaf naf_s s_l 10 5 258
+  len_k = _ec_wnaf naf_k k_l 10 4 258
+  top   = if len_s > len_k then len_s else len_k end
+
+  acc = _ed_pt_new
+  _ = _ed_pt_ident ctx acc
+  bx = array i64 10; by = array i64 10; bt = array i64 10
+  neg_pt = _ed_pt_new
+  started = 0
+  bit = top - 1
   while bit >= 0
-    _ = _ed_add c out out out sc
-    if (_ec_bn_get_bit s_l bit) != 0
-      _ = _ed_add c out out base sc
+    if started != 0
+      _ = _ed_dbl ctx acc acc sc
+    end
+    ds = naf_s[bit]
+    if ds != 0
+      negs = if ds < 0 then 1 else 0 end
+      abss = if negs != 0 then (0 - ds) else ds end
+      off  = ((abss - 1) >> 1) * 30
+      for i in 0..10
+        bx[i] = _ED25519_B_WNAF5[off + i]
+        by[i] = _ED25519_B_WNAF5[off + 10 + i]
+        bt[i] = _ED25519_B_WNAF5[off + 20 + i]
+      end
+      if negs != 0
+        _ = _fp_neg_m bx bx p_l 10
+        _ = _fp_neg_m bt bt p_l 10
+      end
+      _ = _ed_madd ctx acc acc bx by bt sc
+      started = 1
+    end
+    dk = naf_k[bit]
+    if dk != 0
+      negk = if dk < 0 then 1 else 0 end
+      absk = if negk != 0 then (0 - dk) else dk end
+      qpt:EdPoint = na_tbl[(absk - 1) >> 1]
+      if negk != 0
+        _ = _fp_neg_m neg_pt.x qpt.x p_l 10
+        _ = bn_copy neg_pt.y qpt.y 10
+        _ = bn_copy neg_pt.z qpt.z 10
+        _ = _fp_neg_m neg_pt.t qpt.t p_l 10
+        _ = _ed_add ctx acc acc neg_pt sc
+      else
+        _ = _ed_add ctx acc acc qpt sc
+      end
+      started = 1
     end
     bit = bit - 1
   end
-  return 0
-end
 
-// Reduce 64-byte little-endian SHA-512 hash modulo L (2^252 + ...) using Horner mod L.
-fn _ed_reduce_le64_mod_l (c: Ed25519Ctx, h64: ptr u8, out_l: i64[]) -> i64 effects(read,write,alloc)
-  m = c.fl.mod_l
-  _ = bn_zero out_l 10
-  b_l = array i64 10
-  _ = bn_zero b_l 10
-  i = 63
-  while i >= 0
-    // out_l = (out_l * 256 + h64[i]) mod L
-    for s in 0..8
-      _ = _ec_mod_add out_l out_l out_l m 10
-    end
-    b_l[0] = h64[i]
-    _ = _ec_mod_add out_l out_l b_l m 10
-    i = i - 1
-  end
-  return 0
-end
-
-// Verify Ed25519 signature (RFC 8032 §5.1.7): 32B public key, 64B signature over `msg`.
-fn ed25519_verify (pub32: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i64, sig64: ptr? u8, sig_len: i64) -> i64 effects(read,write,alloc)
-  if pub32 == 0 || sig64 == 0 || pub_len != 32 || sig_len != 64 || msg_len < 0; return 0; end
-  pk:ptr u8 = pub32
-  sg:ptr u8 = sig64
-  c = _ed25519_ctx
-
-  // Strict s < L (little-endian 32 bytes at sg[32..64])
-  s_be = bytes_new 32
-  for i in 0..32; bytes_push_u8 s_be sg[63 - i]; end
-  s_l = array i64 10
-  _ = bn_from_be s_l 10 (bytes_as_ptr s_be) 32
-  if (bn_cmp s_l c.fl.mod_l 10) >= 0; return 0; end
-
-  a_pt = _ed_pt_new
-  r_pt = _ed_pt_new
-  if (_ed_decode_pt c pk a_pt) == 0; return 0; end
-  if (_ed_decode_pt c sg r_pt) == 0; return 0; end
-
-  // k = SHA-512(R || A || msg) mod L
-  hin = bytes_new (64 + msg_len)
-  bytes_push hin sg 32
-  bytes_push hin pk 32
-  if msg != 0 && msg_len > 0; bytes_push hin msg msg_len; end
-  h64 = bytes_new 64
-  if (sha512_raw (bytes_as_ptr hin) (bytes_len hin) h64) != 64; return 0; end
-  k_l = array i64 10
-  _ = _ed_reduce_le64_mod_l c (bytes_as_ptr h64) k_l
-
-  // Check [s]B == R + [k]A
-  b_pt = _ed_pt_new
-  _ = bn_copy b_pt.x c.bx_m 10
-  _ = bn_copy b_pt.y c.by_m 10
-  _ = bn_copy b_pt.z c.one_m 10
-  _ = bn_copy b_pt.t c.bt_m 10
-
-  sc = _ec_scratch_new 10
-  lhs = _ed_pt_new
-  ka  = _ed_pt_new
-  rhs = _ed_pt_new
-  _ = _ed_scalar_mul c lhs s_l b_pt sc
-  _ = _ed_scalar_mul c ka  k_l a_pt sc
-  _ = _ed_add c rhs r_pt ka sc
-
-  // Compare projective coordinates: X1*Z2 == X2*Z1 and Y1*Z2 == Y2*Z1 (mod p)
-  t1 = array i64 10; t2 = array i64 10
-  _ = bn_mont_mul c.fp t1 lhs.x rhs.z
-  _ = bn_mont_mul c.fp t2 rhs.x lhs.z
-  if (bn_cmp t1 t2 10) != 0; return 0; end
-  _ = bn_mont_mul c.fp t1 lhs.y rhs.z
-  _ = bn_mont_mul c.fp t2 rhs.y lhs.z
-  if (bn_cmp t1 t2 10) != 0; return 0; end
+  rx_z = sc.t0; ry_z = sc.t1
+  _ = _ed_fp_mul rx_z pt_r.x acc.z p_l tmp
+  _ = _ed_fp_mul ry_z pt_r.y acc.z p_l tmp
+  if (_fp_eq acc.x rx_z 10) == 0 || (_fp_eq acc.y ry_z 10) == 0; return 0; end
   return 1
 end
 
-// ---- Inline Unit Tests (RFC 8032 §7.1 Vector 1 + Curve Order Sanity) ----
+// ---- Inline Unit Tests (RFC 8032 Vector 1) ----
 
-test ed25519_rfc8032_vector1_empty_msg
-  // RFC 8032 §7.1 TEST 1 (empty message)
-  pk = _ec_hex_to_bytes "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" 64
-  sg = _ec_hex_to_bytes "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b" 128
-  empty = bytes_new 1
-  assert_eq (ed25519_verify (bytes_as_ptr pk) 32 (bytes_as_ptr empty) 0 (bytes_as_ptr sg) 64) 1
-  // Flip one bit in signature -> must fail!
-  sg[0] = sg[0] ^ 1
-  assert_eq (ed25519_verify (bytes_as_ptr pk) 32 (bytes_as_ptr empty) 0 (bytes_as_ptr sg) 64) 0
+fn _test_hex_byte (c: i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57; return c - 48; end
+  if c >= 97 && c <= 102; return c - 87; end
+  if c >= 65 && c <= 70; return c - 55; end
+  return -1
+end
+
+fn _test_hex_to_bytes (hex: ptr u8, hex_len: i64, out: bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  i = 0
+  while i + 1 < hex_len
+    hi = _test_hex_byte hex[i]
+    lo = _test_hex_byte hex[i + 1]
+    bytes_push_u8 out ((hi << 4) | lo)
+    i = i + 2
+  end
+  return bytes_len out
+end
+
+test ed25519_rfc8032_vector1
+  pub = bytes_new 32
+  sig = bytes_new 64
+  _ = _test_hex_to_bytes "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" 64 pub
+  _ = _test_hex_to_bytes "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b" 128 sig
+  assert_eq (ed25519_verify (bytes_as_ptr pub) 32 0 0 (bytes_as_ptr sig) 64) 1
+  sig[0] = sig[0] ^ 1
+  assert_eq (ed25519_verify (bytes_as_ptr pub) 32 0 0 (bytes_as_ptr sig) 64) 0
 end

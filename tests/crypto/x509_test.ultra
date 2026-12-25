@@ -287,3 +287,51 @@ test webpki_verify_tls13_signature_glue
   msg[0] = msg[0] ^ 0xFF
   assert_eq (server_verifier_verify_tls13_sig v 0x0403 inter_der msg sig) CertificateError.BadSignature
 end
+
+// 13. Regression test: Ed25519 small-order torsion forgery (A = R = (0,1), s = 0) MUST fail with BadSignature
+test x509_reject_ed25519_small_order_forgery
+  // Load real Ed25519 root & leaf DER, then patch root pubkey -> identity (0,1)
+  // and leaf signature -> (R = (0,1), s = 0) which satisfies [0]B == O + [k]O without torsion checks!
+  root_der = _load_pem_cert_der "tests/crypto/fixtures/ed25519_root.pem" 38
+  leaf_der = _load_pem_cert_der "tests/crypto/fixtures/ed25519_leaf.pem" 38
+  err = array i64 1
+  r_orig = x509_parse_der (bytes_as_ptr root_der) (bytes_len root_der) err
+  l_orig = x509_parse_der (bytes_as_ptr leaf_der) (bytes_len leaf_der) err
+  assert r_orig != 0 && l_orig != 0
+  assert_eq r_orig.pub_len 32
+  assert_eq l_orig.sig_len 64
+
+  // Patch root CA public key bytes in DER to identity point (0, 1): [0x01, 0x00, ..., 0x00]
+  root_der[r_orig.pub_off] = 0x01
+  for i in 1..32; root_der[r_orig.pub_off + i] = 0x00; end
+
+  // Patch leaf signature bytes in DER to R = (0, 1), s = 0
+  leaf_der[l_orig.sig_off] = 0x01
+  for i in 1..64; leaf_der[l_orig.sig_off + i] = 0x00; end
+
+  // Direct low-level check: ed25519_verify MUST reject A = R = (0,1), s = 0
+  r_forged = x509_parse_der (bytes_as_ptr root_der) (bytes_len root_der) err
+  l_forged = x509_parse_der (bytes_as_ptr leaf_der) (bytes_len leaf_der) err
+  assert r_forged != 0 && l_forged != 0
+  assert_eq (x509_verify_sig l_forged r_forged) 0
+
+  // ServerVerifier chain check (both default & fn_ref x509_default_verify_sig callback) MUST return BadSignature
+  st = x509_trust_store_new
+  assert_eq (x509_trust_store_add_der st (bytes_as_ptr root_der) (bytes_len root_der)) X509_OK
+  empty = vec_new 1
+  sn = server_name_dns "ed25519.example.org" 19
+
+  v_def = server_verifier_new st
+  assert_eq (server_verifier_verify_server_cert v_def leaf_der empty sn FIX_NOW_VALID) CertificateError.BadSignature
+
+  v_cb = server_verifier_with_sig_cb st (fn_ref x509_default_verify_sig)
+  assert_eq (server_verifier_verify_server_cert v_cb leaf_der empty sn FIX_NOW_VALID) CertificateError.BadSignature
+
+  // TLS 1.3 CertificateVerify (0x0807 Ed25519) with small-order pubkey & forged sig MUST return BadSignature
+  forged_sig = bytes_new 64
+  bytes_push_u8 forged_sig 0x01
+  for i in 1..64; bytes_push_u8 forged_sig 0x00; end
+  msg = bytes_new 4; bytes_push msg "test" 4
+  assert_eq (server_verifier_verify_tls13_sig v_def 0x0807 root_der msg forged_sig) CertificateError.BadSignature
+  assert_eq (server_verifier_verify_tls13_sig v_cb  0x0807 root_der msg forged_sig) CertificateError.BadSignature
+end
