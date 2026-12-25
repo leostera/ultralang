@@ -157,7 +157,62 @@ fn _cl_parse_meta (raw:bytes) -> ClMeta effects(read,write,alloc,trap)
 end
 
 // Render inline Markdown: `code`, **bold**, *italic*, [label](href), with full HTML escaping.
-fn _cl_render_inline (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effects(read,write,alloc,trap)
+// Validate href scheme for Markdown links: allow `/...` (not `//`), `#...`, `https://`,
+// `http://`, `mailto:`, and relative paths with no `:` before the first `/`, `?`, or `#`.
+// Blocks `javascript:`, `vbscript:`, `data:`, control chars, and whitespace-obfuscated schemes.
+fn _cl_is_safe_href (p:ptr u8, start:i64, end_pos:i64) -> i64 effects(read)
+  i = start
+  while i < end_pos && (p[i] & 255) <= 32
+    i = i + 1
+  end
+  e = end_pos
+  while e > i && (p[e - 1] & 255) <= 32
+    e = e - 1
+  end
+  n = e - i
+  if n <= 0; return 0; end
+  k = i
+  while k < e
+    ch = p[k] & 255
+    if ch < 32 || ch == 127; return 0; end
+    k = k + 1
+  end
+  c0 = p[i] & 255
+  if c0 == 35; return 1; end
+  if c0 == 47
+    if n >= 2 && (p[i + 1] & 255) == 47; return 0; end
+    return 1
+  end
+  // Check case-insensitive allowed schemes: https://, http://, mailto:
+  if n >= 8
+    if (_cl_lower (p[i] & 255)) == 104 && (_cl_lower (p[i + 1] & 255)) == 116 && (_cl_lower (p[i + 2] & 255)) == 116 && (_cl_lower (p[i + 3] & 255)) == 112 && (_cl_lower (p[i + 4] & 255)) == 115 && (p[i + 5] & 255) == 58 && (p[i + 6] & 255) == 47 && (p[i + 7] & 255) == 47
+      return 1
+    end
+  end
+  if n >= 7
+    if (_cl_lower (p[i] & 255)) == 104 && (_cl_lower (p[i + 1] & 255)) == 116 && (_cl_lower (p[i + 2] & 255)) == 116 && (_cl_lower (p[i + 3] & 255)) == 112 && (p[i + 4] & 255) == 58 && (p[i + 5] & 255) == 47 && (p[i + 6] & 255) == 47
+      return 1
+    end
+    if (_cl_lower (p[i] & 255)) == 109 && (_cl_lower (p[i + 1] & 255)) == 97 && (_cl_lower (p[i + 2] & 255)) == 105 && (_cl_lower (p[i + 3] & 255)) == 108 && (_cl_lower (p[i + 4] & 255)) == 116 && (_cl_lower (p[i + 5] & 255)) == 111 && (p[i + 6] & 255) == 58
+      return 1
+    end
+  end
+  // Otherwise allow relative URL only if no ':' appears before first '/', '?', or '#'.
+  k = i
+  while k < e
+    ch = p[k] & 255
+    if ch == 58; return 0; end
+    if ch == 47 || ch == 63 || ch == 35; return 1; end
+    k = k + 1
+  end
+  return 1
+end
+
+fn _cl_render_inline_depth (out:bytes, p:ptr u8, start:i64, end_pos:i64, depth:i64) -> i64 effects(read,write,alloc,trap)
+  if depth >= 32
+    html_escape_ptr out (p + start) (end_pos - start)
+    return 0
+  end
   i = start
   while i < end_pos
     c = p[i] & 255
@@ -189,7 +244,7 @@ fn _cl_render_inline (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effect
       end
       if found >= 0
         html_push out "<strong>"
-        _cl_render_inline out p (i + 2) found
+        _cl_render_inline_depth out p (i + 2) found (depth + 1)
         html_push out "</strong>"
         i = found + 2
         continue
@@ -209,7 +264,7 @@ fn _cl_render_inline (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effect
       end
       if found > i + 1
         html_push out "<em>"
-        _cl_render_inline out p (i + 1) found
+        _cl_render_inline_depth out p (i + 1) found (depth + 1)
         html_push out "</em>"
         i = found + 1
         continue
@@ -238,11 +293,15 @@ fn _cl_render_inline (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effect
           k = k + 1
         end
         if rp > rb + 2
-          html_push out "<a href=\""
-          html_escape_ptr out (p + rb + 2) (rp - rb - 2)
-          html_push out "\">"
-          _cl_render_inline out p (i + 1) rb
-          html_push out "</a>"
+          if (_cl_is_safe_href p (rb + 2) rp) != 0
+            html_push out "<a href=\""
+            html_escape_ptr out (p + rb + 2) (rp - rb - 2)
+            html_push out "\">"
+            _cl_render_inline_depth out p (i + 1) rb (depth + 1)
+            html_push out "</a>"
+          else
+            _cl_render_inline_depth out p (i + 1) rb (depth + 1)
+          end
           i = rp + 1
           continue
         end
@@ -254,6 +313,10 @@ fn _cl_render_inline (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effect
     i = i + 1
   end
   return 0
+end
+
+fn _cl_render_inline (out:bytes, p:ptr u8, start:i64, end_pos:i64) -> i64 effects(read,write,alloc,trap)
+  return _cl_render_inline_depth out p start end_pos 0
 end
 
 // Render block-level Markdown body into HTML inside <div class="cl-body">.
@@ -578,6 +641,21 @@ test changelog_gen_parses_markdown_and_escapes_xss
   assert ((_cl_has_substr out "<script>alert(1)</script>") == 0)
   assert ((_cl_has_substr out "cl-code-lang") == 1)
   assert ((_cl_has_substr out "href=\"/changelog.css\"") == 1)
+end
+
+test changelog_gen_blocks_unsafe_link_schemes_and_caps_nesting
+  raw = bytes_new 1024
+  html_push raw "title: XSS Links\nversion: v0.91\ndate: Jan. 1, 2027\nsummary: Safe links.\n---\nBad [js](javascript:alert(1)) [JS](  JaVaScRiPt:alert(2)) [data](data:text/html,hi) [proto](//evil.example/x) Good [https](https://ultra.leostera.dev) [rel](v0.89/) [hash](#top)\n"
+  out = bytes_new 16384
+  n = build_release_page_html out raw
+  assert (n > 200)
+  assert ((_cl_has_substr out "javascript:") == 0)
+  assert ((_cl_has_substr out "JaVaScRiPt:") == 0)
+  assert ((_cl_has_substr out "data:text/html") == 0)
+  assert ((_cl_has_substr out "href=\"//evil.example/x\"") == 0)
+  assert ((_cl_has_substr out "href=\"https://ultra.leostera.dev\"") == 1)
+  assert ((_cl_has_substr out "href=\"v0.89/\"") == 1)
+  assert ((_cl_has_substr out "href=\"#top\"") == 1)
 end
 
 test changelog_gen_emits_index_with_multiple_releases
