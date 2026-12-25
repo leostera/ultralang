@@ -264,12 +264,30 @@ fn _pkg_write_octal (hdr:bytes, off:i64, width:i64, val:i64) -> i64 effects(read
   return 0
 end
 
+fn _pkg_safe_member_path (p:i64, n:i64, max_len:i64, allow_slash:i64) -> i64 effects(read)
+  if p == 0 || n <= 0 || n > max_len; return 0; end
+  c0 = (ptr_read_u8 p 0) & 255
+  if c0 == 47 || c0 == 92; return 0; end // leading '/' or '\'
+  for i in 0..n
+    ch = (ptr_read_u8 p i) & 255
+    if ch == 0 || ch == 10 || ch == 13 || ch == 92 || ch == 58; return 0; end // NUL, LF, CR, '\', ':'
+    if allow_slash == 0 && ch == 47; return 0; end
+    if ch == 46 && i + 1 < n && ((ptr_read_u8 p (i + 1)) & 255) == 46
+      if (i == 0 || ((ptr_read_u8 p (i - 1)) & 255) == 47) && (i + 2 == n || ((ptr_read_u8 p (i + 2)) & 255) == 47)
+        return 0
+      end
+    end
+  end
+  return 1
+end
+
 fn _pkg_tar_entry (out:bytes, name_p:i64, name_l:i64, mode:i64, typeflag:i64, data_p:i64, data_l:i64) -> i64 effects(read,write,alloc)
+  if out == 0 || (_pkg_safe_member_path name_p name_l 99 1) == 0; return -1; end
   eff_l = if data_p != 0 && data_l > 0 then data_l else 0 end
+  if eff_l > 8589934591; return -2; end // max 11-digit octal (8 GiB - 1)
   hdr = bytes_new 512
   _pkg_zeros hdr 512
-  nl = if name_l > 99 then 99 else name_l end
-  for i in 0..nl
+  for i in 0..name_l
     hdr[i] = (ptr_read_u8 name_p i) & 255
   end
   _pkg_write_octal hdr 100 8 mode
@@ -339,7 +357,9 @@ fn pkg_ar_init (out:bytes) -> i64 effects(read,write,alloc)
 end
 
 fn pkg_ar_add (out:bytes, name_p:i64, name_l:i64, data_p:i64, data_l:i64) -> i64 effects(read,write,alloc)
+  if out == 0 || (_pkg_safe_member_path name_p name_l 16 0) == 0; return -1; end
   eff_l = if data_p != 0 && data_l > 0 then data_l else 0 end
+  if eff_l > 9999999999; return -2; end // max 10 decimal digits in ar header
   _pkg_push_padded_ascii out name_p name_l 16
   _pkg_push_padded_dec out 1735100000 12
   _pkg_push_padded_dec out 0 6
@@ -363,7 +383,9 @@ fn _pkg_push_hex8 (out:bytes, v:i64) -> i64 effects(read,write,alloc)
 end
 
 fn pkg_cpio_add_file (out:bytes, ino:i64, name_p:i64, name_l:i64, mode:i64, data_p:i64, data_l:i64) -> i64 effects(read,write,alloc)
+  if out == 0 || (_pkg_safe_member_path name_p name_l 4096 1) == 0; return -1; end
   eff_l = if data_p != 0 && data_l > 0 then data_l else 0 end
+  if eff_l > 4294967295; return -2; end // max 8 hex digits in SVR4 newc cpio header
   bytes_push out "070701" 6
   _pkg_push_hex8 out ino
   _pkg_push_hex8 out mode
@@ -409,9 +431,10 @@ fn pkg_zip_new () -> PkgZip effects(read,write,alloc)
 end
 
 fn pkg_zip_add_file (z:PkgZip, name_p:i64, name_l:i64, data_p:i64, data_l:i64) -> i64 effects(read,write,alloc)
-  if z == 0 || name_p == 0 || name_l <= 0; return -1; end
+  if z == 0 || (_pkg_safe_member_path name_p name_l 65535 1) == 0; return -1; end
   eff_l = if data_p != 0 && data_l > 0 then data_l else 0 end
   off = bytes_len z.data
+  if eff_l > 4294967295 || off > 4294967295 || z.count >= 65535; return -2; end
   crc = if eff_l > 0 then (pkg_crc32 data_p eff_l) else 0 end
   // Local File Header (30 B + name)
   _pkg_u32_le z.data 0x04034B50
@@ -455,6 +478,7 @@ fn pkg_zip_finish (z:PkgZip, out:bytes) -> i64 effects(read,write,alloc)
   bytes_clear out
   cd_off = bytes_len z.data
   cd_sz  = bytes_len z.cdir
+  if cd_off > 4294967295 || cd_sz > 4294967295 || z.count > 65535; return -2; end
   bytes_push out (bytes_ptr z.data) cd_off
   bytes_push out (bytes_ptr z.cdir) cd_sz
   // End of Central Directory (22 B)
@@ -483,15 +507,28 @@ fn _pkg_load_icon_png (spec:PkgSpec) -> bytes effects(read,write,alloc,io)
   return pkg_default_icon_png 128
 end
 
+fn _pkg_push_single_line (out:bytes, p:i64, n:i64) -> i64 effects(read,write,alloc)
+  if p == 0 || n <= 0; return 0; end
+  for i in 0..n
+    ch = (ptr_read_u8 p i) & 255
+    if ch == 10 || ch == 13
+      bytes_push_u8 out 32
+    elif ch >= 32 && ch != 127
+      bytes_push_u8 out ch
+    end
+  end
+  return 0
+end
+
 fn _pkg_desktop_entry (spec:PkgSpec, exec_full_p:i64, exec_full_l:i64) -> bytes effects(read,write,alloc)
   out = bytes_new 512
   bytes_push out "[Desktop Entry]\nType=Application\nVersion=1.0\n"
-  bytes_push out "Name="; bytes_push out (bytes_ptr spec.display_name) (bytes_len spec.display_name); bytes_push_u8 out 10
-  bytes_push out "Comment="; bytes_push out (bytes_ptr spec.description) (bytes_len spec.description); bytes_push_u8 out 10
-  bytes_push out "Exec="; bytes_push out exec_full_p exec_full_l; bytes_push_u8 out 10
-  bytes_push out "Icon="; bytes_push out (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id); bytes_push_u8 out 10
+  bytes_push out "Name="; _pkg_push_single_line out (bytes_ptr spec.display_name) (bytes_len spec.display_name); bytes_push_u8 out 10
+  bytes_push out "Comment="; _pkg_push_single_line out (bytes_ptr spec.description) (bytes_len spec.description); bytes_push_u8 out 10
+  bytes_push out "Exec="; _pkg_push_single_line out exec_full_p exec_full_l; bytes_push_u8 out 10
+  bytes_push out "Icon="; _pkg_push_single_line out (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id); bytes_push_u8 out 10
   bytes_push out "Terminal=false\nCategories=Development;\n"
-  bytes_push out "StartupWMClass="; bytes_push out (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id); bytes_push_u8 out 10
+  bytes_push out "StartupWMClass="; _pkg_push_single_line out (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id); bytes_push_u8 out 10
   return out
 end
 
@@ -516,15 +553,33 @@ fn _pkg_safe_name (b:bytes) -> i64 effects(read)
   if b == 0; return 0; end
   n = bytes_len b
   if n <= 0 || n > 128; return 0; end
+  c0 = (b[0]) & 255
+  if c0 == 46 || c0 == 45; return 0; end // disallow leading '.' or '-'
   prev = 0
   for i in 0..n
     ch = (b[i]) & 255
-    if ch == 47 || ch == 92 || ch == 0 || ch == 10 || ch == 13; return 0; end
+    ok = if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 46 || ch == 45 || ch == 95 || ch == 43 then 1 else 0 end
+    if ok == 0; return 0; end
     if prev == 46 && ch == 46; return 0; end
     prev = ch
   end
-  if n == 1 && ((b[0]) & 255) == 46; return 0; end
   return 1
+end
+
+fn _pkg_push_msi_sql_ps_dq (out:bytes, p:i64, n:i64) -> i64 effects(read,write,alloc)
+  if p == 0 || n <= 0; return 0; end
+  for i in 0..n
+    ch = (ptr_read_u8 p i) & 255
+    if ch == 39
+      bytes_push out "''" 2
+    elif ch == 34 || ch == 36 || ch == 96
+      bytes_push_u8 out 96
+      bytes_push_u8 out ch
+    elif ch >= 32 && ch != 127
+      bytes_push_u8 out ch
+    end
+  end
+  return 0
 end
 
 fn _pkg_push_xml_esc (out:bytes, p:i64, n:i64) -> i64 effects(read,write,alloc)
@@ -561,7 +616,7 @@ fn _pkg_push_sh_q (cmd:bytes, p:i64, n:i64) -> i64 effects(read,write,alloc)
     ch = (ptr_read_u8 p i) & 255
     if ch == 39
       bytes_push cmd "'\\''" 4
-    else
+    elif ch != 0
       bytes_push_u8 cmd ch
     end
   end
@@ -591,12 +646,12 @@ fn pkg_build_deb (spec:PkgSpec, out_path_p:i64, out_path_l:i64) -> i64 effects(r
   darch:bytes = _pkg_deb_arch spec.arch
   ctrl = bytes_new 512
   bytes_push ctrl "Package: "; bytes_push ctrl (bytes_ptr spec.pkg_name) (bytes_len spec.pkg_name); bytes_push_u8 ctrl 10
-  bytes_push ctrl "Version: "; bytes_push ctrl (bytes_ptr spec.version) (bytes_len spec.version); bytes_push_u8 ctrl 10
+  bytes_push ctrl "Version: "; _pkg_push_single_line ctrl (bytes_ptr spec.version) (bytes_len spec.version); bytes_push_u8 ctrl 10
   bytes_push ctrl "Section: devel\nPriority: optional\n"
   bytes_push ctrl "Architecture: "; bytes_push ctrl (bytes_ptr darch) (bytes_len darch); bytes_push_u8 ctrl 10
   bytes_push ctrl "Installed-Size: "; bytes_push_i64 ctrl inst_kb; bytes_push_u8 ctrl 10
-  bytes_push ctrl "Maintainer: "; bytes_push ctrl (bytes_ptr spec.maintainer) (bytes_len spec.maintainer); bytes_push_u8 ctrl 10
-  bytes_push ctrl "Description: "; bytes_push ctrl (bytes_ptr spec.description) (bytes_len spec.description); bytes_push_u8 ctrl 10
+  bytes_push ctrl "Maintainer: "; _pkg_push_single_line ctrl (bytes_ptr spec.maintainer) (bytes_len spec.maintainer); bytes_push_u8 ctrl 10
+  bytes_push ctrl "Description: "; _pkg_push_single_line ctrl (bytes_ptr spec.description) (bytes_len spec.description); bytes_push_u8 ctrl 10
 
   // control.tar.gz
   ctar = bytes_new 2048
@@ -630,7 +685,7 @@ fn pkg_build_deb (spec:PkgSpec, out_path_p:i64, out_path_l:i64) -> i64 effects(r
   bytes_push p_ico "./usr/share/icons/hicolor/128x128/apps/"
   bytes_push p_ico (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id)
   bytes_push p_ico ".png"
-  pkg_tar_add_file dtar (bytes_ptr p_ico) (bytes_len p_ico) 0x1A4 (bytes_ptr icon_b) (bytes_len icon_b)
+  if (pkg_tar_add_file dtar (bytes_ptr p_ico) (bytes_len p_ico) 0x1A4 (bytes_ptr icon_b) (bytes_len icon_b)) != 0; return -1; end
   pkg_tar_finish dtar
   dtargz = bytes_new ((bytes_len dtar) + 128)
   pkg_gzip_stored dtar dtargz
@@ -1186,10 +1241,10 @@ fn pkg_build_msi (spec:PkgSpec, out_path_p:i64, out_path_l:i64, err_out:bytes) -
   bytes_push ps "  \"CREATE TABLE ${bt}AdminExecuteSequence${bt} (${bt}Action${bt} CHAR(72) NOT NULL, ${bt}Condition${bt} CHAR(255), ${bt}Sequence${bt} SHORT PRIMARY KEY ${bt}Action${bt})\",\r\n"
   bytes_push ps "  \"INSERT INTO ${bt}Property${bt} (${bt}Property${bt},${bt}Value${bt}) VALUES (${sq}ProductCode${sq},${sq}{11111111-2222-3333-4444-555555555555}${sq})\",\r\n"
   bytes_push ps "  \"INSERT INTO ${bt}Property${bt} (${bt}Property${bt},${bt}Value${bt}) VALUES (${sq}ProductName${sq},${sq}"
-  bytes_push ps (bytes_ptr spec.display_name) (bytes_len spec.display_name)
+  _pkg_push_msi_sql_ps_dq ps (bytes_ptr spec.display_name) (bytes_len spec.display_name)
   bytes_push ps "${sq})\",\r\n"
   bytes_push ps "  \"INSERT INTO ${bt}Property${bt} (${bt}Property${bt},${bt}Value${bt}) VALUES (${sq}ProductVersion${sq},${sq}"
-  bytes_push ps (bytes_ptr spec.version) (bytes_len spec.version)
+  _pkg_push_msi_sql_ps_dq ps (bytes_ptr spec.version) (bytes_len spec.version)
   bytes_push ps "${sq})\",\r\n"
   bytes_push ps "  \"INSERT INTO ${bt}Property${bt} (${bt}Property${bt},${bt}Value${bt}) VALUES (${sq}Manufacturer${sq},${sq}UltraLang${sq})\",\r\n"
   bytes_push ps "  \"INSERT INTO ${bt}Property${bt} (${bt}Property${bt},${bt}Value${bt}) VALUES (${sq}ProductLanguage${sq},${sq}1033${sq})\",\r\n"
@@ -1199,7 +1254,7 @@ fn pkg_build_msi (spec:PkgSpec, out_path_p:i64, out_path_l:i64, err_out:bytes) -
   bytes_push ps "  \"INSERT INTO ${bt}Component${bt} (${bt}Component${bt},${bt}ComponentId${bt},${bt}Directory_${bt},${bt}Attributes${bt},${bt}Condition${bt},${bt}KeyPath${bt}) VALUES (${sq}MainComp${sq},${sq}{22222222-3333-4444-5555-666666666666}${sq},${sq}INSTALLDIR${sq},256,NULL,${sq}FileMain${sq})\",\r\n"
   bytes_push ps "  \"INSERT INTO ${bt}FeatureComponents${bt} (${bt}Feature_${bt},${bt}Component_${bt}) VALUES (${sq}MainFeature${sq},${sq}MainComp${sq})\",\r\n"
   bytes_push ps "  \"INSERT INTO ${bt}File${bt} (${bt}File${bt},${bt}Component_${bt},${bt}FileName${bt},${bt}FileSize${bt},${bt}Version${bt},${bt}Language${bt},${bt}Attributes${bt},${bt}Sequence${bt}) VALUES (${sq}FileMain${sq},${sq}MainComp${sq},${sq}app.exe|"
-  bytes_push ps (bytes_ptr exe_fn) (bytes_len exe_fn)
+  _pkg_push_msi_sql_ps_dq ps (bytes_ptr exe_fn) (bytes_len exe_fn)
   bytes_push ps "${sq},"
   bytes_push_i64 ps (bytes_len bin_b)
   bytes_push ps ",NULL,NULL,16384,1)\",\r\n"
