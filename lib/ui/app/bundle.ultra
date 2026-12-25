@@ -1071,7 +1071,7 @@ end
 // to any little-endian ELF64 executable without modifying `PT_LOAD` or runtime virtual addresses.
 // Readable via `readelf -n` and `readelf -S`. Returns total output size (> 0) or <= 0 on invalid ELF64.
 fn ui_elf_append_app_note (elf_in:bytes, app_id_p:i64, app_id_l:i64, ver_p:i64, ver_l:i64, name_p:i64, name_l:i64, out_elf:bytes) -> i64 effects(read,write,alloc)
-  if elf_in == 0 || out_elf == 0; return -1; end
+  if elf_in == 0 || out_elf == 0 || elf_in == out_elf; return -1; end
   n = bytes_len elf_in
   if n < 64; return -1; end
   // Verify ELF64 little-endian magic: \x7fELF, class=2 (64-bit), data=1 (LE)
@@ -1113,7 +1113,8 @@ fn ui_elf_append_app_note (elf_in:bytes, app_id_p:i64, app_id_l:i64, ver_p:i64, 
   e_shnum     = __ubnd_read_le16 elf_in 60
   e_shstrndx  = __ubnd_read_le16 elf_in 62
 
-  if e_shoff == 0 || e_shnum == 0 || e_shentsize != 64 || (e_shoff + e_shnum * 64) > n
+  sh_ok = if e_shoff >= 64 && e_shoff <= n && e_shnum > 0 && e_shnum < 0xFEFE && e_shentsize == 64 && (e_shnum * 64) <= (n - e_shoff) then 1 else 0 end
+  if sh_ok == 0
     // Fresh minimal section header table: [NULL, .note.ultralang, .shstrtab]
     shstr_off = bytes_len out_elf
     bytes_push_u8 out_elf 0
@@ -1155,13 +1156,20 @@ fn ui_elf_append_app_note (elf_in:bytes, app_id_p:i64, app_id_l:i64, ver_p:i64, 
     __ubnd_patch_le16 out_elf 60 3
     __ubnd_patch_le16 out_elf 62 2
   else
-    // Extend existing section header table + copy/grow existing .shstrtab
-    old_str_sh = e_shoff + e_shstrndx * 64
-    old_str_off = if e_shstrndx < e_shnum then (__ubnd_read_le64 elf_in (old_str_sh + 24)) else 0 end
-    old_str_sz  = if e_shstrndx < e_shnum then (__ubnd_read_le64 elf_in (old_str_sh + 32)) else 0 end
+    // Extend existing section header table + copy/grow existing .shstrtab (never mutating Shdr 0)
+    has_shstr = if e_shstrndx > 0 && e_shstrndx < e_shnum then 1 else 0 end
+    old_str_sh = if has_shstr != 0 then (e_shoff + e_shstrndx * 64) else 0 end
+    old_str_ty = if has_shstr != 0 then (__ubnd_read_le32 elf_in (old_str_sh + 4)) else 0 end
+    if old_str_ty != 3; has_shstr = 0; end
+    old_str_off = if has_shstr != 0 then (__ubnd_read_le64 elf_in (old_str_sh + 24)) else 0 end
+    old_str_sz  = if has_shstr != 0 then (__ubnd_read_le64 elf_in (old_str_sh + 32)) else 0 end
     new_str_off = bytes_len out_elf
-    if old_str_off > 0 && old_str_sz > 0 && (old_str_off + old_str_sz) <= n
+    if has_shstr != 0 && old_str_off >= 0 && old_str_sz > 0 && old_str_off <= n && old_str_sz <= (n - old_str_off)
       bytes_push out_elf ((bytes_ptr elf_in) + old_str_off) old_str_sz
+      if ((elf_in[old_str_off + old_str_sz - 1]) & 255) != 0
+        bytes_push_u8 out_elf 0
+        old_str_sz += 1
+      end
     else
       bytes_push_u8 out_elf 0
       old_str_sz = 1
@@ -1169,12 +1177,18 @@ fn ui_elf_append_app_note (elf_in:bytes, app_id_p:i64, app_id_l:i64, ver_p:i64, 
     note_name_off = old_str_sz
     bytes_push out_elf ".note.ultralang" 15
     bytes_push_u8 out_elf 0
+    shstr_name_off = 0
+    if has_shstr == 0
+      shstr_name_off = (bytes_len out_elf) - new_str_off
+      bytes_push out_elf ".shstrtab" 9
+      bytes_push_u8 out_elf 0
+    end
     new_str_sz = (bytes_len out_elf) - new_str_off
 
     while ((bytes_len out_elf) & 7) != 0; bytes_push_u8 out_elf 0; end
     new_shoff = bytes_len out_elf
     bytes_push out_elf ((bytes_ptr elf_in) + e_shoff) (e_shnum * 64)
-    if e_shstrndx < e_shnum
+    if has_shstr != 0
       __ubnd_patch_le64 out_elf (new_shoff + e_shstrndx * 64 + 24) new_str_off
       __ubnd_patch_le64 out_elf (new_shoff + e_shstrndx * 64 + 32) new_str_sz
     end
@@ -1189,9 +1203,25 @@ fn ui_elf_append_app_note (elf_in:bytes, app_id_p:i64, app_id_l:i64, ver_p:i64, 
     __ubnd_push_le32 out_elf 0
     __ubnd_push_le64 out_elf 4
     __ubnd_push_le64 out_elf 0
+    new_shnum = e_shnum + 1
+    if has_shstr == 0
+      // Append fresh SHT_STRTAB section header without corrupting Shdr 0 (SHT_NULL)
+      __ubnd_push_le32 out_elf shstr_name_off
+      __ubnd_push_le32 out_elf 3
+      __ubnd_push_le64 out_elf 0
+      __ubnd_push_le64 out_elf 0
+      __ubnd_push_le64 out_elf new_str_off
+      __ubnd_push_le64 out_elf new_str_sz
+      __ubnd_push_le32 out_elf 0
+      __ubnd_push_le32 out_elf 0
+      __ubnd_push_le64 out_elf 1
+      __ubnd_push_le64 out_elf 0
+      __ubnd_patch_le16 out_elf 62 new_shnum
+      new_shnum += 1
+    end
 
     __ubnd_patch_le64 out_elf 40 new_shoff
-    __ubnd_patch_le16 out_elf 60 (e_shnum + 1)
+    __ubnd_patch_le16 out_elf 60 new_shnum
   end
   return bytes_len out_elf
 end
