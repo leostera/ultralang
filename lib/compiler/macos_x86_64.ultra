@@ -105,11 +105,11 @@ fn _mx64_mmap_anon (code:bytes, size) effects(read,write,alloc)
 // 2. macOS x86-64 Mach-O 64-bit Executable Builders (+ Inline SHA-256 CodeSig)
 // =============================================================================
 
-fn _mx64_append_codesig (out_buf:bytes, text_size) effects(read,write,alloc)
+fn _mx64_append_codesig_ex (out_buf:bytes, code_limit, exec_seg_limit) effects(read,write,alloc)
   ident_off = 88
   ident_len = 6
   hash_off = ident_off + ident_len
-  n_code_slots = (text_size + 4095) >> 12
+  n_code_slots = (code_limit + 4095) >> 12
   cd_len = hash_off + (n_code_slots << 5)
   sig_size = 20 + cd_len
 
@@ -118,7 +118,7 @@ fn _mx64_append_codesig (out_buf:bytes, text_size) effects(read,write,alloc)
   base_ptr = bytes_ptr out_buf
   for slot in 0..n_code_slots
     p_off = slot << 12
-    rem = text_size - p_off
+    rem = code_limit - p_off
     p_len = if rem > 4096 then 4096 else rem end
     sha256_hash (base_ptr + p_off) p_len hashes
   end
@@ -139,7 +139,7 @@ fn _mx64_append_codesig (out_buf:bytes, text_size) effects(read,write,alloc)
   _mx64_u32_be out_buf ident_off        // identOffset (88)
   _mx64_u32_be out_buf 0                // nSpecialSlots
   _mx64_u32_be out_buf n_code_slots     // nCodeSlots
-  _mx64_u32_be out_buf text_size        // codeLimit
+  _mx64_u32_be out_buf code_limit       // codeLimit
   bytes_push_u8 out_buf 32              // hashSize (SHA-256 = 32)
   bytes_push_u8 out_buf 2               // hashType (CS_HASHTYPE_SHA256 = 2)
   bytes_push_u8 out_buf 0               // platform
@@ -150,7 +150,7 @@ fn _mx64_append_codesig (out_buf:bytes, text_size) effects(read,write,alloc)
   _mx64_u32_be out_buf 0                // spare3
   _mx64_u64_be out_buf 0                // codeLimit64
   _mx64_u64_be out_buf 0                // execSegBase
-  _mx64_u64_be out_buf text_size        // execSegLimit
+  _mx64_u64_be out_buf exec_seg_limit   // execSegLimit
   _mx64_u64_be out_buf 1                // execSegFlags (CS_EXECSEG_MAIN_BINARY)
 
   // Identifier ("ultra\0", 6 bytes) + SHA-256 page hashes
@@ -158,6 +158,9 @@ fn _mx64_append_codesig (out_buf:bytes, text_size) effects(read,write,alloc)
   bytes_push_u8 out_buf 0
   bytes_push out_buf hashes
   return sig_size
+
+fn _mx64_append_codesig (out_buf:bytes, text_size) effects(read,write,alloc)
+  return _mx64_append_codesig_ex out_buf text_size text_size
 
 // Emits a complete, ad-hoc signed macOS x86-64 Mach-O 64-bit executable (`LC_MAIN`,
 // `CPU_TYPE_X86_64 = 0x01000007`, `CPU_SUBTYPE_X86_64_ALL = 3`, 16KB aligned for
@@ -352,6 +355,289 @@ fn macho_build_x86_64_exe_ex (code_buf:bytes, data_buf:bytes, with_cb_data, out_
 
 fn macho_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) effects(read,write,alloc)
   return macho_build_x86_64_exe_ex code_buf data_buf 0 out_buf
+
+// Emits a dynamic, ad-hoc signed macOS x86-64 Mach-O 64-bit executable with
+// `LC_DYLD_CHAINED_FIXUPS` binding `_pthread_create`, `_pthread_join`, `_dlopen`,
+// `_dlsym`, and `_dlclose` from `/usr/lib/libSystem.B.dylib` into `__DATA_CONST,__got`,
+// plus a 16 KiB zero-fill `__DATA,__bss` segment for W^X `ffi_callback_ref`.
+fn macho_build_x86_64_exe_dyn (code_buf:bytes, data_buf:bytes, out_buf:bytes) effects(read,write,alloc)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  bytes_clear out_buf
+
+  page_size = 16384
+  text_off = 1024
+  vm_base = 0x100000000
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  nsects = if data_len > 0 then 2 else 1 end
+
+  text_end = text_off + code_len + data_len
+  text_size = ((text_end + 16383) >> 14) << 14
+  if text_size < page_size
+    text_size = page_size
+  end
+
+  got_size = page_size
+  cb_data_size = page_size
+  linkedit_off = text_size + got_size
+  fixups_size = 160
+  sig_off = linkedit_off + fixups_size
+
+  n_code_slots = (sig_off + 4095) >> 12
+  sig_size = 20 + 88 + 6 + (n_code_slots << 5)
+  linkedit_filesz = fixups_size + sig_size
+  linkedit_vmsize = ((linkedit_filesz + 16383) >> 14) << 14
+  if linkedit_vmsize < page_size
+    linkedit_vmsize = page_size
+  end
+
+  text_cmdsize = 72 + (80 * nsects)
+  sizeofcmds = 72 + text_cmdsize + 152 + 152 + 72 + 16 + 32 + 56 + 24 + 24 + 16
+
+  // --- mach_header_64 (32 bytes) ---
+  _mx64_u32_le out_buf 0xfeedfacf       // MH_MAGIC_64
+  _mx64_u32_le out_buf 0x01000007       // CPU_TYPE_X86_64
+  _mx64_u32_le out_buf 3                // CPU_SUBTYPE_X86_64_ALL
+  _mx64_u32_le out_buf 2                // MH_EXECUTE
+  _mx64_u32_le out_buf 11               // ncmds
+  _mx64_u32_le out_buf sizeofcmds
+  _mx64_u32_le out_buf 0x00200085       // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+  _mx64_u32_le out_buf 0
+
+  // --- LC_SEGMENT_64 __PAGEZERO ---
+  _mx64_u32_le out_buf 0x19
+  _mx64_u32_le out_buf 72
+  _mx64_fixed16 out_buf "__PAGEZERO" 10
+  _mx64_u64_le out_buf 0
+  _mx64_u64_le out_buf vm_base
+  _mx64_u64_le out_buf 0
+  _mx64_u64_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+
+  // --- LC_SEGMENT_64 __TEXT ---
+  _mx64_u32_le out_buf 0x19
+  _mx64_u32_le out_buf text_cmdsize
+  _mx64_fixed16 out_buf "__TEXT" 6
+  _mx64_u64_le out_buf vm_base
+  _mx64_u64_le out_buf text_size
+  _mx64_u64_le out_buf 0
+  _mx64_u64_le out_buf text_size
+  _mx64_u32_le out_buf 5
+  _mx64_u32_le out_buf 5
+  _mx64_u32_le out_buf nsects
+  _mx64_u32_le out_buf 0
+
+  _mx64_fixed16 out_buf "__text" 6
+  _mx64_fixed16 out_buf "__TEXT" 6
+  _mx64_u64_le out_buf (vm_base + text_off)
+  _mx64_u64_le out_buf code_len
+  _mx64_u32_le out_buf text_off
+  _mx64_u32_le out_buf 4
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0x80000400
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+
+  if data_len > 0
+    _mx64_fixed16 out_buf "__const" 7
+    _mx64_fixed16 out_buf "__TEXT" 6
+    _mx64_u64_le out_buf (vm_base + text_off + code_len)
+    _mx64_u64_le out_buf data_len
+    _mx64_u32_le out_buf (text_off + code_len)
+    _mx64_u32_le out_buf 3
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+  end
+
+  // --- LC_SEGMENT_64 __DATA_CONST (__got, 5 chained-fixup pointers) ---
+  _mx64_u32_le out_buf 0x19
+  _mx64_u32_le out_buf 152
+  _mx64_fixed16 out_buf "__DATA_CONST" 12
+  _mx64_u64_le out_buf (vm_base + text_size)
+  _mx64_u64_le out_buf got_size
+  _mx64_u64_le out_buf text_size
+  _mx64_u64_le out_buf got_size
+  _mx64_u32_le out_buf 3
+  _mx64_u32_le out_buf 3
+  _mx64_u32_le out_buf 1
+  _mx64_u32_le out_buf 16
+
+  _mx64_fixed16 out_buf "__got" 5
+  _mx64_fixed16 out_buf "__DATA_CONST" 12
+  _mx64_u64_le out_buf (vm_base + text_size)
+  _mx64_u64_le out_buf 40
+  _mx64_u32_le out_buf text_size
+  _mx64_u32_le out_buf 3
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 6
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+
+  // --- LC_SEGMENT_64 __DATA (__bss, 16 KiB zero-fill for W^X callbacks) ---
+  _mx64_u32_le out_buf 0x19
+  _mx64_u32_le out_buf 152
+  _mx64_fixed16 out_buf "__DATA" 6
+  _mx64_u64_le out_buf (vm_base + text_size + got_size)
+  _mx64_u64_le out_buf cb_data_size
+  _mx64_u64_le out_buf linkedit_off
+  _mx64_u64_le out_buf 0
+  _mx64_u32_le out_buf 3
+  _mx64_u32_le out_buf 3
+  _mx64_u32_le out_buf 1
+  _mx64_u32_le out_buf 0
+
+  _mx64_fixed16 out_buf "__bss" 5
+  _mx64_fixed16 out_buf "__DATA" 6
+  _mx64_u64_le out_buf (vm_base + text_size + got_size)
+  _mx64_u64_le out_buf cb_data_size
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 4
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 1
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+
+  // --- LC_SEGMENT_64 __LINKEDIT ---
+  _mx64_u32_le out_buf 0x19
+  _mx64_u32_le out_buf 72
+  _mx64_fixed16 out_buf "__LINKEDIT" 10
+  _mx64_u64_le out_buf (vm_base + text_size + got_size + cb_data_size)
+  _mx64_u64_le out_buf linkedit_vmsize
+  _mx64_u64_le out_buf linkedit_off
+  _mx64_u64_le out_buf linkedit_filesz
+  _mx64_u32_le out_buf 1
+  _mx64_u32_le out_buf 1
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0
+
+  // --- LC_DYLD_CHAINED_FIXUPS ---
+  _mx64_u32_le out_buf 0x80000034
+  _mx64_u32_le out_buf 16
+  _mx64_u32_le out_buf linkedit_off
+  _mx64_u32_le out_buf fixups_size
+
+  // --- LC_LOAD_DYLINKER ---
+  _mx64_u32_le out_buf 0x0e
+  _mx64_u32_le out_buf 32
+  _mx64_u32_le out_buf 12
+  bytes_push out_buf "/usr/lib/dyld" 13
+  _mx64_zeros out_buf 7
+
+  // --- LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib) ---
+  _mx64_u32_le out_buf 0x0c
+  _mx64_u32_le out_buf 56
+  _mx64_u32_le out_buf 24
+  _mx64_u32_le out_buf 2
+  _mx64_u32_le out_buf 0x054f0000
+  _mx64_u32_le out_buf 0x00010000
+  bytes_push out_buf "/usr/lib/libSystem.B.dylib" 26
+  _mx64_zeros out_buf 6
+
+  // --- LC_BUILD_VERSION (macOS 14.0) ---
+  _mx64_u32_le out_buf 0x32
+  _mx64_u32_le out_buf 24
+  _mx64_u32_le out_buf 1
+  _mx64_u32_le out_buf 0x000e0000
+  _mx64_u32_le out_buf 0x000e0000
+  _mx64_u32_le out_buf 0
+
+  // --- LC_MAIN ---
+  _mx64_u32_le out_buf 0x80000028
+  _mx64_u32_le out_buf 24
+  _mx64_u64_le out_buf text_off
+  _mx64_u64_le out_buf 0
+
+  // --- LC_CODE_SIGNATURE ---
+  _mx64_u32_le out_buf 0x1d
+  _mx64_u32_le out_buf 16
+  _mx64_u32_le out_buf sig_off
+  _mx64_u32_le out_buf sig_size
+
+  // Pad headers to text_off (1024), emit __text + __const, pad to text_size
+  _mx64_zeros out_buf (text_off - (bytes_len out_buf))
+  if code_len > 0
+    bytes_push out_buf code_buf
+  end
+  if data_len > 0
+    bytes_push out_buf data_buf
+  end
+  _mx64_zeros out_buf (text_size - (bytes_len out_buf))
+
+  // __DATA_CONST,__got: 5 chained-bind 64-bit slots (stride=4, next=2 => +8 B)
+  _mx64_u32_le out_buf 0
+  _mx64_u32_le out_buf 0x80100000
+  _mx64_u32_le out_buf 1
+  _mx64_u32_le out_buf 0x80100000
+  _mx64_u32_le out_buf 2
+  _mx64_u32_le out_buf 0x80100000
+  _mx64_u32_le out_buf 3
+  _mx64_u32_le out_buf 0x80100000
+  _mx64_u32_le out_buf 4
+  _mx64_u32_le out_buf 0x80000000
+  _mx64_zeros out_buf (got_size - 40)
+
+  // __LINKEDIT: dyld_chained_fixups_header (160 B; page_size=0x1000, ptr_fmt=6)
+  _mx64_u32_le out_buf 0                // fixups_version = 0
+  _mx64_u32_le out_buf 32               // starts_offset
+  _mx64_u32_le out_buf 80               // imports_offset
+  _mx64_u32_le out_buf 100              // symbols_offset (80 + 5*4)
+  _mx64_u32_le out_buf 5                // imports_count
+  _mx64_u32_le out_buf 1                // DYLD_CHAINED_IMPORT
+  _mx64_u32_le out_buf 0                // symbols_format
+  _mx64_u32_le out_buf 0                // pad to 32
+  _mx64_u32_le out_buf 5                // seg_count = 5 (PAGEZERO,TEXT,DATA_CONST,DATA,LINKEDIT)
+  _mx64_u32_le out_buf 0                // seg_info_offset[0]
+  _mx64_u32_le out_buf 0                // seg_info_offset[1]
+  _mx64_u32_le out_buf 24               // seg_info_offset[2] (__DATA_CONST)
+  _mx64_u32_le out_buf 0                // seg_info_offset[3]
+  _mx64_u32_le out_buf 0                // seg_info_offset[4]
+  _mx64_u32_le out_buf 24               // dyld_chained_starts_in_segment.size
+  bytes_push_u8 out_buf 0               // page_size = 0x1000 (4096 for x86_64)
+  bytes_push_u8 out_buf 0x10
+  bytes_push_u8 out_buf 6               // pointer_format = 6 (DYLD_CHAINED_PTR_64_OFFSET)
+  bytes_push_u8 out_buf 0
+  _mx64_u64_le out_buf text_size        // segment_offset
+  _mx64_u32_le out_buf 0                // max_valid_pointer
+  bytes_push_u8 out_buf 1               // page_count = 1
+  bytes_push_u8 out_buf 0
+  bytes_push_u8 out_buf 0               // page_start[0] = 0
+  bytes_push_u8 out_buf 0
+  _mx64_u32_le out_buf 0x00000201       // lib=1, off=1  ("_pthread_create")
+  _mx64_u32_le out_buf 0x00002201       // lib=1, off=17 ("_pthread_join")
+  _mx64_u32_le out_buf 0x00003e01       // lib=1, off=31 ("_dlopen")
+  _mx64_u32_le out_buf 0x00004e01       // lib=1, off=39 ("_dlsym")
+  _mx64_u32_le out_buf 0x00005c01       // lib=1, off=46 ("_dlclose")
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "_pthread_create" 15
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "_pthread_join" 13
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "_dlopen" 7
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "_dlsym" 6
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "_dlclose" 8
+  bytes_push_u8 out_buf 0
+  _mx64_zeros out_buf 5
+
+  // Inline ad-hoc SHA-256 LC_CODE_SIGNATURE covering [0..sig_off)
+  _mx64_append_codesig_ex out_buf sig_off text_size
+  return bytes_len out_buf
 
 // Emits a static `LC_UNIXTHREAD` (`x86_THREAD_STATE64`, flavor=4, count=42, rip=0x100000400)
 // macOS x86-64 Mach-O 64-bit executable with inline ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
@@ -1489,6 +1775,7 @@ fn _mx64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes effec
   nx.iat_slot = vec_new 16
   nx.fn_addr_disp = vec_new 16
   nx.fn_addr_fid = vec_new 16
+  nx.uses_ffi = 0
   nx.uses_cb = 0
 
   rto:vec = nx.rt_offs
@@ -1695,14 +1982,19 @@ fn _mx64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes effec
       cbp = cb_fpc[cbf]
       cbep = cb_fepc[cbf]
       while cbp < cbep
-        if cb_cv[cbp] == 45 && cb_cv[cbp + 2] == 255
-          nx.uses_cb = 1
-          break
+        if cb_cv[cbp] == 45
+          cb_bid = cb_cv[cbp + 2]
+          if cb_bid >= 250 && cb_bid <= 255
+            nx.uses_ffi = 1
+          end
+          if cb_bid == 255
+            nx.uses_cb = 1
+          end
         end
         cbp += 4
       end
     end
-    if nx.uses_cb != 0; break; end
+    if nx.uses_ffi != 0 && nx.uses_cb != 0; break; end
   end
   _lim_f = u.fn_count
   while (vec_len foffs) < _lim_f
@@ -1811,22 +2103,40 @@ fn _mx64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes effec
     x64_patch_rel32 code dd[di] (code_len + do_v[di])
   end
 
-  // 8b. Patch RIP-relative __DATA callback table fixups when `ffi_callback_ref` is used
-  if nx.uses_cb != 0
+  // 8b. Patch RIP-relative GOT (`__DATA_CONST,__got`) & callback table (`__DATA,__bss`) fixups
+  if nx.uses_ffi != 0 || nx.uses_cb != 0
     final_text_end = 1024 + code_len + (bytes_len data)
     final_text_sz = ((final_text_end + 16383) >> 14) << 14
     if final_text_sz < 16384; final_text_sz = 16384; end
-    cb_tgt = final_text_sz - 1024
+    got_tgt = final_text_sz - 1024
     idisp_m:vec = nx.iat_disp
+    islot_m:vec = nx.iat_slot
     nid_m = vec_len idisp_m
     for mii in 0..nid_m
-      x64_patch_rel32 code idisp_m[mii] cb_tgt
+      sl_m = islot_m[mii]
+      if nx.uses_ffi != 0
+        if sl_m == 0
+          x64_patch_rel32 code idisp_m[mii] (got_tgt + 16)
+        elif sl_m == 1
+          x64_patch_rel32 code idisp_m[mii] (got_tgt + 24)
+        elif sl_m == 2
+          x64_patch_rel32 code idisp_m[mii] (got_tgt + 32)
+        else
+          x64_patch_rel32 code idisp_m[mii] (got_tgt + 16384)
+        end
+      else
+        x64_patch_rel32 code idisp_m[mii] got_tgt
+      end
     end
   end
 
   // 9. Emit complete ad-hoc signed macOS x86-64 Mach-O 64-bit executable!
-  exe = bytes_new (code_len + (bytes_len data) + 32768)
-  macho_build_x86_64_exe_ex code data nx.uses_cb exe
+  exe = bytes_new (code_len + (bytes_len data) + 49152)
+  if nx.uses_ffi != 0
+    macho_build_x86_64_exe_dyn code data exe
+  else
+    macho_build_x86_64_exe_ex code data nx.uses_cb exe
+  end
   return exe
 
 fn _mx64_emit_native_ex (u:UltraEnv, is_test) -> bytes effects(read,write,alloc,trap)
