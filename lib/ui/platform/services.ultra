@@ -12,6 +12,7 @@
 // 100% pure UltraLang (`ext:0`), wasm32-compilable & fail-closed on unsupported hosts.
 
 use ui/menu
+use ui/dnd
 use ui/platform/macos
 use ui/platform/macos_ext
 use ui/platform/desktop
@@ -19,7 +20,9 @@ use ui/platform/windows
 use ui/platform/windows_ext
 use ui/platform/windows_desktop
 use ui/platform/linux
+use ui/platform/linux_wayland
 use ui/platform/linux_desktop
+use ui/platform/dnd_native
 
 const UI_SVC_BACKEND_NONE    = 0
 const UI_SVC_BACKEND_MACOS   = 1
@@ -453,4 +456,95 @@ fn ui_services_popup_context_menu (s: UiDesktopServices, win_handle: i64, menu: 
     return ui_linux_menu_popup menu
   end
   return 0
+end
+
+// ---- 7. Unified Cross-OS Drag-and-Drop (`UiDesktopServices`) ----
+
+struct UiDesktopDndHandle
+  backend:  i64 // UI_SVC_BACKEND_*
+  queue:    UiDropQueue
+  mac_br:   UiMacDropBridge
+  win_br:   UiWinDropBridge
+  x11_br:   UiX11DropBridge
+  wl_win:   UiWaylandWindow
+  attached: i64
+end
+
+// Attach an OS-native file drop receiver (`macOS NSDraggingDestination`, `Win32 WM_DROPFILES`,
+// `Linux X11 XDND v5`, or `Mock`) onto `win_handle` feeding `q`.
+fn ui_services_attach_dnd (s: UiDesktopServices, win_handle: i64, q: UiDropQueue) -> UiDesktopDndHandle effects(read,write,alloc,io,state)
+  if s == 0 || q == 0; return 0; end
+  h = alloc UiDesktopDndHandle
+  h.backend  = s.backend
+  h.queue    = q
+  h.mac_br   = 0
+  h.win_br   = 0
+  h.x11_br   = 0
+  h.wl_win   = 0
+  h.attached = 0
+  if s.backend == UI_SVC_BACKEND_MOCK
+    h.attached = 1
+    return h
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0 && win_handle != 0
+    mw:UiMacWindow = win_handle
+    br = ui_macos_dnd_attach s.mac_plat mw q
+    if br == 0; return 0; end
+    h.mac_br   = br
+    h.attached = 1
+    return h
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && win_handle != 0
+    ww:UiWinWindow = win_handle
+    br = ui_win_dnd_attach ww q
+    if br == 0; return 0; end
+    h.win_br   = br
+    h.attached = 1
+    return h
+  elif s.backend == UI_SVC_BACKEND_LINUX && win_handle != 0
+    lw:UiLinuxWindow = win_handle
+    br = ui_x11_dnd_attach lw q
+    if br == 0; return 0; end
+    h.x11_br   = br
+    h.attached = 1
+    return h
+  end
+  return 0
+end
+
+// Attach a Wayland `wl_data_device` drop receiver through `UiDesktopServices`.
+fn ui_services_attach_dnd_wayland (s: UiDesktopServices, ww: UiWaylandWindow, q: UiDropQueue) -> UiDesktopDndHandle effects(read,write,alloc)
+  if s == 0 || ww == 0 || q == 0; return 0; end
+  if (ui_wayland_dnd_attach ww q) == 0; return 0; end
+  h = alloc UiDesktopDndHandle
+  h.backend  = s.backend
+  h.queue    = q
+  h.mac_br   = 0
+  h.win_br   = 0
+  h.x11_br   = 0
+  h.wl_win   = ww
+  h.attached = 1
+  return h
+end
+
+fn ui_services_detach_dnd (h: UiDesktopDndHandle) -> i64 effects(read,write,alloc,io,state)
+  if h == 0 || h.attached == 0; return 0; end
+  if h.mac_br != 0; ui_macos_dnd_detach h.mac_br; h.mac_br = 0; end
+  if h.win_br != 0; ui_win_dnd_detach h.win_br; h.win_br = 0; end
+  if h.x11_br != 0; ui_x11_dnd_detach h.x11_br; h.x11_br = 0; end
+  if h.wl_win != 0; ui_wayland_dnd_detach h.wl_win; h.wl_win = 0; end
+  h.attached = 0
+  return 1
+end
+
+// Portable strict RFC 2483/3986 `text/uri-list` drop injection into an attached DnD handle.
+fn ui_services_dnd_inject_drop (h: UiDesktopDndHandle, x: f64, y: f64, uri_p: ptr? u8, uri_l: i64) -> i64 effects(read,write,alloc)
+  if h == 0 || h.attached == 0 || h.queue == 0; return 0; end
+  if h.wl_win != 0
+    return ui_wayland_dnd_inject_drop_uri_list h.wl_win x y uri_p uri_l
+  end
+  paths = vec_new 4
+  n = ui_dnd_parse_uri_list uri_p uri_l paths
+  ui_drop_queue_set_hover h.queue 0 x y UI_DND_NONE
+  if n <= 0; return 0; end
+  ui_drop_queue_push_files h.queue x y UI_DND_COPY paths
+  return n
 end

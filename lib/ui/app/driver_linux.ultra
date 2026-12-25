@@ -14,12 +14,16 @@
 
 use ui/core
 use ui/event
+use ui/dnd
+use ui/text/field
 use ui/app/scene
 use ui/app/runner
 use ui/app/a11y_bridge
 use ui/platform/linux
 use ui/platform/linux_wayland
+use ui/platform/linux_desktop
 use ui/platform/linux_atspi2
+use ui/platform/dnd_native
 use ui/render/vulkan
 use ui/render/scene_vulkan
 
@@ -69,6 +73,14 @@ struct UiLinuxRunner
   a11y_syncs_cnt:        i64
   a11y_events_cnt:       i64
   a11y_skips_cnt:        i64
+  // Unified Linux Drag-and-Drop (X11 XDND v5 + Wayland wl_data_device)
+  dnd_queues:            vec      // parallel UiDropQueue (0 if detached)
+  dnd_x11_brs:           vec      // parallel UiX11DropBridge (0 if Wayland / detached)
+  // Unified Linux IME (X11 XIM/IBus + Wayland zwp_text_input_v3)
+  ime_fields:            vec      // parallel UiTextField (0 if detached)
+  ime_ibus:              vec      // parallel UiLinuxIBusCtx (0 if unavailable / Wayland)
+  ime_enabled:           vec      // parallel i64 (1 if IME active on slot)
+  ime_x11_preedit:       vec      // parallel bytes (staged X11 composition text)
 end
 
 // Parse `--renderer sw|vulkan` from CLI arguments; returns `UI_LINUX_RENDERER_AUTO` if absent.
@@ -129,6 +141,12 @@ fn __lr_init_base (p:UiLinuxPlatform, wp:UiWaylandPlatform, mode:i64) -> UiLinux
   lr.a11y_syncs_cnt        = 0
   lr.a11y_events_cnt       = 0
   lr.a11y_skips_cnt        = 0
+  lr.dnd_queues            = vec_new 8
+  lr.dnd_x11_brs           = vec_new 8
+  lr.ime_fields            = vec_new 8
+  lr.ime_ibus              = vec_new 8
+  lr.ime_enabled           = vec_new 8
+  lr.ime_x11_preedit       = vec_new 8
   return lr
 end
 
@@ -330,6 +348,12 @@ fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: ptr? u8, title_l: i6
     vec_push lr.win_occluded 0
     vec_push lr.a11y_bridges (__lr_make_a11y_bridge lr title_p title_l)
     vec_push lr.a11y_fps 0
+    vec_push lr.dnd_queues 0
+    vec_push lr.dnd_x11_brs 0
+    vec_push lr.ime_fields 0
+    vec_push lr.ime_ibus 0
+    vec_push lr.ime_enabled 0
+    vec_push lr.ime_x11_preedit (bytes_new 0)
     return wid
   elif lr.wl_plat != 0
     ww = ui_wayland_window_create lr.wl_plat title_p title_l w h resizable
@@ -350,6 +374,12 @@ fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: ptr? u8, title_l: i6
     vec_push lr.win_occluded 0
     vec_push lr.a11y_bridges (__lr_make_a11y_bridge lr title_p title_l)
     vec_push lr.a11y_fps 0
+    vec_push lr.dnd_queues 0
+    vec_push lr.dnd_x11_brs 0
+    vec_push lr.ime_fields 0
+    vec_push lr.ime_ibus 0
+    vec_push lr.ime_enabled 0
+    vec_push lr.ime_x11_preedit (bytes_new 0)
     return wid
   end
   return 0
@@ -482,29 +512,235 @@ fn ui_linux_runner_set_cursor (lr: UiLinuxRunner, win_id: i64, cursor_kind: i64)
   return 0
 end
 
-// Enable/disable IME (`zwp_text_input_v3`) and update cursor rectangle on a runner window.
+// ---- Unified Cross-Backend Linux Drag-and-Drop (X11 XDND v5 + Wayland wl_data_device) ----
+
+// Attach a `UiDropQueue` to `win_id` on whichever backend is active (X11 XDND v5 or Wayland
+// `wl_data_device`). Incoming drops deliver `UI_EVT_FILE_DROP` into the runner's event queue.
+fn ui_linux_runner_attach_dnd (lr: UiLinuxRunner, win_id: i64, q: UiDropQueue) -> i64 effects(read,write,alloc,io,state)
+  if lr == 0 || q == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  ui_linux_runner_detach_dnd lr win_id
+
+  dqs:vec = lr.dnd_queues
+  xbrs:vec = lr.dnd_x11_brs
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0
+    if (ui_wayland_dnd_attach ww q) == 0; return 0; end
+    dqs[idx]  = q
+    xbrs[idx] = 0
+    return 1
+  end
+  lw = ui_linux_runner_window lr win_id
+  if lw != 0
+    br = ui_x11_dnd_attach lw q
+    if br == 0; return 0; end
+    dqs[idx]  = q
+    xbrs[idx] = br
+    return 1
+  end
+  return 0
+end
+
+fn ui_linux_runner_detach_dnd (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  dqs:vec = lr.dnd_queues
+  xbrs:vec = lr.dnd_x11_brs
+  if idx < (vec_len xbrs) && xbrs[idx] != 0
+    br:UiX11DropBridge = xbrs[idx]
+    ui_x11_dnd_detach br
+    xbrs[idx] = 0
+  end
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0
+    ui_wayland_dnd_detach ww
+  end
+  if idx < (vec_len dqs); dqs[idx] = 0; end
+  return 1
+end
+
+fn ui_linux_runner_drop_queue (lr: UiLinuxRunner, win_id: i64) -> UiDropQueue effects(read)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0 || idx >= (vec_len lr.dnd_queues); return 0; end
+  dqs:vec = lr.dnd_queues
+  return dqs[idx]
+end
+
+fn ui_linux_runner_x11_dnd_bridge (lr: UiLinuxRunner, win_id: i64) -> UiX11DropBridge effects(read)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0 || idx >= (vec_len lr.dnd_x11_brs); return 0; end
+  xbrs:vec = lr.dnd_x11_brs
+  return xbrs[idx]
+end
+
+// ---- Unified Linux IME Pass-Through (Wayland `zwp_text_input_v3` + X11 XIM/IBus) ----
+
+fn ui_linux_runner_ime_attach_field (lr: UiLinuxRunner, win_id: i64, f: UiTextField) -> i64 effects(read,write)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  flds:vec = lr.ime_fields
+  flds[idx] = f
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0; return ui_wayland_ime_attach_field ww f; end
+  return 1
+end
+
+fn ui_linux_runner_ime_detach_field (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  flds:vec = lr.ime_fields
+  f:UiTextField = flds[idx]
+  if f != 0; ui_field_ime_cancel f; end
+  flds[idx] = 0
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0; return ui_wayland_ime_detach_field ww; end
+  return 1
+end
+
+// Enable IME on `win_id`: Wayland `zwp_text_input_v3` OR X11 XIM (`XOpenIM`/`XCreateIC`) + optional IBus.
 fn ui_linux_runner_ime_enable (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
   if lr == 0; return -1; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return -1; end
+  en:vec = lr.ime_enabled
   ww = ui_linux_runner_wl_window lr win_id
-  if ww != 0; return ui_wayland_ime_enable ww; end
+  if ww != 0
+    rc = ui_wayland_ime_enable ww
+    if rc == UI_WL_OK; en[idx] = 1; end
+    return rc
+  end
+  lw = ui_linux_runner_window lr win_id
+  if lw != 0
+    ok = ui_linux_ime_open lw
+    if ok != 0
+      ui_linux_ime_focus lw 1
+    end
+    ibs:vec = lr.ime_ibus
+    if lr.plat != 0 && lr.plat.mock_ops == 0 && ibs[idx] == 0
+      ibs[idx] = ui_linux_ibus_open
+    end
+    en[idx] = 1
+    return if ok != 0 || ibs[idx] != 0 then 0 else -1 end
+  end
   return 0
 end
 
 fn ui_linux_runner_ime_disable (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
   if lr == 0; return -1; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return -1; end
+  en:vec = lr.ime_enabled
+  en[idx] = 0
   ww = ui_linux_runner_wl_window lr win_id
   if ww != 0; return ui_wayland_ime_disable ww; end
+  lw = ui_linux_runner_window lr win_id
+  if lw != 0
+    ui_linux_ime_focus lw 0
+    flds:vec = lr.ime_fields
+    f:UiTextField = flds[idx]
+    if f != 0; ui_field_ime_cancel f; end
+    pres:vec = lr.ime_x11_preedit
+    pb:bytes = pres[idx]
+    if pb != 0; bytes_clear pb; end
+    return 0
+  end
   return 0
 end
 
 fn ui_linux_runner_ime_set_cursor_rect (lr: UiLinuxRunner, win_id: i64, x: i64, y: i64, w: i64, h: i64) -> i64 effects(read,write,alloc,io)
   if lr == 0; return -1; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return -1; end
   ww = ui_linux_runner_wl_window lr win_id
   if ww != 0; return ui_wayland_ime_set_cursor_rect ww x y w h; end
+  lw = ui_linux_runner_window lr win_id
+  if lw != 0
+    ibs:vec = lr.ime_ibus
+    ib:UiLinuxIBusCtx = ibs[idx]
+    if ib != 0
+      return ui_linux_ibus_set_cursor ib x y w h
+    end
+    return 0
+  end
+  return 0
+end
+
+// Stage IME preedit text onto `win_id` (Wayland `zwp_text_input_v3` or X11 XIM/IBus -> `UiTextField`).
+fn ui_linux_runner_ime_set_preedit (lr: UiLinuxRunner, win_id: i64, text_p: ptr? u8, text_l: i64, cursor_off: i64) -> i64 effects(read,write,alloc)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0
+    ui_wayland_ime_inject_preedit ww text_p text_l cursor_off cursor_off
+    ui_wayland_ime_inject_done ww (ww.ime_done_serial + 1)
+    return 1
+  end
+  pres:vec = lr.ime_x11_preedit
+  pb:bytes = pres[idx]
+  if pb != 0
+    bytes_clear pb
+    if text_p != 0 && text_l > 0; bytes_push pb text_p text_l; end
+  end
+  flds:vec = lr.ime_fields
+  f:UiTextField = flds[idx]
+  if f != 0
+    _ = ui_field_ime_set_preedit f text_p text_l cursor_off
+  end
+  return 1
+end
+
+// Commit IME text onto `win_id` (Wayland `zwp_text_input_v3` or X11 XIM/IBus -> `UiTextField` or `UI_EVT_KEY_DOWN`).
+fn ui_linux_runner_ime_commit (lr: UiLinuxRunner, win_id: i64, text_p: ptr? u8, text_l: i64) -> i64 effects(read,write,alloc)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  ww = ui_linux_runner_wl_window lr win_id
+  if ww != 0
+    ui_wayland_ime_inject_commit ww text_p text_l
+    ui_wayland_ime_inject_done ww (ww.ime_done_serial + 1)
+    return 1
+  end
+  pres:vec = lr.ime_x11_preedit
+  pb:bytes = pres[idx]
+  if pb != 0; bytes_clear pb; end
+  flds:vec = lr.ime_fields
+  f:UiTextField = flds[idx]
+  if f != 0
+    _ = ui_field_ime_commit f text_p text_l
+    return 1
+  end
+  slot = ui_runner_find_window lr.runner win_id
+  if slot != 0 && text_p != 0 && text_l > 0
+    ui_event_queue_push slot.pending_events (ui_event_key UI_EVT_KEY_DOWN 0 0 text_p text_l)
+    return 1
+  end
   return 0
 end
 
 fn __lr_destroy_slot_resources (lr: UiLinuxRunner, idx: i64) -> i64 effects(read,write,alloc,io)
+  xbrs:vec = lr.dnd_x11_brs
+  if idx >= 0 && idx < (vec_len xbrs) && xbrs[idx] != 0
+    br_d:UiX11DropBridge = xbrs[idx]
+    ui_x11_dnd_detach br_d
+    xbrs[idx] = 0
+  end
+  dqs:vec = lr.dnd_queues
+  if idx >= 0 && idx < (vec_len dqs); dqs[idx] = 0; end
+  ibs:vec = lr.ime_ibus
+  if idx >= 0 && idx < (vec_len ibs) && ibs[idx] != 0
+    ib_c:UiLinuxIBusCtx = ibs[idx]
+    ui_linux_ibus_close ib_c
+    ibs[idx] = 0
+  end
+  flds:vec = lr.ime_fields
+  if idx >= 0 && idx < (vec_len flds); flds[idx] = 0; end
   brs:vec = lr.a11y_bridges
   fps:vec = lr.a11y_fps
   if idx >= 0 && idx < (vec_len brs) && brs[idx] != 0
@@ -521,6 +757,7 @@ fn __lr_destroy_slot_resources (lr: UiLinuxRunner, idx: i64) -> i64 effects(read
   lws:vec = lr.lin_wins
   lw:UiLinuxWindow = lws[idx]
   if lw != 0
+    ui_linux_ime_close lw
     ui_linux_window_destroy lw
     lws[idx] = 0
   end

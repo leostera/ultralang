@@ -1,0 +1,205 @@
+// Cross-Platform DnD in `UiDesktopServices` / `UiLinuxRunner` (X11 XDND v5 + Wayland wl_data_device)
+// and Linux XIM/IBus IME Pass-Through in `UiLinuxRunner` (Parity with Wayland `zwp_text_input_v3`)
+
+use ui/dnd
+use ui/text/field
+use ui/platform/linux
+use ui/platform/linux_wayland
+use ui/platform/dnd_native
+use ui/platform/services
+use ui/app/runner
+use ui/app/driver_linux
+
+struct _X11DndRunnerMock
+  ev_idx:    i64
+  ev_cnt:    i64
+  evs:       vec // vec<bytes>
+  prop_data: bytes
+end
+
+fn __xdrm_pending (ctx: i64) -> i64 effects(read)
+  m:_X11DndRunnerMock = ctx
+  r = m.ev_cnt - m.ev_idx
+  return if r > 0 then r else 0 end
+end
+
+fn __xdrm_next_event (ctx: i64, out_p: ptr? u8) -> i64 effects(read,write)
+  m:_X11DndRunnerMock = ctx
+  if out_p == 0 || m.ev_idx >= m.ev_cnt; return 0; end
+  eb:bytes = m.evs[m.ev_idx]
+  m.ev_idx = m.ev_idx + 1
+  n = bytes_len eb
+  if n > UI_X11_XEVENT_SIZE; n = UI_X11_XEVENT_SIZE; end
+  for i in 0..n; out_p[i] = eb[i]; end
+  return 1
+end
+
+fn __xdrm_get_prop (ctx: i64, _win: i64, _prop: i64, out: bytes) -> i64 effects(read,write,alloc)
+  m:_X11DndRunnerMock = ctx
+  bytes_clear out
+  if m.prop_data != 0 && (bytes_len m.prop_data) > 0
+    bytes_push out (bytes_as_ptr m.prop_data) (bytes_len m.prop_data)
+  end
+  return bytes_len out
+end
+
+fn __xdrm_zero_ev (etype: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new UI_X11_XEVENT_SIZE
+  for i in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 b 0; end
+  p = bytes_as_ptr b
+  p[0] = etype & 255
+  return b
+end
+
+fn __b_eq (b: bytes, lit: ptr u8, n: i64) -> i64 effects(read)
+  if b == 0 || (bytes_len b) != n; return 0; end
+  return mem_eq (bytes_as_ptr b) lit n
+end
+
+test ui_linux_runner_dnd_x11_xdnd_and_wayland_parity
+  // 1. X11 backend: ui_linux_runner_attach_dnd -> XDND v5 Enter/Pos/Drop/SelectionNotify -> UI_EVT_FILE_DROP
+  st = alloc _X11DndRunnerMock
+  st.ev_idx = 0
+  st.ev_cnt = 0
+  st.evs = vec_new 8
+  st.prop_data = bytes_new 64
+  uris = "file:///tmp/x11_runner.txt\r\n"
+  bytes_push st.prop_data uris (str_len uris)
+
+  xops = alloc UiX11MockOps
+  xops.ctx           = st
+  xops.fn_pending    = fn_ref __xdrm_pending
+  xops.fn_next_event = fn_ref __xdrm_next_event
+  xops.fn_get_prop   = fn_ref __xdrm_get_prop
+
+  lr_x = ui_linux_runner_new_with_ops xops
+  assert (lr_x != 0)
+  wid_x = ui_linux_runner_open_window lr_x "X11DnD" 6 400 300 1
+  dq_x = ui_drop_queue_new
+  assert_eq (ui_linux_runner_attach_dnd lr_x wid_x dq_x) 1
+  assert_eq (ui_linux_runner_drop_queue lr_x wid_x) dq_x
+  br_x = ui_linux_runner_x11_dnd_bridge lr_x wid_x
+  assert (br_x != 0)
+
+  // Queue synthetic XDND Enter -> Position -> Drop -> SelectionNotify
+  e1 = __xdrm_zero_ev UI_X11_EVT_CLIENT_MESSAGE
+  p1 = ptr_cast(i64, bytes_as_ptr e1)
+  p1[5] = br_x.atom_enter
+  p1[7] = 777
+  vec_push st.evs e1
+
+  e2 = __xdrm_zero_ev UI_X11_EVT_CLIENT_MESSAGE
+  p2 = ptr_cast(i64, bytes_as_ptr e2)
+  p2[5] = br_x.atom_position
+  p2[7] = 777
+  p2[9] = (120 << 16) | 85
+  vec_push st.evs e2
+
+  e3 = __xdrm_zero_ev UI_X11_EVT_CLIENT_MESSAGE
+  p3 = ptr_cast(i64, bytes_as_ptr e3)
+  p3[5] = br_x.atom_drop
+  p3[7] = 777
+  vec_push st.evs e3
+
+  e4 = __xdrm_zero_ev UI_X11_EVT_SELECTION_NOTIF
+  p4 = ptr_cast(i64, bytes_as_ptr e4)
+  p4[5] = br_x.atom_selection
+  p4[6] = br_x.atom_uri_list
+  p4[7] = br_x.atom_data_prop
+  vec_push st.evs e4
+  st.ev_cnt = 4
+
+  // Pump through UiLinuxRunner -> delivers drop to dq_x & UI_EVT_FILE_DROP to runner
+  ev_n = ui_linux_runner_step lr_x 16
+  assert (ev_n >= 1)
+  assert_eq (ui_drop_queue_count dq_x) 1
+  ev_x = ui_drop_queue_pop dq_x
+  assert_eq (vec_len ev_x.paths) 1
+  assert_eq (__b_eq ev_x.paths[0] "/tmp/x11_runner.txt" 19) 1
+  assert_eq (ui_linux_runner_detach_dnd lr_x wid_x) 1
+  ui_linux_runner_free lr_x
+
+  // 2. Wayland backend: ui_linux_runner_attach_dnd -> wl_data_device drop -> runner step
+  wops = alloc UiWaylandMockOps
+  lr_w = ui_linux_runner_new_wayland_with_ops wops
+  assert (lr_w != 0)
+  wid_w = ui_linux_runner_open_window lr_w "WLDnD" 5 400 300 1
+  dq_w = ui_drop_queue_new
+  assert_eq (ui_linux_runner_attach_dnd lr_w wid_w dq_w) 1
+  ww = ui_linux_runner_wl_window lr_w wid_w
+  wl_u = "file:///tmp/wl_runner.txt\r\n"
+  assert_eq (ui_wayland_dnd_inject_drop_uri_list ww 60.0 40.0 wl_u (str_len wl_u)) 1
+  assert ((ui_linux_runner_step lr_w 16) >= 1)
+  assert_eq (ui_drop_queue_count dq_w) 1
+  ev_w = ui_drop_queue_pop dq_w
+  assert_eq (__b_eq ev_w.paths[0] "/tmp/wl_runner.txt" 18) 1
+  assert_eq (ui_linux_runner_detach_dnd lr_w wid_w) 1
+  ui_linux_runner_free lr_w
+end
+
+test ui_linux_runner_ime_x11_xim_ibus_and_wayland_parity
+  // 1. X11 XIM/IBus IME pass-through into UiTextField
+  xops = alloc UiX11MockOps
+  lr_x = ui_linux_runner_new_with_ops xops
+  wid_x = ui_linux_runner_open_window lr_x "X11IME" 6 400 240 1
+  fx = ui_field_new
+  ui_field_insert fx "Hi " 3
+  assert_eq (ui_linux_runner_ime_attach_field lr_x wid_x fx) 1
+  assert_eq (ui_linux_runner_ime_enable lr_x wid_x) 0
+  assert_eq (ui_linux_runner_ime_set_cursor_rect lr_x wid_x 32 48 2 18) 0
+
+  // Preedit composition splices into UiTextField
+  assert_eq (ui_linux_runner_ime_set_preedit lr_x wid_x "ka" 2 2) 1
+  comp_x = bytes_new 32
+  assert_eq (ui_field_composed_text fx comp_x) 5
+  assert_eq (__b_eq comp_x "Hi ka" 5) 1
+
+  // Commit clears preedit & inserts final text
+  assert_eq (ui_linux_runner_ime_commit lr_x wid_x "X11!" 4) 1
+  assert_eq fx.ime_active 0
+  assert_eq (__b_eq fx.text "Hi X11!" 7) 1
+  assert_eq (ui_linux_runner_ime_disable lr_x wid_x) 0
+  assert_eq (ui_linux_runner_ime_detach_field lr_x wid_x) 1
+  ui_linux_runner_free lr_x
+
+  // 2. Wayland zwp_text_input_v3 IME via the exact same UiLinuxRunner API
+  wops = alloc UiWaylandMockOps
+  lr_w = ui_linux_runner_new_wayland_with_ops wops
+  wid_w = ui_linux_runner_open_window lr_w "WLIME" 5 400 240 1
+  fw = ui_field_new
+  ui_field_insert fw "Hi " 3
+  assert_eq (ui_linux_runner_ime_attach_field lr_w wid_w fw) 1
+  assert_eq (ui_linux_runner_ime_enable lr_w wid_w) 0
+  assert_eq (ui_linux_runner_ime_set_preedit lr_w wid_w "wa" 2 2) 1
+  comp_w = bytes_new 32
+  assert_eq (ui_field_composed_text fw comp_w) 5
+  assert_eq (__b_eq comp_w "Hi wa" 5) 1
+  assert_eq (ui_linux_runner_ime_commit lr_w wid_w "WL!" 3) 1
+  assert_eq fw.ime_active 0
+  assert_eq (__b_eq fw.text "Hi WL!" 6) 1
+  assert_eq (ui_linux_runner_ime_disable lr_w wid_w) 0
+  ui_linux_runner_free lr_w
+end
+
+test ui_desktop_services_cross_os_dnd_facade
+  svc = ui_services_open_mock
+  assert (svc != 0)
+  dq = ui_drop_queue_new
+  h = ui_services_attach_dnd svc 0 dq
+  assert (h != 0)
+  assert_eq h.attached 1
+  // Reject non-file / remote URI fail-closed
+  assert_eq (ui_services_dnd_inject_drop h 10.0 20.0 "https://evil.example/a\r\n" 24) 0
+  assert_eq (ui_drop_queue_count dq) 0
+  // Accept valid multi-file URI list
+  u = "file:///tmp/one.txt\r\nfile:///tmp/two%20file.txt\r\n"
+  assert_eq (ui_services_dnd_inject_drop h 55.0 75.0 u (str_len u)) 2
+  assert_eq (ui_drop_queue_count dq) 1
+  ev = ui_drop_queue_pop dq
+  assert_eq (vec_len ev.paths) 2
+  assert_eq (__b_eq ev.paths[0] "/tmp/one.txt" 12) 1
+  assert_eq (__b_eq ev.paths[1] "/tmp/two file.txt" 17) 1
+  assert_eq (ui_services_detach_dnd h) 1
+  assert_eq h.attached 0
+  ui_services_close svc
+end
