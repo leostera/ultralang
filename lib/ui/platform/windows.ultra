@@ -27,27 +27,34 @@ const _WM_PAINT         = 0x000F
 const _WM_CLOSE         = 0x0010
 const _WM_QUIT          = 0x0012
 const _WM_ERASEBKGND    = 0x0014
-const _WM_SETCURSOR     = 0x0020
-const _WM_GETOBJECT     = 0x003D
-const _WM_NCCREATE      = 0x0081
-const _UIA_ROOT_OBJ_U32 = 0xFFFFFFE7
-const _WM_KEYDOWN       = 0x0100
-const _WM_KEYUP         = 0x0101
-const _WM_CHAR          = 0x0102
-const _WM_SYSKEYDOWN    = 0x0104
-const _WM_SYSKEYUP      = 0x0105
-const _WM_MOUSEMOVE     = 0x0200
-const _WM_LBUTTONDOWN   = 0x0201
-const _WM_LBUTTONUP     = 0x0202
-const _WM_RBUTTONDOWN   = 0x0204
-const _WM_RBUTTONUP     = 0x0205
-const _WM_MBUTTONDOWN   = 0x0207
-const _WM_MBUTTONUP     = 0x0208
-const _WM_MOUSEWHEEL    = 0x020A
-const _WM_MOUSEHWHEEL   = 0x020E
-const _WM_DROPFILES     = 0x0233
-const _WM_DPICHANGED    = 0x02E0
-const _WM_APP_REDRAW    = 0x8001
+const _WM_SETCURSOR            = 0x0020
+const _WM_GETOBJECT            = 0x003D
+const _WM_COPYDATA             = 0x004A
+const _WM_NCCREATE             = 0x0081
+const _UIA_ROOT_OBJ_U32        = 0xFFFFFFE7
+const _WM_KEYDOWN              = 0x0100
+const _WM_KEYUP                = 0x0101
+const _WM_CHAR                 = 0x0102
+const _WM_SYSKEYDOWN           = 0x0104
+const _WM_SYSKEYUP             = 0x0105
+const _WM_IME_STARTCOMPOSITION = 0x010D
+const _WM_IME_ENDCOMPOSITION   = 0x010E
+const _WM_IME_COMPOSITION      = 0x010F
+const _WM_COMMAND              = 0x0111
+const _WM_MOUSEMOVE            = 0x0200
+const _WM_LBUTTONDOWN          = 0x0201
+const _WM_LBUTTONUP            = 0x0202
+const _WM_RBUTTONDOWN          = 0x0204
+const _WM_RBUTTONUP            = 0x0205
+const _WM_MBUTTONDOWN          = 0x0207
+const _WM_MBUTTONUP            = 0x0208
+const _WM_MOUSEWHEEL           = 0x020A
+const _WM_MOUSEHWHEEL          = 0x020E
+const _WM_DROPFILES            = 0x0233
+const _WM_DPICHANGED           = 0x02E0
+const _WM_APP_REDRAW           = 0x8001
+const _WM_APP_TRAY             = 0x8002
+const _GW_HWNDNEXT             = 2
 
 // ---- Win32 Window Styles / Constants ----
 const _CS_OWNDC                 = 0x0020
@@ -259,9 +266,16 @@ struct UiWinPlatform
   fn_PeekMessageW:                i64
   fn_GetMessageW:                 i64
   fn_TranslateMessage:            i64
+  fn_TranslateAcceleratorW:       i64
   fn_DispatchMessageW:            i64
   fn_PostMessageW:                i64
   fn_SendMessageW:                i64
+  fn_SetForegroundWindow:         i64
+  fn_GetForegroundWindow:         i64
+  fn_BringWindowToTop:            i64
+  fn_SetFocus:                    i64
+  fn_GetFocus:                    i64
+  fn_GetWindow:                   i64
   fn_MsgWaitForMultipleObjects:   i64
   fn_InvalidateRect:              i64
   fn_BeginPaint:                  i64
@@ -343,8 +357,20 @@ struct UiWinWindow
   uia_provider:  i64
   uia_return_fn: i64
   // Optional Windows Drag-and-Drop (`WM_DROPFILES` -> `ffi_call(drop_fn, drop_ctx, hdrop)`)
-  drop_fn:       i64
-  drop_ctx:      i64
+  drop_fn:        i64
+  drop_ctx:       i64
+  // Menu accelerators, WM_COMMAND, IMM32 composition, WM_COPYDATA, and Tray state
+  haccel:         i64
+  last_cmd_id:    i64
+  cmd_count:      i64
+  ime_active:     i64
+  ime_comp_count: i64
+  ime_last_lp:    i64
+  copydata_tag:   i64
+  copydata_buf:   bytes // 1024 B UTF-8 payload from WM_COPYDATA
+  copydata_len:   i64
+  copydata_count: i64
+  tray_msg_count: i64
 end
 
 // ---- Pure Helper: Strict UTF-8 -> UTF-16LE (rejects lone surrogates, bounded, NUL-terminated) ----
@@ -596,6 +622,45 @@ fn ui_win_wndproc (hwnd:i64, msg:i64, wp:i64, lp:i64) -> i64 effects(read,write,
       if w.uia_provider != 0 && w.uia_return_fn != 0 && (lp & 0xFFFFFFFF) == _UIA_ROOT_OBJ_U32
         return ffi_call(w.uia_return_fn, hwnd, wp, lp, w.uia_provider)
       end
+    elif msg == _WM_COMMAND
+      cmd_id = wp & 0xFFFF
+      if cmd_id > 0
+        w.last_cmd_id = cmd_id
+        w.cmd_count += 1
+        w.dirty = 1
+        __uiwin_ring_push w UI_EVT_REDRAW 0 cmd_id 0
+      end
+      return 0
+    elif msg == _WM_IME_STARTCOMPOSITION
+      w.ime_active = 1
+      return 0
+    elif msg == _WM_IME_COMPOSITION
+      w.ime_comp_count += 1
+      w.ime_last_lp = lp & 0xFFFFFFFF
+      // Pass through to DefWindowProcW so IMM32 finalizes GCS_RESULTSTR -> WM_CHAR
+    elif msg == _WM_IME_ENDCOMPOSITION
+      w.ime_active = 0
+      return 0
+    elif msg == _WM_COPYDATA
+      // COPYDATASTRUCT (Win64): +0 dwData (8 B), +8 cbData (4 B), +16 lpData (8 B)
+      if lp != 0 && w.copydata_buf != 0
+        tag_v = ptr_read_i64 lp 0
+        cb_v  = ptr_read_u32 lp 8
+        dp_v  = ptr_read_i64 lp 16
+        w.copydata_tag = tag_v
+        cap_cd = bytes_len w.copydata_buf
+        n_cp = if cb_v > cap_cd then cap_cd else cb_v end
+        if n_cp > 0 && dp_v != 0
+          mem_copy (bytes_ptr w.copydata_buf) dp_v n_cp
+        end
+        w.copydata_len = n_cp
+        w.copydata_count += 1
+        return 1
+      end
+      return 0
+    elif msg == _WM_APP_TRAY
+      w.tray_msg_count += 1
+      return 0
     elif msg == _WM_DROPFILES
       if w.drop_fn != 0
         ffi_call(w.drop_fn, w.drop_ctx, wp)
@@ -733,9 +798,16 @@ fn ui_win_open () -> UiWinPlatform effects(read,write,alloc,io,state)
   p.fn_PeekMessageW              = dl_sym(hu, "PeekMessageW")
   p.fn_GetMessageW               = dl_sym(hu, "GetMessageW")
   p.fn_TranslateMessage          = dl_sym(hu, "TranslateMessage")
+  p.fn_TranslateAcceleratorW     = dl_sym(hu, "TranslateAcceleratorW")
   p.fn_DispatchMessageW          = dl_sym(hu, "DispatchMessageW")
   p.fn_PostMessageW              = dl_sym(hu, "PostMessageW")
   p.fn_SendMessageW              = dl_sym(hu, "SendMessageW")
+  p.fn_SetForegroundWindow       = dl_sym(hu, "SetForegroundWindow")
+  p.fn_GetForegroundWindow       = dl_sym(hu, "GetForegroundWindow")
+  p.fn_BringWindowToTop          = dl_sym(hu, "BringWindowToTop")
+  p.fn_SetFocus                  = dl_sym(hu, "SetFocus")
+  p.fn_GetFocus                  = dl_sym(hu, "GetFocus")
+  p.fn_GetWindow                 = dl_sym(hu, "GetWindow")
   p.fn_MsgWaitForMultipleObjects = dl_sym(hu, "MsgWaitForMultipleObjects")
   p.fn_InvalidateRect            = dl_sym(hu, "InvalidateRect")
   p.fn_BeginPaint                = dl_sym(hu, "BeginPaint")
@@ -902,8 +974,20 @@ fn ui_win_window_create (p:UiWinPlatform, title_p:i64, title_len:i64, width:i64,
   w.tmp_utf8    = bytes_new 8
   w.uia_provider  = 0
   w.uia_return_fn = 0
-  w.drop_fn       = 0
-  w.drop_ctx      = 0
+  w.drop_fn        = 0
+  w.drop_ctx       = 0
+  w.haccel         = 0
+  w.last_cmd_id    = 0
+  w.cmd_count      = 0
+  w.ime_active     = 0
+  w.ime_comp_count = 0
+  w.ime_last_lp    = 0
+  w.copydata_tag   = 0
+  w.copydata_buf   = bytes_new 1024
+  for i in 0..1024; bytes_push_u8 w.copydata_buf 0; end
+  w.copydata_len   = 0
+  w.copydata_count = 0
+  w.tray_msg_count = 0
 
   style = if resizable != 0 then _WS_OVERLAPPEDWINDOW else _WS_FIXED_WINDOW end
   win_w = width
@@ -1006,6 +1090,43 @@ fn ui_win_post_redraw (w:UiWinWindow) -> i64 effects(read,write,alloc,io)
     ffi_call(p.fn_InvalidateRect, w.hwnd, 0, 0)
   end
   return UI_OK
+end
+
+// Bring `w` to top of the Z-order and assign keyboard focus (multi-window focus/z-order control).
+fn ui_win_focus (w:UiWinWindow) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.hwnd == 0 || w.plat == 0; return UI_ERR_UNSUPPORTED; end
+  p:UiWinPlatform = w.plat
+  if p.fn_BringWindowToTop != 0; ffi_call(p.fn_BringWindowToTop, w.hwnd); end
+  if p.fn_SetForegroundWindow != 0; ffi_call(p.fn_SetForegroundWindow, w.hwnd); end
+  if p.fn_SetFocus != 0; ffi_call(p.fn_SetFocus, w.hwnd); end
+  return UI_OK
+end
+
+fn ui_win_is_foreground (w:UiWinWindow) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.hwnd == 0 || w.plat == 0; return 0; end
+  p:UiWinPlatform = w.plat
+  if p.fn_GetForegroundWindow != 0
+    if (ffi_call(p.fn_GetForegroundWindow)) == w.hwnd; return 1; end
+  end
+  if p.fn_GetFocus != 0
+    if (ffi_call(p.fn_GetFocus)) == w.hwnd; return 1; end
+  end
+  return if w.focused != 0 then 1 else 0 end
+end
+
+// Returns 1 if `w_top` appears strictly above `w_below` in the Win32 Z-order (`GW_HWNDNEXT` walk).
+fn ui_win_is_above (w_top:UiWinWindow, w_below:UiWinWindow) -> i64 effects(read,write,alloc,io)
+  if w_top == 0 || w_below == 0 || w_top.hwnd == 0 || w_below.hwnd == 0 || w_top.plat == 0; return 0; end
+  p:UiWinPlatform = w_top.plat
+  if p.fn_GetWindow == 0; return 0; end
+  cur = w_top.hwnd
+  guard = 0
+  while cur != 0 && guard < 512
+    cur = ffi_call(p.fn_GetWindow, cur, _GW_HWNDNEXT)
+    if cur == w_below.hwnd; return 1; end
+    guard += 1
+  end
+  return 0
 end
 
 fn __uiwin_release_dib (w:UiWinWindow) -> i64 effects(read,write,alloc,io)
@@ -1112,10 +1233,18 @@ fn ui_win_poll_events (w:UiWinWindow, q:UiEventQueue) -> i64 effects(read,write,
         __uiwin_ring_push w UI_EVT_QUIT 0 0 0
         break
       end
-      if p.fn_TranslateMessage != 0
-        ffi_call(p.fn_TranslateMessage, mp)
+      handled = 0
+      if w.haccel != 0 && p.fn_TranslateAcceleratorW != 0
+        if (ffi_call(p.fn_TranslateAcceleratorW, w.hwnd, w.haccel, mp)) != 0
+          handled = 1
+        end
       end
-      ffi_call(p.fn_DispatchMessageW, mp)
+      if handled == 0
+        if p.fn_TranslateMessage != 0
+          ffi_call(p.fn_TranslateMessage, mp)
+        end
+        ffi_call(p.fn_DispatchMessageW, mp)
+      end
     end
   end
   return __uiwin_drain_ring w q

@@ -13,21 +13,32 @@
 //      Win64 976-byte `NOTIFYICONDATAW` layout.
 // Fails closed cleanly on non-Windows hosts (returns `0` / `UI_ERR_UNSUPPORTED`).
 
+use ui/event
 use ui/menu
 use ui/sem
 use ui/platform/macos
 use ui/platform/windows
 
-// ---- Win32 Menu Flags ----
-const _MF_STRING    = 0x0000
-const _MF_GRAYED    = 0x0001
-const _MF_CHECKED   = 0x0008
-const _MF_POPUP     = 0x0010
-const _MF_SEPARATOR = 0x0800
+// ---- Win32 Menu & Accelerator Flags ----
+const _MF_BYCOMMAND  = 0x0000
+const _MF_ENABLED    = 0x0000
+const _MF_STRING     = 0x0000
+const _MF_GRAYED     = 0x0001
+const _MF_DISABLED   = 0x0002
+const _MF_UNCHECKED  = 0x0000
+const _MF_CHECKED    = 0x0008
+const _MF_POPUP      = 0x0010
+const _MF_SEPARATOR  = 0x0800
+const _FVIRTKEY      = 0x01
+const _FSHIFT        = 0x04
+const _FCONTROL      = 0x08
+const _FALT          = 0x10
+const _IDI_APP       = 32512
 
 // ---- IMM32 Constants ----
 const _GCS_COMPSTR     = 0x0008
 const _GCS_RESULTSTR   = 0x0800
+const _SCS_SETSTR      = 0x0009
 const _CFS_POINT       = 0x0002
 
 // ---- UI Automation Control Type IDs (<UIAutomationClient.h>) ----
@@ -49,10 +60,25 @@ const UIA_WINDOW_CONTROL_TYPE       = 50032
 const UIA_CUSTOM_CONTROL_TYPE       = 50025
 
 // ---- Shell_NotifyIconW Constants ----
-const _NIM_ADD    = 0x00000000
-const _NIM_MODIFY = 0x00000001
-const _NIF_INFO   = 0x00000010
-const _NIIF_INFO  = 0x00000001
+const _NIM_ADD      = 0x00000000
+const _NIM_MODIFY   = 0x00000001
+const _NIM_DELETE   = 0x00000002
+const _NIF_MESSAGE  = 0x00000001
+const _NIF_ICON     = 0x00000002
+const _NIF_TIP      = 0x00000004
+const _NIF_INFO     = 0x00000010
+const _NIIF_INFO    = 0x00000001
+const _WM_TRAY_CB   = 0x8002
+
+// 6-byte Win32 `ACCEL` struct (`<winuser.h>`)
+struct C WinAccel
+  fVirt: u8
+  _pad:  u8
+  key:   u16
+  cmd:   u16
+end
+
+comptime assert size_of(WinAccel) == 6 && align_of(WinAccel) == 2
 
 // ---- Exact Win64 C-ABI Struct Layouts (comptime verified) ----
 
@@ -100,18 +126,26 @@ struct UiWinExt
   h_imm32:                   i64
   h_uia:                     i64
   h_shell32:                 i64
-  // Menu APIs (user32.dll)
+  // Menu & Accelerator APIs (user32.dll)
   fn_CreateMenu:             i64
   fn_CreatePopupMenu:        i64
   fn_AppendMenuW:            i64
   fn_SetMenu:                i64
   fn_DrawMenuBar:            i64
   fn_DestroyMenu:            i64
+  fn_EnableMenuItem:         i64
+  fn_CheckMenuItem:          i64
+  fn_GetMenuState:           i64
+  fn_CreateAccelTableW:      i64
+  fn_DestroyAccelTable:      i64
+  fn_LoadIconW:              i64
   // IMM32 APIs (imm32.dll)
   fn_ImmGetContext:          i64
   fn_ImmReleaseContext:      i64
   fn_ImmGetCompositionStrW:  i64
+  fn_ImmSetCompositionStrW:  i64
   fn_ImmSetCompositionWin:   i64
+  fn_ImmGetCompositionWin:   i64
   // UIA APIs (uiautomationcore.dll)
   fn_UiaReturnRawProvider:   i64
   fn_UiaRaiseEvent:          i64
@@ -136,17 +170,25 @@ fn ui_win_ext_open () -> UiWinExt effects(read,write,alloc,io)
   e.h_uia     = dl_open("uiautomationcore.dll")
   e.h_shell32 = dl_open("shell32.dll")
 
-  e.fn_CreateMenu      = dl_sym(hu, "CreateMenu")
-  e.fn_CreatePopupMenu = dl_sym(hu, "CreatePopupMenu")
-  e.fn_AppendMenuW     = dl_sym(hu, "AppendMenuW")
-  e.fn_SetMenu         = dl_sym(hu, "SetMenu")
-  e.fn_DrawMenuBar     = dl_sym(hu, "DrawMenuBar")
-  e.fn_DestroyMenu     = dl_sym(hu, "DestroyMenu")
+  e.fn_CreateMenu         = dl_sym(hu, "CreateMenu")
+  e.fn_CreatePopupMenu    = dl_sym(hu, "CreatePopupMenu")
+  e.fn_AppendMenuW        = dl_sym(hu, "AppendMenuW")
+  e.fn_SetMenu            = dl_sym(hu, "SetMenu")
+  e.fn_DrawMenuBar        = dl_sym(hu, "DrawMenuBar")
+  e.fn_DestroyMenu        = dl_sym(hu, "DestroyMenu")
+  e.fn_EnableMenuItem     = dl_sym(hu, "EnableMenuItem")
+  e.fn_CheckMenuItem      = dl_sym(hu, "CheckMenuItem")
+  e.fn_GetMenuState       = dl_sym(hu, "GetMenuState")
+  e.fn_CreateAccelTableW  = dl_sym(hu, "CreateAcceleratorTableW")
+  e.fn_DestroyAccelTable  = dl_sym(hu, "DestroyAcceleratorTable")
+  e.fn_LoadIconW          = dl_sym(hu, "LoadIconW")
 
   e.fn_ImmGetContext         = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmGetContext") else 0 end
   e.fn_ImmReleaseContext     = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmReleaseContext") else 0 end
   e.fn_ImmGetCompositionStrW = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmGetCompositionStringW") else 0 end
+  e.fn_ImmSetCompositionStrW = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmSetCompositionStringW") else 0 end
   e.fn_ImmSetCompositionWin  = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmSetCompositionWindow") else 0 end
+  e.fn_ImmGetCompositionWin  = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmGetCompositionWindow") else 0 end
 
   e.fn_UiaReturnRawProvider  = if e.h_uia != 0 then dl_sym(e.h_uia, "UiaReturnRawElementProvider") else 0 end
   e.fn_UiaRaiseEvent         = if e.h_uia != 0 then dl_sym(e.h_uia, "UiaRaiseAutomationEvent") else 0 end
@@ -220,6 +262,76 @@ fn ui_win_menu_destroy (e:UiWinExt, hmenu:i64) -> i64 effects(read,write,alloc,i
   return ffi_call(e.fn_DestroyMenu, hmenu)
 end
 
+// Enable or disable (`MF_GRAYED`) a Win32 menu item by command `tag`.
+fn ui_win_menu_set_enabled (e:UiWinExt, hmenu:i64, tag:i64, enabled:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || e.fn_EnableMenuItem == 0; return UI_ERR_UNSUPPORTED; end
+  fl = if enabled != 0 then (_MF_BYCOMMAND | _MF_ENABLED) else (_MF_BYCOMMAND | _MF_GRAYED) end
+  rc = ffi_call(e.fn_EnableMenuItem, hmenu, tag, fl)
+  return if (rc & 0xFFFFFFFF) != 0xFFFFFFFF then UI_OK else UI_ERR_INVALID_ARG end
+end
+
+// Query whether Win32 menu item `tag` is currently enabled (`1`) or disabled/grayed (`0`).
+fn ui_win_menu_is_enabled (e:UiWinExt, hmenu:i64, tag:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || e.fn_GetMenuState == 0; return -1; end
+  st = (ffi_call(e.fn_GetMenuState, hmenu, tag, _MF_BYCOMMAND)) & 0xFFFFFFFF
+  if st == 0xFFFFFFFF; return -1; end
+  return if (st & (_MF_GRAYED | _MF_DISABLED)) == 0 then 1 else 0 end
+end
+
+// Toggle checked state (`MF_CHECKED` / `MF_UNCHECKED`) on a Win32 menu item by command `tag`.
+fn ui_win_menu_set_checked (e:UiWinExt, hmenu:i64, tag:i64, checked:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || e.fn_CheckMenuItem == 0; return UI_ERR_UNSUPPORTED; end
+  fl = if checked != 0 then (_MF_BYCOMMAND | _MF_CHECKED) else (_MF_BYCOMMAND | _MF_UNCHECKED) end
+  rc = ffi_call(e.fn_CheckMenuItem, hmenu, tag, fl)
+  return if (rc & 0xFFFFFFFF) != 0xFFFFFFFF then UI_OK else UI_ERR_INVALID_ARG end
+end
+
+fn __uiwext_collect_accels (m:UiNativeMenu, out:bytes) -> i64 effects(read,write,alloc)
+  if m == 0 || out == 0; return 0; end
+  ni = vec_len m.items
+  cnt = 0
+  for i in 0..ni
+    it:UiNativeMenuItem = m.items[i]
+    if it.kind == UI_MENU_ITEM_SUBMENU && it.submenu != 0
+      cnt += __uiwext_collect_accels it.submenu out
+    elif it.kind == UI_MENU_ITEM_ACTION && it.tag > 0 && it.key_equiv != 0 && (bytes_len it.key_equiv) > 0
+      ch = it.key_equiv[0] & 0xFF
+      if ch >= 97 && ch <= 122; ch = ch - 32; end // 'a'..'z' -> VK 'A'..'Z'
+      fv = _FVIRTKEY
+      if (it.mods & (UI_MOD_CTRL | UI_MOD_META)) != 0; fv = fv | _FCONTROL; end
+      if (it.mods & UI_MOD_SHIFT) != 0; fv = fv | _FSHIFT; end
+      if (it.mods & UI_MOD_ALT) != 0; fv = fv | _FALT; end
+      // 6-byte Win32 ACCEL { u8 fVirt, u8 pad, u16 key, u16 cmd }
+      bytes_push_u8 out (fv & 0xFF)
+      bytes_push_u8 out 0
+      bytes_push_u8 out (ch & 0xFF)
+      bytes_push_u8 out ((ch >> 8) & 0xFF)
+      bytes_push_u8 out (it.tag & 0xFF)
+      bytes_push_u8 out ((it.tag >> 8) & 0xFF)
+      cnt += 1
+    end
+  end
+  return cnt
+end
+
+// Build a live Win32 `HACCEL` table from `root` shortcuts and attach it to `w.haccel`.
+fn ui_win_menu_build_accel (e:UiWinExt, w:UiWinWindow, root:UiNativeMenu) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || root == 0 || e.fn_CreateAccelTableW == 0; return 0; end
+  ab = bytes_new 64
+  cnt = __uiwext_collect_accels root ab
+  if cnt <= 0; return 0; end
+  hacc = ffi_call(e.fn_CreateAccelTableW, (bytes_ptr ab), cnt)
+  if hacc != 0; w.haccel = hacc; end
+  return hacc
+end
+
+fn ui_win_menu_destroy_accel (e:UiWinExt, w:UiWinWindow) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.haccel == 0 || e.fn_DestroyAccelTable == 0; return 0; end
+  rc = ffi_call(e.fn_DestroyAccelTable, w.haccel)
+  w.haccel = 0
+  return rc
+end
+
 // ---- 2. IMM32 Input Method Editor (IME) ----
 
 fn ui_win_ime_set_caret (e:UiWinExt, w:UiWinWindow, x:i64, y:i64) -> i64 effects(read,write,alloc,io)
@@ -234,6 +346,41 @@ fn ui_win_ime_set_caret (e:UiWinExt, w:UiWinWindow, x:i64, y:i64) -> i64 effects
   ptr_write_i32 cp 4 x
   ptr_write_i32 cp 8 y
   ok = ffi_call(e.fn_ImmSetCompositionWin, himc, cp)
+  if e.fn_ImmReleaseContext != 0; ffi_call(e.fn_ImmReleaseContext, w.hwnd, himc); end
+  return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+// Read current IMM32 composition window caret `(x, y)` into 2-slot `out_xy`.
+fn ui_win_ime_get_caret (e:UiWinExt, w:UiWinWindow, out_xy:i64[]) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || out_xy == 0 || e.fn_ImmGetContext == 0 || e.fn_ImmGetCompositionWin == 0
+    return UI_ERR_UNSUPPORTED
+  end
+  himc = ffi_call(e.fn_ImmGetContext, w.hwnd)
+  if himc == 0; return UI_ERR_UNSUPPORTED; end
+  cp = bytes_ptr e.cf_buf
+  mem_set cp 0 28
+  ok = ffi_call(e.fn_ImmGetCompositionWin, himc, cp)
+  if ok != 0
+    out_xy[0] = ptr_read_i32 cp 4
+    out_xy[1] = ptr_read_i32 cp 8
+  end
+  if e.fn_ImmReleaseContext != 0; ffi_call(e.fn_ImmReleaseContext, w.hwnd, himc); end
+  return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+// Inject a UTF-8 composition string into IMM32 (`ImmSetCompositionStringW`, `SCS_SETSTR`).
+fn ui_win_ime_set_composition (e:UiWinExt, w:UiWinWindow, txt_p:i64, txt_l:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || txt_p == 0 || txt_l <= 0 || e.fn_ImmGetContext == 0 || e.fn_ImmSetCompositionStrW == 0
+    return UI_ERR_UNSUPPORTED
+  end
+  himc = ffi_call(e.fn_ImmGetContext, w.hwnd)
+  if himc == 0; return UI_ERR_UNSUPPORTED; end
+  wp = bytes_ptr e.w16_tmp
+  nu = ui_win_utf8_to_utf16le txt_p txt_l wp 1024
+  ok = 0
+  if nu > 0
+    ok = ffi_call(e.fn_ImmSetCompositionStrW, himc, _SCS_SETSTR, wp, (nu << 1), 0, 0)
+  end
   if e.fn_ImmReleaseContext != 0; ffi_call(e.fn_ImmReleaseContext, w.hwnd, himc); end
   return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
 end
@@ -318,26 +465,66 @@ fn ui_win_a11y_sync (b:UiWinA11yBridge, log:UiSemLog) -> i64 effects(read,write)
   return b.synced_nodes
 end
 
-// ---- 4. System Tray / Taskbar Toast Notifications (Shell_NotifyIconW) ----
+// ---- 4. System Tray Icon & Taskbar Toast Notifications (Shell_NotifyIconW) ----
 
-fn ui_win_notify_toast (e:UiWinExt, w:UiWinWindow, uid:i64, title_p:i64, title_l:i64, body_p:i64, body_l:i64) -> i64 effects(read,write,alloc,io)
+fn ui_win_tray_add (e:UiWinExt, w:UiWinWindow, uid:i64, tip_p:i64, tip_l:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || e.fn_ShellNotifyIconW == 0; return UI_ERR_UNSUPPORTED; end
+  hicon = if e.fn_LoadIconW != 0 then ffi_call(e.fn_LoadIconW, 0, _IDI_APP) else 0 end
+  np = bytes_ptr e.nid_buf
+  mem_set np 0 976
+  ptr_write_u32 np 0  976
+  ptr_write_i64 np 8  w.hwnd
+  ptr_write_u32 np 16 uid
+  flags = _NIF_MESSAGE | _NIF_TIP
+  if hicon != 0; flags = flags | _NIF_ICON; end
+  ptr_write_u32 np 20 flags
+  ptr_write_u32 np 24 _WM_TRAY_CB
+  ptr_write_i64 np 32 hicon
+  if tip_p != 0 && tip_l > 0
+    ui_win_utf8_to_utf16le tip_p tip_l (np + 40) 256
+  end
+  ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_ADD, np)
+  if ok == 0
+    ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_MODIFY, np)
+  end
+  return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+fn ui_win_tray_remove (e:UiWinExt, w:UiWinWindow, uid:i64) -> i64 effects(read,write,alloc,io)
   if e == 0 || w == 0 || w.hwnd == 0 || e.fn_ShellNotifyIconW == 0; return UI_ERR_UNSUPPORTED; end
   np = bytes_ptr e.nid_buf
   mem_set np 0 976
   ptr_write_u32 np 0  976
   ptr_write_i64 np 8  w.hwnd
   ptr_write_u32 np 16 uid
-  ptr_write_u32 np 20 _NIF_INFO
-  ptr_write_u32 np 948 _NIIF_INFO
+  ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_DELETE, np)
+  return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+fn ui_win_notify_toast (e:UiWinExt, w:UiWinWindow, uid:i64, title_p:i64, title_l:i64, body_p:i64, body_l:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || e.fn_ShellNotifyIconW == 0; return UI_ERR_UNSUPPORTED; end
+  hicon = if e.fn_LoadIconW != 0 then ffi_call(e.fn_LoadIconW, 0, _IDI_APP) else 0 end
+  np = bytes_ptr e.nid_buf
+  mem_set np 0 976
+  ptr_write_u32 np 0  976
+  ptr_write_i64 np 8  w.hwnd
+  ptr_write_u32 np 16 uid
+  flags = _NIF_INFO | _NIF_TIP | _NIF_MESSAGE
+  if hicon != 0; flags = flags | _NIF_ICON; end
+  ptr_write_u32 np 20 flags
+  ptr_write_u32 np 24 _WM_TRAY_CB
+  ptr_write_i64 np 32 hicon
+  if title_p != 0 && title_l > 0
+    ui_win_utf8_to_utf16le title_p title_l (np + 40) 256
+    ui_win_utf8_to_utf16le title_p title_l (np + 820) 128
+  end
   if body_p != 0 && body_l > 0
     ui_win_utf8_to_utf16le body_p body_l (np + 304) 512
   end
-  if title_p != 0 && title_l > 0
-    ui_win_utf8_to_utf16le title_p title_l (np + 820) 128
-  end
-  ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_ADD, np)
+  ptr_write_u32 np 948 _NIIF_INFO
+  ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_MODIFY, np)
   if ok == 0
-    ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_MODIFY, np)
+    ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_ADD, np)
   end
   return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
 end
