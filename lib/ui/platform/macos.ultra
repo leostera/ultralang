@@ -71,11 +71,12 @@ struct UiMacPlatform
   h_ct:         i64
   h_appkit:     i64
   // ObjC runtime
-  fn_get_class: i64
-  fn_reg_sel:   i64
-  fn_msg_send:  i64
-  fn_pool_push: i64
-  fn_pool_pop:  i64
+  fn_get_class:      i64
+  fn_reg_sel:        i64
+  fn_msg_send:       i64
+  fn_msg_send_stret: i64 // Non-zero on macOS x86_64 (32B CGRect/NSRect sret); 0 on arm64
+  fn_pool_push:      i64
+  fn_pool_pop:       i64
   // CoreFoundation
   fn_cf_release:        i64
   fn_cf_str_cstr:       i64
@@ -296,11 +297,12 @@ fn ui_macos_open () -> UiMacPlatform effects(read,write,alloc,io)
   p.h_ct     = h_ct
   p.h_appkit = h_ak
 
-  p.fn_get_class = dl_sym h_objc "objc_getClass"
-  p.fn_reg_sel   = dl_sym h_objc "sel_registerName"
-  p.fn_msg_send  = dl_sym h_objc "objc_msgSend"
-  p.fn_pool_push = dl_sym h_objc "objc_autoreleasePoolPush"
-  p.fn_pool_pop  = dl_sym h_objc "objc_autoreleasePoolPop"
+  p.fn_get_class      = dl_sym h_objc "objc_getClass"
+  p.fn_reg_sel        = dl_sym h_objc "sel_registerName"
+  p.fn_msg_send       = dl_sym h_objc "objc_msgSend"
+  p.fn_msg_send_stret = dl_sym h_objc "objc_msgSend_stret"
+  p.fn_pool_push      = dl_sym h_objc "objc_autoreleasePoolPush"
+  p.fn_pool_pop       = dl_sym h_objc "objc_autoreleasePoolPop"
 
   p.fn_cf_release     = dl_sym h_cf "CFRelease"
   p.fn_cf_str_cstr    = dl_sym h_cf "CFStringCreateWithCString"
@@ -471,6 +473,30 @@ fn __uim_wrap_cgctx (p:UiMacPlatform, fb:UiFramebuffer) -> i64 effects(read,writ
 end
 
 // Draw a solid filled rectangle into `fb` using CoreGraphics (top-left origin, RGBA 0.0..1.0).
+// Cross-arch macOS ABI helpers (arm64 AAPCS64 HFA vs x86_64 SysV MEMORY/sret for 32-byte CGRect/NSRect):
+// Call `fn_p` passing integer args `ia[0..n_int-1]` and a 32-byte CGRect/NSRect in `fa_rect4[0..3]`.
+fn ui_macos_call_with_rect (p:UiMacPlatform, fn_p:i64, ia:i64[], n_int:i64, fa_rect4:i64[]) -> i64 effects(read,write,alloc,io)
+  if p == 0 || fn_p == 0; return 0; end
+  if p.fn_msg_send_stret != 0
+    return ffi_call_fp(fn_p, ia, n_int, fa_rect4, (4 << 8), 0)
+  end
+  return ffi_call_fp(fn_p, ia, n_int, fa_rect4, 4, 0)
+end
+
+// Invoke an ObjC selector returning a 32-byte `NSRect`/`CGRect` into `out_rect4[0..3]`.
+fn ui_macos_msg_send_rect_ret (p:UiMacPlatform, obj:i64, sel:i64, out_rect4:i64[]) -> i64 effects(read,write,alloc,io)
+  if p == 0 || obj == 0 || sel == 0 || out_rect4 == 0; return 0; end
+  if p.fn_msg_send_stret != 0
+    ffi_call(p.fn_msg_send_stret, out_rect4, obj, sel)
+    return 1
+  end
+  ia = p.iargs
+  ia[0] = obj
+  ia[1] = sel
+  ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, out_rect4)
+  return 1
+end
+
 fn ui_macos_cg_fill_rect (p:UiMacPlatform, fb:UiFramebuffer, x:f64, y:f64, w:f64, h:f64, r:f64, g:f64, b:f64, a:f64) -> i64 effects(read,write,alloc,io)
   if p == 0 || fb == 0 || p.has_cg == 0; return UI_ERR_UNSUPPORTED; end
   ctx = __uim_wrap_cgctx p fb
@@ -490,7 +516,7 @@ fn ui_macos_cg_fill_rect (p:UiMacPlatform, fb:UiFramebuffer, x:f64, y:f64, w:f64
   fa[1] = f64_bits cg_y
   fa[2] = f64_bits w
   fa[3] = f64_bits h
-  ffi_call_fp(p.fn_cg_ctx_fill_rect, ia, 1, fa, 4, 0)
+  ui_macos_call_with_rect p p.fn_cg_ctx_fill_rect ia 1 fa
 
   ffi_call(p.fn_cg_ctx_release, ctx)
   return UI_OK
@@ -762,7 +788,7 @@ fn ui_macos_window_create_opts (p:UiMacPlatform, title_p:i64, title_len:i64, wid
   fa[1] = f64_bits 0.0
   fa[2] = f64_bits (f64_from_i64 w)
   fa[3] = f64_bits (f64_from_i64 h)
-  ns_win = ffi_call_fp(p.fn_msg_send, ia, 5, fa, 4, 0)
+  ns_win = ui_macos_call_with_rect p p.fn_msg_send ia 5 fa
   if ns_win == 0
     ffi_call(p.fn_pool_pop, pool)
     __uim_set_err p UI_ERR_WINDOW_CREATE "ui/macos: NSWindow initWithContentRect failed" 45
@@ -1125,10 +1151,8 @@ fn __uim_poll_window_lifecycle (p:UiMacPlatform, win:UiMacWindow, queue:UiEventQ
   end
 
   if win.content_view != 0 && win.closed == 0
-    ia = p.iargs; fo = p.fout
-    ia[0] = win.content_view
-    ia[1] = p.sel_bounds
-    ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+    fo = p.fout
+    ui_macos_msg_send_rect_ret p win.content_view p.sel_bounds fo
     bw = i64_from_f64 (f64_from_bits fo[2])
     bh = i64_from_f64 (f64_from_bits fo[3])
     if bw > 0 && bh > 0 && (bw != win.width || bh != win.height)
