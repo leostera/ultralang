@@ -1,0 +1,531 @@
+// Pure-Ultra L3 Cold-Ingest Async Continuation State Machine (`sites/ultra-pkg-proxy/src/ultra/ingest_sm.ultra`).
+// Drives: R2 miss check -> origin URL resolution + SSRF validation -> upstream fetch ->
+// gunzip -> canonical USTAR/ZIP + h1: normalization -> gzip -> SHA-256 + .info JSON ->
+// write-once R2 commits (blob, .tar.gz, .zip, .ultra.json, .info, index) -> respond.
+// Per-ingest `IngestCtx` handle keeps concurrent in-flight ingests 100% isolated.
+// Opcodes align with `lib/cf` async continuation (`worker_resume` / `cf_fetch` / `cf_r2_put`).
+
+use ./encoding
+use ./ssrf
+use ./archive
+
+const CONT_ERR = -1
+const CONT_DONE = 0
+const CONT_R2_GET = 20
+const CONT_R2_PUT_ONCE = 21
+const CONT_FETCH = 60
+const CONT_GUNZIP = 61
+const CONT_GZIP = 62
+
+const ST_CHECK_R2 = 1
+const ST_WAIT_FETCH = 2
+const ST_WAIT_GUNZIP = 3
+const ST_WAIT_GZIP = 4
+const ST_PUT_BLOB = 5
+const ST_PUT_TAR = 6
+const ST_PUT_ZIP = 7
+const ST_PUT_MAN = 8
+const ST_PUT_INFO = 9
+const ST_PUT_IDX = 10
+const ST_DONE = 11
+
+const MOD_KIND_STD = 1
+const MOD_KIND_FIRST = 2
+const MOD_KIND_THIRD = 3
+
+struct IngestCtx
+  st: i64
+  mod_kind: i64
+  mod_esc: bytes
+  mod_unesc: bytes
+  mod_host: bytes
+  mod_owner: bytes
+  mod_repo: bytes
+  mod_pkg: bytes
+  mod_sub: bytes
+  version: bytes
+  now_iso: bytes
+  ts_pad: bytes
+  prefix: bytes
+  origin_url: bytes
+  origin_repo: bytes
+  commit: bytes
+  tar_raw: bytes
+  tar_gz: bytes
+  zip_bytes: bytes
+  man_bytes: bytes
+  info_bytes: bytes
+  idx_bytes: bytes
+  h1: bytes
+  tar_sha: bytes
+  zip_sha: bytes
+  man_sha: bytes
+  info_sha: bytes
+  op_json: bytes
+  op_body_ptr: i64
+  op_body_len: i64
+  err_status: i64
+  err_neg: i64
+  err_msg: bytes
+  from_r2_race: i64
+
+fn _sm_copy_bytes (p:ptr u8, off:i64, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if n > 0 then n else 1 end)
+  if n > 0
+    bytes_push b (ptr_add p off) n
+  end
+  return b
+
+fn _sm_fail (c:IngestCtx, status:i64, neg:i64, msg:ptr u8) -> i64 effects(read,write,alloc)
+  c.st = ST_DONE
+  c.err_status = status
+  c.err_neg = neg
+  bytes_clear c.err_msg
+  pkg_u_push_cstr c.err_msg msg
+  return CONT_ERR
+
+fn _sm_fail_bytes (c:IngestCtx, status:i64, neg:i64, msg:bytes) -> i64 effects(read,write,alloc)
+  c.st = ST_DONE
+  c.err_status = status
+  c.err_neg = neg
+  bytes_clear c.err_msg
+  mn = bytes_len msg
+  if mn > 0
+    bytes_push c.err_msg (bytes_as_ptr msg) mn
+  end
+  return CONT_ERR
+
+// Resolve upstream archive URL & repo origin for a module + version into `c.origin_url`, `c.origin_repo`, `c.commit`.
+fn _sm_resolve_origin (c:IngestCtx) -> i64 effects(read,write,alloc)
+  bytes_clear c.origin_url
+  bytes_clear c.origin_repo
+  bytes_clear c.commit
+  vp = bytes_as_ptr c.version
+  vn = bytes_len c.version
+
+  if c.mod_kind == (MOD_KIND_STD)
+    if (pkg_is_valid_two_part_version vp 0 vn) == 0
+      return _sm_fail c 400 0 "std version must be two-part vMAJOR.MINOR"
+    end
+    pkg_u_push_cstr c.origin_url "https://github.com/leostera/ultralang/releases/download/"
+    bytes_push c.origin_url vp vn
+    pkg_u_push_cstr c.origin_url "/ultralang-std-"
+    bytes_push c.origin_url vp vn
+    pkg_u_push_cstr c.origin_url ".tar.gz"
+    pkg_u_push_cstr c.origin_repo "https://github.com/leostera/ultralang"
+    return 200
+  end
+
+  if c.mod_kind == (MOD_KIND_FIRST)
+    pp = bytes_as_ptr c.mod_pkg
+    pn = bytes_len c.mod_pkg
+    pkg_u_push_cstr c.origin_url "https://github.com/leostera/ultralang/releases/download/"
+    bytes_push c.origin_url vp vn
+    pkg_u_push_cstr c.origin_url "/ultralang-"
+    bytes_push c.origin_url pp pn
+    pkg_u_push_cstr c.origin_url "-"
+    bytes_push c.origin_url vp vn
+    pkg_u_push_cstr c.origin_url ".tar.gz"
+    pkg_u_push_cstr c.origin_repo "https://github.com/leostera/ultralang"
+    return 200
+  end
+
+  // Third-party Git host
+  hp = bytes_as_ptr c.mod_host; hn = bytes_len c.mod_host
+  op = bytes_as_ptr c.mod_owner; on = bytes_len c.mod_owner
+  rp = bytes_as_ptr c.mod_repo; rn = bytes_len c.mod_repo
+  clen = pkg_extract_pseudo_commit vp 0 vn c.commit
+
+  pkg_u_push_cstr c.origin_repo "https://"
+  bytes_push c.origin_repo hp hn
+  bytes_push_u8 c.origin_repo 47
+  bytes_push c.origin_repo op on
+  bytes_push_u8 c.origin_repo 47
+  bytes_push c.origin_repo rp rn
+
+  if (pkg_u_eq_lit hp 0 hn "github.com" 10) != 0
+    pkg_u_push_cstr c.origin_url "https://github.com/"
+    bytes_push c.origin_url op on
+    bytes_push_u8 c.origin_url 47
+    bytes_push c.origin_url rp rn
+    if clen == 12
+      pkg_u_push_cstr c.origin_url "/archive/"
+      bytes_push c.origin_url (bytes_as_ptr c.commit) 12
+      pkg_u_push_cstr c.origin_url ".tar.gz"
+    else
+      pkg_u_push_cstr c.origin_url "/archive/refs/tags/"
+      bytes_push c.origin_url vp vn
+      pkg_u_push_cstr c.origin_url ".tar.gz"
+    end
+    return 200
+  end
+
+  ref_p = if clen == 12 then bytes_as_ptr c.commit else vp end
+  ref_n = if clen == 12 then 12 else vn end
+
+  if (pkg_u_eq_lit hp 0 hn "gitlab.com" 10) != 0
+    pkg_u_push_cstr c.origin_url "https://gitlab.com/"
+    bytes_push c.origin_url op on
+    bytes_push_u8 c.origin_url 47
+    bytes_push c.origin_url rp rn
+    pkg_u_push_cstr c.origin_url "/-/archive/"
+    bytes_push c.origin_url ref_p ref_n
+    bytes_push_u8 c.origin_url 47
+    bytes_push c.origin_url rp rn
+    bytes_push_u8 c.origin_url 45
+    bytes_push c.origin_url ref_p ref_n
+    pkg_u_push_cstr c.origin_url ".tar.gz"
+    return 200
+  end
+
+  pkg_u_push_cstr c.origin_url "https://"
+  bytes_push c.origin_url hp hn
+  bytes_push_u8 c.origin_url 47
+  bytes_push c.origin_url op on
+  bytes_push_u8 c.origin_url 47
+  bytes_push c.origin_url rp rn
+  pkg_u_push_cstr c.origin_url "/archive/"
+  bytes_push c.origin_url ref_p ref_n
+  pkg_u_push_cstr c.origin_url ".tar.gz"
+  return 200
+
+fn _sm_vkey (c:IngestCtx, ext:ptr u8) -> bytes effects(read,write,alloc)
+  k = bytes_new 160
+  bytes_push k (bytes_as_ptr c.prefix) (bytes_len c.prefix)
+  pkg_u_push_cstr k "/@v/"
+  bytes_push k (bytes_as_ptr c.version) (bytes_len c.version)
+  pkg_u_push_cstr k ext
+  return k
+
+fn _sm_kv (out:bytes, k:ptr u8, v:bytes, comma:i64) -> i64 effects(read,write,alloc)
+  if comma != 0; bytes_push_u8 out 44; end
+  bytes_push_u8 out 34
+  pkg_u_push_cstr out k
+  pkg_u_push_cstr out "\":"
+  pkg_u_push_json_str out (bytes_as_ptr v) 0 (bytes_len v)
+  return 0
+
+// Emit `CONT_R2_PUT_ONCE` descriptor JSON + body slice.
+fn _sm_emit_r2_put (c:IngestCtx, key:bytes, ct:ptr u8, sha:bytes, h1:bytes, mod_u:bytes, ver:bytes, body:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear c.op_json
+  bytes_push_u8 c.op_json 123
+  _sm_kv c.op_json "key" key 0
+  pkg_u_push_cstr c.op_json ",\"ct\":"
+  pkg_u_push_json_cstr c.op_json ct
+  pkg_u_push_cstr c.op_json ",\"meta\":{"
+  first = 1
+  if (bytes_len sha) > 0; _sm_kv c.op_json "sha256" sha 0; first = 0; end
+  if (bytes_len h1) > 0; _sm_kv c.op_json "h1" h1 (1 - first); first = 0; end
+  if (bytes_len mod_u) > 0; _sm_kv c.op_json "mod" mod_u (1 - first); first = 0; end
+  if (bytes_len ver) > 0; _sm_kv c.op_json "version" ver (1 - first); end
+  pkg_u_push_cstr c.op_json "}}"
+  c.op_body_ptr = ptr_to_i64 (bytes_as_ptr body)
+  c.op_body_len = bytes_len body
+  return CONT_R2_PUT_ONCE
+
+// Start a new pure-Ultra L3 cold-ingest continuation.
+// Input buffer packs 10 NUL-delimited fields:
+//   kind_digit | esc | unesc | host | owner | repo | pkg | subpath | version | now_iso | ts_pad
+// Returns `IngestCtx` handle; first pending action is `CONT_R2_GET` (already staged in `c.op_json`).
+fn pkg_ingest_start (p:ptr u8, n:i64) -> IngestCtx effects(read,write,alloc)
+  c = alloc IngestCtx
+  c.st = ST_CHECK_R2
+  c.mod_kind = MOD_KIND_THIRD
+  c.op_body_ptr = 0
+  c.op_body_len = 0
+  c.err_status = 0
+  c.err_neg = 0
+  c.from_r2_race = 0
+
+  // Split NUL-delimited fields (expect 11 fields)
+  f_s = vec_new 12
+  f_l = vec_new 12
+  cur = 0
+  for i in 0..n
+    if p[i] == 0
+      vec_push f_s cur
+      vec_push f_l (i - cur)
+      cur = i + 1
+    end
+  end
+  if cur <= n
+    vec_push f_s cur
+    vec_push f_l (n - cur)
+  end
+
+  if (vec_len f_s) >= 1 && (vec_get f_l 0) >= 1
+    kch = p[vec_get f_s 0]
+    if kch == 49; c.mod_kind = MOD_KIND_STD; end
+    if kch == 50; c.mod_kind = MOD_KIND_FIRST; end
+    if kch == 51; c.mod_kind = MOD_KIND_THIRD; end
+  end
+
+  c.mod_esc = if (vec_len f_s) > 1 then _sm_copy_bytes p (vec_get f_s 1) (vec_get f_l 1) else bytes_new 1 end
+  c.mod_unesc = if (vec_len f_s) > 2 then _sm_copy_bytes p (vec_get f_s 2) (vec_get f_l 2) else bytes_new 1 end
+  c.mod_host = if (vec_len f_s) > 3 then _sm_copy_bytes p (vec_get f_s 3) (vec_get f_l 3) else bytes_new 1 end
+  c.mod_owner = if (vec_len f_s) > 4 then _sm_copy_bytes p (vec_get f_s 4) (vec_get f_l 4) else bytes_new 1 end
+  c.mod_repo = if (vec_len f_s) > 5 then _sm_copy_bytes p (vec_get f_s 5) (vec_get f_l 5) else bytes_new 1 end
+  c.mod_pkg = if (vec_len f_s) > 6 then _sm_copy_bytes p (vec_get f_s 6) (vec_get f_l 6) else bytes_new 1 end
+  c.mod_sub = if (vec_len f_s) > 7 then _sm_copy_bytes p (vec_get f_s 7) (vec_get f_l 7) else bytes_new 1 end
+  c.version = if (vec_len f_s) > 8 then _sm_copy_bytes p (vec_get f_s 8) (vec_get f_l 8) else bytes_new 1 end
+  c.now_iso = if (vec_len f_s) > 9 then _sm_copy_bytes p (vec_get f_s 9) (vec_get f_l 9) else bytes_new 1 end
+  c.ts_pad = if (vec_len f_s) > 10 then _sm_copy_bytes p (vec_get f_s 10) (vec_get f_l 10) else bytes_new 1 end
+
+  c.prefix = bytes_new 128
+  if c.mod_kind == (MOD_KIND_STD)
+    pkg_u_push_cstr c.prefix "std"
+  else if c.mod_kind == (MOD_KIND_FIRST)
+    pkg_u_push_cstr c.prefix "ultralang/"
+    bytes_push c.prefix (bytes_as_ptr c.mod_pkg) (bytes_len c.mod_pkg)
+  else
+    pkg_u_push_cstr c.prefix "mod/"
+    bytes_push c.prefix (bytes_as_ptr c.mod_esc) (bytes_len c.mod_esc)
+  end
+
+  c.origin_url = bytes_new 256
+  c.origin_repo = bytes_new 128
+  c.commit = bytes_new 32
+  c.tar_raw = bytes_new 4096
+  c.tar_gz = bytes_new 4096
+  c.zip_bytes = bytes_new 4096
+  c.man_bytes = bytes_new 512
+  c.info_bytes = bytes_new 512
+  c.idx_bytes = bytes_new 256
+  c.h1 = bytes_new 64
+  c.tar_sha = bytes_new 64
+  c.zip_sha = bytes_new 64
+  c.man_sha = bytes_new 64
+  c.info_sha = bytes_new 64
+  c.op_json = bytes_new 512
+  c.err_msg = bytes_new 128
+
+  // Stage first action: R2 GET `<prefix>/@v/<ver>.info`
+  k = _sm_vkey c ".info"
+  pkg_u_push_cstr c.op_json "{\"key\":"
+  pkg_u_push_json_str c.op_json (bytes_as_ptr k) 0 (bytes_len k)
+  pkg_u_push_cstr c.op_json "}"
+  return c
+
+// Advance the pure-Ultra L3 cold-ingest state machine with the host's async result.
+// `rc`: status/boolean result of previous action; `in_p[0..in_n]`: payload bytes from host.
+fn pkg_ingest_resume (c:IngestCtx, rc:i64, in_p:ptr u8, in_n:i64) -> i64 effects(read,write,alloc,trap)
+  empty_b = bytes_new 1
+
+  if c.st == (ST_CHECK_R2)
+    if rc == 1
+      // Already committed by racing writer -> copy `.info` bytes & finish!
+      bytes_clear c.info_bytes
+      if in_n > 0
+        bytes_push c.info_bytes in_p in_n
+      end
+      c.from_r2_race = 1
+      c.st = ST_DONE
+      return CONT_DONE
+    end
+    // Resolve origin URL + validate SSRF in pure Ultra before asking host to fetch
+    if (_sm_resolve_origin c) != 200
+      return CONT_ERR
+    end
+    ssrf_err = bytes_new 128
+    vrc = pkg_validate_origin_url (bytes_as_ptr c.origin_url) (bytes_len c.origin_url) ssrf_err
+    if vrc != 200
+      return _sm_fail_bytes c vrc 0 ssrf_err
+    end
+    bytes_clear c.op_json
+    pkg_u_push_cstr c.op_json "{\"url\":"
+    pkg_u_push_json_str c.op_json (bytes_as_ptr c.origin_url) 0 (bytes_len c.origin_url)
+    pkg_u_push_cstr c.op_json ",\"maxBytes\":16777216}"
+    c.st = ST_WAIT_FETCH
+    return CONT_FETCH
+  end
+
+  if c.st == (ST_WAIT_FETCH)
+    if rc != 200
+      neg = if rc == 404 then 1 else 0 end
+      err_b = _sm_copy_bytes in_p 0 in_n
+      return _sm_fail_bytes c (if rc > 0 then rc else 502 end) neg err_b
+    end
+    if in_n > (PKG_MAX_COMPRESSED_BYTES)
+      return _sm_fail c 413 0 "compressed archive exceeds 16 MiB limit"
+    end
+    if in_n < 18 || in_p[0] != 0x1F || in_p[1] != 0x8B
+      return _sm_fail c 422 0 "invalid gzip archive"
+    end
+    c.st = ST_WAIT_GUNZIP
+    return CONT_GUNZIP
+  end
+
+  if c.st == (ST_WAIT_GUNZIP)
+    if rc != 200
+      err_b = _sm_copy_bytes in_p 0 in_n
+      return _sm_fail_bytes c (if rc > 0 then rc else 422 end) 0 err_b
+    end
+    // Run full pure-Ultra canonical USTAR/PAX + manifest/glob + ZIP + h1: normalizer!
+    nrc = pkg_normalize_tar in_p in_n (bytes_as_ptr c.mod_unesc) (bytes_len c.mod_unesc) (bytes_as_ptr c.version) (bytes_len c.version) (bytes_as_ptr c.mod_sub) (bytes_len c.mod_sub) c.tar_raw c.zip_bytes c.man_bytes c.h1 c.zip_sha c.man_sha c.err_msg
+    if nrc != 200
+      c.st = ST_DONE
+      c.err_status = nrc
+      c.err_neg = 0
+      return CONT_ERR
+    end
+    c.op_body_ptr = bytes_as_ptr c.tar_raw
+    c.op_body_len = bytes_len c.tar_raw
+    c.st = ST_WAIT_GZIP
+    return CONT_GZIP
+  end
+
+  if c.st == (ST_WAIT_GZIP)
+    if rc != 200
+      return _sm_fail c 500 0 "internal gzip compression error"
+    end
+    bytes_clear c.tar_gz
+    if in_n > 0
+      bytes_push c.tar_gz in_p in_n
+    end
+    pkg_arc_sha256_hex (bytes_as_ptr c.tar_gz) (bytes_len c.tar_gz) c.tar_sha
+
+    bytes_clear c.info_bytes
+    bytes_push_u8 c.info_bytes 123
+    _sm_kv c.info_bytes "version" c.version 0
+    _sm_kv c.info_bytes "time" c.now_iso 1
+    _sm_kv c.info_bytes "h1" c.h1 1
+    _sm_kv c.info_bytes "tar_sha256" c.tar_sha 1
+    _sm_kv c.info_bytes "zip_sha256" c.zip_sha 1
+    _sm_kv c.info_bytes "origin" c.origin_repo 1
+    _sm_kv c.info_bytes "commit" c.commit 1
+    pkg_u_push_cstr c.info_bytes "}\n"
+    pkg_arc_sha256_hex (bytes_as_ptr c.info_bytes) (bytes_len c.info_bytes) c.info_sha
+
+    // 1/5: Write-once R2 PUT `blobs/sha256/<tar_sha>`
+    k = bytes_new 96
+    pkg_u_push_cstr k "blobs/sha256/"
+    bytes_push k (bytes_as_ptr c.tar_sha) (bytes_len c.tar_sha)
+    c.st = ST_PUT_BLOB
+    return _sm_emit_r2_put c k "application/octet-stream" c.tar_sha c.h1 c.mod_unesc c.version c.tar_gz
+  end
+
+  if c.st == (ST_PUT_BLOB)
+    c.st = ST_PUT_TAR
+    return _sm_emit_r2_put c (_sm_vkey c ".tar.gz") "application/gzip" c.tar_sha c.h1 empty_b empty_b c.tar_gz
+  end
+
+  if c.st == (ST_PUT_TAR)
+    c.st = ST_PUT_ZIP
+    return _sm_emit_r2_put c (_sm_vkey c ".zip") "application/zip" c.zip_sha c.h1 empty_b empty_b c.zip_bytes
+  end
+
+  if c.st == (ST_PUT_ZIP)
+    c.st = ST_PUT_MAN
+    return _sm_emit_r2_put c (_sm_vkey c ".ultra.json") "application/json; charset=utf-8" c.man_sha c.h1 empty_b empty_b c.man_bytes
+  end
+
+  if c.st == (ST_PUT_MAN)
+    c.st = ST_PUT_INFO
+    return _sm_emit_r2_put c (_sm_vkey c ".info") "application/json; charset=utf-8" c.info_sha c.h1 empty_b empty_b c.info_bytes
+  end
+
+  if c.st == (ST_PUT_INFO)
+    if rc == 0
+      // Another isolate won the R2 write-once race
+      c.from_r2_race = 1
+      c.st = ST_DONE
+      return CONT_DONE
+    end
+    // Newly created -> append index entry `index/<ts_pad>-<esc>@<ver>.json`
+    bytes_clear c.idx_bytes
+    bytes_push_u8 c.idx_bytes 123
+    _sm_kv c.idx_bytes "path" c.mod_unesc 0
+    _sm_kv c.idx_bytes "version" c.version 1
+    _sm_kv c.idx_bytes "h1" c.h1 1
+    _sm_kv c.idx_bytes "timestamp" c.now_iso 1
+    pkg_u_push_cstr c.idx_bytes "}\n"
+
+    k = bytes_new 256
+    pkg_u_push_cstr k "index/"
+    bytes_push k (bytes_as_ptr c.ts_pad) (bytes_len c.ts_pad)
+    bytes_push_u8 k 45
+    bytes_push k (bytes_as_ptr c.mod_esc) (bytes_len c.mod_esc)
+    bytes_push_u8 k 64
+    bytes_push k (bytes_as_ptr c.version) (bytes_len c.version)
+    pkg_u_push_cstr k ".json"
+    c.st = ST_PUT_IDX
+    return _sm_emit_r2_put c k "application/json; charset=utf-8" empty_b empty_b empty_b empty_b c.idx_bytes
+  end
+
+  c.st = ST_DONE
+  return CONT_DONE
+
+// Resolve upstream version list URL (for `/@v/list` and `/@latest`) in pure Ultra.
+// Input buffer packs 4 NUL-delimited fields: `kind_digit | host | owner | repo`.
+// Emits JSON `{"url":"...","fmt":"gh_rel"|"gh_tags"|"gl_tags"|"cb_tags"|"plain"}`.
+fn pkg_resolve_list_url (p:ptr u8, n:i64, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  f_s = vec_new 5
+  f_l = vec_new 5
+  cur = 0
+  for i in 0..n
+    if p[i] == 0
+      vec_push f_s cur
+      vec_push f_l (i - cur)
+      cur = i + 1
+    end
+  end
+  if cur <= n
+    vec_push f_s cur
+    vec_push f_l (n - cur)
+  end
+  kind = if (vec_len f_s) >= 1 && (vec_get f_l 0) >= 1 then p[vec_get f_s 0] else 51 end
+  if kind == 49 || kind == 50
+    pkg_u_push_cstr out "{\"url\":\"https://api.github.com/repos/leostera/ultralang/releases?per_page=100\",\"fmt\":\"gh_rel\"}"
+    return bytes_len out
+  end
+  hs = if (vec_len f_s) > 1 then vec_get f_s 1 else 0 end
+  hl = if (vec_len f_s) > 1 then vec_get f_l 1 else 0 end
+  os = if (vec_len f_s) > 2 then vec_get f_s 2 else 0 end
+  ol = if (vec_len f_s) > 2 then vec_get f_l 2 else 0 end
+  rs = if (vec_len f_s) > 3 then vec_get f_s 3 else 0 end
+  rl = if (vec_len f_s) > 3 then vec_get f_l 3 else 0 end
+
+  url = bytes_new 256
+  fmt = 0
+  if (pkg_u_eq_lit p hs hl "github.com" 10) != 0
+    pkg_u_push_cstr url "https://api.github.com/repos/"
+    bytes_push url (ptr_add p os) ol
+    bytes_push_u8 url 47
+    bytes_push url (ptr_add p rs) rl
+    pkg_u_push_cstr url "/tags?per_page=100"
+    fmt = 1
+  else if (pkg_u_eq_lit p hs hl "gitlab.com" 10) != 0
+    pkg_u_push_cstr url "https://gitlab.com/api/v4/projects/"
+    bytes_push url (ptr_add p os) ol
+    pkg_u_push_cstr url "%2F"
+    bytes_push url (ptr_add p rs) rl
+    pkg_u_push_cstr url "/repository/tags?per_page=100"
+    fmt = 2
+  else if (pkg_u_eq_lit p hs hl "codeberg.org" 12) != 0
+    pkg_u_push_cstr url "https://codeberg.org/api/v1/repos/"
+    bytes_push url (ptr_add p os) ol
+    bytes_push_u8 url 47
+    bytes_push url (ptr_add p rs) rl
+    pkg_u_push_cstr url "/tags?limit=100"
+    fmt = 3
+  else
+    pkg_u_push_cstr url "https://"
+    bytes_push url (ptr_add p hs) hl
+    bytes_push_u8 url 47
+    bytes_push url (ptr_add p os) ol
+    bytes_push_u8 url 47
+    bytes_push url (ptr_add p rs) rl
+    pkg_u_push_cstr url "/@v/list"
+    fmt = 4
+  end
+
+  pkg_u_push_cstr out "{\"url\":"
+  pkg_u_push_json_str out (bytes_as_ptr url) 0 (bytes_len url)
+  pkg_u_push_cstr out ",\"fmt\":"
+  if fmt == 1; pkg_u_push_cstr out "\"gh_tags\""
+  else if fmt == 2; pkg_u_push_cstr out "\"gl_tags\""
+  else if fmt == 3; pkg_u_push_cstr out "\"cb_tags\""
+  else; pkg_u_push_cstr out "\"plain\""; end
+  pkg_u_push_cstr out "}"
+  return bytes_len out

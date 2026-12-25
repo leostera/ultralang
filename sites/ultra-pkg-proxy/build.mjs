@@ -61,6 +61,19 @@ const isStaging = mode === "staging";
 fs.rmSync(OUT_V1, { recursive: true, force: true });
 fs.mkdirSync(BUNDLE_DIR, { recursive: true });
 
+const WASM_EXPORTS = [
+  "wasm_in_ptr",
+  "wasm_meta",
+  "wasm_parse_route",
+  "wasm_validate_origin",
+  "wasm_compare_versions",
+  "wasm_is_valid_version",
+  "wasm_sha256_hex",
+  "wasm_resolve_list_url",
+  "wasm_ingest_start",
+  "wasm_ingest_resume",
+].join(",");
+
 if (engine === "ultra") {
   const wasmOut = path.join(BUNDLE_DIR, "proxy_core.wasm");
   execFileSync(
@@ -71,6 +84,8 @@ if (engine === "ultra") {
       "--target",
       "wasm",
       "--strip",
+      "--wasm-exports",
+      WASM_EXPORTS,
       "--deny-legacy-ptrs",
       path.join(SRC_DIR, "ultra/worker_core.ultra"),
       "--lib-dir",
@@ -113,10 +128,16 @@ if (engine === "ultra") {
     fs.rmSync(tmpBin, { force: true });
   }
 
-  // Copy thin async Workers I/O shim
+  // Copy thin async Workers I/O shim (strip blank lines, leading indent, comments)
   const shimSrc = path.join(SRC_DIR, "worker_ultra.mjs");
   const shimDst = path.join(BUNDLE_DIR, "index.mjs");
-  fs.copyFileSync(shimSrc, shimDst);
+  const compactShim = fs
+    .readFileSync(shimSrc, "utf8")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("//"))
+    .join("\n") + "\n";
+  fs.writeFileSync(shimDst, compactShim, "utf8");
 
   const shimSize = fs.statSync(shimDst).size;
   const totalBytes = wasmBytes.byteLength + shimSize;

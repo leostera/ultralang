@@ -1010,6 +1010,12 @@ async function main() {
   const builtWasmPath = path.join(PROXY_DIR, ".cloudflare/output/v1/workers/default/bundle/proxy_core.wasm");
   let wasmBytes = null;
   const wantsUltra = engineArg === "ultra" || engineArg === "both" || (!engineArg && (ultracBin || fs.existsSync(builtWasmPath)));
+const WASM_EXPORTS = [
+  "wasm_in_ptr", "wasm_meta", "wasm_parse_route", "wasm_validate_origin",
+  "wasm_compare_versions", "wasm_is_valid_version", "wasm_sha256_hex",
+  "wasm_resolve_list_url", "wasm_ingest_start", "wasm_ingest_resume",
+].join(",");
+
   if (wantsUltra) {
     if (ultracBin) {
       const tmpWasm = path.join(os.tmpdir(), `ultra_pkg_core_${process.pid}_${Date.now()}.wasm`);
@@ -1022,6 +1028,8 @@ async function main() {
             "--target",
             "wasm",
             "--strip",
+            "--wasm-exports",
+            WASM_EXPORTS,
             "--deny-legacy-ptrs",
             path.join(SRC_DIR, "ultra/worker_core.ultra"),
             "--lib-dir",
