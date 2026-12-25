@@ -1,22 +1,8 @@
 // UltraLang UI Browser Host Example (`examples/ui_web/main.ultra`, RFD0033)
-// Pure UltraLang (`ext:0`, zero JS imports, zero C deps):
-//   - Built with `ultrac build --target wasm examples/ui_web/main.ultra -o examples/ui_web/ui_web.wasm`:
-//     exports `ui_web_init`, `ui_web_frame`, `ui_web_width`, `ui_web_height`,
-//     `ui_web_pointer`, `ui_web_key`, `ui_web_wheel`, `ui_web_resize`,
-//     `ui_web_damage`, `ui_web_checksum_ptr`, and linear `memory`.
-//   - Built natively (`ultrac build --native`), prints frame-0 BLAKE3 checksum
-//     and supports `--headless-render <out.png>` for byte-exact native↔Wasm parity.
+// Pure UltraLang via `lib/ui/facade` + `lib/ui/platform/web_exports` (zero JS imports).
 
-use ui/core
-use ui/ui
-use ui/tokens/theme
-use ui/motion/spring
-use ui/text/field
-use ui/kit/kit
-use ui/kit/controls
-use ui/kit/display
-use ui/app/scene
-use ui/platform/web
+use ui/facade
+use ui/platform/web_exports
 use ui/inspect/png
 
 reg g_web_app 0..9223372036854775807 0
@@ -29,24 +15,29 @@ const MSG_FILTER = 20
 const MSG_TOGGLE = 100
 
 struct UiWebApp
-  host:         UiWebHost
-  count:        i64
-  odometer:     UiOdometer
-  dark_on:      i64
-  filter_idx:   i64
-  scroll_y_fp:  i64
-  input_field:  UiTextField
-  titles:       vec       // vec<bytes>
-  done:         vec       // vec<i64> (0/1)
-  filter_lbls:  vec       // vec<bytes>
-  key_buf:      bytes     // persistent scratch for list item keys (0 alloc/frame)
+  host:        UiWebHost
+  count:       i64
+  odometer:    UiOdometer
+  dark_on:     i64
+  filter_idx:  i64
+  scroll_y_fp: i64
+  input_field: UiTextField
+  titles:      vec
+  done:        vec
+  filter_lbls: vec
+  key_buf:     bytes
 end
 
 fn _app_push_item (app: UiWebApp, s_p: i64, s_l: i64, is_done: i64) -> i64 effects(read,write,alloc)
   if s_l <= 0; return 0; end
-  b = bytes_new s_l
-  bytes_push b s_p s_l
+  b = bytes_new s_l; bytes_push b s_p s_l
   vec_push app.titles b
+  vec_push app.done (if is_done != 0 then 1 else 0 end)
+  return vec_len app.titles
+end
+
+fn _app_push_s (app: UiWebApp, s: ptr, is_done: i64) -> i64 effects(read,write,alloc)
+  vec_push app.titles (sc_bytes s)
   vec_push app.done (if is_done != 0 then 1 else 0 end)
   return vec_len app.titles
 end
@@ -65,15 +56,15 @@ fn _app_new (w: i64, h: i64) -> UiWebApp effects(read,write,alloc)
   app.filter_lbls = vec_new 4
   app.key_buf     = bytes_new 16
 
-  l0 = bytes_new 4; bytes_push l0 "All" 3; vec_push app.filter_lbls l0
-  l1 = bytes_new 8; bytes_push l1 "Active" 6; vec_push app.filter_lbls l1
-  l2 = bytes_new 4; bytes_push l2 "Done" 4; vec_push app.filter_lbls l2
+  sc_vec_push_s app.filter_lbls "All"
+  sc_vec_push_s app.filter_lbls "Active"
+  sc_vec_push_s app.filter_lbls "Done"
 
-  _app_push_item app "Compile lib/ui to zero-import Wasm" 34 1
-  _app_push_item app "Blit RGBA8888 UiFramebuffer to Canvas" 37 1
-  _app_push_item app "Route pointer, wheel & keyboard input" 37 1
-  _app_push_item app "Verify native vs Wasm BLAKE3 parity" 35 0
-  _app_push_item app "Try typing a new task + Enter" 29 0
+  _app_push_s app "Compile lib/ui to zero-import Wasm" 1
+  _app_push_s app "Blit RGBA8888 UiFramebuffer to Canvas" 1
+  _app_push_s app "Route pointer, wheel & keyboard input" 1
+  _app_push_s app "Verify native vs Wasm BLAKE3 parity" 0
+  _app_push_s app "Try typing a new task + Enter" 0
   return app
 end
 
@@ -92,21 +83,14 @@ end
 fn _app_drain_messages (app: UiWebApp) -> i64 effects(read,write,alloc)
   sc = app.host.scene
   ui_scene_drain_cmds sc
-  ms:vec = sc.pending_msgs
-  ma:vec = sc.pending_arg
-  n = vec_len ms
+  ms:vec = sc.pending_msgs; ma:vec = sc.pending_arg
   changed = 0
-  for i in 0..n
-    tag = ms[i]
-    arg = ma[i]
+  for i in 0..(vec_len ms)
+    tag = ms[i]; arg = ma[i]
     if tag == MSG_INC
-      app.count = app.count + 1
-      ui_odometer_set app.odometer sc.clock app.count
-      changed = 1
+      app.count += 1; ui_odometer_set app.odometer sc.clock app.count; changed = 1
     elif tag == MSG_DEC
-      app.count = app.count - 1
-      ui_odometer_set app.odometer sc.clock app.count
-      changed = 1
+      app.count -= 1; ui_odometer_set app.odometer sc.clock app.count; changed = 1
     elif tag == MSG_ADD
       if (_app_submit_field app) != 0; changed = 1; end
     elif tag == MSG_THEME
@@ -114,79 +98,52 @@ fn _app_drain_messages (app: UiWebApp) -> i64 effects(read,write,alloc)
       ui_scene_set_theme_mode sc (if app.dark_on != 0 then UI_THEME_DARK else UI_THEME_LIGHT end)
       changed = 1
     elif tag == MSG_FILTER
-      app.filter_idx = ui_clamp_i64 arg 0 2
-      changed = 1
+      app.filter_idx = ui_clamp_i64 arg 0 2; changed = 1
     elif tag >= MSG_TOGGLE && tag < (MSG_TOGGLE + 256)
-      idx = tag - MSG_TOGGLE
-      ds:vec = app.done
+      idx = tag - MSG_TOGGLE; ds:vec = app.done
       if idx >= 0 && idx < (vec_len ds)
-        ds[idx] = if ds[idx] != 0 then 0 else 1 end
-        changed = 1
+        ds[idx] = if ds[idx] != 0 then 0 else 1 end; changed = 1
       end
     end
   end
   ui_scene_clear_msgs sc
-  if changed != 0
-    ui_web_host_mark_dirty app.host
-  end
+  if changed != 0; ui_web_host_mark_dirty app.host; end
   return changed
 end
 
 fn _app_render (app: UiWebApp) -> i64 effects(read,write,alloc,trap)
-  sc = app.host.scene
-  th = ui_scene_theme sc
-  ts:vec = app.titles
-  ds:vec = app.done
-  tot = vec_len ts
+  sc = app.host.scene; th = ui_scene_theme sc
+  ts:vec = app.titles; ds:vec = app.done; tot = vec_len ts
   dn = 0
-  for i in 0..tot
-    if ds[i] != 0; dn += 1; end
-  end
+  for i in 0..tot; if ds[i] != 0; dn += 1; end; end
   frac = if tot > 0 then ((f64_from_i64 dn) / (f64_from_i64 tot)) else 0.0 end
   inner_w = ui_clamp_i64 (sc.width - 64) 220 960
 
   u = ui_scene_begin_frame sc
-  s_root = ui_style_tmp u
-  ui_style_set_pad s_root 16
-  s_root.gap = ui_pt 10
-  sid_r = ui_style u s_root
-
-  s_row = ui_style_tmp u
-  s_row.gap = ui_pt 8
-  s_row.align = UI_ALIGN_CENTER
-  sid_row = ui_style u s_row
-
-  s_list = ui_style_tmp u
-  s_list.gap = ui_pt 6
-  ui_style_set_pad s_list 6
-  s_list.bg = th.surface_subtle
-  s_list.radius = ui_pt 8
+  sid_r   = sc_style_pad_gap sc 16 10
+  sid_row = sc_style_row_center sc 8
+  s_list = ui_style_tmp u; s_list.gap = ui_pt 6; ui_style_set_pad s_list 6; s_list.bg = th.surface_subtle; s_list.radius = ui_pt 8
   sid_list = ui_style u s_list
 
-  ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
-    ui_kit_card_titled_begin u th "hdr" 3 "UltraLang UI - WebAssembly Host" 31 "Pure UltraLang SW renderer -> RGBA8888 Canvas" 45
-      // Counter + theme toggle bar
-      ui_row_begin u "bar" 3 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
-        ui_kit_button u sc.cmds "dec" 3 " -1 " 4 UI_BTN_SECONDARY UI_KIT_SM MSG_DEC 1
-        ui_kit_rolling_number u th sc.clock "odo" 3 app.odometer
-        ui_kit_button u sc.cmds "inc" 3 " +1 " 4 UI_BTN_PRIMARY UI_KIT_SM MSG_INC 1
-        ui_kit_badge u th "wbg" 3 "0 imports" 9 UI_TONE_SUCCESS
-        ui_kit_switch u sc.motion sc.clock sc.cmds "thm" 3 app.dark_on MSG_THEME
-        ui_kit_text u "tlbl" 4 (if app.dark_on != 0 then "Dark" else "Light" end) (if app.dark_on != 0 then 4 else 5 end) th.fg_muted
-      ui_row_end u
+  sc_vbox_fill sc "root" sid_r
+    sc_card_titled_begin sc "hdr" "UltraLang UI - WebAssembly Host" "Pure UltraLang SW renderer -> RGBA8888 Canvas"
+      sc_hbox sc "bar" sid_row
+        sc_btn_sm sc "dec" " -1 " UI_BTN_SECONDARY MSG_DEC 1
+        sc_odometer sc "odo" app.odometer
+        sc_btn_sm sc "inc" " +1 " UI_BTN_PRIMARY MSG_INC 1
+        sc_badge sc "wbg" "0 imports" UI_TONE_SUCCESS
+        sc_switch sc "thm" app.dark_on MSG_THEME
+        sc_text_muted sc "tlbl" (if app.dark_on != 0 then "Dark" else "Light" end)
+      sc_hbox_end sc
 
-      // Progress bar & filter tabs
-      ui_kit_progress_bar u th "prg" 3 frac inner_w 8
-      ui_kit_tabs u sc.cmds "flt" 3 app.filter_lbls app.filter_idx MSG_FILTER
+      sc_progress sc "prg" frac inner_w 8
+      sc_tabs sc "flt" app.filter_lbls app.filter_idx MSG_FILTER
 
-      // Add-task input row
-      ui_row_begin u "addrow" 6 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
-        fld_w = ui_clamp_i64 (inner_w - 86) 140 760
-        ui_kit_field u th sc.cmds "inp" 3 app.input_field "Type a task and press Enter..." 30 fld_w MSG_ADD
-        ui_kit_button u sc.cmds "add" 3 "Add" 3 UI_BTN_PRIMARY UI_KIT_SM MSG_ADD 0
-      ui_row_end u
+      sc_hbox sc "addrow" sid_row
+        sc_field sc "inp" app.input_field "Type a task and press Enter..." (ui_clamp_i64 (inner_w - 86) 140 760) MSG_ADD
+        sc_btn_sm sc "add" "Add" UI_BTN_PRIMARY MSG_ADD 0
+      sc_hbox_end sc
 
-      // Scrollable checklist (sized to fill card cleanly with symmetrical 16px margins)
       list_h = ui_clamp_i64 (sc.height - 220) 110 460
       ui_scroll_begin u "list" 4 sid_list UI_SIZE_FIXED (ui_pt inner_w) UI_SIZE_FIXED (ui_pt list_h) app.scroll_y_fp
         kb = app.key_buf
@@ -196,72 +153,37 @@ fn _app_render (app: UiWebApp) -> i64 effects(read,write,alloc,trap)
           if app.filter_idx == 1 && is_d != 0; show = 0; end
           if app.filter_idx == 2 && is_d == 0; show = 0; end
           if show != 0
-            bytes_clear kb
-            bytes_push kb "it_" 3
-            bytes_push_i64 kb i
+            bytes_clear kb; bytes_push kb "it_" 3; bytes_push_i64 kb i
             tb:bytes = ts[i]
             ui_kit_checkbox u sc.cmds (bytes_ptr kb) (bytes_len kb) (bytes_ptr tb) (bytes_len tb) (if is_d != 0 then UI_CHECK_CHECKED else UI_CHECK_UNCHECKED end) (MSG_TOGGLE + i)
           end
         end
-      ui_scroll_end u
-    ui_kit_card_titled_end u
-  ui_col_end u
-
+      sc_scroll_end sc
+    sc_card_titled_end sc
+  sc_vbox_end sc
   ui_scene_end_frame sc
   return 0
 end
 
-// ---- Exported Wasm Browser Host Entrypoints ----
+// ---- App-Specific Wasm Entrypoints (all 46 standard exports provided by `ui/platform/web_exports`) ----
 
 fn ui_web_init (w: i64, h: i64) -> i64 effects(read,write,alloc,state,trap)
   app = _app_new w h
   reg_set g_web_app app
+  ui_web_bind_host app.host
   _app_render app
   return ui_web_host_present_ptr app.host
 end
 
 fn ui_web_frame (now_ms: i64) -> i64 effects(read,write,alloc,state,trap)
   app:UiWebApp = g_web_app
-  if app == 0
-    return ui_web_init 640 480
-  end
+  if app == 0; return ui_web_init 640 480; end
   ui_web_host_step_clock app.host now_ms
-  if (ui_web_host_apply_a11y_value_to_field app.host app.input_field) != 0
-    _app_render app
-  end
-  if (ui_web_host_apply_key_to_field app.host app.input_field) != 0
-    _app_submit_field app
-  end
-  // Re-build scene so click/toggle commands fire, drain messages, and re-render cleanly if state changed.
+  if (ui_web_host_apply_a11y_value_to_field app.host app.input_field) != 0; _app_render app; end
+  if (ui_web_host_apply_key_to_field app.host app.input_field) != 0; _app_submit_field app; end
   _app_render app
-  if (_app_drain_messages app) != 0
-    _app_render app
-  end
+  if (_app_drain_messages app) != 0; _app_render app; end
   return ui_web_host_present_ptr app.host
-end
-
-fn ui_web_width () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_width app.host
-end
-
-fn ui_web_height () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_height app.host
-end
-
-fn ui_web_pointer (down: i64, x: i64, y: i64, buttons: i64, mods: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_pointer app.host down x y buttons mods
-end
-
-fn ui_web_key (code: i64, down: i64, mods: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_key app.host code down mods
 end
 
 fn ui_web_wheel (dx: i64, dy: i64) -> i64 effects(read,write,alloc,state)
@@ -271,292 +193,29 @@ fn ui_web_wheel (dx: i64, dy: i64) -> i64 effects(read,write,alloc,state)
   return ui_web_host_wheel app.host dx dy
 end
 
-fn ui_web_resize (w: i64, h: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_resize app.host w h
-end
-
-fn ui_web_damage () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_damage app.host
-end
-
-fn ui_web_checksum_ptr () -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_checksum_ptr app.host
-end
-
-// ---- Exported ARIA Accessibility Bridge Entrypoints ----
-
-fn ui_web_a11y_gen () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_gen app.host
-end
-
-fn ui_web_a11y_changed () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_changed app.host
-end
-
-fn ui_web_a11y_count () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_count app.host
-end
-
-fn ui_web_a11y_role (i: i64) -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_role app.host i
-end
-
-fn ui_web_a11y_flags (i: i64) -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_flags app.host i
-end
-
-fn ui_web_a11y_label_ptr (i: i64) -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_label_ptr app.host i
-end
-
-fn ui_web_a11y_label_len (i: i64) -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_label_len app.host i
-end
-
-fn ui_web_a11y_value_ptr (i: i64) -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_value_ptr app.host i
-end
-
-fn ui_web_a11y_value_len (i: i64) -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_value_len app.host i
-end
-
-fn ui_web_a11y_rect (i: i64, comp: i64) -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_rect app.host i comp
-end
-
-fn ui_web_a11y_focus () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return -1; end
-  return ui_web_host_a11y_focus app.host
-end
-
-fn ui_web_a11y_focus_node (i: i64) -> i64 effects(read,write,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_focus_node app.host i
-end
-
-fn ui_web_a11y_activate (i: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_activate app.host i
-end
-
-fn ui_web_a11y_scratch_ptr () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_scratch_ptr app.host
-end
-
-fn ui_web_a11y_set_value (i: i64, ptr_v: i64, len_v: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_a11y_set_value app.host i ptr_v len_v
-end
-
-// ---- Exported Zero-Import WebGPU Renderer Entrypoints (`ui_web_gpu_*`) ----
-
-fn ui_web_gpu_begin (w: i64, h: i64, scale_fp: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_begin app.host w h scale_fp
-end
-
 fn ui_web_gpu_frame (w: i64, h: i64, scale_fp: i64) -> i64 effects(read,write,alloc,state,trap)
   app:UiWebApp = g_web_app
   if app == 0
-    app = _app_new w h
-    reg_set g_web_app app
+    app = _app_new w h; reg_set g_web_app app; ui_web_bind_host app.host
   elif w > 0 && h > 0 && (w != app.host.width || h != app.host.height)
     ui_web_host_resize app.host w h
   end
-  if (ui_web_host_apply_a11y_value_to_field app.host app.input_field) != 0
-    _app_render app
-  end
-  if (ui_web_host_apply_key_to_field app.host app.input_field) != 0
-    _app_submit_field app
-  end
+  if (ui_web_host_apply_a11y_value_to_field app.host app.input_field) != 0; _app_render app; end
+  if (ui_web_host_apply_key_to_field app.host app.input_field) != 0; _app_submit_field app; end
   _app_render app
-  if (_app_drain_messages app) != 0
-    _app_render app
-  end
+  if (_app_drain_messages app) != 0; _app_render app; end
   return ui_web_host_gpu_present app.host scale_fp
 end
-
-fn ui_web_gpu_tick (now_ms: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_step_clock app.host now_ms
-end
-
-fn ui_web_gpu_header_ptr () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_header_ptr app.host
-end
-
-fn ui_web_gpu_header_len () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_header_len app.host
-end
-
-fn ui_web_gpu_clips_ptr () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_clips_ptr app.host
-end
-
-fn ui_web_gpu_clips_len () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_clips_len app.host
-end
-
-fn ui_web_gpu_quads_ptr () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_quads_ptr app.host
-end
-
-fn ui_web_gpu_quads_len () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_quads_len app.host
-end
-
-fn ui_web_gpu_glyphs_ptr () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_glyphs_ptr app.host
-end
-
-fn ui_web_gpu_glyphs_len () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_glyphs_len app.host
-end
-
-fn ui_web_gpu_images_ptr () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_images_ptr app.host
-end
-
-fn ui_web_gpu_images_len () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_images_len app.host
-end
-
-fn ui_web_gpu_runs_ptr () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_runs_ptr app.host
-end
-
-fn ui_web_gpu_runs_len () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_runs_len app.host
-end
-
-fn ui_web_gpu_atlas_ptr () -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_atlas_ptr app.host
-end
-
-fn ui_web_gpu_atlas_len () -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_atlas_len app.host
-end
-
-fn ui_web_gpu_atlas_w () -> i64 effects(pure)
-  return ui_web_host_gpu_atlas_w
-end
-
-fn ui_web_gpu_atlas_h () -> i64 effects(pure)
-  return ui_web_host_gpu_atlas_h
-end
-
-fn ui_web_gpu_dirty_mask () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_dirty_mask app.host
-end
-
-fn ui_web_gpu_glass_count () -> i64 effects(read,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_glass_count app.host
-end
-
-fn ui_web_gpu_shader_ptr (kind: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_shader_ptr app.host kind
-end
-
-fn ui_web_gpu_shader_len (kind: i64) -> i64 effects(read,write,alloc,state)
-  app:UiWebApp = g_web_app
-  if app == 0; return 0; end
-  return ui_web_host_gpu_shader_len app.host kind
-end
-
-// ---- Native Headless Verification Mode ----
-// Prints `frame0_blake3=<64hex>` and optionally writes `--headless-render <out.png>`.
 
 fn main () -> i64 effects(read,write,alloc,io,state,trap)
   _ = ui_web_init 640 440
   app:UiWebApp = g_web_app
   hx = ui_scene_checksum_hex app.host.scene
-  out = bytes_new 128
-  bytes_push out "frame0_blake3=" 14
-  bytes_push out (bytes_ptr hx) (bytes_len hx)
-  bytes_push out " dims=" 6
-  bytes_push_i64 out (ui_web_width)
-  bytes_push_u8 out 'x'
-  bytes_push_i64 out (ui_web_height)
-  bytes_push_u8 out 10
-  io_write 1 out
-
+  println (fmt "frame0_blake3={hx} dims={ui_web_width}x{ui_web_height}")
   ac = arg_count
   for i in 0..ac
-    ap = arg_ptr i
-    al = arg_len i
-    if (i + 1) < ac && al == 17 && (mem_eq ap "--headless-render" 17) != 0
-      op = arg_ptr (i + 1)
-      ol = arg_len (i + 1)
-      if (ui_png_save_fb app.host.scene.fb op ol) < 0
+    if (i + 1) < ac && (arg_len i) == 17 && (mem_eq (arg_ptr i) "--headless-render" 17) != 0
+      if (ui_png_save_fb app.host.scene.fb (arg_ptr (i + 1)) (arg_len (i + 1))) < 0
         io_write 2 "ui_web: failed to write PNG\n"
         return 1
       end
