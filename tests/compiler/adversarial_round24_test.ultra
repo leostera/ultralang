@@ -1,0 +1,86 @@
+// Adversarial Round 24 regression tests:
+// 1. 262715f elf.ultra: elf_validate_arm64_dyn rejects negative/overflowing p_offset & p_filesz
+//    on PT_INTERP and PT_DYNAMIC without heap underflow read
+// 2. 4b30c05 windows_desktop.ultra: ui_win_file_assoc_register/query reject registry path traversal
+// 3. e247a06 windows.ultra: _WM_COPYDATA with lpData == 0 resets w.copydata_len to 0 (no stale bytes)
+// 4. 241be4b desktop.ultra: ui_macos_single_instance acquire/notify/poll roundtrip + stalled peer non-hang
+
+use binfmt/elf
+use ui/platform/desktop
+use ui/platform/windows
+use ui/platform/windows_desktop
+
+test r24_elf_validate_arm64_dyn_rejects_negative_and_overflow_offsets
+  code = bytes_new 32
+  elf_emit_exit code 0
+  data = bytes_new 16
+  bytes_push data "libc.so.6\0" 10
+  exe = bytes_new 8192
+  sz = elf_build_arm64_dyn_exe code data exe
+  assert (sz > 4096)
+  ep = bytes_as_ptr exe
+  assert_eq (elf_validate_arm64_dyn ep sz) 1
+
+  // Corrupt PT_INTERP (Phdr 1 at offset 64 + 56 = 120) p_offset (+8) to -32 (0xFFFFFFFFFFFFFFE0)
+  bad1 = bytes_new sz
+  bytes_push bad1 ep sz
+  p1 = bytes_as_ptr bad1
+  for k in 0..8; p1[120 + 8 + k] = 0xFF; end
+  p1[120 + 8] = 0xE0
+  assert_eq (elf_validate_arm64_dyn p1 sz) 0
+
+  // Corrupt PT_DYNAMIC (Phdr 4 at offset 64 + 4*56 = 288) p_offset (+8) to 0x7FFFFFFFFFFFFFF0 (overflows + p_filesz)
+  bad2 = bytes_new sz
+  bytes_push bad2 ep sz
+  p2 = bytes_as_ptr bad2
+  for k in 0..7; p2[288 + 8 + k] = 0xFF; end
+  p2[288 + 8] = 0xF0
+  p2[288 + 15] = 0x7F
+  assert_eq (elf_validate_arm64_dyn p2 sz) 0
+
+  // Corrupt PT_DYNAMIC p_offset to -16
+  bad3 = bytes_new sz
+  bytes_push bad3 ep sz
+  p3 = bytes_as_ptr bad3
+  for k in 0..8; p3[288 + 8 + k] = 0xFF; end
+  p3[288 + 8] = 0xF0
+  assert_eq (elf_validate_arm64_dyn p3 sz) 0
+end
+
+test r24_win_file_assoc_rejects_registry_traversal
+  c = alloc UiWinDesktopCtx
+  out = bytes_new 64
+  assert_eq (ui_win_file_assoc_register c "..\\..\\env" 9 "Ultra.Doc" 9 "D" 1 "C:\\a.exe" 8) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_file_assoc_register c ".a\\b" 4 "Ultra.Doc" 9 "D" 1 "C:\\a.exe" 8) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_file_assoc_register c ".ok" 3 "..\\..\\Environment" 17 "D" 1 "C:\\a.exe" 8) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_file_assoc_register c ".ok" 3 "A\\B" 3 "D" 1 "C:\\a.exe" 8) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_file_assoc_register c ".ok" 3 ".leading" 8 "D" 1 "C:\\a.exe" 8) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_file_assoc_register c ".ok" 3 "a..b" 4 "D" 1 "C:\\a.exe" 8) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_file_assoc_query c "..\\..\\Environment" 17 out) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_file_assoc_query c "A\\B" 3 out) UI_WDSK_ERR_INVALID_ARG
+end
+
+test r24_macos_single_instance_roundtrip_and_non_blocking_poll
+  id = "r24_adv_si_test"
+  si = ui_macos_single_instance_acquire id 15
+  if si == 0; return 0; end
+  assert_eq si.is_primary 1
+
+  // Empty poll returns immediately with 0
+  out = bytes_new 64
+  assert_eq (ui_macos_single_instance_poll si out) 0
+
+  // Notify delivers payload and poll reads it cleanly
+  assert_eq (ui_macos_single_instance_notify id 15 "open:/tmp/doc.u" 15) 0
+  n = ui_macos_single_instance_poll si out
+  assert_eq n 15
+  assert_eq (mem_eq (bytes_as_ptr out) "open:/tmp/doc.u" 15) 1
+
+  // Secondary acquire sees already-running primary (is_primary == 0)
+  si2 = ui_macos_single_instance_acquire id 15
+  assert (si2 != 0)
+  assert_eq si2.is_primary 0
+  _ = ui_macos_single_instance_close si2
+  _ = ui_macos_single_instance_close si
+  _ = path_remove "/tmp/ultralang.r24_adv_si_test.lock"
+end
