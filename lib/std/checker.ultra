@@ -20,6 +20,7 @@
 // `when ...`, `+=`, `-=`, `if ... then ... else ...`, `=>` implies).
 
 use fmt
+use ./checker_live
 
 struct UltraChecker
   // Status & results: -1=parse_err, 0=fail(counterexample), 1=ok, 2=parsed_not_run
@@ -223,6 +224,27 @@ struct UltraChecker
   goal_trace_buf:i64
   goal_trace_off:i64
   goal_trace_len:i64
+  // Liveness & fairness declarations (checked post-BFS via `std/checker_live`)
+  // live_prop_kind: 1=eventually, 2=leads_to (P ~> Q), 3=always_eventually
+  live_prop_count:i64
+  live_prop_kind:i64
+  live_prop_name_buf:i64
+  live_prop_name_off:i64
+  live_prop_name_len:i64
+  live_prop_p_start:i64
+  live_prop_p_count:i64
+  live_prop_q_start:i64
+  live_prop_q_count:i64
+  // fair_kind: 1=wf tx, 2=sf tx, 3=wf *, 4=wf tx(args), 5=sf tx(args)
+  fair_count:i64
+  fair_kind:i64
+  fair_tx_idx:i64
+  fair_name_buf:i64
+  fair_name_off:i64
+  fair_name_len:i64
+  fair_arg_start:i64
+  fair_arg_count:i64
+  fair_args:i64
 end
 
 struct ChkState
@@ -403,6 +425,24 @@ fn __chk_new () effects(write,alloc)
   ch.goal_trace_buf = bytes_new 128
   ch.goal_trace_off = vec_new 8
   ch.goal_trace_len = vec_new 8
+  ch.live_prop_count = 0
+  ch.live_prop_kind = vec_new 8
+  ch.live_prop_name_buf = bytes_new 64
+  ch.live_prop_name_off = vec_new 8
+  ch.live_prop_name_len = vec_new 8
+  ch.live_prop_p_start = vec_new 8
+  ch.live_prop_p_count = vec_new 8
+  ch.live_prop_q_start = vec_new 8
+  ch.live_prop_q_count = vec_new 8
+  ch.fair_count = 0
+  ch.fair_kind = vec_new 8
+  ch.fair_tx_idx = vec_new 8
+  ch.fair_name_buf = bytes_new 64
+  ch.fair_name_off = vec_new 8
+  ch.fair_name_len = vec_new 8
+  ch.fair_arg_start = vec_new 8
+  ch.fair_arg_count = vec_new 8
+  ch.fair_args = vec_new 16
   return ch
 
 fn __chk_err (ch:UltraChecker, msg_p, msg_l) effects(read,write,alloc,trap)
@@ -583,6 +623,8 @@ fn __chk_tokenize_slice (ch:UltraChecker, start_off, end_off) effects(read,write
       elif (c == '+' || c == '-') && c2 == '='
         is2 = 1
       elif c == '-' && c2 == '>'
+        is2 = 1
+      elif c == '~' && c2 == '>'
         is2 = 1
       end
       if is2 != 0
@@ -2481,6 +2523,197 @@ fn __chk_parse_goal (ch:UltraChecker) effects(read,write,alloc,trap)
   ch.goal_count += 1
   return 0
 
+fn __chk_parse_fair (ch:UltraChecker, is_sf) effects(read,write,alloc,trap)
+  if ch.tok_end < 2
+    return __chk_err ch "invalid wf/sf declaration" 25
+  end
+  if is_sf == 0 && ch.tok_end == 2 && (__chk_tok_eq ch 1 "*" 1) != 0
+    vec_push ch.fair_kind 3
+    vec_push ch.fair_tx_idx -1
+    vec_push ch.fair_name_off 0
+    vec_push ch.fair_name_len 0
+    vec_push ch.fair_arg_start (vec_len ch.fair_args)
+    vec_push ch.fair_arg_count 0
+    ch.fair_count += 1
+    return 0
+  end
+  if (__chk_tok_kind ch 1) != 1
+    return __chk_err ch "expected tx name in wf/sf" 25
+  end
+  fb:bytes = ch.fair_name_buf
+  noff = bytes_len fb
+  nl = __chk_tok_len ch 1
+  bytes_push fb (__chk_tok_ptr ch 1) nl
+  ast = vec_len ch.fair_args
+  acnt = 0
+  fkind = if is_sf != 0 then 2 else 1 end
+  if ch.tok_end > 2
+    if (__chk_tok_eq ch 2 "(" 1) == 0
+      return __chk_err ch "unexpected tokens after wf/sf tx name" 37
+    end
+    fkind = if is_sf != 0 then 5 else 4 end
+    cval = vec_new 1
+    vec_push cval 0
+    ch.tok_pos = 3
+    while ch.tok_pos < ch.tok_end && (__chk_tok_eq ch ch.tok_pos ")" 1) == 0
+      if (__chk_try_const ch cval) == 0
+        return __chk_err ch "invalid arg in wf/sf(args)" 26
+      end
+      vec_push ch.fair_args (vec_get cval 0)
+      acnt += 1
+      if ch.tok_pos < ch.tok_end && (__chk_tok_eq ch ch.tok_pos "," 1) != 0
+        ch.tok_pos += 1
+      elif ch.tok_pos < ch.tok_end && (__chk_tok_eq ch ch.tok_pos ")" 1) == 0
+        return __chk_err ch "expected ',' or ')' in wf/sf" 28
+      end
+    end
+    if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos ")" 1) == 0
+      return __chk_err ch "unclosed '(' in wf/sf" 21
+    end
+    if ch.tok_pos + 1 < ch.tok_end
+      return __chk_err ch "trailing tokens in wf/sf" 24
+    end
+  end
+  vec_push ch.fair_kind fkind
+  vec_push ch.fair_tx_idx -1
+  vec_push ch.fair_name_off noff
+  vec_push ch.fair_name_len nl
+  vec_push ch.fair_arg_start ast
+  vec_push ch.fair_arg_count acnt
+  ch.fair_count += 1
+  return 0
+
+fn __chk_parse_live_prop (ch:UltraChecker, lkind) effects(read,write,alloc,trap)
+  // lkind: 1=eventually, 2=live (P ~> Q), 3=always_eventually
+  if ch.tok_end < 2
+    return __chk_err ch "invalid liveness declaration" 28
+  end
+  lb:bytes = ch.live_prop_name_buf
+  noff = bytes_len lb
+  nl = 0
+  kpos = 1
+
+  if lkind == 2
+    // Find `~>` separator token
+    arrow = -1
+    for ti in 1..(ch.tok_end)
+      if (__chk_tok_eq ch ti "~>" 2) != 0
+        arrow = ti
+        break
+      end
+    end
+    if arrow < 2 || arrow + 1 >= ch.tok_end
+      return __chk_err ch "live requires `P ~> Q`" 22
+    end
+    // Optional name before P: `live <name> <P> ~> <Q>` when tok[1] is an ident and tok[2] is NOT an infix op/arrow
+    has_name = 0
+    if arrow >= 3 && (__chk_tok_kind ch 1) == 1 && (__chk_tok_eq ch 1 "expr" 4) == 0
+      if (__chk_infix_op ch 2) == 0 && (__chk_tok_eq ch 2 "(" 1) == 0
+        has_name = 1
+      end
+    end
+    if has_name != 0
+      bytes_push lb (__chk_tok_ptr ch 1) (__chk_tok_len ch 1)
+      nl = __chk_tok_len ch 1
+      kpos = 2
+      if kpos < arrow && (__chk_tok_eq ch kpos "expr" 4) != 0; kpos += 1; end
+    else
+      bytes_push lb "live_"
+      bytes_push_i64 lb ch.live_prop_count
+      nl = (bytes_len lb) - noff
+      kpos = 1
+      if kpos < arrow && (__chk_tok_eq ch kpos "expr" 4) != 0; kpos += 1; end
+    end
+    if kpos >= arrow
+      return __chk_err ch "empty P expression in live" 26
+    end
+    saved_end = ch.tok_end
+    ch.tok_end = arrow
+    ch.tok_pos = kpos
+    map_clear ch.cur_param_map
+    ch.cur_param_cnt = 0
+    ch.in_fn_mode = 0
+    ch.cur_cond_slot = 0
+    p_st = vec_len ch.op_kind
+    ch.cur_op_start = p_st
+    pres = __chk_parse_expr ch 1
+    ch.tok_end = saved_end
+    if ch.status == -1; return -1; end
+    if ch.tok_pos < arrow
+      return __chk_err ch "trailing tokens before ~> in live" 33
+    end
+    if (vec_len ch.op_kind) == p_st; __chk_emit ch 2 pres 0 0; end
+    p_cnt = (vec_len ch.op_kind) - p_st
+
+    ch.tok_pos = arrow + 1
+    q_st = vec_len ch.op_kind
+    ch.cur_op_start = q_st
+    qres = __chk_parse_expr ch 1
+    if ch.status == -1; return -1; end
+    if ch.tok_pos < ch.tok_end
+      return __chk_err ch "trailing tokens after ~> in live" 32
+    end
+    if (vec_len ch.op_kind) == q_st; __chk_emit ch 2 qres 0 0; end
+    q_cnt = (vec_len ch.op_kind) - q_st
+
+    vec_push ch.live_prop_kind 2
+    vec_push ch.live_prop_name_off noff
+    vec_push ch.live_prop_name_len nl
+    vec_push ch.live_prop_p_start p_st
+    vec_push ch.live_prop_p_count p_cnt
+    vec_push ch.live_prop_q_start q_st
+    vec_push ch.live_prop_q_count q_cnt
+    ch.live_prop_count += 1
+    return 0
+  end
+
+  // lkind == 1 (`eventually`) or 3 (`always_eventually`)
+  has_name = 0
+  if ch.tok_end >= 3 && (__chk_tok_kind ch 1) == 1 && (__chk_tok_eq ch 1 "expr" 4) == 0
+    if (__chk_infix_op ch 2) == 0 && (__chk_tok_eq ch 2 "(" 1) == 0
+      has_name = 1
+    end
+  end
+  if has_name != 0
+    bytes_push lb (__chk_tok_ptr ch 1) (__chk_tok_len ch 1)
+    nl = __chk_tok_len ch 1
+    kpos = 2
+    if kpos < ch.tok_end && (__chk_tok_eq ch kpos "expr" 4) != 0; kpos += 1; end
+  else
+    if lkind == 1; bytes_push lb "eventually_"; else; bytes_push lb "always_eventually_"; end
+    bytes_push_i64 lb ch.live_prop_count
+    nl = (bytes_len lb) - noff
+    kpos = 1
+    if kpos < ch.tok_end && (__chk_tok_eq ch kpos "expr" 4) != 0; kpos += 1; end
+  end
+  if kpos >= ch.tok_end
+    return __chk_err ch "empty liveness expression" 25
+  end
+  ch.tok_pos = kpos
+  map_clear ch.cur_param_map
+  ch.cur_param_cnt = 0
+  ch.in_fn_mode = 0
+  ch.cur_cond_slot = 0
+  p_st = vec_len ch.op_kind
+  ch.cur_op_start = p_st
+  pres = __chk_parse_expr ch 1
+  if ch.status == -1; return -1; end
+  if ch.tok_pos < ch.tok_end
+    return __chk_err ch "trailing tokens in liveness expression" 38
+  end
+  if (vec_len ch.op_kind) == p_st; __chk_emit ch 2 pres 0 0; end
+  p_cnt = (vec_len ch.op_kind) - p_st
+
+  vec_push ch.live_prop_kind lkind
+  vec_push ch.live_prop_name_off noff
+  vec_push ch.live_prop_name_len nl
+  vec_push ch.live_prop_p_start p_st
+  vec_push ch.live_prop_p_count p_cnt
+  vec_push ch.live_prop_q_start 0
+  vec_push ch.live_prop_q_count 0
+  ch.live_prop_count += 1
+  return 0
+
 // ---- Pure `fn` registration & compilation ----
 
 fn __chk_register_fn_header (ch:UltraChecker) effects(read,write,alloc)
@@ -3297,6 +3530,36 @@ fn __chk_is_goal_decl (ch:UltraChecker) effects(read)
   end
   return 0
 
+fn __chk_is_wf_decl (ch:UltraChecker) effects(read)
+  if ch.tok_end >= 2 && (__chk_tok_eq ch 0 "wf" 2) != 0 && (__chk_tok_eq ch 1 "=" 1) == 0 && (__chk_tok_eq ch 1 ":" 1) == 0
+    return 1
+  end
+  return 0
+
+fn __chk_is_sf_decl (ch:UltraChecker) effects(read)
+  if ch.tok_end >= 2 && (__chk_tok_eq ch 0 "sf" 2) != 0 && (__chk_tok_eq ch 1 "=" 1) == 0 && (__chk_tok_eq ch 1 ":" 1) == 0
+    return 1
+  end
+  return 0
+
+fn __chk_is_live_decl (ch:UltraChecker) effects(read)
+  if ch.tok_end >= 4 && (__chk_tok_eq ch 0 "live" 4) != 0 && (__chk_tok_eq ch 1 "=" 1) == 0 && (__chk_tok_eq ch 1 ":" 1) == 0
+    return 1
+  end
+  return 0
+
+fn __chk_is_eventually_decl (ch:UltraChecker) effects(read)
+  if ch.tok_end >= 2 && (__chk_tok_eq ch 0 "eventually" 10) != 0 && (__chk_tok_eq ch 1 "=" 1) == 0 && (__chk_tok_eq ch 1 ":" 1) == 0
+    return 1
+  end
+  return 0
+
+fn __chk_is_always_eventually_decl (ch:UltraChecker) effects(read)
+  if ch.tok_end >= 2 && (__chk_tok_eq ch 0 "always_eventually" 17) != 0 && (__chk_tok_eq ch 1 "=" 1) == 0 && (__chk_tok_eq ch 1 ":" 1) == 0
+    return 1
+  end
+  return 0
+
 fn __chk_is_tx_decl (ch:UltraChecker) effects(read)
   if ch.tok_end >= 2 && (__chk_tok_eq ch 0 "tx" 2) != 0 && (__chk_tok_kind ch 1) == 1
     if ch.tok_end == 2 || (__chk_tok_eq ch 2 "(" 1) != 0
@@ -3429,7 +3692,7 @@ fn __chk_is_skip_decl (ch:UltraChecker) effects(read)
   return 0
 
 fn __chk_maybe_top_kw (c) effects(pure)
-  if c == 's' || c == 'e' || c == 'i' || c == 't' || c == 'f' || c == 'c' || c == 'l' || c == 'u' || c == 'p' || c == 'r' || c == 'q' || c == 'k' || c == 'g'
+  if c == 's' || c == 'e' || c == 'i' || c == 't' || c == 'f' || c == 'c' || c == 'l' || c == 'u' || c == 'p' || c == 'r' || c == 'q' || c == 'k' || c == 'g' || c == 'w' || c == 'a'
     return 1
   end
   return 0
@@ -3602,7 +3865,7 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
         section = 3
         continue
       end
-      if (__chk_is_inv_decl ch) != 0 || (__chk_is_step_inv_decl ch) != 0 || (__chk_is_terminal_decl ch) != 0 || (__chk_is_goal_decl ch) != 0
+      if (__chk_is_inv_decl ch) != 0 || (__chk_is_step_inv_decl ch) != 0 || (__chk_is_terminal_decl ch) != 0 || (__chk_is_goal_decl ch) != 0 || (__chk_is_wf_decl ch) != 0 || (__chk_is_sf_decl ch) != 0 || (__chk_is_live_decl ch) != 0 || (__chk_is_eventually_decl ch) != 0 || (__chk_is_always_eventually_decl ch) != 0
         section = 0
         continue
       end
@@ -3737,6 +4000,56 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
         if ch.status == -1; return ch; end
         continue
       end
+      if (__chk_is_wf_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
+        section = 0
+        __chk_parse_fair ch 0
+        if ch.status == -1; return ch; end
+        continue
+      end
+      if (__chk_is_sf_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
+        section = 0
+        __chk_parse_fair ch 1
+        if ch.status == -1; return ch; end
+        continue
+      end
+      if (__chk_is_live_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
+        section = 0
+        __chk_parse_live_prop ch 2
+        if ch.status == -1; return ch; end
+        continue
+      end
+      if (__chk_is_eventually_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
+        section = 0
+        __chk_parse_live_prop ch 1
+        if ch.status == -1; return ch; end
+        continue
+      end
+      if (__chk_is_always_eventually_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
+        section = 0
+        __chk_parse_live_prop ch 3
+        if ch.status == -1; return ch; end
+        continue
+      end
       if (__chk_is_tx_decl ch) != 0
         __chk_finish_cur_tx ch cur_tx
         __chk_finish_cur_fn ch cur_fn
@@ -3804,8 +4117,36 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
 
   __chk_finish_cur_tx ch cur_tx
   __chk_finish_cur_fn ch cur_fn
+  __chk_resolve_fair_txs ch
+  if ch.status == -1; return ch; end
   __chk_validate_model_fns ch
   return ch
+
+fn __chk_resolve_fair_txs (ch:UltraChecker) effects(read,write,alloc,trap)
+  if ch.fair_count == 0 || ch.status == -1; return 0; end
+  for fi in 0..(ch.fair_count)
+    fk = vec_get ch.fair_kind fi
+    if fk == 3; continue; end
+    fp = (bytes_as_ptr ch.fair_name_buf) + (vec_get ch.fair_name_off fi)
+    fl = vec_get ch.fair_name_len fi
+    found = -1
+    for t in 0..(ch.tx_count)
+      tp = (bytes_as_ptr ch.tx_name_buf) + (vec_get ch.tx_name_off t)
+      tl = vec_get ch.tx_name_len t
+      if tl == fl && (mem_eq fp tp tl) != 0
+        found = t
+        break
+      end
+    end
+    if found < 0
+      return __chk_err ch "unknown tx in wf/sf declaration" 31
+    end
+    if (fk == 4 || fk == 5) && (vec_get ch.fair_arg_count fi) != (vec_get ch.tx_param_count found)
+      return __chk_err ch "wrong arg count in wf/sf(args)" 30
+    end
+    vec_set ch.fair_tx_idx fi found
+  end
+  return 0
 
 fn __chk_scan_ops_for_fns (ch:UltraChecker, op_st, op_cnt, seen, stack) effects(read,write,alloc)
   for i in 0..op_cnt
@@ -3847,6 +4188,12 @@ fn __chk_validate_model_fns (ch:UltraChecker) effects(read,write,alloc,trap)
   end
   for gi in 0..(ch.goal_count)
     __chk_scan_ops_for_fns ch (vec_get ch.goal_op_start gi) (vec_get ch.goal_op_count gi) seen stack
+  end
+  for li in 0..(ch.live_prop_count)
+    __chk_scan_ops_for_fns ch (vec_get ch.live_prop_p_start li) (vec_get ch.live_prop_p_count li) seen stack
+    if (vec_get ch.live_prop_kind li) == 2
+      __chk_scan_ops_for_fns ch (vec_get ch.live_prop_q_start li) (vec_get ch.live_prop_q_count li) seen stack
+    end
   end
   sp = 0
   while sp < (vec_len stack)
@@ -6955,7 +7302,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   bytes_clear ch.trace_buf
 
   need_dl = if ch.check_deadlock != 0 || ch.term_count > 0 then 1 else 0 end
-  if ch.has_state == 0 || (ch.inv_count == 0 && ch.step_inv_count == 0 && ch.goal_count == 0 && need_dl == 0 && ch.tx_count == 0) || max_states <= 0
+  if ch.has_state == 0 || (ch.inv_count == 0 && ch.step_inv_count == 0 && ch.goal_count == 0 && ch.live_prop_count == 0 && need_dl == 0 && ch.tx_count == 0) || max_states <= 0
     ch.status = 1
     if max_states <= 0
       ch.exhaustive = 0
@@ -7652,6 +7999,233 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     end
   end
 
+  // 4c. Post-BFS liveness & fairness verification via `std/checker_live` (only when liveness props exist)
+  if ch.live_prop_count > 0
+    vec_clear tmp_slice
+    for _s in 0..slen; vec_push tmp_slice 1; end
+    pk_live:ChkSlicePack = __chk_slice_pack_build ch tmp_slice
+
+    live_cap_shrunk = 0
+    for ti in 0..(ch.tbl_count)
+      if (vec_get ch.tbl_cap ti) > ch.max_cap; live_cap_shrunk = 1; end
+    end
+    for ri in 0..(ch.rel_count)
+      if (vec_get ch.rel_cap ri) > ch.max_cap; live_cap_shrunk = 1; end
+    end
+    for qi in 0..(ch.q_count)
+      if (vec_get ch.q_cap qi) > ch.max_cap; live_cap_shrunk = 1; end
+    end
+
+    vec_clear arg_pool
+    live_params_trunc = 0
+    for tx_idx in 0..(ch.tx_count)
+      tr_l = __chk_build_tx_combos ch tx_idx 0 tmp_obs arg_pool tx_cstart tx_ccount
+      if tr_l != 0; live_params_trunc = 1; end
+    end
+
+    lg:LiveGraph = live_graph_new 0 1
+    live_graph_add_init lg 0
+    tname_b = bytes_new 64
+    for tx_idx in 0..(ch.tx_count)
+      bytes_clear tname_b
+      bytes_push tname_b ((bytes_as_ptr ch.tx_name_buf) + (vec_get ch.tx_name_off tx_idx)) (vec_get ch.tx_name_len tx_idx)
+      live_graph_set_tx_name lg tx_idx tname_b
+    end
+    for fi in 0..(ch.fair_count)
+      fk = vec_get ch.fair_kind fi
+      if fk == 3
+        live_graph_add_wf_all lg
+      elif fk == 1
+        live_graph_add_wf_tx lg (vec_get ch.fair_tx_idx fi)
+      elif fk == 2
+        live_graph_add_sf_tx lg (vec_get ch.fair_tx_idx fi)
+      elif fk == 4 || fk == 5
+        ftx = vec_get ch.fair_tx_idx fi
+        fast = vec_get ch.fair_arg_start fi
+        facnt = vec_get ch.fair_arg_count fi
+        fcc = vec_get tx_ccount ftx
+        fcb = vec_get tx_cstart ftx
+        matched_ai = -1
+        for ai in 0..fcc
+          eq_a = 1
+          for aj in 0..facnt
+            if (vec_get arg_pool (fcb + ai * facnt + aj)) != (vec_get ch.fair_args (fast + aj))
+              eq_a = 0; break
+            end
+          end
+          if eq_a != 0; matched_ai = ai; break; end
+        end
+        if matched_ai >= 0
+          if fk == 4
+            live_graph_add_wf_tx_args lg ftx matched_ai
+          else
+            live_graph_add_sf_tx_args lg ftx matched_ai
+          end
+        else
+          live_params_trunc = 1
+        end
+      end
+    end
+
+    map_clear visited
+    vec_clear state_pool
+    vec_clear state_off
+    vec_clear bfs_parent
+    vec_clear bfs_tx
+    vec_clear bfs_args
+
+    __chk_state_copy ch cur_st init_st
+    klen = __chk_state_pack_key_sliced ch cur_st pk_live key_buf
+    map_set_i64 visited (bytes_as_ptr key_buf) klen 0
+    vec_push state_off (vec_len state_pool)
+    __chk_state_serialize_sliced ch cur_st pk_live state_pool
+    vec_push bfs_parent -1
+    vec_push bfs_tx 0
+    vec_push bfs_args 0
+
+    vis_cnt = 1
+    q_head = 0
+    live_bfs_complete = 1
+    while q_head < (vec_len state_off) && live_bfs_complete != 0
+      __chk_state_deserialize_sliced ch state_pool (vec_get state_off q_head) cur_st pk_live
+      for tx_idx in 0..(ch.tx_count)
+        if live_bfs_complete == 0; break; end
+        ccnt = vec_get tx_ccount tx_idx
+        cbase = vec_get tx_cstart tx_idx
+        pcnt = vec_get ch.tx_param_count tx_idx
+        for ai in 0..ccnt
+          __chk_state_copy ch nxt_st cur_st
+          aoff = cbase + ai * pcnt
+          res = __chk_exec_tx ch tx_idx arg_pool aoff nxt_st slots tmp_tup
+          total_trans += 1
+          if res == -3 || ch.fn_incomplete != 0
+            return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+          end
+          if res == -2 || ch.eval_trap != 0
+            ch.status = 0
+            ch.states = if total_states > vis_cnt then total_states else vis_cnt end
+            ch.transitions = total_trans
+            ch.exhaustive = 0
+            __chk_set_trap_viol ch
+            __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
+            return 0
+          end
+          if res < 0
+            ch.status = 0
+            ch.states = if total_states > vis_cnt then total_states else vis_cnt end
+            ch.transitions = total_trans
+            ch.exhaustive = 0
+            __chk_set_viol ch "reg_range_safety" 16
+            __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
+            return 0
+          end
+          if res == 0; continue; end
+          vec_set ch.tx_fired tx_idx 1
+          klen = __chk_state_pack_key_sliced ch nxt_st pk_live key_buf
+          nxt_id = map_get_i64 visited (bytes_as_ptr key_buf) klen -1
+          if nxt_id < 0
+            if vis_cnt >= max_states
+              live_bfs_complete = 0
+              break
+            end
+            nxt_id = vis_cnt
+            vis_cnt += 1
+            map_set_i64 visited (bytes_as_ptr key_buf) klen nxt_id
+            vec_push state_off (vec_len state_pool)
+            __chk_state_serialize_sliced ch nxt_st pk_live state_pool
+            vec_push bfs_parent q_head
+            vec_push bfs_tx tx_idx
+            vec_push bfs_args ai
+          end
+          live_graph_add_edge lg q_head nxt_id tx_idx ai
+        end
+      end
+      q_head += 1
+    end
+
+    live_exh = if live_bfs_complete != 0 && live_cap_shrunk == 0 && live_params_trunc == 0 then 1 else 0 end
+    if live_exh == 0; all_exh = 0; end
+    live_graph_set_num_states lg vis_cnt
+    live_graph_set_exhaustive lg live_exh
+    live_graph_seal lg
+
+    lc:LiveChecker = live_checker_new lg
+    pname_b = bytes_new 64
+    for li in 0..(ch.live_prop_count)
+      lkind = vec_get ch.live_prop_kind li
+      p_st = vec_get ch.live_prop_p_start li
+      p_cnt = vec_get ch.live_prop_p_count li
+      q_st = vec_get ch.live_prop_q_start li
+      q_cnt = vec_get ch.live_prop_q_count li
+      p_mask = vec_new (vis_cnt + 1)
+      q_mask = vec_new (if lkind == 2 then (vis_cnt + 1) else 1 end)
+      for sid in 0..vis_cnt
+        __chk_state_deserialize_sliced ch state_pool (vec_get state_off sid) cur_st pk_live
+        pv = __chk_eval_expr_ops ch p_st p_cnt cur_st cur_st slots tmp_tup
+        if ch.fn_incomplete != 0
+          return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+        end
+        if ch.eval_trap != 0
+          ch.status = 0
+          ch.states = if total_states > vis_cnt then total_states else vis_cnt end
+          ch.transitions = total_trans
+          ch.exhaustive = 0
+          __chk_set_trap_viol ch
+          __chk_build_trace ch bfs_parent bfs_tx bfs_args sid -1 0 arg_pool tx_cstart
+          return 0
+        end
+        vec_push p_mask pv
+        if lkind == 2
+          qv = __chk_eval_expr_ops ch q_st q_cnt cur_st cur_st slots tmp_tup
+          if ch.fn_incomplete != 0
+            return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+          end
+          if ch.eval_trap != 0
+            ch.status = 0
+            ch.states = if total_states > vis_cnt then total_states else vis_cnt end
+            ch.transitions = total_trans
+            ch.exhaustive = 0
+            __chk_set_trap_viol ch
+            __chk_build_trace ch bfs_parent bfs_tx bfs_args sid -1 0 arg_pool tx_cstart
+            return 0
+          end
+          vec_push q_mask qv
+        end
+      end
+      bytes_clear pname_b
+      bytes_push pname_b ((bytes_as_ptr ch.live_prop_name_buf) + (vec_get ch.live_prop_name_off li)) (vec_get ch.live_prop_name_len li)
+      if lkind == 1
+        live_checker_add_eventually lc pname_b p_mask
+      elif lkind == 2
+        live_checker_add_leads_to lc pname_b p_mask q_mask
+      else
+        live_checker_add_always_eventually lc pname_b p_mask
+      end
+    end
+
+    lrc = live_checker_run lc
+    if total_states == 0; total_states = vis_cnt; end
+    if lrc == LIVE_FAIL
+      ch.status = 0
+      ch.states = if total_states > vis_cnt then total_states else vis_cnt end
+      ch.transitions = total_trans
+      ch.exhaustive = 0
+      live_checker_violated_name lc ch.viol_buf
+      live_checker_lasso_trace lc ch.trace_buf
+      return 0
+    end
+    if lrc == LIVE_INCOMPLETE
+      all_exh = 0
+    end
+    if lrc == LIVE_ERR
+      ch.status = -1
+      ch.exhaustive = 0
+      bytes_clear ch.err_buf
+      bytes_push ch.err_buf "liveness checker internal error"
+      return -1
+    end
+  end
+
   // 5. Probe statically-safe uncovered txs for `dead_tx` accuracy (guard-COI probe, stops on first fire)
   for tx_idx in 0..(ch.tx_count)
     if (vec_get ch.tx_fired tx_idx) != 0 || (vec_get covered_tx tx_idx) != 0
@@ -7947,6 +8521,14 @@ fn checker_goal_trace (ch:UltraChecker, idx, out_bytes:bytes) effects(read,write
   if ch == 0 || idx < 0 || idx >= ch.goal_count; return 0; end
   bytes_push out_bytes ((bytes_as_ptr ch.goal_trace_buf) + (vec_get ch.goal_trace_off idx)) (vec_get ch.goal_trace_len idx)
   return bytes_len out_bytes
+
+fn checker_live_prop_count (ch:UltraChecker) effects(read)
+  if ch == 0; return 0; end
+  return ch.live_prop_count
+
+fn checker_fair_count (ch:UltraChecker) effects(read)
+  if ch == 0; return 0; end
+  return ch.fair_count
 
 fn checker_violated_inv (ch:UltraChecker, out_bytes:bytes) effects(read,write,alloc)
   if out_bytes == 0; return 0; end
@@ -8611,4 +9193,48 @@ test checker_bitpacked_state_keys_roundtrip_and_edges
   pk2:ChkSlicePack = __chk_slice_pack_build c2 sl
   assert_eq pk2.n_words 1
   assert_eq pk2.reg_bytes 1
+end
+
+test checker_liveness_and_fairness_integration
+  // 1. `eventually` fails without fairness (stuttering lasso), passes with `wf FINISH`
+  s_ev_fail = bytes_new 512
+  bytes_push s_ev_fail "state EvDemo\nreg done 0..1 0\neventually reaches_done done == 1\ntx FINISH ()\n  guard done == 0\n  done = 1\n"
+  c1 = checker_parse (bytes_as_ptr s_ev_fail) (bytes_len s_ev_fail)
+  assert_eq (checker_live_prop_count c1) 1
+  assert_eq (checker_run c1 4096) 0
+  vb = bytes_new 64
+  tb = bytes_new 256
+  checker_violated_inv c1 vb
+  checker_trace c1 tb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "reaches_done")
+  assert ((bytes_len tb) > 0)
+
+  s_ev_ok = bytes_new 512
+  bytes_push s_ev_ok "state EvDemo\nreg done 0..1 0\nwf FINISH\neventually reaches_done done == 1\ntx FINISH ()\n  guard done == 0\n  done = 1\n"
+  c2 = checker_parse (bytes_as_ptr s_ev_ok) (bytes_len s_ev_ok)
+  assert_eq (checker_fair_count c2) 1
+  assert_eq (checker_run c2 4096) 1
+  assert_eq (checker_exhaustive c2) 1
+
+  // 2. `live P ~> Q` under `wf *`
+  s_lt_ok = bytes_new 512
+  bytes_push s_lt_ok "state ReqResp\nreg req 0..1 0\nreg ack 0..1 0\nwf *\nlive req_served req == 1 ~> ack == 1\ntx SEND ()\n  guard req == 0 && ack == 0\n  req = 1\ntx REPLY ()\n  guard req == 1\n  req = 0\n  ack = 1\ntx RESET ()\n  guard ack == 1\n  ack = 0\n"
+  c3 = checker_parse (bytes_as_ptr s_lt_ok) (bytes_len s_lt_ok)
+  assert_eq (checker_run c3 4096) 1
+  assert_eq (checker_exhaustive c3) 1
+
+  // 3. `always_eventually`: strong fairness (`sf`) breaks starvation cycle where weak fairness (`wf`) fails
+  s_sf_need = bytes_new 512
+  bytes_push s_sf_need "state Arbiter\nreg turn 0..1 0\nreg served 0..1 0\nwf SERVE\nalways_eventually gets_served served == 1\ntx TOGGLE ()\n  turn = 1 - turn\n  served = 0\ntx SERVE ()\n  guard turn == 1\n  served = 1\n"
+  c4 = checker_parse (bytes_as_ptr s_sf_need) (bytes_len s_sf_need)
+  // Under WF alone, TOGGLE oscillates turn 0<->1 so SERVE isn't continuously enabled -> fails!
+  assert_eq (checker_run c4 4096) 0
+  checker_violated_inv c4 vb
+  assert (str_eq (bytes_as_ptr vb) (bytes_len vb) "gets_served")
+
+  s_sf_ok = bytes_new 512
+  bytes_push s_sf_ok "state Arbiter\nreg turn 0..1 0\nreg served 0..1 0\nsf SERVE\nwf TOGGLE\nalways_eventually gets_served served == 1\ntx TOGGLE ()\n  turn = 1 - turn\n  served = 0\ntx SERVE ()\n  guard turn == 1\n  served = 1\n"
+  c5 = checker_parse (bytes_as_ptr s_sf_ok) (bytes_len s_sf_ok)
+  assert_eq (checker_run c5 4096) 1
+  assert_eq (checker_exhaustive c5) 1
 end
