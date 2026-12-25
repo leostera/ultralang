@@ -1,0 +1,314 @@
+// Tests for Track 3: Targeted Peephole Superoptimizer Pass (`lib/compiler/target_passes.ultra`)
+// and Equivalence Verifier (`lib/compiler/verify.ultra`).
+// Covers all 5 rule families (bitfield extract/insert, branchless min/max/clamp,
+// uadd/umul overflow checks, (x & m) == 0 / !cmp flag reuse, redundant load-after-store
+// and sign-extend/mask/shift chains) with IR-level checks, offline bit-vector proofs,
+// differential VM + ARM64/x86_64 `--verify-opt` equivalence, Wasm emission, and negative guards.
+
+use compiler/ir
+use compiler/target_passes
+use compiler/verify
+use compiler/wasm
+
+fn _ps_has_op (u:UltraEnv, fid, want_op) -> i64 effects(read)
+  cv:vec = u.code; fpc:vec = u.fn_pc; fep:vec = u.fn_end_pc
+  sp = fpc[fid]; ep = fep[fid]
+  pc = sp
+  while pc < ep
+    if cv[pc] == want_op; return 1; end
+    pc += 4
+  end
+  return 0
+end
+
+fn _ps_count_op (u:UltraEnv, fid, want_op) -> i64 effects(read)
+  cv:vec = u.code; fpc:vec = u.fn_pc; fep:vec = u.fn_end_pc
+  sp = fpc[fid]; ep = fep[fid]
+  cnt = 0; pc = sp
+  while pc < ep
+    if cv[pc] == want_op; cnt += 1; end
+    pc += 4
+  end
+  return cnt
+end
+
+fn _ps_rewrite_all (u:UltraEnv, enabled, stats:i64[]) -> i64 effects(read,write,alloc)
+  cv:vec = u.code; fpc:vec = u.fn_pc; fep:vec = u.fn_end_pc
+  fnl:vec = u.fn_locals; far:vec = u.fn_arity
+  tot = 0
+  for f in 0..(u.fn_count)
+    sp = fpc[f]; ep = fep[f]; ni = (ep - sp) >> 2; nl = fnl[f]; ar = far[f]
+    if ni >= 2 && nl > 0
+      tot += target_pass_peephole_rewrite cv sp ni nl ar enabled stats
+    end
+  end
+  return tot
+end
+
+fn _ps_analyze_all (u:UltraEnv, enabled, stats:i64[]) -> i64 effects(read,write,alloc)
+  cv:vec = u.code; fpc:vec = u.fn_pc; fep:vec = u.fn_end_pc
+  fnl:vec = u.fn_locals; far:vec = u.fn_arity
+  tot = 0
+  for f in 0..(u.fn_count)
+    sp = fpc[f]; ep = fep[f]; ni = (ep - sp) >> 2; nl = fnl[f]; ar = far[f]
+    if ni >= 2 && nl > 0
+      is_t = array i64 ni; dc = array i64 nl; uc = array i64 nl; fdi = array i64 nl
+      __tp_peep_scan_du cv sp ni nl is_t dc uc fdi
+      tp = alloc TargetPlan
+      tp.peep_kind = array i64 ni; tp.peep_aux = array i64 ni; tp.peep_aux2 = array i64 ni; tp.peep_end = array i64 ni
+      tot += target_pass_peephole_analyze tp cv sp ni nl ar is_t dc fdi enabled stats
+    end
+  end
+  return tot
+end
+
+test peephole_offline_bitvector_rule_proofs
+  rep:UltraPeepVerifyReport = ultra_verify_peephole_rules
+  assert_eq rep.ok 1
+  assert_eq rep.mismatches 0
+  assert_eq rep.rules_checked 10
+  assert (rep.cases_checked >= 2000)
+end
+
+test peephole_bitfield_extract_and_insert_ir_and_equiv
+  // 1a: `(x >> 8) & 0xFF` -> canonical `USHR` (`op 48`) + `AND`
+  sa = bytes_new 128
+  bytes_push sa "fn bfe_a (x: i64) -> i64 effects(pure)\n  return (x >> 8) & 255\nend\n"
+  ins1 = array i64 8
+  ins1[0] = 0; ins1[1] = 0x12345678; ins1[2] = (-1); ins1[3] = (-256)
+  ins1[4] = 0x7FFFFFFFFFFFFFFF; ins1[5] = (-0x7FFFFFFFFFFFFFFF) - 1; ins1[6] = 0xFF00; ins1[7] = 0xABCDEF0123456789
+  st = array i64 16
+  rep:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr sa) (bytes_len sa) "bfe_a" 5 1 ins1 8 st
+  assert_eq rep.ok 1
+  assert_eq rep.mismatches 0
+  assert (st[1] >= 1)
+
+  // Off-switch (`enabled=0`) leaves IR untouched; `enabled=1` rewrites `SHR` (18) -> `USHR` (48)
+  u_off:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_off (bytes_as_ptr sa) (bytes_len sa)) 1
+  st_off = array i64 16
+  assert_eq (_ps_rewrite_all u_off 0 st_off) 0
+  assert_eq (_ps_has_op u_off 0 18) 1
+  assert_eq (_ps_has_op u_off 0 48) 0
+
+  u_on:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_on (bytes_as_ptr sa) (bytes_len sa)) 1
+  st_on = array i64 16
+  assert (_ps_rewrite_all u_on 1 st_on >= 1)
+  assert_eq (_ps_has_op u_on 0 48) 1
+
+  // Rule 2: Bitfield insert redundant inner mask on `u8[]` load (`ARR_GET_U8`, op 39)
+  sb = bytes_new 256
+  bytes_push sb "fn bfi_u8 (buf: u8[], i: i64, d: i64) -> i64 effects(read)\n  b = buf[i]\n  m = b & 65535\n  return (m << 8) | d\nend\n"
+  u_b:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_b (bytes_as_ptr sb) (bytes_len sb)) 1
+  st_b = array i64 16
+  assert (_ps_rewrite_all u_b 1 st_b >= 1)
+  assert (st_b[2] >= 1)
+  // Verify Wasm emission accepts rewritten IR cleanly (valid magic \0asm)
+  wb:bytes = ultra_emit_native_wasm u_b
+  assert (wb != 0 && (bytes_len wb) >= 8)
+  assert_eq wb[0] 0; assert_eq wb[1] 97; assert_eq wb[2] 115; assert_eq wb[3] 109
+end
+
+test peephole_branchless_minmax_and_clamp_ir_and_equiv
+  // Branchy signed min/max diamonds -> single `OP_MIN` (21) / `OP_MAX` (22)
+  smm = bytes_new 512
+  bytes_push smm "fn my_min (a: i64, b: i64) -> i64 effects(pure)\n  r = 0\n  if a < b\n    r = a\n  else\n    r = b\n  end\n  return r\nend\n"
+  bytes_push smm "fn my_max (a: i64, b: i64) -> i64 effects(pure)\n  r = 0\n  if a >= b\n    r = a\n  else\n    r = b\n  end\n  return r\nend\n"
+  ins2 = array i64 16
+  ins2[0] = 5; ins2[1] = 10
+  ins2[2] = 10; ins2[3] = 5
+  ins2[4] = (-7); ins2[5] = (-7)
+  ins2[6] = (-0x7FFFFFFFFFFFFFFF) - 1; ins2[7] = 0x7FFFFFFFFFFFFFFF
+  ins2[8] = 0x7FFFFFFFFFFFFFFF; ins2[9] = (-0x7FFFFFFFFFFFFFFF) - 1
+  ins2[10] = 0; ins2[11] = (-1)
+  ins2[12] = (-1); ins2[13] = 0
+  ins2[14] = 42; ins2[15] = 42
+  st = array i64 16
+  rep1:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr smm) (bytes_len smm) "my_min" 6 2 ins2 8 st
+  assert_eq rep1.ok 1
+  assert_eq rep1.mismatches 0
+  assert (st[3] >= 1)
+  assert (st[4] >= 1)
+
+  st2 = array i64 16
+  rep2:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr smm) (bytes_len smm) "my_max" 6 2 ins2 8 st2
+  assert_eq rep2.ok 1
+  assert_eq rep2.mismatches 0
+
+  // IR check: JZ eliminated and OP_MIN (21) / OP_MAX (22) materialized!
+  u_mm:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_mm (bytes_as_ptr smm) (bytes_len smm)) 1
+  assert_eq (_ps_count_op u_mm 0 27) 1
+  st_ir = array i64 16
+  assert (_ps_rewrite_all u_mm 1 st_ir >= 2)
+  assert_eq (_ps_has_op u_mm 0 21) 1
+  assert_eq (_ps_count_op u_mm 0 27) 0
+  assert_eq (_ps_has_op u_mm 1 22) 1
+  assert_eq (_ps_count_op u_mm 1 27) 0
+
+  // Clamp recognition in TargetPlan (`TP_PEEP_CLAMP`)
+  scl = bytes_new 128
+  bytes_push scl "fn my_clamp (x: i64, lo: i64, hi: i64) -> i64 effects(pure)\n  return min(max(x, lo), hi)\nend\n"
+  u_cl:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_cl (bytes_as_ptr scl) (bytes_len scl)) 1
+  st_cl = array i64 16
+  assert (_ps_analyze_all u_cl 1 st_cl >= 1)
+  assert (st_cl[5] >= 1)
+end
+
+test peephole_overflow_uadd_umul_ir_and_equiv
+  // Rule 6 (`s = a + b; c1 = ult(s, a); c2 = ult(s, b); c = c1 | c2` -> single `ult(s, a)`)
+  sov = bytes_new 256
+  bytes_push sov "fn ovf_shell (a: i64, b: i64) -> i64 effects(pure)\n  s = a + b\n  c1 = s < a\n  c2 = s < b\n  return c1 | c2\nend\n"
+  u_ov:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_ov (bytes_as_ptr sov) (bytes_len sov)) 1
+  cv:vec = u_ov.code; fpc:vec = u_ov.fn_pc; fep:vec = u_ov.fn_end_pc
+  for pc in (fpc[0])..(fep[0])
+    if ((pc - fpc[0]) & 3) == 0 && cv[pc] == 10
+      cv[pc] = 49
+    end
+  end
+  pairs = stack_array i64 12
+  pairs[0] = 0; pairs[1] = 0
+  pairs[2] = (-1); pairs[3] = 1
+  pairs[4] = (-1); pairs[5] = (-1)
+  pairs[6] = 0x7FFFFFFFFFFFFFFF; pairs[7] = 1
+  pairs[8] = 0x7FFFFFFFFFFFFFFF; pairs[9] = 0x7FFFFFFFFFFFFFFF
+  pairs[10] = (-0x7FFFFFFFFFFFFFFF) - 1; pairs[11] = (-0x7FFFFFFFFFFFFFFF) - 1
+  orig_res = stack_array i64 6
+  for k in 0..6
+    orig_res[k] = ultra_call2 u_ov "ovf_shell" 9 pairs[k * 2] pairs[(k * 2) + 1]
+  end
+  assert_eq orig_res[0] 0
+  assert_eq orig_res[1] 1
+  assert_eq orig_res[2] 1
+  assert_eq orig_res[3] 0
+  assert_eq orig_res[4] 0
+  assert_eq orig_res[5] 1
+
+  st_ov = array i64 16
+  assert (_ps_rewrite_all u_ov 1 st_ov >= 1)
+  assert (st_ov[6] >= 1)
+  assert_eq (_ps_count_op u_ov 0 49) 1
+  for k in 0..6
+    assert_eq (ultra_call2 u_ov "ovf_shell" 9 pairs[k * 2] pairs[(k * 2) + 1]) orig_res[k]
+  end
+
+  // Rule 7: `umul` overflow check detection + `a == 1` constant fold
+  smul = bytes_new 256
+  bytes_push smul "fn mul_ovf (a: i64, b: i64) -> i64 effects(trap)\n  p = a * b\n  q = p / a\n  return if q != b then 1 else 0 end\nend\n"
+  u_m:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_m (bytes_as_ptr smul) (bytes_len smul)) 1
+  st_m = array i64 16
+  assert (_ps_analyze_all u_m 1 st_m >= 1)
+  assert (st_m[7] >= 1)
+
+  sm1 = bytes_new 256
+  bytes_push sm1 "fn mul_one_ovf (b: i64) -> i64 effects(trap)\n  a = 1\n  p = a * b\n  q = p / a\n  c = q != b\n  return c\nend\n"
+  ins_m1 = array i64 5
+  ins_m1[0] = 0; ins_m1[1] = 1; ins_m1[2] = (-1); ins_m1[3] = 0x7FFFFFFFFFFFFFFF; ins_m1[4] = (-0x7FFFFFFFFFFFFFFF) - 1
+  st_m1 = array i64 16
+  rep_m1:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr sm1) (bytes_len sm1) "mul_one_ovf" 11 1 ins_m1 5 st_m1
+  assert_eq rep_m1.ok 1
+  assert_eq rep_m1.mismatches 0
+end
+
+test peephole_and_test_jz_and_not_cmp_flag_reuse
+  // Rule 8a: `t = x & m; c = (t != 0); if c` -> drops `NE 0`, reuses `t` directly in `JZ`!
+  // Rule 8b: `c = (a < b); if !c` -> inverts `LT` to `GE` and drops `NOT`!
+  sf = bytes_new 512
+  bytes_push sf "fn flag_reuse (x: i64, m: i64) -> i64 effects(pure)\n  t = x & m\n  if t != 0\n    return 11\n  end\n  return 22\nend\n"
+  bytes_push sf "fn not_cmp (a: i64, b: i64) -> i64 effects(pure)\n  c = a < b\n  if !c\n    return 33\n  end\n  return 44\nend\n"
+  ins2 = array i64 12
+  ins2[0] = 0; ins2[1] = 15
+  ins2[2] = 8; ins2[3] = 15
+  ins2[4] = 16; ins2[5] = 15
+  ins2[6] = (-1); ins2[7] = (-0x7FFFFFFFFFFFFFFF) - 1
+  ins2[8] = 5; ins2[9] = 5
+  ins2[10] = 10; ins2[11] = 2
+  st = array i64 16
+  rep1:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr sf) (bytes_len sf) "flag_reuse" 10 2 ins2 6 st
+  assert_eq rep1.ok 1
+  assert_eq rep1.mismatches 0
+  assert (st[8] >= 2)
+
+  st2 = array i64 16
+  rep2:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr sf) (bytes_len sf) "not_cmp" 7 2 ins2 6 st2
+  assert_eq rep2.ok 1
+  assert_eq rep2.mismatches 0
+
+  // Verify IR directly: `NE` (9) dropped in `flag_reuse`, `NOT` (24) dropped & `GE` (13) emitted in `not_cmp`
+  u_f:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_f (bytes_as_ptr sf) (bytes_len sf)) 1
+  assert_eq (_ps_has_op u_f 0 9) 1
+  assert_eq (_ps_has_op u_f 1 24) 1
+  st_ir = array i64 16
+  assert (_ps_rewrite_all u_f 1 st_ir >= 2)
+  assert_eq (_ps_has_op u_f 0 9) 0
+  assert_eq (_ps_has_op u_f 1 24) 0
+  assert_eq (_ps_has_op u_f 1 13) 1
+end
+
+test peephole_las_sext_mask_shift_and_wasm_compat
+  // Rule 9 (load-after-store), Rule 10 (double mask, double sext), Rule 11 (shift combine)
+  src = bytes_new 512
+  bytes_push src "fn las_i64 (v: i64) -> i64 effects(read,write,alloc)\n  arr = array i64 4\n  arr[1] = v\n  r = arr[1]\n  return r + 1\nend\n"
+  bytes_push src "fn dbl_mask_shift (x: i64) -> i64 effects(pure)\n  a = x & 65535\n  b = a & 255\n  c = b << 3\n  d = c << 5\n  return d\nend\n"
+  bytes_push src "fn dbl_sext (x: i64) -> i64 effects(pure)\n  a = (x << 32) >> 32\n  b = (a << 32) >> 32\n  return b\nend\n"
+  ins1 = array i64 6
+  ins1[0] = 0; ins1[1] = 1; ins1[2] = (-1); ins1[3] = 0x123456789ABCDEF; ins1[4] = 0x7FFFFFFF; ins1[5] = 0x80000000
+  st = array i64 16
+  r1:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr src) (bytes_len src) "las_i64" 7 1 ins1 6 st
+  assert_eq r1.ok 1; assert_eq r1.mismatches 0
+  assert (st[9] >= 1)
+  assert (st[10] >= 2)
+  assert (st[11] >= 1)
+
+  st2 = array i64 16
+  r2:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr src) (bytes_len src) "dbl_mask_shift" 14 1 ins1 6 st2
+  assert_eq r2.ok 1; assert_eq r2.mismatches 0
+
+  st3 = array i64 16
+  r3:UltraPeepVerifyReport = ultra_verify_peephole_equiv (bytes_as_ptr src) (bytes_len src) "dbl_sext" 8 1 ins1 6 st3
+  assert_eq r3.ok 1; assert_eq r3.mismatches 0
+
+  // Verify rewritten IR emits valid Wasm module cleanly (valid magic \0asm)
+  u_w:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_w (bytes_as_ptr src) (bytes_len src)) 1
+  st_w = array i64 16
+  assert (_ps_rewrite_all u_w 1 st_w >= 4)
+  wb:bytes = ultra_emit_native_wasm u_w
+  assert (wb != 0 && (bytes_len wb) >= 8)
+  assert_eq wb[0] 0; assert_eq wb[1] 97; assert_eq wb[2] 115; assert_eq wb[3] 109
+end
+
+test peephole_negative_safety_guards
+  // 1. Intervening store to potentially aliased array MUST block load-after-store!
+  s1 = bytes_new 256
+  bytes_push s1 "fn las_blocked (a: i64[], b: i64[], i: i64, v: i64) -> i64 effects(read,write)\n  a[i] = v\n  b[i] = 99\n  return a[i]\nend\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_as_ptr s1) (bytes_len s1)) 1
+  st1 = array i64 16
+  _ps_rewrite_all u1 1 st1
+  assert_eq st1[9] 0
+
+  // 2. Non-low-bit mask (0x101) MUST NOT trigger bitfield extract `SHR -> USHR`!
+  s2 = bytes_new 128
+  bytes_push s2 "fn not_bf (x: i64) -> i64 effects(pure)\n  return (x >> 8) & 257\nend\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_as_ptr s2) (bytes_len s2)) 1
+  st2 = array i64 16
+  _ps_rewrite_all u2 1 st2
+  assert_eq st2[1] 0
+
+  // 3. Chained shift with sum >= 64 MUST NOT combine (`<< 40 << 30`)!
+  s3 = bytes_new 128
+  bytes_push s3 "fn big_sh (x: i64) -> i64 effects(pure)\n  a = x << 40\n  return a << 30\nend\n"
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 (bytes_as_ptr s3) (bytes_len s3)) 1
+  st3 = array i64 16
+  _ps_rewrite_all u3 1 st3
+  assert_eq st3[11] 0
+end

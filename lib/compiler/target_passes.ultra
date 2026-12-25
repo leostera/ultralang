@@ -104,6 +104,55 @@ fn TP_IDIOM_PALINDROME_COUNT () -> i64 effects(pure)
   return 27
 end
 
+// Targeted peephole superoptimizer rule IDs (Track 3, offline-verified 2-4 insn rewrites):
+//   0  = none
+//   1  = bitfield extract: `(x >> s) & m` or `(x & (m << s)) >>u s` -> canonical `(x >>u s) & m`
+//   2  = bitfield insert: `((v & m) << s) | (d & ~(m << s))` / redundant inner mask elision
+//   3  = branchless min: signed compare diamond -> `OP_MIN` (21)
+//   4  = branchless max: signed compare diamond -> `OP_MAX` (22)
+//   5  = branchless clamp: `min(max(x, lo), hi)` / nested clamp diamond (`lo <= hi`)
+//   6  = uadd overflow check: `s = a + b; ult(s, a)` / redundant `ult(s,a) | ult(s,b)` collapse
+//   7  = umul overflow check: `p = a * b; (p / a) != b` (and `a == 1` constant fold)
+//   8  = `(x & m) == 0` / `!= 0` flag reuse + `!cmp -> JZ` compare inversion
+//   9  = redundant load-after-store (`ARR_SET -> ARR_GET` / `STORE -> LOAD`)
+//   10 = redundant sign-extend / mask / shift chain + identity op collapse
+fn TP_PEEP_NONE () -> i64 effects(pure)
+  return 0
+end
+fn TP_PEEP_BF_EXTRACT () -> i64 effects(pure)
+  return 1
+end
+fn TP_PEEP_BF_INSERT () -> i64 effects(pure)
+  return 2
+end
+fn TP_PEEP_MIN () -> i64 effects(pure)
+  return 3
+end
+fn TP_PEEP_MAX () -> i64 effects(pure)
+  return 4
+end
+fn TP_PEEP_CLAMP () -> i64 effects(pure)
+  return 5
+end
+fn TP_PEEP_OVF_UADD () -> i64 effects(pure)
+  return 6
+end
+fn TP_PEEP_OVF_UMUL () -> i64 effects(pure)
+  return 7
+end
+fn TP_PEEP_AND_TEST_JZ () -> i64 effects(pure)
+  return 8
+end
+fn TP_PEEP_LAS () -> i64 effects(pure)
+  return 9
+end
+fn TP_PEEP_SEXT_MASK () -> i64 effects(pure)
+  return 10
+end
+fn TP_PEEP_SHIFT_ID () -> i64 effects(pure)
+  return 11
+end
+
 struct TargetPlan
   has_mod_or_buf: i64
   scan_flags: i64
@@ -130,6 +179,11 @@ struct TargetPlan
   lc_gen: i64[]
   lc_val: i64[]
   slot_ub_neg: i64[]
+  peep_hits: i64
+  peep_kind: i64[]
+  peep_aux: i64[]
+  peep_aux2: i64[]
+  peep_end: i64[]
 end
 
 // Follow up to 8 unconditional JMP (`op == 26`) hops from instruction index `tgt`.
@@ -210,6 +264,52 @@ fn target_pass_analyze_short_circuit (cv:vec, start_pc, n_insns, nl, ar, allow_n
       end
     end
     sk -= 1
+  end
+
+  // Zero-mutation live peephole elisions (`dead_sc[idx] = 1` without touching `cv`):
+  //   1. Self-copy `MOV s, s` (safe NOP padding from superoptimizer rewrites or source)
+  //   2. In-place identity ops `s = s + 0 / - 0 / | 0 / ^ 0 / << 0 / >> 0 / >>u 0 / & -1 / * 1`
+  //   3. In-place redundant `ARR_GET_U8` mask (`s = arr_u8[i]; s = s & m` with `(m & 255) == 255`)
+  //   4. Immediately adjacent in-place load-after-store (`arr[i] = s; s = arr[i]` / `obj.f = s; s = obj.f`)
+  for pi in 0..n_insns
+    if dead_sc[pi] != 0 || is_target[pi] != 0; continue; end
+    ppc = start_pc + (pi << 2)
+    pop = cv[ppc]
+    pdst = cv[ppc + 1]
+    pa = cv[ppc + 2]
+    pb = cv[ppc + 3]
+    if pdst < 0 || pdst >= nl; continue; end
+    // Never elide the very first definition of a non-argument slot.
+    has_prior_def = if pdst < ar || (first_def_idx[pdst] >= 0 && first_def_idx[pdst] < pi) then 1 else 0 end
+    if has_prior_def == 0; continue; end
+    if pop == 2 && pa == pdst
+      dead_sc[pi] = 1
+    elif (pop == 3 || pop == 4 || pop == 5 || pop == 14 || pop == 15 || pop == 16 || pop == 17 || pop == 18 || pop == 48) && pa == pdst && pb >= ar && pb < nl && def_cnt[pb] == 1 && first_def_idx[pb] >= 0 && first_def_idx[pb] < pi
+      kpc2 = start_pc + (first_def_idx[pb] << 2)
+      if cv[kpc2] == 1
+        kv2 = cv[kpc2 + 2]
+        is_id = 0
+        if (pop == 3 || pop == 4 || pop == 15 || pop == 16 || pop == 17 || pop == 18 || pop == 48) && kv2 == 0; is_id = 1; end
+        if pop == 5 && kv2 == 1; is_id = 1; end
+        if pop == 14 && kv2 == (-1); is_id = 1; end
+        if pop == 14 && (kv2 & 255) == 255 && pi > 0
+          prev_p = start_pc + ((pi - 1) << 2)
+          if cv[prev_p] == 39 && cv[prev_p + 1] == pdst && dead_sc[pi - 1] == 0
+            is_id = 1
+          end
+        end
+        if is_id != 0
+          dead_sc[pi] = 1
+        end
+      end
+    elif (pop == 37 || pop == 35) && pi > 0 && dead_sc[pi - 1] == 0
+      prev_p = start_pc + ((pi - 1) << 2)
+      if pop == 37 && cv[prev_p] == 38 && cv[prev_p + 1] == pa && cv[prev_p + 2] == pb && cv[prev_p + 3] == pdst
+        dead_sc[pi] = 1
+      elif pop == 35 && cv[prev_p] == 36 && cv[prev_p + 1] == pa && cv[prev_p + 2] == pb && cv[prev_p + 3] == pdst
+        dead_sc[pi] = 1
+      end
+    end
   end
   return 0
 end
@@ -2893,6 +2993,10 @@ fn target_plan_build_into_flags (tp:TargetPlan, td:TargetDesc, cv:vec, start_pc,
     tp.insn_nonnull = array i64 nc
     tp.bb_guard_nn = array i64 nc
     tp.pred_cnt = array i64 nc
+    tp.peep_kind = array i64 nc
+    tp.peep_aux = array i64 nc
+    tp.peep_aux2 = array i64 nc
+    tp.peep_end = array i64 nc
   else
     mem_set tp.insn_nonnull 0 (ins_sz << 3)
   end
@@ -2967,6 +3071,10 @@ fn target_plan_build_into_flags (tp:TargetPlan, td:TargetDesc, cv:vec, start_pc,
   end
   tp.has_loop_idiom = 0
   tp.li_kind = 0
+  tp.peep_hits = 0
+  if n_insns >= 2
+    tp.peep_hits = target_pass_peephole_analyze tp cv start_pc n_insns nl ar is_target def_cnt first_def_idx 1 0
+  end
   return tp
 end
 
@@ -3015,4 +3123,801 @@ fn target_plan_seed_nonnull_params (tp:TargetPlan, u_fpo:i64, u_fpk:i64, fid, ar
     if ch == 0; break; end
   end
   return 1
+end
+
+// ============================================================================
+// Targeted Peephole Superoptimizer Pass (Track 3 — Offline-Verified 2-4 Insn Rules)
+// ============================================================================
+
+// Return bit width `w` in `1..64` iff `m == (1 << w) - 1` (or `64` for `-1`), else `0`.
+fn __tp_peep_low_mask_w (m: i64) -> i64 effects(pure)
+  if m == (-1); return 64; end
+  if m <= 0; return 0; end
+  if (m & (m + 1)) != 0; return 0; end
+  w = 0
+  v = m
+  while v != 0
+    w += 1
+    v = (v >> 1) & 0x7FFFFFFFFFFFFFFF
+  end
+  return w
+end
+
+// Return bit width `w` in `1..64-s` iff `m == ((1 << w) - 1) << s` (unsigned), else `0`.
+fn __tp_peep_shifted_mask_w (m: i64, s: i64) -> i64 effects(pure)
+  if s < 0 || s >= 64; return 0; end
+  if s == 0; return __tp_peep_low_mask_w m; end
+  if (m & ((1 << s) - 1)) != 0; return 0; end
+  u_base = if s == 1 then ((m >> 1) & 0x7FFFFFFFFFFFFFFF) else (((m >> 1) & 0x7FFFFFFFFFFFFFFF) >> (s - 1)) end
+  w = __tp_peep_low_mask_w u_base
+  if w <= 0 || (s + w) > 64; return 0; end
+  return w
+end
+
+// Logical shift right for 64-bit values (`0 <= s < 64`).
+fn __tp_peep_ushr (v: i64, s: i64) -> i64 effects(pure)
+  if s <= 0; return v; end
+  if s >= 64; return 0; end
+  return ((v >> 1) & 0x7FFFFFFFFFFFFFFF) >> (s - 1)
+end
+
+// Invert any of the 10 integer comparison IR opcodes (`8..13`, `49..52`), else `0`.
+fn __tp_peep_invert_cmp (op: i64) -> i64 effects(pure)
+  if op == 8; return 9; end
+  if op == 9; return 8; end
+  if op == 10; return 13; end
+  if op == 13; return 10; end
+  if op == 11; return 12; end
+  if op == 12; return 11; end
+  if op == 49; return 52; end
+  if op == 52; return 49; end
+  if op == 50; return 51; end
+  if op == 51; return 50; end
+  return 0
+end
+
+// Next non-`OP_CONST` instruction index strictly inside the same basic block (`is_target == 0`).
+fn __tp_peep_next_nc (cv:vec, start_pc, n_insns, is_target:i64[], idx) -> i64 effects(read)
+  j = idx + 1
+  while j < n_insns && is_target[j] == 0 && cv[start_pc + (j << 2)] == 1
+    j += 1
+  end
+  return j
+end
+
+// Look up a single-def constant value for slot `s` defined strictly before `idx`.
+fn __tp_peep_const_of (cv:vec, start_pc, nl, ar, def_cnt:i64[], first_def_idx:i64[], s, idx, out_ok:i64[]) -> i64 effects(read,write)
+  out_ok[0] = 0
+  if s >= ar && s < nl && def_cnt[s] == 1
+    di = first_def_idx[s]
+    if di >= 0 && di < idx && cv[start_pc + (di << 2)] == 1
+      out_ok[0] = 1
+      return cv[start_pc + (di << 2) + 2]
+    end
+  end
+  return 0
+end
+
+// Read-only O(n) Tier 2 peephole superoptimizer analysis.
+// Populates `tp.peep_kind[idx]`, `tp.peep_aux[idx]`, `tp.peep_aux2[idx]`, `tp.peep_end[idx]`
+// without mutating `cv` (`UltraEnv.code`). Off-switchable via `enabled == 0`.
+// If `stats != 0` (len >= 16), accumulates per-rule hits in `stats[1..11]` and total in `stats[0]`.
+fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, ar, is_target:i64[], def_cnt:i64[], first_def_idx:i64[], enabled, stats:i64[]) -> i64 effects(read,write,alloc)
+  if enabled == 0 || n_insns < 2 || nl <= 0 || tp == 0 || tp.peep_kind == 0
+    return 0
+  end
+  pk:i64[] = tp.peep_kind
+  pa1:i64[] = tp.peep_aux
+  pa2:i64[] = tp.peep_aux2
+  pe:i64[] = tp.peep_end
+  mem_set pk 0 (n_insns << 3)
+  cok = array i64 1
+  hits = 0
+  i = 0
+  while i < n_insns
+    pc = start_pc + (i << 2)
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    j1 = __tp_peep_next_nc cv start_pc n_insns is_target i
+    if j1 < n_insns && is_target[j1] == 0
+      p1 = start_pc + (j1 << 2)
+      op1 = cv[p1]; d1 = cv[p1 + 1]; a1 = cv[p1 + 2]; b1 = cv[p1 + 3]
+
+      // Rule 1a/1b: Bitfield extract `(x >> s) & m` or `(x & (m << s)) >>u s`
+      if (op == 18 || op == 48) && op1 == 14 && (a1 == dst || b1 == dst)
+        sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+        if cok[0] != 0 && sv >= 0 && sv < 64
+          mslot = if a1 == dst then b1 else a1 end
+          mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx mslot j1 cok
+          if cok[0] != 0
+            w = __tp_peep_low_mask_w mv
+            if w > 0 && (sv + w) <= 64
+              pk[i] = 1; pa1[i] = sv; pa2[i] = w; pe[i] = j1
+              hits += 1
+              if stats != 0; stats[0] += 1; stats[1] += 1; end
+              i = j1 + 1; continue
+            end
+          end
+        end
+      elif op == 14 && op1 == 48 && a1 == dst
+        sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+        if cok[0] != 0 && sv >= 0 && sv < 64
+          mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+          if cok[0] == 0; mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok; end
+          if cok[0] != 0
+            w = __tp_peep_shifted_mask_w mv sv
+            if w > 0
+              pk[i] = 1; pa1[i] = sv; pa2[i] = w; pe[i] = j1
+              hits += 1
+              if stats != 0; stats[0] += 1; stats[1] += 1; end
+              i = j1 + 1; continue
+            end
+          end
+        end
+      end
+
+      // Rule 2: Bitfield insert `(v << s) | d` with constant shift `0 < s < 64`
+      if op == 17 && op1 == 15 && (a1 == dst || b1 == dst)
+        sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+        if cok[0] != 0 && sv > 0 && sv < 64
+          pk[i] = 2; pa1[i] = sv; pa2[i] = 64 - sv; pe[i] = j1
+          hits += 1
+          if stats != 0; stats[0] += 1; stats[2] += 1; end
+          i = j1 + 1; continue
+        end
+      end
+
+      // Rule 3/4: Branchless signed `min`/`max` diamond (`cmp; JZ; dst=a; JMP; dst=b`)
+      if (op == 10 || op == 11 || op == 12 || op == 13) && op1 == 27 && d1 == dst
+        j_else = (a1 - start_pc) >> 2
+        if j_else > j1 + 1 && j_else <= j1 + 4 && j_else < n_insns
+          j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+          j3 = if j2 < j_else then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+          if j2 < j_else && j3 == (j_else - 1) && is_target[j2] == 0 && is_target[j3] == 0 && cv[start_pc + (j3 << 2)] == 26
+            j_end = (cv[start_pc + (j3 << 2) + 2] - start_pc) >> 2
+            j4 = j_else
+            while j4 < j_end && j4 < n_insns && (j4 == j_else || is_target[j4] == 0) && cv[start_pc + (j4 << 2)] == 1
+              j4 += 1
+            end
+            if j4 == (j_end - 1) && j4 < n_insns
+              p2 = start_pc + (j2 << 2); p4 = start_pc + (j4 << 2)
+              if cv[p2] == 2 && cv[p4] == 2 && cv[p2 + 1] == cv[p4 + 1]
+                ta = cv[p2 + 2]; ea = cv[p4 + 2]
+                if (ta == a && ea == b) || (ta == b && ea == a)
+                  is_lt = if op == 10 || op == 11 then 1 else 0 end
+                  rk = if (is_lt != 0 && ta == a) || (is_lt == 0 && ta == b) then 3 else 4 end
+                  pk[i] = rk; pa1[i] = a; pa2[i] = b; pe[i] = j4
+                  hits += 1
+                  if stats != 0; stats[0] += 1; stats[rk] += 1; end
+                  i = j4 + 1; continue
+                end
+              end
+            end
+          end
+        end
+      end
+
+      // Rule 5: Branchless `clamp` (`OP_MAX(x, lo)` followed by `OP_MIN(t, hi)` or vice versa)
+      if (op == 22 && op1 == 21 && (a1 == dst || b1 == dst)) || (op == 21 && op1 == 22 && (a1 == dst || b1 == dst))
+        pk[i] = 5; pa1[i] = a; pa2[i] = b; pe[i] = j1
+        hits += 1
+        if stats != 0; stats[0] += 1; stats[5] += 1; end
+        i = j1 + 1; continue
+      end
+
+      // Rule 6: Unsigned add overflow check (`s = a + b; ult(s, a)` / `ult(s, b)` / `ugt(a, s)` / `ugt(b, s)`)
+      if op == 3
+        is_uadd = 0
+        if op1 == 49 && a1 == dst && (b1 == a || b1 == b); is_uadd = 1; end
+        if op1 == 51 && b1 == dst && (a1 == a || a1 == b); is_uadd = 1; end
+        if is_uadd != 0
+          pk[i] = 6; pa1[i] = a; pa2[i] = b; pe[i] = j1
+          hits += 1
+          if stats != 0; stats[0] += 1; stats[6] += 1; end
+          i = j1 + 1; continue
+        end
+      end
+
+      // Rule 7: Mul overflow check (`p = a * b; q = p / a; c = (q != b)`)
+      if op == 5 && op1 == 6 && a1 == dst && (b1 == a || b1 == b)
+        j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+        if j2 < n_insns && is_target[j2] == 0
+          p2 = start_pc + (j2 << 2)
+          other = if b1 == a then b else a end
+          if (cv[p2] == 9 || cv[p2] == 8) && ((cv[p2 + 2] == d1 && cv[p2 + 3] == other) || (cv[p2 + 3] == d1 && cv[p2 + 2] == other))
+            pk[i] = 7; pa1[i] = a; pa2[i] = b; pe[i] = j2
+            hits += 1
+            if stats != 0; stats[0] += 1; stats[7] += 1; end
+            i = j2 + 1; continue
+          end
+        end
+      end
+
+      // Rule 8a: `(x & m) == 0` / `!= 0` feeding `JZ` (flag reuse)
+      if op == 14 && (op1 == 8 || op1 == 9) && (a1 == dst || b1 == dst)
+        zslot = if a1 == dst then b1 else a1 end
+        zv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx zslot j1 cok
+        if cok[0] != 0 && zv == 0
+          j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+          if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 27 && cv[start_pc + (j2 << 2) + 1] == d1
+            pk[i] = 8; pa1[i] = op1; pa2[i] = dst; pe[i] = j2
+            hits += 1
+            if stats != 0; stats[0] += 1; stats[8] += 1; end
+            i = j2 + 1; continue
+          end
+        end
+      end
+      // Rule 8b: `!cmp -> JZ` / `cmp == 0 -> JZ`
+      if ((op >= 8 && op <= 13) || (op >= 49 && op <= 52)) && op1 == 24 && a1 == dst
+        j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+        if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 27 && cv[start_pc + (j2 << 2) + 1] == d1
+          pk[i] = 8; pa1[i] = __tp_peep_invert_cmp op; pa2[i] = dst; pe[i] = j2
+          hits += 1
+          if stats != 0; stats[0] += 1; stats[8] += 1; end
+          i = j2 + 1; continue
+        end
+      end
+
+      // Rule 10a/10b/10c: Redundant mask / sign-extend chains
+      if op == 14 && op1 == 14 && (a1 == dst || b1 == dst)
+        m1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+        c1 = cok[0]
+        ms2 = if a1 == dst then b1 else a1 end
+        m2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx ms2 j1 cok
+        if c1 != 0 && cok[0] != 0
+          pk[i] = 10; pa1[i] = m1 & m2; pa2[i] = a; pe[i] = j1
+          hits += 1
+          if stats != 0; stats[0] += 1; stats[10] += 1; end
+          i = j1 + 1; continue
+        end
+      elif op == 39 && op1 == 14 && (a1 == dst || b1 == dst)
+        ms2 = if a1 == dst then b1 else a1 end
+        m2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx ms2 j1 cok
+        if cok[0] != 0 && (m2 & 255) == 255
+          pk[i] = 10; pa1[i] = 255; pa2[i] = dst; pe[i] = j1
+          hits += 1
+          if stats != 0; stats[0] += 1; stats[10] += 1; end
+          i = j1 + 1; continue
+        end
+      elif op == 41 && op1 == 17 && a1 == dst
+        sh1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+        if cok[0] != 0 && sh1 == 32
+          j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+          if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 18 && cv[start_pc + (j2 << 2) + 2] == d1
+            sh2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[start_pc + (j2 << 2) + 3] j2 cok
+            if cok[0] != 0 && sh2 == 32
+              pk[i] = 10; pa1[i] = 32; pa2[i] = dst; pe[i] = j2
+              hits += 1
+              if stats != 0; stats[0] += 1; stats[10] += 1; end
+              i = j2 + 1; continue
+            end
+          end
+        end
+      elif op == 17 && op1 == 18 && a1 == dst
+        // Check idempotent double sign-extend: ((x << k) >> k) << k >> k
+        sh1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+        c1 = cok[0]
+        sh2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+        if c1 != 0 && cok[0] != 0 && sh1 == sh2 && sh1 > 0 && sh1 < 64
+          j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+          j3 = if j2 < n_insns && is_target[j2] == 0 then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+          if j3 < n_insns && is_target[j2] == 0 && is_target[j3] == 0
+            p2 = start_pc + (j2 << 2); p3 = start_pc + (j3 << 2)
+            if cv[p2] == 17 && cv[p2 + 2] == d1 && cv[p3] == 18 && cv[p3 + 2] == cv[p2 + 1]
+              sh3 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[p2 + 3] j2 cok
+              c3 = cok[0]
+              sh4 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[p3 + 3] j3 cok
+              if c3 != 0 && cok[0] != 0 && sh3 == sh1 && sh4 == sh1
+                pk[i] = 10; pa1[i] = sh1; pa2[i] = d1; pe[i] = j3
+                hits += 1
+                if stats != 0; stats[0] += 1; stats[10] += 1; end
+                i = j3 + 1; continue
+              end
+            end
+          end
+        end
+      end
+
+      // Rule 11: Chained shift combine `(x << s1) << s2` / `(x >> s1) >> s2` / `(x >>u s1) >>u s2`
+      if (op == 17 || op == 18 || op == 48) && op1 == op && a1 == dst
+        s1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+        c1 = cok[0]
+        s2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+        if c1 != 0 && cok[0] != 0 && s1 >= 0 && s2 >= 0 && (s1 + s2) < 64
+          pk[i] = 11; pa1[i] = op; pa2[i] = s1 + s2; pe[i] = j1
+          hits += 1
+          if stats != 0; stats[0] += 1; stats[11] += 1; end
+          i = j1 + 1; continue
+        end
+      end
+    end
+
+    // Rule 9: Redundant load-after-store within 6 insns in same basic block
+    if op == 38 || op == 40 || op == 42 || op == 36
+      ld_op = op - 1
+      khi = if i + 7 < n_insns then (i + 7) else n_insns end
+      for j in (i + 1)..khi
+        if is_target[j] != 0; break; end
+        jpc = start_pc + (j << 2); jop = cv[jpc]; jdst = cv[jpc + 1]; ja = cv[jpc + 2]; jb = cv[jpc + 3]
+        if jop == 26 || jop == 27 || jop == 29 || jop == 30 || jop == 33 || jop == 36 || jop == 38 || jop == 40 || jop == 42 || jop == 45 || (jop >= 53 && jop <= 61)
+          break
+        end
+        if jop == ld_op && ja == dst
+          idx_eq = if jb == a then 1 else 0 end
+          if idx_eq == 0 && op != 36
+            ka = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
+            ca = cok[0]
+            kb = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx jb j cok
+            if ca != 0 && cok[0] != 0 && ka == kb; idx_eq = 1; end
+          end
+          if idx_eq != 0
+            pk[i] = 9; pa1[i] = b; pa2[i] = jdst; pe[i] = j
+            hits += 1
+            if stats != 0; stats[0] += 1; stats[9] += 1; end
+            break
+          end
+        end
+        if jdst == dst || jdst == a || jdst == b
+          if jop == 1 || jop == 2 || (jop >= 3 && jop <= 25) || (jop >= 48 && jop <= 52) || jop == 31 || (jop >= 34 && jop <= 37) || jop == 39 || jop == 41 || jop == 43 || jop == 46 || jop == 62 || jop == 63
+            break
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  return hits
+end
+
+// Helper: count `is_target`, `def_cnt`, `use_cnt`, `first_def_idx` over `[start_pc, start_pc + 4*n_insns)`.
+fn __tp_peep_scan_du (cv:vec, start_pc, n_insns, nl, is_target:i64[], def_cnt:i64[], use_cnt:i64[], first_def_idx:i64[]) -> i64 effects(read,write)
+  mem_set is_target 0 (n_insns << 3)
+  mem_set def_cnt 0 (nl << 3)
+  mem_set use_cnt 0 (nl << 3)
+  for s in 0..nl; first_def_idx[s] = (-1); end
+  for idx in 0..n_insns
+    pc = start_pc + (idx << 2)
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    if op == 26 || op == 27
+      ti = (a - start_pc) >> 2
+      if ti >= 0 && ti < n_insns; is_target[ti] = 1; end
+    end
+    if op == 27 || op == 30 || op == 33
+      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+    elif op == 28 || op == 32
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+    elif op == 36 || op == 38 || op == 40 || op == 42
+      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+    elif op == 44
+      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+    elif op == 1 || op == 31 || op == 34 || op == 46
+      if dst >= 0 && dst < nl
+        if def_cnt[dst] == 0; first_def_idx[dst] = idx; end
+        def_cnt[dst] += 1
+      end
+    elif op == 2 || (op >= 23 && op <= 25) || op == 43 || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+      if dst >= 0 && dst < nl
+        if def_cnt[dst] == 0; first_def_idx[dst] = idx; end
+        def_cnt[dst] += 1
+      end
+    elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 35 || op == 37 || op == 39 || op == 41 || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+      if dst >= 0 && dst < nl
+        if def_cnt[dst] == 0; first_def_idx[dst] = idx; end
+        def_cnt[dst] += 1
+      end
+    elif op == 29 || op == 45 || op == 64 || (op >= 53 && op <= 61)
+      if op == 64 && a >= 0 && a < nl; use_cnt[a] += 1; end
+      if (op == 53 || op == 56 || op == 57) && a >= 0 && a < nl; use_cnt[a] += 1; end
+      if (op == 53 || op == 54 || op == 56 || op == 57 || op == 58) && b >= 0 && b < nl; use_cnt[b] += 1; end
+      if (op == 54 || op == 58) && dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+      if op == 29 || op == 45 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 64
+        if dst >= 0 && dst < nl
+          if def_cnt[dst] == 0; first_def_idx[dst] = idx; end
+          def_cnt[dst] += 1
+        end
+      end
+    end
+  end
+  return 0
+end
+
+// Pad eliminated IR instruction `idx` with a zero-cost self-copy NOP (`OP_MOV slot, slot`)
+// so zero instruction PCs shift and `target_pass_analyze_short_circuit` elides it to 0 bytes.
+fn __tp_peep_nop (cv:vec, start_pc, idx, keep_slot) -> i64 effects(read,write)
+  pc = start_pc + (idx << 2)
+  cv[pc] = 2; cv[pc + 1] = keep_slot; cv[pc + 2] = keep_slot; cv[pc + 3] = 0
+  return 0
+end
+
+// Length-preserving, off-switchable IR peephole superoptimizer rewriter.
+// Rewrites offline-verified 2-4 instruction windows directly in `cv[start_pc..start_pc+4*n_insns)`
+// without shifting any PCs (safe for ARM64, x86_64, Wasm, RISC-V, and bytecode VM).
+// Returns total rewrites applied; if `stats != 0` (len >= 16), records per-rule hits in `stats[1..11]` and total in `stats[0]`.
+fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, stats:i64[]) -> i64 effects(read,write,alloc)
+  if enabled == 0 || n_insns < 2 || nl <= 0
+    return 0
+  end
+  is_target = array i64 n_insns
+  def_cnt = array i64 nl
+  use_cnt = array i64 nl
+  first_def_idx = array i64 nl
+  cok = array i64 1
+  total = 0
+
+  for _iter in 0..2
+    __tp_peep_scan_du cv start_pc n_insns nl is_target def_cnt use_cnt first_def_idx
+    iter_hits = 0
+    i = 0
+    while i < n_insns
+      pc = start_pc + (i << 2)
+      op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+
+      // Skip already-padded NOPs
+      if op == 2 && dst == a; i += 1; continue; end
+
+      // Rule 11b: Identity arithmetic/bitwise/shift ops -> `MOV dst, a`
+      if (op == 3 || op == 4 || op == 5 || op == 14 || op == 15 || op == 16 || op == 17 || op == 18 || op == 48) && a >= 0 && a < nl && dst >= 0 && dst < nl
+        kv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+        if cok[0] != 0
+          is_id = 0
+          if (op == 3 || op == 4 || op == 15 || op == 16 || op == 17 || op == 18 || op == 48) && kv == 0; is_id = 1; end
+          if op == 5 && kv == 1; is_id = 1; end
+          if op == 14 && kv == (-1); is_id = 1; end
+          if is_id != 0
+            cv[pc] = 2; cv[pc + 1] = dst; cv[pc + 2] = a; cv[pc + 3] = 0
+            iter_hits += 1
+            if stats != 0; stats[0] += 1; stats[11] += 1; end
+            i += 1; continue
+          end
+        end
+      end
+
+      j1 = __tp_peep_next_nc cv start_pc n_insns is_target i
+      if j1 < n_insns && is_target[j1] == 0
+        p1 = start_pc + (j1 << 2)
+        op1 = cv[p1]; d1 = cv[p1 + 1]; a1 = cv[p1 + 2]; b1 = cv[p1 + 3]
+
+        // Rule 1a: `(x >>a s) & m` with `m = (1<<w)-1`, `0 < s < 64`, `s + w <= 64` -> `(x >>u s) & m`
+        if op == 18 && op1 == 14 && (a1 == dst || b1 == dst) && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+          sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+          if cok[0] != 0 && sv > 0 && sv < 64
+            mslot = if a1 == dst then b1 else a1 end
+            mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx mslot j1 cok
+            if cok[0] != 0
+              w = __tp_peep_low_mask_w mv
+              if w > 0 && (sv + w) <= 64
+                cv[pc] = 48 // canonical logical shift right (enables UBFX / SHR+AND)
+                iter_hits += 1
+                if stats != 0; stats[0] += 1; stats[1] += 1; end
+                i = j1 + 1; continue
+              end
+            end
+          end
+        end
+
+        // Rule 1b: `(x & (m << s)) >>u s` -> `(x >>u s) & m` (eliminates shifted mask literal!)
+        if op == 14 && op1 == 48 && a1 == dst && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+          sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+          if cok[0] != 0 && sv > 0 && sv < 64
+            mslot = (-1); xslot = (-1)
+            mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+            if cok[0] != 0; mslot = b; xslot = a
+            else
+              mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
+              if cok[0] != 0; mslot = a; xslot = b; end
+            end
+            if mslot >= ar && def_cnt[mslot] == 1 && use_cnt[mslot] == 1 && b1 >= ar && def_cnt[b1] == 1 && use_cnt[b1] == 1 && mslot != b1 && xslot != mslot
+              w = __tp_peep_shifted_mask_w mv sv
+              if w > 0
+                mdi = first_def_idx[mslot]
+                sdi = first_def_idx[b1]
+                low_m = __tp_peep_ushr mv sv
+                // Put shift `sv` in `mslot` (defined before `i`) and `low_m` in `b1` (defined before `j1`).
+                cv[start_pc + (mdi << 2) + 2] = sv
+                cv[start_pc + (sdi << 2) + 2] = low_m
+                cv[pc] = 48; cv[pc + 1] = dst; cv[pc + 2] = xslot; cv[pc + 3] = mslot
+                cv[p1] = 14; cv[p1 + 1] = d1; cv[p1 + 2] = dst; cv[p1 + 3] = b1
+                iter_hits += 1
+                if stats != 0; stats[0] += 1; stats[1] += 1; end
+                i = j1 + 1; continue
+              end
+            end
+          end
+        end
+
+        // Rule 2: Bitfield insert redundant inner mask elision:
+        // `t0 = ARR_GET_U8 ...; t1 = t0 & m1` where `(m1 & 255) == 255` before `<< s | d`
+        if op == 39 && op1 == 14 && (a1 == dst || b1 == dst)
+          ms2 = if a1 == dst then b1 else a1 end
+          m2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx ms2 j1 cok
+          if cok[0] != 0 && (m2 & 255) == 255
+            cv[p1] = 2; cv[p1 + 1] = d1; cv[p1 + 2] = dst; cv[p1 + 3] = 0
+            iter_hits += 1
+            // Check if followed by shift+or (bitfield insert) -> count under BF_INSERT, else SEXT_MASK
+            j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+            r_id = if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 17 && cv[start_pc + (j2 << 2) + 2] == d1 then 2 else 10 end
+            if stats != 0; stats[0] += 1; stats[r_id] += 1; end
+            i = j1 + 1; continue
+          end
+        end
+
+        // Rule 3/4: Branchless signed `min`/`max` diamond -> single `OP_MIN` (21) / `OP_MAX` (22)!
+        if (op == 10 || op == 11 || op == 12 || op == 13) && op1 == 27 && d1 == dst && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+          j_else = (a1 - start_pc) >> 2
+          if j_else > j1 + 1 && j_else <= j1 + 4 && j_else < n_insns
+            // Verify j_else is jumped to ONLY by j1 (no other jump targets inside [j1+1..j_else-1])
+            j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+            j3 = if j2 < j_else then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+            if j2 < j_else && j3 == (j_else - 1) && is_target[j2] == 0 && is_target[j3] == 0 && cv[start_pc + (j3 << 2)] == 26
+              j_end = (cv[start_pc + (j3 << 2) + 2] - start_pc) >> 2
+              j4 = j_else
+              while j4 < j_end && j4 < n_insns && (j4 == j_else || is_target[j4] == 0) && cv[start_pc + (j4 << 2)] == 1
+                j4 += 1
+              end
+              if j4 == (j_end - 1) && j4 < n_insns && (j4 == j_else || is_target[j4] == 0)
+                // Make sure no other jump in function targets `j_else`!
+                other_jmp = 0
+                for q in 0..n_insns
+                  if q != j1
+                    qop = cv[start_pc + (q << 2)]
+                    if (qop == 26 || qop == 27) && ((cv[start_pc + (q << 2) + 2] - start_pc) >> 2) == j_else
+                      other_jmp = 1; break
+                    end
+                  end
+                end
+                if other_jmp == 0
+                  p2 = start_pc + (j2 << 2); p4 = start_pc + (j4 << 2)
+                  if cv[p2] == 2 && cv[p4] == 2 && cv[p2 + 1] == cv[p4 + 1]
+                    mdst = cv[p2 + 1]; ta = cv[p2 + 2]; ea = cv[p4 + 2]
+                    if mdst >= 0 && mdst < nl && mdst != dst && ((ta == a && ea == b) || (ta == b && ea == a))
+                      is_lt = if op == 10 || op == 11 then 1 else 0 end
+                      use_min = if (is_lt != 0 && ta == a) || (is_lt == 0 && ta == b) then 1 else 0 end
+                      new_op = if use_min != 0 then 21 else 22 end
+                      // Emit single `OP_MIN`/`OP_MAX` at `i`, NOP out `j1`, `j2`, `j3`, `j4`!
+                      cv[pc] = new_op; cv[pc + 1] = mdst; cv[pc + 2] = a; cv[pc + 3] = b
+                      __tp_peep_nop cv start_pc j1 mdst
+                      __tp_peep_nop cv start_pc j2 mdst
+                      __tp_peep_nop cv start_pc j3 mdst
+                      __tp_peep_nop cv start_pc j4 mdst
+                      iter_hits += 1
+                      rk = if use_min != 0 then 3 else 4 end
+                      if stats != 0; stats[0] += 1; stats[rk] += 1; end
+                      i = j4 + 1; continue
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+
+        // Rule 5: Detect `clamp` formed by `OP_MAX(x, lo)` + `OP_MIN(t, hi)` (or vice versa)
+        // Also collapse redundant `min(x, x)` / `max(x, x)` -> `MOV dst, x`!
+        if (op == 21 || op == 22) && a == b
+          cv[pc] = 2; cv[pc + 1] = dst; cv[pc + 2] = a; cv[pc + 3] = 0
+          iter_hits += 1
+          if stats != 0; stats[0] += 1; stats[5] += 1; end
+          i += 1; continue
+        end
+
+        // Rule 6: Overflow check `uadd`:
+        //   (a) Canonicalize `ugt(a, s)` / `ugt(b, s)` -> `ult(s, a)`
+        //   (b) Collapse redundant double-check `c1 = ult(s, a); c2 = ult(s, b); c = c1 | c2` (or `&`) -> `c = ult(s, a)`
+        if op == 3 && op1 == 51 && b1 == dst && (a1 == a || a1 == b)
+          cv[p1] = 49; cv[p1 + 2] = dst; cv[p1 + 3] = a1
+          iter_hits += 1
+          if stats != 0; stats[0] += 1; stats[6] += 1; end
+          i = j1 + 1; continue
+        end
+        if op == 3 && op1 == 49 && a1 == dst && (b1 == a || b1 == b)
+          j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+          j3 = if j2 < n_insns && is_target[j2] == 0 then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+          if j3 < n_insns && is_target[j2] == 0 && is_target[j3] == 0
+            p2 = start_pc + (j2 << 2); p3 = start_pc + (j3 << 2)
+            other = if b1 == a then b else a end
+            if cv[p2] == 49 && cv[p2 + 2] == dst && cv[p2 + 3] == other && (cv[p3] == 15 || cv[p3] == 14 || cv[p3] == 19 || cv[p3] == 20)
+              d2 = cv[p2 + 1]
+              if d2 >= ar && d2 < nl && def_cnt[d2] == 1 && use_cnt[d2] == 1 && ((cv[p3 + 2] == d1 && cv[p3 + 3] == d2) || (cv[p3 + 2] == d2 && cv[p3 + 3] == d1))
+                d3 = cv[p3 + 1]
+                __tp_peep_nop cv start_pc j2 d1
+                cv[p3] = 2; cv[p3 + 1] = d3; cv[p3 + 2] = d1; cv[p3 + 3] = 0
+                iter_hits += 1
+                if stats != 0; stats[0] += 1; stats[6] += 1; end
+                i = j3 + 1; continue
+              end
+            end
+          end
+        end
+
+        // Rule 7: Overflow check `umul`: `p = 1 * b; q = p / 1; c = (q != b)` -> `CONST 0` (`== b` -> `CONST 1`)
+        if op == 5 && op1 == 6 && a1 == dst && (b1 == a || b1 == b) && dst >= ar && def_cnt[dst] == 1 && use_cnt[dst] == 1 && d1 >= ar && def_cnt[d1] == 1 && use_cnt[d1] == 1
+          av_c = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 i cok
+          if cok[0] != 0 && av_c == 1
+            j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+            if j2 < n_insns && is_target[j2] == 0
+              p2 = start_pc + (j2 << 2); other = if b1 == a then b else a end
+              if (cv[p2] == 9 || cv[p2] == 8) && ((cv[p2 + 2] == d1 && cv[p2 + 3] == other) || (cv[p2 + 3] == d1 && cv[p2 + 2] == other))
+                d2 = cv[p2 + 1]
+                res_k = if cv[p2] == 9 then 0 else 1 end
+                cv[pc] = 1; cv[pc + 1] = d2; cv[pc + 2] = res_k; cv[pc + 3] = 0
+                __tp_peep_nop cv start_pc j1 d2
+                __tp_peep_nop cv start_pc j2 d2
+                iter_hits += 1
+                if stats != 0; stats[0] += 1; stats[7] += 1; end
+                i = j2 + 1; continue
+              end
+            end
+          end
+        end
+
+        // Rule 8a: `t = x & m; c = (t != 0); JZ c, L` -> `t = x & m; JZ t, L` (direct flag reuse!)
+        if op == 14 && op1 == 9 && (a1 == dst || b1 == dst) && d1 >= ar && d1 < nl && def_cnt[d1] == 1 && use_cnt[d1] == 1
+          zslot = if a1 == dst then b1 else a1 end
+          zv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx zslot j1 cok
+          if cok[0] != 0 && zv == 0
+            j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+            if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 27 && cv[start_pc + (j2 << 2) + 1] == d1
+              __tp_peep_nop cv start_pc j1 dst
+              cv[start_pc + (j2 << 2) + 1] = dst
+              iter_hits += 1
+              if stats != 0; stats[0] += 1; stats[8] += 1; end
+              i = j2 + 1; continue
+            end
+          end
+        end
+
+        // Rule 8b: `c = cmp(a, b); c2 = !c` (or `c == 0` / `c != 0`) `; JZ c2, L` -> invert `cmp` & drop `c2`!
+        if ((op >= 8 && op <= 13) || (op >= 49 && op <= 52)) && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && d1 >= ar && d1 < nl && def_cnt[d1] == 1 && use_cnt[d1] == 1
+          invert = 0; keep = 0
+          if op1 == 24 && a1 == dst
+            invert = 1
+          elif (op1 == 8 || op1 == 9) && (a1 == dst || b1 == dst)
+            zslot = if a1 == dst then b1 else a1 end
+            zv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx zslot j1 cok
+            if cok[0] != 0 && zv == 0
+              if op1 == 8; invert = 1; else; keep = 1; end
+            end
+          end
+          if invert != 0 || keep != 0
+            j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+            if j2 < n_insns && is_target[j2] == 0 && cv[start_pc + (j2 << 2)] == 27 && cv[start_pc + (j2 << 2) + 1] == d1
+              if invert != 0
+                cv[pc] = __tp_peep_invert_cmp op
+              end
+              __tp_peep_nop cv start_pc j1 dst
+              cv[start_pc + (j2 << 2) + 1] = dst
+              iter_hits += 1
+              if stats != 0; stats[0] += 1; stats[8] += 1; end
+              i = j2 + 1; continue
+            end
+          end
+        end
+
+        // Rule 10a: Double mask `(x & m1) & m2` -> `x & (m1 & m2)` (single mask!)
+        if op == 14 && op1 == 14 && (a1 == dst || b1 == dst) && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+          m1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+          c1 = cok[0]
+          ms2 = if a1 == dst then b1 else a1 end
+          m2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx ms2 j1 cok
+          if c1 != 0 && cok[0] != 0 && ms2 >= ar && def_cnt[ms2] == 1 && use_cnt[ms2] == 1 && a != ms2
+            mdi2 = first_def_idx[ms2]
+            cv[start_pc + (mdi2 << 2) + 2] = m1 & m2
+            cv[p1] = 14; cv[p1 + 1] = d1; cv[p1 + 2] = a; cv[p1 + 3] = ms2
+            __tp_peep_nop cv start_pc i a
+            iter_hits += 1
+            if stats != 0; stats[0] += 1; stats[10] += 1; end
+            i = j1 + 1; continue
+          end
+        end
+
+        // Rule 10b: Redundant 32-bit sign-extend after `ARR_GET_I32` (`op == 41`): `((x << 32) >> 32)` -> `MOV`
+        if op == 41 && op1 == 17 && a1 == dst && d1 >= ar && d1 < nl && def_cnt[d1] == 1 && use_cnt[d1] == 1
+          sh1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+          if cok[0] != 0 && sh1 == 32
+            j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+            if j2 < n_insns && is_target[j2] == 0
+              p2 = start_pc + (j2 << 2)
+              if cv[p2] == 18 && cv[p2 + 2] == d1
+                sh2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[p2 + 3] j2 cok
+                if cok[0] != 0 && sh2 == 32
+                  d2 = cv[p2 + 1]
+                  __tp_peep_nop cv start_pc j1 dst
+                  cv[p2] = 2; cv[p2 + 1] = d2; cv[p2 + 2] = dst; cv[p2 + 3] = 0
+                  iter_hits += 1
+                  if stats != 0; stats[0] += 1; stats[10] += 1; end
+                  i = j2 + 1; continue
+                end
+              end
+            end
+          end
+        end
+
+        // Rule 10c: Idempotent double sign-extend `(((x << k) >> k) << k) >> k` -> `(x << k) >> k`
+        if op == 17 && op1 == 18 && a1 == dst
+          sh1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+          c1 = cok[0]
+          sh2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+          if c1 != 0 && cok[0] != 0 && sh1 == sh2 && sh1 > 0 && sh1 < 64
+            j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+            j3 = if j2 < n_insns && is_target[j2] == 0 then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+            if j3 < n_insns && is_target[j2] == 0 && is_target[j3] == 0
+              p2 = start_pc + (j2 << 2); p3 = start_pc + (j3 << 2)
+              d2 = cv[p2 + 1]; d3 = cv[p3 + 1]
+              if cv[p2] == 17 && cv[p2 + 2] == d1 && d2 >= ar && d2 < nl && def_cnt[d2] == 1 && use_cnt[d2] == 1 && cv[p3] == 18 && cv[p3 + 2] == d2
+                sh3 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[p2 + 3] j2 cok
+                c3 = cok[0]
+                sh4 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx cv[p3 + 3] j3 cok
+                if c3 != 0 && cok[0] != 0 && sh3 == sh1 && sh4 == sh1
+                  __tp_peep_nop cv start_pc j2 d1
+                  cv[p3] = 2; cv[p3 + 1] = d3; cv[p3 + 2] = d1; cv[p3 + 3] = 0
+                  iter_hits += 1
+                  if stats != 0; stats[0] += 1; stats[10] += 1; end
+                  i = j3 + 1; continue
+                end
+              end
+            end
+          end
+        end
+
+        // Rule 11a: Chained shift combine `(x << s1) << s2` -> `x << (s1 + s2)` (also `>>a`, `>>u`)
+        if (op == 17 || op == 18 || op == 48) && op1 == op && a1 == dst && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+          s1 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+          c1 = cok[0]
+          s2 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+          if c1 != 0 && cok[0] != 0 && s1 >= 0 && s2 >= 0 && (s1 + s2) < 64 && b1 >= ar && def_cnt[b1] == 1 && use_cnt[b1] == 1 && a != b1
+            sdi2 = first_def_idx[b1]
+            cv[start_pc + (sdi2 << 2) + 2] = s1 + s2
+            cv[p1] = op; cv[p1 + 1] = d1; cv[p1 + 2] = a; cv[p1 + 3] = b1
+            __tp_peep_nop cv start_pc i a
+            iter_hits += 1
+            if stats != 0; stats[0] += 1; stats[11] += 1; end
+            i = j1 + 1; continue
+          end
+        end
+      end
+
+      // Rule 9: Redundant load-after-store (`ARR_SET_I64 -> ARR_GET_I64` or `STORE -> LOAD`) -> `MOV dst, val`
+      if op == 38 || op == 36
+        ld_op = op - 1
+        khi = if i + 7 < n_insns then (i + 7) else n_insns end
+        for j in (i + 1)..khi
+          if is_target[j] != 0; break; end
+          jpc = start_pc + (j << 2); jop = cv[jpc]; jdst = cv[jpc + 1]; ja = cv[jpc + 2]; jb = cv[jpc + 3]
+          if jop == 26 || jop == 27 || jop == 29 || jop == 30 || jop == 33 || jop == 36 || jop == 38 || jop == 40 || jop == 42 || jop == 45 || (jop >= 53 && jop <= 61)
+            break
+          end
+          if jop == ld_op && ja == dst && jdst >= 0 && jdst < nl && b >= 0 && b < nl
+            idx_eq = if jb == a then 1 else 0 end
+            if idx_eq == 0 && op != 36
+              ka = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
+              ca = cok[0]
+              kb = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx jb j cok
+              if ca != 0 && cok[0] != 0 && ka == kb; idx_eq = 1; end
+            end
+            if idx_eq != 0
+              cv[jpc] = 2; cv[jpc + 1] = jdst; cv[jpc + 2] = b; cv[jpc + 3] = 0
+              iter_hits += 1
+              if stats != 0; stats[0] += 1; stats[9] += 1; end
+              break
+            end
+          end
+          if jdst == dst || jdst == a || jdst == b
+            if jop == 1 || jop == 2 || (jop >= 3 && jop <= 25) || (jop >= 48 && jop <= 52) || jop == 31 || (jop >= 34 && jop <= 37) || jop == 39 || jop == 41 || jop == 43 || jop == 46 || jop == 62 || jop == 63
+              break
+            end
+          end
+        end
+      end
+
+      i += 1
+    end
+    total += iter_hits
+    if iter_hits == 0; break; end
+  end
+  return total
 end
