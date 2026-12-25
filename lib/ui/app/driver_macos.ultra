@@ -15,10 +15,14 @@
 use std/gpu/metal
 use ui/core
 use ui/event
+use ui/dnd
+use ui/text/field
 use ui/app/scene
 use ui/app/runner
 use ui/app/a11y_bridge
 use ui/platform/macos
+use ui/platform/macos_ext
+use ui/platform/dnd_native
 use ui/render/metal
 use ui/render/scene_metal
 
@@ -56,6 +60,14 @@ struct UiMacRunner
   a11y_syncs_cnt:        i64
   a11y_events_cnt:       i64
   a11y_skips_cnt:        i64
+  // Unified macOS DnD (`NSDraggingDestination`), IME (`NSTextInputClient`), and Cursor
+  dnd_queues:            vec      // parallel UiDropQueue (0 if detached)
+  dnd_bridges:           vec      // parallel UiMacDropBridge (0 if mock/detached)
+  dnd_seen:              vec      // parallel i64 last observed total_drops
+  ime_fields:            vec      // parallel UiTextField (0 if detached)
+  ime_bridges:           vec      // parallel UiMacImeBridge (0 if mock/detached)
+  ime_enabled:           vec      // parallel i64
+  cursor_kind:           i64
 end
 
 fn __mr_alloc_base (p: UiMacPlatform) -> UiMacRunner effects(read,write,alloc)
@@ -90,6 +102,13 @@ fn __mr_alloc_base (p: UiMacPlatform) -> UiMacRunner effects(read,write,alloc)
   mr.a11y_syncs_cnt        = 0
   mr.a11y_events_cnt       = 0
   mr.a11y_skips_cnt        = 0
+  mr.dnd_queues            = vec_new 8
+  mr.dnd_bridges           = vec_new 8
+  mr.dnd_seen              = vec_new 8
+  mr.ime_fields            = vec_new 8
+  mr.ime_bridges           = vec_new 8
+  mr.ime_enabled           = vec_new 8
+  mr.cursor_kind           = UI_CURSOR_ARROW
   return mr
 end
 
@@ -159,6 +178,12 @@ fn ui_mac_runner_open_window_mock (mr: UiMacRunner, title_p: ptr? u8, title_l: i
   vec_push mr.metal_layers 0
   vec_push mr.win_occluded 0
   vec_push mr.a11y_bridges (__mr_make_a11y_bridge mr 0)
+  vec_push mr.dnd_queues 0
+  vec_push mr.dnd_bridges 0
+  vec_push mr.dnd_seen 0
+  vec_push mr.ime_fields 0
+  vec_push mr.ime_bridges 0
+  vec_push mr.ime_enabled 0
   return wid
 end
 
@@ -175,6 +200,12 @@ fn ui_mac_runner_open_window (mr: UiMacRunner, title_p: ptr? u8, title_l: i64, w
   vec_push mr.metal_layers ml
   vec_push mr.win_occluded 0
   vec_push mr.a11y_bridges (__mr_make_a11y_bridge mr mw)
+  vec_push mr.dnd_queues 0
+  vec_push mr.dnd_bridges 0
+  vec_push mr.dnd_seen 0
+  vec_push mr.ime_fields 0
+  vec_push mr.ime_bridges 0
+  vec_push mr.ime_enabled 0
   return wid
 end
 
@@ -275,6 +306,202 @@ fn ui_mac_runner_set_title (mr: UiMacRunner, win_id: i64, title_p: ptr? u8, titl
   return 1
 end
 
+// ---- Unified Cursor, Drag-and-Drop (`NSDraggingDestination`), and IME (`NSTextInputClient`) ----
+
+fn ui_mac_runner_set_cursor (mr: UiMacRunner, win_id: i64, cursor_kind: i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return -1; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return -1; end
+  mr.cursor_kind = cursor_kind
+  if mr.plat != 0
+    return ui_macos_set_cursor mr.plat cursor_kind
+  end
+  return 0
+end
+
+fn ui_mac_runner_attach_dnd (mr: UiMacRunner, win_id: i64, q: UiDropQueue) -> i64 effects(read,write,alloc,io,state)
+  if mr == 0 || q == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  ui_mac_runner_detach_dnd mr win_id
+  dqs:vec = mr.dnd_queues
+  dbrs:vec = mr.dnd_bridges
+  seen:vec = mr.dnd_seen
+  mws:vec = mr.mac_wins
+  mw:UiMacWindow = mws[idx]
+  if mr.plat != 0 && mw != 0
+    br = ui_macos_dnd_attach mr.plat mw q
+    if br == 0; return 0; end
+    dbrs[idx] = br
+  else
+    dbrs[idx] = 0
+  end
+  dqs[idx]  = q
+  seen[idx] = q.total_drops
+  return 1
+end
+
+fn ui_mac_runner_detach_dnd (mr: UiMacRunner, win_id: i64) -> i64 effects(read,write,alloc,io,state)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  dbrs:vec = mr.dnd_bridges
+  if idx < (vec_len dbrs) && dbrs[idx] != 0
+    br:UiMacDropBridge = dbrs[idx]
+    ui_macos_dnd_detach br
+    dbrs[idx] = 0
+  end
+  dqs:vec = mr.dnd_queues
+  seen:vec = mr.dnd_seen
+  if idx < (vec_len dqs); dqs[idx] = 0; end
+  if idx < (vec_len seen); seen[idx] = 0; end
+  return 1
+end
+
+fn ui_mac_runner_drop_queue (mr: UiMacRunner, win_id: i64) -> UiDropQueue effects(read)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0 || idx >= (vec_len mr.dnd_queues); return 0; end
+  dqs:vec = mr.dnd_queues
+  return dqs[idx]
+end
+
+fn ui_mac_runner_dnd_bridge (mr: UiMacRunner, win_id: i64) -> UiMacDropBridge effects(read)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0 || idx >= (vec_len mr.dnd_bridges); return 0; end
+  dbrs:vec = mr.dnd_bridges
+  return dbrs[idx]
+end
+
+fn ui_mac_runner_ime_attach_field (mr: UiMacRunner, win_id: i64, f: UiTextField) -> i64 effects(read,write,alloc,io,state)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  ui_mac_runner_ime_detach_field mr win_id
+  flds:vec = mr.ime_fields
+  ibrs:vec = mr.ime_bridges
+  flds[idx] = f
+  if mr.plat != 0 && f != 0
+    ibrs[idx] = ui_macos_ime_create mr.plat f
+  else
+    ibrs[idx] = 0
+  end
+  return 1
+end
+
+fn ui_mac_runner_ime_detach_field (mr: UiMacRunner, win_id: i64) -> i64 effects(read,write,alloc,io,state)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  flds:vec = mr.ime_fields
+  f:UiTextField = flds[idx]
+  if f != 0; ui_field_ime_cancel f; end
+  flds[idx] = 0
+  ibrs:vec = mr.ime_bridges
+  if idx < (vec_len ibrs) && ibrs[idx] != 0
+    ib:UiMacImeBridge = ibrs[idx]
+    ui_macos_ime_destroy ib
+    ibrs[idx] = 0
+  end
+  return 1
+end
+
+fn ui_mac_runner_ime_bridge (mr: UiMacRunner, win_id: i64) -> UiMacImeBridge effects(read)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0 || idx >= (vec_len mr.ime_bridges); return 0; end
+  ibrs:vec = mr.ime_bridges
+  return ibrs[idx]
+end
+
+fn ui_mac_runner_ime_enable (mr: UiMacRunner, win_id: i64) -> i64 effects(read,write)
+  if mr == 0; return -1; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return -1; end
+  en:vec = mr.ime_enabled
+  en[idx] = 1
+  return 0
+end
+
+fn ui_mac_runner_ime_disable (mr: UiMacRunner, win_id: i64) -> i64 effects(read,write)
+  if mr == 0; return -1; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return -1; end
+  en:vec = mr.ime_enabled
+  en[idx] = 0
+  flds:vec = mr.ime_fields
+  f:UiTextField = flds[idx]
+  if f != 0; ui_field_ime_cancel f; end
+  return 0
+end
+
+fn ui_mac_runner_ime_set_cursor_rect (mr: UiMacRunner, win_id: i64, x: i64, y: i64, w: i64, h: i64) -> i64 effects(read,write)
+  if mr == 0; return -1; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return -1; end
+  ibrs:vec = mr.ime_bridges
+  ib:UiMacImeBridge = ibrs[idx]
+  if ib != 0
+    return ui_macos_ime_set_cursor_rect ib (f64_from_i64 x) (f64_from_i64 y) (f64_from_i64 w) (f64_from_i64 h)
+  end
+  return 0
+end
+
+fn ui_mac_runner_ime_set_preedit (mr: UiMacRunner, win_id: i64, text_p: ptr? u8, text_l: i64, cursor_off: i64) -> i64 effects(read,write,alloc)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  flds:vec = mr.ime_fields
+  f:UiTextField = flds[idx]
+  if f != 0
+    _ = ui_field_ime_set_preedit f text_p text_l cursor_off
+  end
+  return 1
+end
+
+fn ui_mac_runner_ime_commit (mr: UiMacRunner, win_id: i64, text_p: ptr? u8, text_l: i64) -> i64 effects(read,write,alloc)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  flds:vec = mr.ime_fields
+  f:UiTextField = flds[idx]
+  if f != 0
+    _ = ui_field_ime_commit f text_p text_l
+    return 1
+  end
+  slot = ui_runner_find_window mr.runner win_id
+  if slot != 0 && text_p != 0 && text_l > 0
+    ui_event_queue_push slot.pending_events (ui_event_key UI_EVT_KEY_DOWN 0 0 text_p text_l)
+    return 1
+  end
+  return 0
+end
+
+// Zero-alloc per-frame check: push `UI_EVT_FILE_DROP` into `slot.pending_events` when new drops arrive.
+fn __mr_sync_dnd_drops (mr: UiMacRunner) -> i64 effects(read,write,alloc)
+  ids:vec = mr.win_ids
+  dqs:vec = mr.dnd_queues
+  seen:vec = mr.dnd_seen
+  n = vec_len ids
+  pushed = 0
+  for i in 0..n
+    dq:UiDropQueue = dqs[i]
+    if dq != 0 && dq.total_drops > seen[i]
+      slot = ui_runner_find_window mr.runner ids[i]
+      if slot != 0
+        diff = dq.total_drops - seen[i]
+        for _k in 0..diff
+          ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_FILE_DROP)
+          pushed += 1
+        end
+      end
+      seen[i] = dq.total_drops
+    end
+  end
+  return pushed
+end
+
 fn ui_mac_runner_close_window (mr: UiMacRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
   if mr == 0; return 0; end
   idx = __mr_find_idx mr win_id
@@ -318,6 +545,7 @@ fn ui_mac_runner_step (mr: UiMacRunner, dt_ms: i64, timeout_sec: f64) -> i64 eff
       ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
     end
   end
+  _ = __mr_sync_dnd_drops mr
   ev_n = ui_runner_step mr.runner dt_ms
   // Destroy macOS windows whose runner slots just closed
   mls:vec = mr.metal_layers
@@ -502,6 +730,7 @@ fn ui_mac_runner_step_event_driven (mr: UiMacRunner, max_wait_sec: f64) -> i64 e
     end
   end
 
+  _ = __mr_sync_dnd_drops mr
   ev_n = ui_runner_step mr.runner dt_ms
   mls:vec = mr.metal_layers
   for i in 0..n
