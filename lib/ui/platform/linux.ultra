@@ -166,6 +166,22 @@ const UI_X11_XK_DOWN      = 65364 // 0xFF54
 //   fn_flush(ctx) -> 0
 //   fn_destroy_window(ctx, win_id) -> 0
 //   fn_close_display(ctx) -> 0
+// Unified UI cursor kinds (matching UI_CURSOR_* across macOS, Windows, and Wayland)
+const UI_X11_CURSOR_ARROW        = 0
+const UI_X11_CURSOR_IBEAM        = 1
+const UI_X11_CURSOR_POINTER      = 2
+const UI_X11_CURSOR_CROSSHAIR    = 3
+const UI_X11_CURSOR_RESIZE_EW    = 4
+const UI_X11_CURSOR_RESIZE_NS    = 5
+const UI_X11_CURSOR_OPEN_HAND    = 6
+const UI_X11_CURSOR_CLOSED_HAND  = 7
+const UI_X11_CURSOR_NOT_ALLOWED  = 8
+
+const UI_X11_CURSOR_BACKEND_NONE    = 0
+const UI_X11_CURSOR_BACKEND_XCURSOR = 1
+const UI_X11_CURSOR_BACKEND_FONT    = 2
+const UI_X11_CURSOR_BACKEND_MOCK    = 3
+
 struct UiX11MockOps
   ctx:                 i64
   fn_open_display:     i64
@@ -190,12 +206,14 @@ struct UiX11MockOps
   fn_change_prop:      i64 // (ctx, win_id, prop_atom, data_bytes) -> 0
   fn_get_prop:         i64 // (ctx, win_id, prop_atom, out_bytes) -> len
   fn_send_sel_notify:  i64 // (ctx, requestor, target_atom, prop_atom) -> 0
+  fn_set_cursor:       i64 // (ctx, xwin, kind, shape) -> 0 (optional)
 end
 
 struct UiLinuxPlatform
   // Dynamic library handles & display connection
   h_x11:          i64
   h_xext:         i64
+  h_xcursor:      i64
   h_libc:         i64
   display:        i64
   screen:         i64
@@ -270,6 +288,13 @@ struct UiLinuxPlatform
   fn_unset_ic_focus:      i64
   fn_filter_event:        i64
   fn_utf8_lookup_str:     i64
+  // Cursor symbols (libX11.so.6 + optional libXcursor.so.1)
+  fn_create_font_cursor:  i64
+  fn_define_cursor:       i64
+  fn_undefine_cursor:     i64
+  fn_free_cursor:         i64
+  fn_xcursor_load:        i64
+  cursors:                i64[]
   // MIT-SHM symbols (libXext.so.6 + libc.so.6)
   fn_xshm_query_ext:      i64
   fn_xshm_create_image:   i64
@@ -331,6 +356,35 @@ struct UiLinuxWindow
   dnd_hook_fn:     i64
   dnd_hook_ctx:    i64
   dnd_hook_is_ffi: i64
+  // Cursor shape state (`libXcursor.so.1` / `XCreateFontCursor` / mock)
+  cursor_kind:     i64
+  cursor_backend:  i64
+end
+
+// Map unified `UI_X11_CURSOR_*` to XCursor theme name (`libXcursor.so.1`).
+fn ui_linux_xcursor_name (kind:i64) -> i64 effects(read)
+  if kind == UI_X11_CURSOR_IBEAM;       return "xterm"; end
+  if kind == UI_X11_CURSOR_POINTER;     return "hand2"; end
+  if kind == UI_X11_CURSOR_CROSSHAIR;   return "crosshair"; end
+  if kind == UI_X11_CURSOR_RESIZE_EW;   return "sb_h_double_arrow"; end
+  if kind == UI_X11_CURSOR_RESIZE_NS;   return "sb_v_double_arrow"; end
+  if kind == UI_X11_CURSOR_OPEN_HAND;   return "grab"; end
+  if kind == UI_X11_CURSOR_CLOSED_HAND; return "grabbing"; end
+  if kind == UI_X11_CURSOR_NOT_ALLOWED; return "not-allowed"; end
+  return "left_ptr"
+end
+
+// Map unified `UI_X11_CURSOR_*` to standard `<X11/cursorfont.h>` glyph index (`XCreateFontCursor`).
+fn ui_linux_xfont_cursor_shape (kind:i64) -> i64 effects(pure)
+  if kind == UI_X11_CURSOR_IBEAM;       return 152; end // XC_xterm
+  if kind == UI_X11_CURSOR_POINTER;     return 60;  end // XC_hand2
+  if kind == UI_X11_CURSOR_CROSSHAIR;   return 34;  end // XC_crosshair
+  if kind == UI_X11_CURSOR_RESIZE_EW;   return 108; end // XC_sb_h_double_arrow
+  if kind == UI_X11_CURSOR_RESIZE_NS;   return 116; end // XC_sb_v_double_arrow
+  if kind == UI_X11_CURSOR_OPEN_HAND;   return 58;  end // XC_hand1
+  if kind == UI_X11_CURSOR_CLOSED_HAND; return 52;  end // XC_fleur
+  if kind == UI_X11_CURSOR_NOT_ALLOWED; return 0;   end // XC_X_cursor
+  return 68                                             // XC_left_ptr
 end
 
 // --- Low-level little-endian pointer helpers (pure read/write on raw LP64 buffers) ---
@@ -763,6 +817,16 @@ fn ui_linux_open () -> UiLinuxPlatform effects(read,write,alloc,io)
   p.fn_unset_ic_focus    = dl_sym h "XUnsetICFocus"
   p.fn_filter_event      = dl_sym h "XFilterEvent"
   p.fn_utf8_lookup_str   = dl_sym h "Xutf8LookupString"
+  p.fn_create_font_cursor = dl_sym h "XCreateFontCursor"
+  p.fn_define_cursor      = dl_sym h "XDefineCursor"
+  p.fn_undefine_cursor    = dl_sym h "XUndefineCursor"
+  p.fn_free_cursor        = dl_sym h "XFreeCursor"
+  p.cursors               = array i64 9
+  h_xc = dl_open "libXcursor.so.1"
+  if h_xc != 0
+    p.h_xcursor       = h_xc
+    p.fn_xcursor_load = dl_sym h_xc "XcursorLibraryLoadCursor"
+  end
 
   // Verify core symbols exist before opening display
   if p.fn_open_display == 0 || p.fn_close_display == 0 || p.fn_create_simple_win == 0 || p.fn_put_image == 0 || p.fn_create_image == 0 || p.fn_next_event == 0 || p.fn_pending == 0
@@ -880,10 +944,19 @@ fn ui_linux_close (p:UiLinuxPlatform) -> i64 effects(read,write,alloc,io)
     ffi_call(p.fn_close_fd, p.wake_fd)
     p.wake_fd = -1
   end
+  if p.display != 0 && p.cursors != 0 && p.fn_free_cursor != 0
+    for ci in 0..9
+      if p.cursors[ci] != 0
+        ffi_call(p.fn_free_cursor, p.display, p.cursors[ci])
+        p.cursors[ci] = 0
+      end
+    end
+  end
   if p.display != 0 && p.fn_close_display != 0
     ffi_call(p.fn_close_display, p.display)
     p.display = 0
   end
+  if p.h_xcursor != 0; dl_close p.h_xcursor; p.h_xcursor = 0; end
   if p.h_xext != 0; dl_close p.h_xext; p.h_xext = 0; end
   if p.h_libc != 0; dl_close p.h_libc; p.h_libc = 0; end
   if p.h_x11 != 0
@@ -1181,6 +1254,8 @@ fn ui_linux_window_create (p:UiLinuxPlatform, title_p:i64, title_len:i64, width:
   win.dnd_hook_fn     = 0
   win.dnd_hook_ctx    = 0
   win.dnd_hook_is_ffi = 0
+  win.cursor_kind     = UI_X11_CURSOR_ARROW
+  win.cursor_backend  = UI_X11_CURSOR_BACKEND_NONE
   __ux_ensure_bgra_buf win w h
   return win
 end
@@ -2024,4 +2099,48 @@ fn ui_linux_readback_pixel (win:UiLinuxWindow, x:i64, y:i64) -> i64 effects(read
     ffi_call(p.fn_destroy_image, ximg)
   end
   return px & 16777215
+end
+
+// Set cursor shape on an X11 window (`libXcursor.so.1` themed cursor with `XCreateFontCursor` fallback).
+fn ui_linux_set_cursor (win:UiLinuxWindow, cursor_kind:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0; return UI_LINUX_ERR_INVALID_ARG; end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0; return UI_LINUX_ERR_NO_DISPLAY; end
+  ck = if cursor_kind >= 0 && cursor_kind <= UI_X11_CURSOR_NOT_ALLOWED then cursor_kind else UI_X11_CURSOR_ARROW end
+  shape = ui_linux_xfont_cursor_shape ck
+  win.cursor_kind = ck
+
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    win.cursor_backend = UI_X11_CURSOR_BACKEND_MOCK
+    if ops.fn_set_cursor != 0
+      call_ind ops.fn_set_cursor ops.ctx win.xwin ck shape
+    end
+    return UI_LINUX_OK
+  end
+
+  if p.fn_define_cursor == 0; return UI_LINUX_ERR_UNSUPPORTED; end
+  if p.cursors == 0; p.cursors = array i64 9; end
+  cur = p.cursors[ck]
+  used_xc = 0
+  if cur == 0
+    if p.fn_xcursor_load != 0
+      cur = ffi_call(p.fn_xcursor_load, p.display, (ui_linux_xcursor_name ck))
+      if cur != 0; used_xc = 1; end
+    end
+    if cur == 0 && p.fn_create_font_cursor != 0
+      cur = ffi_call(p.fn_create_font_cursor, p.display, shape)
+    end
+    p.cursors[ck] = cur
+  else
+    used_xc = if p.fn_xcursor_load != 0 then 1 else 0 end
+  end
+  if cur == 0
+    win.cursor_backend = UI_X11_CURSOR_BACKEND_NONE
+    return UI_LINUX_ERR_UNSUPPORTED
+  end
+  ffi_call(p.fn_define_cursor, p.display, win.xwin, cur)
+  if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+  win.cursor_backend = if used_xc != 0 then UI_X11_CURSOR_BACKEND_XCURSOR else UI_X11_CURSOR_BACKEND_FONT end
+  return UI_LINUX_OK
 end
