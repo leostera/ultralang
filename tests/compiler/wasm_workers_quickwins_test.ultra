@@ -1,0 +1,430 @@
+use compiler/ir
+use compiler/wasm
+use compiler/target_desc
+use binfmt/wasm
+
+fn _ww_uleb (p:ptr u8, n:i64, pos_ref:i64[]) -> i64 effects(read,write)
+  v = 0
+  sh = 0
+  pos = pos_ref[0]
+  while pos < n
+    b = p[pos]
+    pos += 1
+    v = v | ((b & 127) << sh)
+    if (b & 128) == 0
+      break
+    end
+    sh += 7
+  end
+  pos_ref[0] = pos
+  return v
+
+// Count total exports and verify whether `name` (with `want_kind`) is present.
+// Also fills `names_out` with comma-separated export names.
+fn _ww_scan_exports (wasm:bytes, names_out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear names_out
+  p = bytes_as_ptr wasm
+  n = bytes_len wasm
+  if n < 8
+    return -1
+  end
+  pos_ref = stack_array i64 1
+  pos_ref[0] = 8
+  count = 0
+  while pos_ref[0] < n
+    sid = p[pos_ref[0]]
+    pos_ref[0] = pos_ref[0] + 1
+    sz = _ww_uleb p n pos_ref
+    s_end = pos_ref[0] + sz
+    if sid == 7
+      ec = _ww_uleb p s_end pos_ref
+      count = ec
+      for ei in 0..ec
+        nl = _ww_uleb p s_end pos_ref
+        np_off = pos_ref[0]
+        pos_ref[0] = pos_ref[0] + nl
+        kind = p[pos_ref[0]]
+        pos_ref[0] = pos_ref[0] + 1
+        _idx = _ww_uleb p s_end pos_ref
+        if ei > 0
+          bytes_push_u8 names_out ','
+        end
+        bytes_push names_out (p + np_off) nl
+        _ = kind
+      end
+      return count
+    end
+    pos_ref[0] = s_end
+  end
+  return 0
+
+// Parse section 5 (MEMORY) into out[0]=flags, out[1]=min_pages, out[2]=max_pages.
+// Returns 1 if memory section found, 0 otherwise.
+fn _ww_mem_limits (wasm:bytes, out:i64[]) -> i64 effects(read,write)
+  p = bytes_as_ptr wasm
+  n = bytes_len wasm
+  if n < 8
+    return 0
+  end
+  pos_ref = stack_array i64 1
+  pos_ref[0] = 8
+  while pos_ref[0] < n
+    sid = p[pos_ref[0]]
+    pos_ref[0] = pos_ref[0] + 1
+    sz = _ww_uleb p n pos_ref
+    s_end = pos_ref[0] + sz
+    if sid == 5
+      mc = _ww_uleb p s_end pos_ref
+      if mc < 1
+        return 0
+      end
+      flags = p[pos_ref[0]]
+      pos_ref[0] = pos_ref[0] + 1
+      min_p = _ww_uleb p s_end pos_ref
+      max_p = if (flags & 1) != 0 then (_ww_uleb p s_end pos_ref) else (-1) end
+      out[0] = flags
+      out[1] = min_p
+      out[2] = max_p
+      return 1
+    end
+    pos_ref[0] = s_end
+  end
+  return 0
+
+// Extract function signature `[n_params, p0.., n_res, r0..]` for exported fn `name`.
+fn _ww_export_sig (wasm:bytes, name_p:ptr u8, name_l:i64, sig_out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear sig_out
+  p = bytes_as_ptr wasm
+  n = bytes_len wasm
+  if n < 8
+    return 0
+  end
+  type_offs = vec_new 16
+  type_lens = vec_new 16
+  func_types = vec_new 16
+  exp_fid = -1
+  pos_ref = stack_array i64 1
+  pos_ref[0] = 8
+  while pos_ref[0] < n
+    sid = p[pos_ref[0]]
+    pos_ref[0] = pos_ref[0] + 1
+    sz = _ww_uleb p n pos_ref
+    s_end = pos_ref[0] + sz
+    if sid == 1
+      tc = _ww_uleb p s_end pos_ref
+      for ti in 0..tc
+        ts = pos_ref[0]
+        pos_ref[0] = pos_ref[0] + 1
+        np = _ww_uleb p s_end pos_ref
+        pos_ref[0] = pos_ref[0] + np
+        nr = _ww_uleb p s_end pos_ref
+        pos_ref[0] = pos_ref[0] + nr
+        vec_push type_offs (ts + 1)
+        vec_push type_lens (pos_ref[0] - (ts + 1))
+      end
+    elif sid == 3
+      fc = _ww_uleb p s_end pos_ref
+      for fi in 0..fc
+        vec_push func_types (_ww_uleb p s_end pos_ref)
+      end
+    elif sid == 7
+      ec = _ww_uleb p s_end pos_ref
+      for ei in 0..ec
+        nl = _ww_uleb p s_end pos_ref
+        np_off = pos_ref[0]
+        pos_ref[0] = pos_ref[0] + nl
+        kind = p[pos_ref[0]]
+        pos_ref[0] = pos_ref[0] + 1
+        idx = _ww_uleb p s_end pos_ref
+        if kind == 0 && nl == name_l && (mem_eq (p + np_off) name_p name_l) != 0
+          exp_fid = idx
+        end
+      end
+    end
+    pos_ref[0] = s_end
+  end
+  if exp_fid < 0 || exp_fid >= (vec_len func_types)
+    return 0
+  end
+  ti = func_types[exp_fid]
+  if ti < 0 || ti >= (vec_len type_offs)
+    return 0
+  end
+  bytes_push sig_out (p + type_offs[ti]) type_lens[ti]
+  return 1
+
+test wasm_exports_dce_filters_exports_and_shrinks_binary
+  src = bytes_new 1024
+  bytes_push src "reg g_acc 0..9223372036854775807 0\n"
+  bytes_push src "fn _live_helper (x:i32) -> i32 effects(pure)\n  return x + 1\n"
+  bytes_push src "fn entry_a (x:i32) -> i32 effects(read,write,state)\n  v = _live_helper x\n  reg_set g_acc (g_acc + v)\n  return g_acc\n"
+  bytes_push src "fn entry_b () -> i32 effects(read,state)\n  return g_acc\n"
+  bytes_push src "fn dead_heavy (n:i64) -> i64 effects(read,write,alloc)\n  m = map_new\n  b = bytes_new 256\n  bytes_push b \"dead-payload-string-that-should-be-dropped-by-dce\"\n  map_set_i64 m (bytes_as_ptr b) (bytes_len b) n\n  v = vec_new 16\n  vec_push v (map_len m)\n  return vec_len v\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  // Default: exports all functions + runtime helpers
+  w_all:bytes = ultra_emit_native_wasm_opts u 0 1
+  assert (w_all != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr w_all) (bytes_len w_all)) 1
+  names_all = bytes_new 256
+  cnt_all = _ww_scan_exports w_all names_all
+  assert (cnt_all >= 10)
+
+  // Filtered: only memory + entry_a + entry_b, dead_heavy + map/vec/bytes runtime dropped
+  opts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  opts.exports_p = "entry_a, entry_b"
+  opts.exports_l = 16
+  w_dce:bytes = ultra_emit_native_wasm_ex u opts
+  assert (w_dce != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr w_dce) (bytes_len w_dce)) 1
+  names_dce = bytes_new 128
+  cnt_dce = _ww_scan_exports w_dce names_dce
+  assert_eq cnt_dce 3
+  assert_eq (str_eq (bytes_as_ptr names_dce) (bytes_len names_dce) "memory,entry_a,entry_b") 1
+  // Significant size drop from eliminating dead_heavy + map/vec/bytes runtime
+  assert ((bytes_len w_dce) * 4 < (bytes_len w_all))
+
+  // Fail closed on unknown export name
+  bad_opts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  bad_opts.exports_p = "entry_a,no_such_fn"
+  bad_opts.exports_l = 18
+  assert_eq (ultra_emit_native_wasm_ex u bad_opts) 0
+  assert ((ultra_err_len u) > 0)
+
+  // Fail closed on empty/whitespace-only list
+  empty_opts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  empty_opts.exports_p = " , "
+  empty_opts.exports_l = 3
+  assert_eq (ultra_emit_native_wasm_ex u empty_opts) 0
+
+  // Fail closed on WASI target
+  wasi_opts:WasmEmitOpts = wasm_emit_opts_default 1 1 (TD_PROF_DEFAULT)
+  wasi_opts.exports_p = "entry_a"
+  wasi_opts.exports_l = 7
+  assert_eq (ultra_emit_native_wasm_ex u wasi_opts) 0
+end
+
+test wasm_memory_page_bounds_encoding_and_validation
+  td8:TargetDesc = target_desc_default 8
+  assert_eq td8.wasm_min_pages 16
+  assert_eq td8.wasm_max_pages 4096
+  assert_eq td8.wasm_ptr_i32 0
+
+  src = bytes_new 256
+  bytes_push src "reg g_x 0..4294967295 0\n"
+  bytes_push src "fn bump (d:i32) -> i32 effects(read,write,state)\n  reg_set g_x (g_x + d)\n  return g_x\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  lim = stack_array i64 3
+
+  // Default bounds: min=16, max=4096
+  w_def:bytes = ultra_emit_native_wasm_opts u 0 1
+  assert_eq (_ww_mem_limits w_def lim) 1
+  assert_eq lim[0] 1
+  assert_eq lim[1] 16
+  assert_eq lim[2] 4096
+
+  // Workers bounds: min=2, max=1024
+  opts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  opts.exports_p = "bump"
+  opts.exports_l = 4
+  opts.min_pages = 2
+  opts.max_pages = 1024
+  w_wrk:bytes = ultra_emit_native_wasm_ex u opts
+  assert (w_wrk != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr w_wrk) (bytes_len w_wrk)) 1
+  assert_eq (_ww_mem_limits w_wrk lim) 1
+  assert_eq lim[0] 1
+  assert_eq lim[1] 2
+  assert_eq lim[2] 1024
+
+  // Tight bounds: min=1, max=64
+  opts.min_pages = 1
+  opts.max_pages = 64
+  w_tight:bytes = ultra_emit_native_wasm_ex u opts
+  assert (w_tight != 0)
+  assert_eq (_ww_mem_limits w_tight lim) 1
+  assert_eq lim[1] 1
+  assert_eq lim[2] 64
+
+  // Fail closed when min_pages > max_pages
+  opts.min_pages = 64
+  opts.max_pages = 32
+  assert_eq (ultra_emit_native_wasm_ex u opts) 0
+
+  // Fail closed when max_pages > 65536
+  opts.min_pages = 1
+  opts.max_pages = 65537
+  assert_eq (ultra_emit_native_wasm_ex u opts) 0
+end
+
+test wasm_ptr_i32_abi_opt_in_and_compat
+  src = bytes_new 1024
+  bytes_push src "fn sum_u8 (p:ptr u8, len:i32) -> i32 effects(read)\n  s = 0\n  i = 0\n  while i < len\n    s += p[i]\n    i += 1\n  end\n  return s\n"
+  bytes_push src "fn opt_ptr (p:ptr? u8, off:i32) -> ptr? u8 effects(pure)\n  if p == 0; return 0; end\n  return ptr_add(p, off)\n"
+  bytes_push src "fn ret_ptr (p:ptr u8) -> ptr u8 effects(pure)\n  return p\n"
+  bytes_push src "fn mixed_keep (p:ptr i32, b:bytes, sl:i32[], n:i64) -> i64 effects(read)\n  return n + (bytes_len b) + (if sl != 0 then 1 else 0 end) + (if p != 0 then 1 else 0 end)\n"
+  bytes_push src "fn call_internal (p:ptr u8, n:i32) -> i32 effects(read)\n  q = ret_ptr p\n  return sum_u8 q n\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  sig = bytes_new 32
+
+  // Default (ptr_i32 = 0): ptr T stays WASM_I64 (0x7E) for full backward compatibility
+  w_def:bytes = ultra_emit_native_wasm_opts u 0 1
+  assert_eq (wasm_validate_basic (bytes_as_ptr w_def) (bytes_len w_def)) 1
+  assert_eq (_ww_export_sig w_def "sum_u8" 6 sig) 1
+  assert_eq sig[0] 2
+  assert_eq sig[1] 0x7E
+  assert_eq sig[2] 0x7F
+  assert_eq sig[3] 1
+  assert_eq sig[4] 0x7F
+  assert_eq (_ww_export_sig w_def "ret_ptr" 7 sig) 1
+  assert_eq sig[1] 0x7E
+  assert_eq sig[3] 0x7E
+
+  // Opt-in (ptr_i32 = 1): ptr T and ptr? T lower to WASM_I32 (0x7F)
+  opts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  opts.ptr_i32 = 1
+  opts.exports_p = "sum_u8,opt_ptr,ret_ptr,mixed_keep,call_internal"
+  opts.exports_l = 47
+  w_p32:bytes = ultra_emit_native_wasm_ex u opts
+  assert (w_p32 != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr w_p32) (bytes_len w_p32)) 1
+
+  // sum_u8: (i32, i32) -> i32
+  assert_eq (_ww_export_sig w_p32 "sum_u8" 6 sig) 1
+  assert_eq sig[0] 2
+  assert_eq sig[1] 0x7F
+  assert_eq sig[2] 0x7F
+  assert_eq sig[3] 1
+  assert_eq sig[4] 0x7F
+
+  // opt_ptr: (i32, i32) -> i32
+  assert_eq (_ww_export_sig w_p32 "opt_ptr" 7 sig) 1
+  assert_eq sig[0] 2
+  assert_eq sig[1] 0x7F
+  assert_eq sig[2] 0x7F
+  assert_eq sig[3] 1
+  assert_eq sig[4] 0x7F
+
+  // ret_ptr: (i32) -> i32
+  assert_eq (_ww_export_sig w_p32 "ret_ptr" 7 sig) 1
+  assert_eq sig[0] 1
+  assert_eq sig[1] 0x7F
+  assert_eq sig[2] 1
+  assert_eq sig[3] 0x7F
+
+  // mixed_keep: (ptr i32 -> i32, bytes -> i64, i32[] -> i64, i64 -> i64) -> i64
+  assert_eq (_ww_export_sig w_p32 "mixed_keep" 10 sig) 1
+  assert_eq sig[0] 4
+  assert_eq sig[1] 0x7F
+  assert_eq sig[2] 0x7E
+  assert_eq sig[3] 0x7E
+  assert_eq sig[4] 0x7E
+  assert_eq sig[5] 1
+  assert_eq sig[6] 0x7E
+
+  // call_internal: (i32, i32) -> i32
+  assert_eq (_ww_export_sig w_p32 "call_internal" 13 sig) 1
+  assert_eq sig[0] 2
+  assert_eq sig[1] 0x7F
+  assert_eq sig[2] 0x7F
+  assert_eq sig[3] 1
+  assert_eq sig[4] 0x7F
+end
+
+test wasm_workers_live_node_ptr_i32_and_zero_growth
+  src = bytes_new 1024
+  bytes_push src "reg g_buf_base 0..4294967295 0\n"
+  bytes_push src "reg g_buf_cur 0..4294967295 0\n"
+  bytes_push src "reg g_resp_len 0..4294967295 0\n"
+  bytes_push src "reg g_cnt 0..9223372036854775807 0\n"
+  bytes_push src "fn do_init () -> i32 effects(read,write,alloc,state)\n"
+  bytes_push src "  if g_buf_base == 0\n"
+  bytes_push src "    p = buf_alloc 65536\n"
+  bytes_push src "    reg_set g_buf_base p\n"
+  bytes_push src "    reg_set g_buf_cur p\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 1\n"
+  bytes_push src "fn do_alloc (len:i32) -> ptr u8 effects(read,write,alloc,state)\n"
+  bytes_push src "  if g_buf_base == 0; do_init; end\n"
+  bytes_push src "  p = g_buf_cur\n"
+  bytes_push src "  reg_set g_buf_cur (p + ((len + 7) & (-8)))\n"
+  bytes_push src "  return ptr_cast(u8, p)\n"
+  bytes_push src "fn do_reset () -> i32 effects(read,write,state)\n"
+  bytes_push src "  reg_set g_buf_cur g_buf_base\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn do_handle (req:ptr u8, len:i32) -> ptr u8 effects(read,write,alloc,state)\n"
+  bytes_push src "  if g_buf_base == 0; do_init; end\n"
+  bytes_push src "  cnt = g_cnt + 1\n"
+  bytes_push src "  reg_set g_cnt cnt\n"
+  bytes_push src "  out = do_alloc (len + 1)\n"
+  bytes_push src "  i = 0\n"
+  bytes_push src "  while i < len\n"
+  bytes_push src "    out[i] = req[i]\n"
+  bytes_push src "    i += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  out[len] = 48 + (cnt % 10)\n"
+  bytes_push src "  reg_set g_resp_len (len + 1)\n"
+  bytes_push src "  return out\n"
+  bytes_push src "fn do_resp_len () -> i32 effects(read,state)\n"
+  bytes_push src "  return g_resp_len\n"
+  bytes_push src "fn dead_unused (x:i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  m = map_new\n"
+  bytes_push src "  return (map_len m) + x\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) (bytes_len src)) 1
+
+  opts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
+  opts.exports_p = "do_init,do_alloc,do_handle,do_resp_len,do_reset"
+  opts.exports_l = 47
+  opts.min_pages = 2
+  opts.max_pages = 1024
+  opts.ptr_i32 = 1
+  wasm:bytes = ultra_emit_native_wasm_ex u opts
+  assert (wasm != 0)
+  assert_eq (wasm_validate_basic (bytes_as_ptr wasm) (bytes_len wasm)) 1
+
+  // Run live Node/V8 verification when node is available outside offline sandbox
+  if (proc_exec "command -v node >/dev/null 2>&1" 0) == 0
+    wpath = "/tmp/ul_wasm_workers_test.wasm"
+    assert ((file_write wpath 30 (bytes_as_ptr wasm) (bytes_len wasm)) >= 0)
+    cmd = bytes_new 1024
+    bytes_push cmd "node -e '"
+    bytes_push cmd "const fs=require(\"fs\");"
+    bytes_push cmd "const b=fs.readFileSync(\"/tmp/ul_wasm_workers_test.wasm\");"
+    bytes_push cmd "const m=new WebAssembly.Module(b);"
+    bytes_push cmd "if(WebAssembly.Module.imports(m).length!==0)process.exit(2);"
+    bytes_push cmd "const exn=WebAssembly.Module.exports(m).map(e=>e.name).join(\",\");"
+    bytes_push cmd "if(exn!==\"memory,do_init,do_alloc,do_handle,do_resp_len,do_reset\")process.exit(3);"
+    bytes_push cmd "const e=new WebAssembly.Instance(m,{}).exports;"
+    bytes_push cmd "e.do_init();"
+    bytes_push cmd "const m0=e.memory.buffer.byteLength;"
+    bytes_push cmd "if(m0!==131072)process.exit(4);"
+    bytes_push cmd "const enc=new TextEncoder(),dec=new TextDecoder();"
+    bytes_push cmd "for(let i=0;i<1000;i++){"
+    bytes_push cmd "const p=enc.encode(\"hi\");"
+    bytes_push cmd "const ip=e.do_alloc(p.length);"
+    bytes_push cmd "if(typeof ip!==\"number\")process.exit(5);"
+    bytes_push cmd "new Uint8Array(e.memory.buffer,ip,p.length).set(p);"
+    bytes_push cmd "const rp=e.do_handle(ip,p.length);"
+    bytes_push cmd "if(typeof rp!==\"number\")process.exit(6);"
+    bytes_push cmd "const rl=e.do_resp_len();"
+    bytes_push cmd "const s=dec.decode(new Uint8Array(e.memory.buffer,rp,rl));"
+    bytes_push cmd "if(s!==\"hi\"+((i+1)%10))process.exit(7);"
+    bytes_push cmd "e.do_reset();"
+    bytes_push cmd "}"
+    bytes_push cmd "if(e.memory.buffer.byteLength!==m0)process.exit(8);"
+    bytes_push cmd "'"
+    rc = proc_exec (bytes_as_ptr cmd) (bytes_len cmd) 0
+    path_remove wpath 30
+    assert_eq rc 0
+  end
+end

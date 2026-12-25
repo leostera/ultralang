@@ -33,11 +33,36 @@ struct __UWasm
   active_alloc_g: i64
   has_fn_addr: i64
   has_simd: i64
+  ptr_i32: i64
   sc: i64
   sc_inl: i64
   inl_ck_vals: i64
   inl_alias_locs: i64
   wasi_imp: i64
+end
+
+struct WasmEmitOpts
+  is_wasi: i64
+  strip_capsule: i64
+  profile_id: i64
+  exports_p: i64
+  exports_l: i64
+  min_pages: i64
+  max_pages: i64
+  ptr_i32: i64
+end
+
+fn wasm_emit_opts_default (is_wasi, strip_capsule, profile_id) -> WasmEmitOpts effects(write,alloc)
+  o = alloc WasmEmitOpts
+  o.is_wasi = if is_wasi != 0 then 1 else 0 end
+  o.strip_capsule = if strip_capsule != 0 then 1 else 0 end
+  o.profile_id = profile_id
+  o.exports_p = 0
+  o.exports_l = 0
+  o.min_pages = 0
+  o.max_pages = 0
+  o.ptr_i32 = 0
+  return o
 end
 
 struct __NwScratch
@@ -322,7 +347,7 @@ fn __nw_type_for_arity (nw:__UWasm, arity) effects(read,write,alloc)
   end
   return ti
 
-fn __nw_scalar_abi_kind (p, l) effects(read)
+fn __nw_scalar_abi_kind (p, l, ptr_i32) effects(read)
   _p_u8 = ptr_cast(u8, p)
   s = 0
   e = l
@@ -346,6 +371,14 @@ fn __nw_scalar_abi_kind (p, l) effects(read)
   if e - s == 3
     if (mem_eq (p + s) "i32" 3) != 0; return 1; end
     if (mem_eq (p + s) "u32" 3) != 0; return 2; end
+  end
+  if ptr_i32 != 0
+    if e - s > 4 && (mem_eq (p + s) "ptr" 3) != 0 && ((_p_u8[s + 3]) == 32 || (_p_u8[s + 3]) == 9)
+      return 2
+    end
+    if e - s > 5 && (mem_eq (p + s) "ptr?" 4) != 0 && ((_p_u8[s + 4]) == 32 || (_p_u8[s + 4]) == 9)
+      return 2
+    end
   end
   return 0
 
@@ -518,7 +551,7 @@ fn __nw_parse_abi_sigs (u:UltraEnv, nw:__UWasm) effects(read,write,alloc)
             k += 1
           end
           if col >= 0 && pi < 30
-            pk = __nw_scalar_abi_kind (rp + col + 1) (e0 - (col + 1))
+            pk = __nw_scalar_abi_kind (rp + col + 1) (e0 - (col + 1)) nw.ptr_i32
             if pk != 0
               pmask = pmask | (pk << (pi << 1))
             end
@@ -558,7 +591,19 @@ fn __nw_parse_abi_sigs (u:UltraEnv, nw:__UWasm) effects(read,write,alloc)
         end
         rpos += 1
       end
-      rk = __nw_scalar_abi_kind (rp + rts) (rpos - rts)
+      if nw.ptr_i32 != 0 && (((rpos - rts) == 3 && (mem_eq (rp + rts) "ptr" 3) != 0) || ((rpos - rts) == 4 && (mem_eq (rp + rts) "ptr?" 4) != 0))
+        while rpos < le && ((rp[rpos]) == 32 || (rp[rpos]) == 9)
+          rpos += 1
+        end
+        while rpos < le
+          rc2 = rp[rpos]
+          if rc2 == 32 || rc2 == 9 || rc2 == 35 || rc2 == 59 || rc2 == 13 || rc2 == 10 || (rc2 == 47 && rpos + 1 < le && (rp[rpos + 1]) == 47)
+            break
+          end
+          rpos += 1
+        end
+      end
+      rk = __nw_scalar_abi_kind (rp + rts) (rpos - rts) nw.ptr_i32
     end
     fpm[fid] = pmask
     frk[fid] = rk
@@ -12707,9 +12752,10 @@ fn __nw_rt_scan_and_assign (u:UltraEnv, nw:__UWasm, live_fn:vec) effects(read,wr
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
   is_w = nw.is_wasi
+  use_dce_s = nw.enable_dce
   _lim_f = u.fn_count
   for f in 0.._lim_f
-    if is_w != 0 && live_fn[f] == 0
+    if use_dce_s != 0 && live_fn[f] == 0
       continue
     end
     pc = fpc[f]
@@ -12932,17 +12978,138 @@ fn __nw_export_rt_if_free (wm:WasmMod, exported, rtf:vec, name_ptr, name_len, ri
   end
   return 0
 
-fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_id) effects(read,write,alloc,trap)
+fn __nw_parse_export_list (u:UltraEnv, exp_p, exp_l, exp_fids:vec) -> i64 effects(read,write,alloc)
+  ep = ptr_cast(u8, exp_p)
+  seen = map_new
+  pos = 0
+  while pos <= exp_l
+    seg_s = pos
+    while pos < exp_l && (ep[pos]) != 44
+      pos += 1
+    end
+    seg_e = pos
+    pos += 1
+    while seg_s < seg_e && ((ep[seg_s]) == 32 || (ep[seg_s]) == 9)
+      seg_s += 1
+    end
+    while seg_e > seg_s && ((ep[seg_e - 1]) == 32 || (ep[seg_e - 1]) == 9)
+      seg_e -= 1
+    end
+    if seg_e <= seg_s
+      if pos <= exp_l
+        continue
+      end
+      break
+    end
+    nl = seg_e - seg_s
+    np = exp_p + seg_s
+    fid = map_get_i64 u.fn_map np nl (-1)
+    if fid < 0 || fid >= u.fn_count
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "wasm: unknown export '"
+      bytes_push eb np nl
+      bytes_push eb "'"
+      return 0
+    end
+    if (map_has seen np nl) == 0
+      map_set_i64 seen np nl 1
+      vec_push exp_fids fid
+    end
+  end
+  if (vec_len exp_fids) == 0
+    eb2:bytes = u.err_buf
+    bytes_clear eb2
+    bytes_push eb2 "wasm: --wasm-exports list is empty"
+    return 0
+  end
+  return 1
+
+fn __nw_dce_roots (u:UltraEnv, roots:vec) -> vec effects(read,write,alloc)
+  nf = u.fn_count
+  live = vec_new (if nf > 0 then nf else 1 end)
+  if nf <= 0
+    return live
+  end
+  for f in 0..nf
+    vec_push live 0
+  end
+  q = vec_new 64
+  nr = vec_len roots
+  for ri in 0..nr
+    rf = roots[ri]
+    if rf >= 0 && rf < nf && live[rf] == 0
+      live[rf] = 1
+      vec_push q rf
+    end
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  qh = 0
+  while qh < (vec_len q)
+    cur = q[qh]
+    qh += 1
+    pc = fpc[cur]
+    epc = fepc[cur]
+    while pc < epc
+      if cv[pc] == 29 || cv[pc] == 60
+        tgt = cv[pc + 2]
+        if tgt >= 0 && tgt < nf && live[tgt] == 0
+          live[tgt] = 1
+          vec_push q tgt
+        end
+      end
+      pc += 4
+    end
+  end
+  return live
+
+fn ultra_emit_native_wasm_ex (u:UltraEnv, opts:WasmEmitOpts) effects(read,write,alloc,trap)
+  is_wasi = if opts != 0 && opts.is_wasi != 0 then 1 else 0 end
+  strip_capsule = if opts != 0 && opts.strip_capsule != 0 then 1 else 0 end
+  profile_id = if opts != 0 then opts.profile_id else (TD_PROF_DEFAULT) end
+  exp_p = if opts != 0 then opts.exports_p else 0 end
+  exp_l = if opts != 0 then opts.exports_l else 0 end
+  req_min_pages = if opts != 0 then opts.min_pages else 0 end
+  req_max_pages = if opts != 0 then opts.max_pages else 0 end
+  has_exp_list = if exp_p != 0 && exp_l > 0 then 1 else 0 end
+
+  if has_exp_list != 0 && is_wasi != 0
+    ebw:bytes = u.err_buf
+    bytes_clear ebw
+    bytes_push ebw "wasm: --wasm-exports is only supported for --target wasm"
+    return 0
+  end
+  if req_min_pages < 0 || req_max_pages < 0 || req_min_pages > 65536 || req_max_pages > 65536
+    ebm:bytes = u.err_buf
+    bytes_clear ebm
+    bytes_push ebm "wasm: memory page bounds must be within 1..65536"
+    return 0
+  end
+  if req_min_pages > 0 && req_max_pages > 0 && req_min_pages > req_max_pages
+    ebm2:bytes = u.err_buf
+    bytes_clear ebm2
+    bytes_push ebm2 "wasm: --wasm-min-pages exceeds --wasm-max-pages"
+    return 0
+  end
+
+  exp_fids = vec_new 8
+  if has_exp_list != 0 && (__nw_parse_export_list u exp_p exp_l exp_fids) == 0
+    return 0
+  end
+
   nw = alloc __UWasm
   wm = wasm_mod_new
   nw.wm = wm
-  nw.is_wasi = if is_wasi != 0 then 1 else 0 end
+  nw.is_wasi = is_wasi
   td:TargetDesc = target_desc_for (if is_wasi != 0 then 9 else 8 end) profile_id
   nw.div_strategy = td.div_strategy
   nw.bounded_mod_max_k = td.bounded_mod_max_k
   nw.enable_wasm_fast_byte = td.enable_wasm_fast_byte
-  nw.enable_dce = td.enable_dce
+  nw.enable_dce = if has_exp_list != 0 then 1 else td.enable_dce end
   nw.has_simd = td.has_simd
+  nw.ptr_i32 = if opts != 0 && opts.ptr_i32 != 0 then 1 else td.wasm_ptr_i32 end
   nw.sc = __nw_scratch_new
   nw.sc_inl = __nw_scratch_new
   nw.inl_ck_vals = array i64 16
@@ -12957,7 +13124,7 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
   nw.str_doff = vec_new 32
   __nw_parse_abi_sigs u nw
 
-  live_fn:vec = if nw.enable_dce != 0 then (ultra_opt_dce u 0) else (vec_new 1) end
+  live_fn:vec = if has_exp_list != 0 then (__nw_dce_roots u exp_fids) elif nw.enable_dce != 0 then (ultra_opt_dce u 0) else (vec_new 1) end
   ultra_opt_range_env_live u (if nw.enable_dce != 0 then live_fn else 0 end)
   rt_n = __nw_rt_scan_and_assign u nw live_fn
   if nw.is_wasi != 0
@@ -12998,6 +13165,7 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
       fepc_m:vec = u.fn_end_pc
       _lim_fm = u.fn_count
       for fm in 0.._lim_fm
+        if nw.enable_dce != 0 && live_fn[fm] == 0; continue; end
         pc_m = fpc_m[fm]
         epc_m = fepc_m[fm]
         while pc_m < epc_m
@@ -13029,7 +13197,7 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
   fepc_ah:vec = u.fn_end_pc
   _lim_fah = u.fn_count
   for fah in 0.._lim_fah
-    if nw.is_wasi != 0 && live_fn[fah] == 0; continue; end
+    if nw.enable_dce != 0 && live_fn[fah] == 0; continue; end
     pc_ah = fpc_ah[fah]
     epc_ah = fepc_ah[fah]
     while pc_ah < epc_ah
@@ -13048,6 +13216,37 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
 
   ro_len = 0
   if needs_mem != 0
+    used_const = vec_new 1
+    used_str = vec_new 1
+    if has_exp_list != 0
+      _lim_ucc = u.const_count
+      _lim_usc = u.str_count
+      used_const = vec_new (if _lim_ucc > 0 then _lim_ucc else 1 end)
+      for uci in 0.._lim_ucc; vec_push used_const 0; end
+      used_str = vec_new (if _lim_usc > 0 then _lim_usc else 1 end)
+      for usi in 0.._lim_usc; vec_push used_str 0; end
+      cv_ro:vec = u.code
+      fpc_ro:vec = u.fn_pc
+      fepc_ro:vec = u.fn_end_pc
+      _lim_fro = u.fn_count
+      for fro in 0.._lim_fro
+        if live_fn[fro] == 0; continue; end
+        pc_ro = fpc_ro[fro]
+        epc_ro = fepc_ro[fro]
+        while pc_ro < epc_ro
+          op_ro = cv_ro[pc_ro]
+          if op_ro == 34
+            sid_ro = cv_ro[pc_ro + 2]
+            if sid_ro >= 0 && sid_ro < _lim_usc; used_str[sid_ro] = 1; end
+          elif op_ro == 35 || op_ro == 46
+            cid_ro = cv_ro[pc_ro + 2]
+            if cid_ro >= 0 && cid_ro < _lim_ucc; used_const[cid_ro] = 1; end
+          end
+          pc_ro += 4
+        end
+      end
+    end
+
     data_base = if nw.is_wasi != 0 then 256 else 48 end
     rodata = bytes_new 1024
     cvals:vec = u.const_vals
@@ -13056,6 +13255,10 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
     cdoff:vec = nw.const_doff
     _lim_cc = u.const_count
     for ci in 0.._lim_cc
+      if has_exp_list != 0 && used_const[ci] == 0
+        vec_push cdoff 0
+        continue
+      end
       while ((bytes_len rodata) & 7) != 0
         bytes_push_u8 rodata 0
       end
@@ -13084,6 +13287,10 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
     sdoff:vec = nw.str_doff
     _lim_sc = u.str_count
     for si in 0.._lim_sc
+      if has_exp_list != 0 && used_str[si] == 0
+        vec_push sdoff 0
+        continue
+      end
       so = soff[si]
       sl = slen[si]
       prev_off = map_get_i64 str_dedup (sdp + so) sl (-1)
@@ -13124,12 +13331,27 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
     end
     nw.heap_start = heap_start
 
-    min_pages = 16
-    need_pages = (heap_start >> 16) + 2
+    min_pages = if req_min_pages > 0 then req_min_pages else td.wasm_min_pages end
+    need_pages = if req_min_pages > 0 then ((heap_start >> 16) + 1) else ((heap_start >> 16) + 2) end
     if need_pages > min_pages
       min_pages = need_pages
     end
-    max_pages = if min_pages > 4096 then min_pages else 4096 end
+    max_pages = if req_max_pages > 0 then req_max_pages else td.wasm_max_pages end
+    if req_max_pages > 0 && max_pages < min_pages
+      ebmp:bytes = u.err_buf
+      bytes_clear ebmp
+      bytes_push ebmp "wasm: --wasm-max-pages is smaller than required initial pages"
+      return 0
+    end
+    if max_pages < min_pages
+      max_pages = min_pages
+    end
+    if min_pages > 65536 || max_pages > 65536
+      ebmp2:bytes = u.err_buf
+      bytes_clear ebmp2
+      bytes_push ebmp2 "wasm: memory page bounds exceed 65536"
+      return 0
+    end
     wasm_mod_set_memory wm min_pages max_pages
     wasm_mod_export_memory wm
     if needs_hp != 0
@@ -13166,7 +13388,7 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
   _lim_f = u.fn_count
   fwf = vec_new (if _lim_f > 0 then _lim_f else 1 end)
   nw.fn_wasm_fid = fwf
-  if nw.is_wasi != 0
+  if nw.enable_dce != 0
     cur_wf = nw.fn_base_fid
     for f in 0.._lim_f
       if live_fn[f] != 0
@@ -13215,6 +13437,22 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
   if nw.is_wasi != 0
     start_fid = __nw_emit_wasi_start u nw
     wasm_mod_add_export wm "_start" 6 (WASM_EXPORT_FUNC) start_fid
+  elif has_exp_list != 0
+    fnames_e:bytes = u.fn_names
+    fnp_e = bytes_as_ptr fnames_e
+    fno_e:vec = u.fn_name_off
+    fnl_e:vec = u.fn_name_len
+    n_ef = vec_len exp_fids
+    for ei in 0..n_ef
+      efid = exp_fids[ei]
+      if efid >= 0 && efid < _lim_f && fwf[efid] >= 0
+        np_e = fnp_e + fno_e[efid]
+        nl_e = fnl_e[efid]
+        if nl_e > 0
+          wasm_mod_add_export wm np_e nl_e (WASM_EXPORT_FUNC) fwf[efid]
+        end
+      end
+    end
   else
     exported = map_new
     if needs_mem != 0
@@ -13292,6 +13530,10 @@ fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_i
   wasm_mod_finish wm out
   return out
 
+fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_id) effects(read,write,alloc,trap)
+  opts = wasm_emit_opts_default is_wasi strip_capsule profile_id
+  return ultra_emit_native_wasm_ex u opts
+
 fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) effects(read,write,alloc,trap)
   return ultra_emit_native_wasm_profile u is_wasi strip_capsule (TD_PROF_DEFAULT)
 
@@ -13304,11 +13546,14 @@ fn ultra_emit_native_wasm (u:UltraEnv) effects(read,write,alloc,trap)
 fn ultra_emit_native_wasi (u:UltraEnv) effects(read,write,alloc,trap)
   return ultra_emit_native_wasm_opts u 1 0
 
-fn ultra_build_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_id, out_p, out_l) effects(read,write,alloc,io,trap)
+fn ultra_build_native_wasm_ex (u:UltraEnv, opts:WasmEmitOpts, out_p, out_l) effects(read,write,alloc,io,trap)
   if out_p == 0 || out_l <= 0
     return 0
   end
-  wasm = ultra_emit_native_wasm_profile u is_wasi strip_capsule profile_id
+  wasm = ultra_emit_native_wasm_ex u opts
+  if wasm == 0
+    return 0
+  end
   sz = bytes_len wasm
   if sz <= 0
     return 0
@@ -13321,6 +13566,10 @@ fn ultra_build_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_
     return 0
   end
   return 1
+
+fn ultra_build_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_id, out_p, out_l) effects(read,write,alloc,io,trap)
+  opts = wasm_emit_opts_default is_wasi strip_capsule profile_id
+  return ultra_build_native_wasm_ex u opts out_p out_l
 
 fn ultra_build_native_wasm_opts (u:UltraEnv, out_p, out_l, strip_capsule) effects(read,write,alloc,io,trap)
   return ultra_build_native_wasm_profile u 0 strip_capsule (TD_PROF_DEFAULT) out_p out_l
