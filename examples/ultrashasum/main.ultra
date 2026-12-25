@@ -163,9 +163,9 @@ fn compute_sha_raw (out, algo, dp, bit_len) effects(read,write,alloc,io,trap)
       else
         sha256_family_bits_hex out 0 dp bit_len
       end
-    1 => sha1_bits_hex out dp bit_len
+    1 => sha1_bits_hex out (ptr_cast(u8, dp)) bit_len
     224 => sha256_family_bits_hex out 1 dp bit_len
-    _ => sha512_family_bits_hex out algo dp bit_len
+    _ => sha512_family_bits_hex out algo (ptr_cast(u8, dp)) bit_len
   end
   0
 
@@ -436,14 +436,21 @@ const _US_SHA512_K = [
 ]
 
 // Reused per-worker streaming buffers (zero per-file allocation, flat <2 MiB RSS!).
-struct ShaWork (chunk, st, tail, w_sched, norm_buf, pack_buf, dig)
+struct ShaWork
+  chunk:i64
+  st:ptr i64
+  tail:i64
+  w_sched:i64
+  norm_buf:i64
+  pack_buf:i64
+  dig:i64
 
 fn sha_work_get (cfg:ShaCfg) -> ShaWork effects(read,write,alloc,io,trap)
   wk:ShaWork = cfg.work
   if wk == 0
     wk = alloc ShaWork
     wk.chunk = buf_alloc _US_CHUNK_SZ
-    wk.st = buf_alloc 64
+    wk.st = ptr_cast(i64, buf_alloc 64)
     wk.tail = buf_alloc 256
     wk.w_sched = buf_alloc 128
     wk.norm_buf = 0
@@ -456,20 +463,19 @@ end
 
 // Zero-spill, zero-alloc SHA-512 single-block inner compressor (a..h + w = 9 regs = x19..x27!).
 // Splitting 0..16 vs 16..80 removes runtime `if r >= 16` branches and raw `ptr_read_i64` removes bounds checks!
-fn _us_sha512_block (st, bp, w) effects(read,write,alloc,io,trap)
+fn _us_sha512_block (st: ptr i64, bp, w) effects(read,write,alloc,io,trap)
   q = ptr_cast(i64, w)
-  st_a = ptr_cast(i64, st)
   comptime for i in 0..16
     q[i] = bswap (ptr_read_i64 bp (i * 8))
   end
-  a = st_a[0]
-  b = st_a[1]
-  c = st_a[2]
-  d = st_a[3]
-  e = st_a[4]
-  f = st_a[5]
-  g = st_a[6]
-  h = st_a[7]
+  a = st[0]
+  b = st[1]
+  c = st[2]
+  d = st[3]
+  e = st[4]
+  f = st[5]
+  g = st[6]
+  h = st[7]
 
   comptime for r in 0..16
     S1 = (rotr e 14) ^ (rotr e 18) ^ (rotr e 41)
@@ -498,17 +504,17 @@ fn _us_sha512_block (st, bp, w) effects(read,write,alloc,io,trap)
     d = c; c = b; b = a; a = t1 + S0 + maj
   end
 
-  st_a[0] = st_a[0] + a
-  st_a[1] = st_a[1] + b
-  st_a[2] = st_a[2] + c
-  st_a[3] = st_a[3] + d
-  st_a[4] = st_a[4] + e
-  st_a[5] = st_a[5] + f
-  st_a[6] = st_a[6] + g
-  st_a[7] = st_a[7] + h
+  st[0] = st[0] + a
+  st[1] = st[1] + b
+  st[2] = st[2] + c
+  st[3] = st[3] + d
+  st[4] = st[4] + e
+  st[5] = st[5] + f
+  st[6] = st[6] + g
+  st[7] = st[7] + h
   0
 
-fn _us_sha512_compress_fast (st, data_p, num_blocks, w) effects(read,write,alloc,io,trap)
+fn _us_sha512_compress_fast (st: ptr i64, data_p, num_blocks, w) effects(read,write,alloc,io,trap)
   bp = data_p
   rem = num_blocks
   while rem > 0
@@ -518,9 +524,9 @@ fn _us_sha512_compress_fast (st, data_p, num_blocks, w) effects(read,write,alloc
   end
   0
 
-fn stream_compress_blocks (algo, st, ptr, nblk, w_sched) effects(read,write,alloc,io,trap)
+fn stream_compress_blocks (algo, st: ptr i64, ptr, nblk, w_sched) effects(read,write,alloc,io,trap)
   if algo == ShaAlgo.Sha1
-    sha1_compress_blocks st ptr nblk
+    sha1_compress_blocks st (ptr_cast(u8, ptr)) nblk
   elif algo == ShaAlgo.Sha224 || algo == ShaAlgo.Sha256
     mem_sha256_blocks st ptr nblk
   else
@@ -528,7 +534,7 @@ fn stream_compress_blocks (algo, st, ptr, nblk, w_sched) effects(read,write,allo
   end
   0
 
-fn stream_sha_update (algo, st, tail, tlen, blk_sz, ptr, len, w_sched) -> i64 effects(read,write,alloc,io,trap)
+fn stream_sha_update (algo, st: ptr i64, tail, tlen, blk_sz, ptr, len, w_sched) -> i64 effects(read,write,alloc,io,trap)
   if len <= 0
     return tlen
   end
@@ -571,7 +577,7 @@ fn stream_sha_finish (out, algo, st, tail, tlen, blk_sz, total_bits, rem_bits, l
   nblk = if tlen <= lim then 1 else 2 end
   len_off = (nblk * blk_sz) - 8
   ptr_write_i64 tail len_off (bswap total_bits)
-  stream_compress_blocks algo st tail nblk w_sched
+  stream_compress_blocks algo (ptr_cast(i64, st)) tail nblk w_sched
 
   if algo == ShaAlgo.Sha1
     comptime for wi in 0..5
@@ -740,7 +746,7 @@ fn stream_hash_fd_wk (wk:ShaWork, fd, digest_out, algo, input_mode, crc_info:i64
 fn stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64 effects(read,write,alloc,io,trap)
   wk:ShaWork = alloc ShaWork
   wk.chunk = buf_alloc _US_CHUNK_SZ
-  wk.st = buf_alloc 64
+  wk.st = ptr_cast(i64, buf_alloc 64)
   wk.tail = buf_alloc 256
   wk.w_sched = buf_alloc 128
   wk.norm_buf = 0
