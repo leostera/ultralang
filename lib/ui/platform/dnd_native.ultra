@@ -127,6 +127,39 @@ fn ui_win_dnd_parse_hdrop_bytes (buf_p: i64, buf_l: i64, out_xy: i64[], out_path
   return added
 end
 
+// Exact 32-byte Win64 `FORMATETC` (`<objidl.h>`)
+struct(align(8), size(32)) C WinFormatEtc
+  cfFormat: u16
+  _pad0:    u16
+  _pad1:    u32
+  ptd:      i64
+  dwAspect: u32
+  lindex:   i32
+  tymed:    u32
+  _pad2:    u32
+end
+
+comptime assert size_of(WinFormatEtc) == 32 && align_of(WinFormatEtc) == 8
+comptime assert offset_of(WinFormatEtc, dwAspect) == 16
+comptime assert offset_of(WinFormatEtc, tymed) == 24
+
+// Exact 24-byte Win64 `STGMEDIUM` (`<objidl.h>`)
+struct(align(8), size(24)) C WinStgMedium
+  tymed:          u32
+  _pad0:          u32
+  hGlobal:        i64
+  pUnkForRelease: i64
+end
+
+comptime assert size_of(WinStgMedium) == 24 && align_of(WinStgMedium) == 8
+comptime assert offset_of(WinStgMedium, hGlobal) == 8
+
+const _OLE_CF_HDROP      = 15
+const _OLE_DVASPECT_CNT  = 1
+const _OLE_TYMED_HGLOBAL = 1
+const _OLE_DROPEFFECT_CP = 1
+const _OLE_E_NOINTERFACE = 0x80004002
+
 struct UiWinDropBridge
   win:                UiWinWindow
   queue:              UiDropQueue
@@ -135,6 +168,21 @@ struct UiWinDropBridge
   fn_DragQueryFileW:  i64
   fn_DragQueryPoint:  i64
   fn_DragFinish:      i64
+  // OLE IDropTarget (`ole32.dll`) COM state
+  h_ole32:            i64
+  fn_OleInitialize:   i64
+  fn_RegisterDragDrop: i64
+  fn_RevokeDragDrop:  i64
+  fn_ReleaseStgMedium: i64
+  dt_vtbl:            bytes // 56 B 7-slot IDropTarget COM vtable
+  dt_obj:             bytes // 24 B { vtbl@0, bridge_ptr@8, refcnt@16 }
+  fmt_buf:            bytes // 32 B FORMATETC scratch
+  stg_buf:            bytes // 24 B STGMEDIUM scratch
+  ole_registered:     i64
+  ole_enter_cnt:      i64
+  ole_over_cnt:       i64
+  ole_leave_cnt:      i64
+  ole_drop_cnt:       i64
   cb_ref:             i64
   pt_buf:             bytes // 8-byte Win32 POINT { i32 x, i32 y }
   w16_buf:            bytes // 2048-byte UTF-16LE path scratch
@@ -143,13 +191,77 @@ struct UiWinDropBridge
   attached:           i64
 end
 
-reg _uiwdnd_cb_ref = 0
+reg _uiwdnd_cb_ref    = 0
+reg _uiwdnd_ole_inited = 0
+reg _uiwdnd_dt_vtbl_p  = 0
 
-fn __uiwdnd_on_dropfiles (ctx_ptr: i64, hdrop: i64) -> i64 effects(read,write,alloc,io)
-  if ctx_ptr == 0 || hdrop == 0; return 0; end
-  br:UiWinDropBridge = ctx_ptr
-  if br.queue == 0 || br.fn_DragQueryFileW == 0; return 0; end
+fn __uiwdnd_guid_eq_drop (riid: i64) -> i64 effects(read)
+  if riid == 0; return 0; end
+  d1 = ptr_read_u32 riid 0
+  d2 = ptr_read_u16 riid 4
+  d3 = ptr_read_u16 riid 6
+  d4 = ptr_read_i64 riid 8
+  // Tail of both IID_IUnknown and IID_IDropTarget is C0 00 00 00 00 00 00 46
+  if d2 != 0 || d3 != 0 || d4 != 0x46000000000000C0; return 0; end
+  if d1 == 0 || d1 == 0x00000122; return 1; end
+  return 0
+end
 
+fn __uiwdnd_dt_qi (self: i64, riid: i64, ppv: i64) -> i64 effects(read,write)
+  if ppv == 0; return 0x80004003; end
+  if (__uiwdnd_guid_eq_drop riid) != 0
+    ptr_write_i64 ppv 0 self
+    rc = ptr_read_i64 self 16
+    ptr_write_i64 self 16 (rc + 1)
+    return 0
+  end
+  ptr_write_i64 ppv 0 0
+  return _OLE_E_NOINTERFACE
+end
+
+fn __uiwdnd_dt_addref (self: i64) -> i64 effects(read,write)
+  if self == 0; return 0; end
+  rc = (ptr_read_i64 self 16) + 1
+  ptr_write_i64 self 16 rc
+  return rc
+end
+
+fn __uiwdnd_dt_release (self: i64) -> i64 effects(read,write)
+  if self == 0; return 0; end
+  rc = (ptr_read_i64 self 16) - 1
+  if rc < 0; rc = 0; end
+  ptr_write_i64 self 16 rc
+  return rc
+end
+
+fn __uiwdnd_dt_drag_enter (self: i64, _data_obj: i64, _key_st: i64, _pt: i64, pdw_eff: i64) -> i64 effects(read,write)
+  if self != 0
+    br:UiWinDropBridge = ptr_read_i64 self 8
+    if br != 0; br.ole_enter_cnt += 1; end
+  end
+  if pdw_eff != 0; ptr_write_u32 pdw_eff 0 _OLE_DROPEFFECT_CP; end
+  return 0
+end
+
+fn __uiwdnd_dt_drag_over (self: i64, _key_st: i64, _pt: i64, pdw_eff: i64) -> i64 effects(read,write)
+  if self != 0
+    br:UiWinDropBridge = ptr_read_i64 self 8
+    if br != 0; br.ole_over_cnt += 1; end
+  end
+  if pdw_eff != 0; ptr_write_u32 pdw_eff 0 _OLE_DROPEFFECT_CP; end
+  return 0
+end
+
+fn __uiwdnd_dt_drag_leave (self: i64) -> i64 effects(read,write)
+  if self != 0
+    br:UiWinDropBridge = ptr_read_i64 self 8
+    if br != 0; br.ole_leave_cnt += 1; end
+  end
+  return 0
+end
+
+fn __uiwdnd_extract_hdrop (br: UiWinDropBridge, hdrop: i64, finish_hdrop: i64) -> i64 effects(read,write,alloc,io)
+  if br == 0 || hdrop == 0 || br.queue == 0 || br.fn_DragQueryFileW == 0; return 0; end
   px = 0
   py = 0
   if br.fn_DragQueryPoint != 0 && br.pt_buf != 0
@@ -181,18 +293,62 @@ fn __uiwdnd_on_dropfiles (ctx_ptr: i64, hdrop: i64) -> i64 effects(read,write,al
     i += 1
   end
 
-  if br.fn_DragFinish != 0
+  if finish_hdrop != 0 && br.fn_DragFinish != 0
     ffi_call(br.fn_DragFinish, hdrop)
   end
 
   if (vec_len paths) > 0
     ui_drop_queue_push_files br.queue (f64_from_i64 px) (f64_from_i64 py) UI_DND_COPY paths
     br.drop_count = br.drop_count + 1
+    return 1
   end
-  return 1
+  return 0
 end
 
-// Attach live Win32 `WM_DROPFILES` (`shell32.dll`) receiver to `w`, pushing drops into `q`.
+fn __uiwdnd_dt_drop (self: i64, data_obj: i64, _key_st: i64, _pt: i64, pdw_eff: i64) -> i64 effects(read,write,alloc,io)
+  if pdw_eff != 0; ptr_write_u32 pdw_eff 0 0; end
+  if self == 0 || data_obj == 0; return 0; end
+  br:UiWinDropBridge = ptr_read_i64 self 8
+  if br == 0; return 0; end
+
+  // Call IDataObject::GetData (COM vtable slot 3) for CF_HDROP
+  vtbl = ptr_read_i64 data_obj 0
+  if vtbl == 0; return 0; end
+  f_getdata = ptr_read_i64 vtbl 24
+  if f_getdata == 0; return 0; end
+
+  fp = bytes_ptr br.fmt_buf
+  mem_set fp 0 32
+  ptr_write_u16 fp 0  _OLE_CF_HDROP
+  ptr_write_u32 fp 16 _OLE_DVASPECT_CNT
+  ptr_write_i32 fp 20 (-1)
+  ptr_write_u32 fp 24 _OLE_TYMED_HGLOBAL
+
+  sp = bytes_ptr br.stg_buf
+  mem_set sp 0 24
+  hr = ffi_call(f_getdata, data_obj, fp, sp)
+  if (hr & 0xFFFFFFFF) == 0
+    hdrop = ptr_read_i64 sp 8
+    if hdrop != 0
+      if (__uiwdnd_extract_hdrop br hdrop 0) != 0
+        br.ole_drop_cnt += 1
+        if pdw_eff != 0; ptr_write_u32 pdw_eff 0 _OLE_DROPEFFECT_CP; end
+      end
+    end
+    if br.fn_ReleaseStgMedium != 0
+      ffi_call(br.fn_ReleaseStgMedium, sp)
+    end
+  end
+  return 0
+end
+
+fn __uiwdnd_on_dropfiles (ctx_ptr: i64, hdrop: i64) -> i64 effects(read,write,alloc,io)
+  if ctx_ptr == 0 || hdrop == 0; return 0; end
+  br:UiWinDropBridge = ctx_ptr
+  return __uiwdnd_extract_hdrop br hdrop 1
+end
+
+// Attach live Win32 OLE `IDropTarget` (`ole32!RegisterDragDrop`) + `WM_DROPFILES` receiver to `w`.
 // Fails closed cleanly on non-Windows hosts (`return 0`).
 fn ui_win_dnd_attach (w: UiWinWindow, q: UiDropQueue) -> UiWinDropBridge effects(read,write,alloc,io,state)
   if w == 0 || w.hwnd == 0 || q == 0; return 0; end
@@ -221,6 +377,22 @@ fn ui_win_dnd_attach (w: UiWinWindow, q: UiDropQueue) -> UiWinDropBridge effects
   br.fn_DragQueryFileW  = fn_qf
   br.fn_DragQueryPoint  = fn_qp
   br.fn_DragFinish      = fn_fin
+  br.h_ole32            = dl_open "ole32.dll"
+  br.fn_OleInitialize   = if br.h_ole32 != 0 then dl_sym(br.h_ole32, "OleInitialize") else 0 end
+  br.fn_RegisterDragDrop = if br.h_ole32 != 0 then dl_sym(br.h_ole32, "RegisterDragDrop") else 0 end
+  br.fn_RevokeDragDrop  = if br.h_ole32 != 0 then dl_sym(br.h_ole32, "RevokeDragDrop") else 0 end
+  br.fn_ReleaseStgMedium = if br.h_ole32 != 0 then dl_sym(br.h_ole32, "ReleaseStgMedium") else 0 end
+  br.dt_vtbl            = 0
+  br.dt_obj             = 0
+  br.fmt_buf            = bytes_new 32
+  for i in 0..32; bytes_push_u8 br.fmt_buf 0; end
+  br.stg_buf            = bytes_new 24
+  for i in 0..24; bytes_push_u8 br.stg_buf 0; end
+  br.ole_registered     = 0
+  br.ole_enter_cnt      = 0
+  br.ole_over_cnt       = 0
+  br.ole_leave_cnt      = 0
+  br.ole_drop_cnt       = 0
   br.cb_ref             = cb
   br.pt_buf             = bytes_new 8
   for i in 0..8; bytes_push_u8 br.pt_buf 0; end
@@ -234,6 +406,42 @@ fn ui_win_dnd_attach (w: UiWinWindow, q: UiDropQueue) -> UiWinDropBridge effects
   w.drop_fn  = cb
   w.drop_ctx = br
   ffi_call(fn_acc, w.hwnd, 1)
+
+  // Register OLE COM IDropTarget via OleInitialize + RegisterDragDrop
+  if br.fn_OleInitialize != 0 && br.fn_RegisterDragDrop != 0
+    if (reg_get _uiwdnd_ole_inited) == 0
+      hr_oi = (ffi_call(br.fn_OleInitialize, 0)) & 0xFFFFFFFF
+      if hr_oi == 0 || hr_oi == 1
+        reg_set _uiwdnd_ole_inited 1
+      end
+    end
+    vp = reg_get _uiwdnd_dt_vtbl_p
+    if vp == 0
+      vt = bytes_new 56
+      for i in 0..56; bytes_push_u8 vt 0; end
+      vp = bytes_ptr vt
+      ptr_write_i64 vp 0  (ffi_callback_ref(__uiwdnd_dt_qi))
+      ptr_write_i64 vp 8  (ffi_callback_ref(__uiwdnd_dt_addref))
+      ptr_write_i64 vp 16 (ffi_callback_ref(__uiwdnd_dt_release))
+      ptr_write_i64 vp 24 (ffi_callback_ref(__uiwdnd_dt_drag_enter))
+      ptr_write_i64 vp 32 (ffi_callback_ref(__uiwdnd_dt_drag_over))
+      ptr_write_i64 vp 40 (ffi_callback_ref(__uiwdnd_dt_drag_leave))
+      ptr_write_i64 vp 48 (ffi_callback_ref(__uiwdnd_dt_drop))
+      br.dt_vtbl = vt
+      reg_set _uiwdnd_dt_vtbl_p vp
+    end
+    obj = bytes_new 24
+    for i in 0..24; bytes_push_u8 obj 0; end
+    op = bytes_ptr obj
+    ptr_write_i64 op 0  vp
+    ptr_write_i64 op 8  br
+    ptr_write_i64 op 16 1
+    br.dt_obj = obj
+    hr_rd = (ffi_call(br.fn_RegisterDragDrop, w.hwnd, op)) & 0xFFFFFFFF
+    if hr_rd == 0
+      br.ole_registered = 1
+    end
+  end
   return br
 end
 
@@ -241,6 +449,10 @@ fn ui_win_dnd_detach (br: UiWinDropBridge) -> i64 effects(read,write,alloc,io)
   if br == 0; return 0; end
   if br.attached != 0 && br.win != 0
     w:UiWinWindow = br.win
+    if br.ole_registered != 0 && w.hwnd != 0 && br.fn_RevokeDragDrop != 0
+      ffi_call(br.fn_RevokeDragDrop, w.hwnd)
+      br.ole_registered = 0
+    end
     if w.hwnd != 0 && br.fn_DragAcceptFiles != 0
       ffi_call(br.fn_DragAcceptFiles, w.hwnd, 0)
     end
