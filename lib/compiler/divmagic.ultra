@@ -1,14 +1,14 @@
 // UltraLang Self-Hosting Compiler: Granlund-Montgomery Constant Divisor Planner
-// Computes exact 64-bit reciprocal multiply-shift parameters for positive
-// constants `1 <= d <= 2^31 - 1` (signed i64 and full-width unsigned u64,
-// handling 65-bit unsigned reciprocals via even-divisor halving or high-product
-// averaging, plus power-of-two shift/mask parameters).
+// Computes exact 64-bit reciprocal multiply-shift parameters for all non-zero
+// 64-bit constants (signed i64 `d != 0`, including negative divisors, large
+// divisors > 2^31-1, powers of two ±2^k, and INT64_MIN; and full-width unsigned
+// u64 `1 <= d <= UINT64_MAX` via Hacker's Delight Ch. 10 Fig. 10-1 / 10-2).
 
 use ./target_desc
 
 // Mode return values for `divmagic_select_mode`:
 //   0 = DM_MODE_RAW_DIV      (emit hw div/rem or Wasm literal i64.div_s)
-//   1 = DM_MODE_POW2         (power-of-two shift/mask)
+//   1 = DM_MODE_POW2         (power-of-two shift/mask, ±1, ±2^k, INT64_MIN)
 //   2 = DM_MODE_BOUNDED_MOD  (bounded-modulo conditional subtract, k <= bounded_mod_max_k)
 //   3 = DM_MODE_MULHI64      (full 64-bit mulhi reciprocal)
 //   4 = DM_MODE_NARROW32     (32-bit narrow single-mul reciprocal for 0 <= a <= 2^30-1)
@@ -29,21 +29,26 @@ fn DM_MODE_NARROW32 () -> i64 effects(pure)
 end
 
 // TargetDesc-driven constant-division lowering policy (RFD0026).
-// Pure decision function shared by ARM64, x86-64, Wasm, and (future) RV64.
+// Pure decision function shared by ARM64, x86-64, Wasm, and RV64.
 fn divmagic_select_mode (div_strategy:i64, bounded_mod_max_k:i64, op:i64, d:i64, a_ub:i64) -> i64 effects(pure)
-  if div_strategy == (TD_DIV_NONE) || d <= 0 || d > 0x7FFFFFFF
+  if div_strategy == (TD_DIV_NONE) || d == 0
     return DM_MODE_RAW_DIV
   end
-  if (d & (d - 1)) == 0
+  min_i64 = (-9223372036854775807) - 1
+  if d == min_i64
     return DM_MODE_POW2
   end
-  if op == 7 && bounded_mod_max_k > 0 && a_ub >= 0 && d <= 0x1FFFFFFF && a_ub < (d * bounded_mod_max_k)
+  ad = if d < 0 then (0 - d) else d end
+  if (ad & (ad - 1)) == 0
+    return DM_MODE_POW2
+  end
+  if op == 7 && bounded_mod_max_k > 0 && a_ub >= 0 && ad <= 0x1FFFFFFF && a_ub < (ad * bounded_mod_max_k)
     return DM_MODE_BOUNDED_MOD
   end
   if div_strategy == (TD_DIV_FULL_MULHI64)
     return DM_MODE_MULHI64
   end
-  if div_strategy == (TD_DIV_NARROW32_JIT) && a_ub >= 0
+  if div_strategy == (TD_DIV_NARROW32_JIT) && a_ub >= 0 && ad <= 0x7FFFFFFF
     return DM_MODE_NARROW32
   end
   return DM_MODE_RAW_DIV
@@ -57,28 +62,94 @@ struct DivMagic
   is_unsigned: i64
   halve_input: i64
   average: i64
+  add_flag: i64
+  sub_flag: i64
+  neg_div: i64
 end
 
-// Computes trailing-zero count for a positive power-of-two `d >= 1`.
+// Unsigned 64-bit comparison helpers (trap-free, S0-compatible).
+fn _dm_ult (a:i64, b:i64) -> i64 effects(pure)
+  s = (-9223372036854775807) - 1
+  return if (a ^ s) < (b ^ s) then 1 else 0 end
+end
+
+fn _dm_uge (a:i64, b:i64) -> i64 effects(pure)
+  s = (-9223372036854775807) - 1
+  return if (a ^ s) >= (b ^ s) then 1 else 0 end
+end
+
+fn _dm_ushr1 (x:i64) -> i64 effects(pure)
+  return (x >> 1) & 0x7FFFFFFFFFFFFFFF
+end
+
+// Trap-free unsigned 64-bit division (`den != 0`).
+fn _dm_udiv64 (num:i64, den:i64) -> i64 effects(pure)
+  q = 0
+  r = 0
+  i = 63
+  while i >= 0
+    bit = if i == 63 then (if num < 0 then 1 else 0 end) else ((num >> i) & 1) end
+    r_hi = if r < 0 then 1 else 0 end
+    r = (r << 1) | bit
+    q = q << 1
+    if r_hi != 0 || (_dm_uge r den) != 0
+      r = r - den
+      q = q | 1
+    end
+    i -= 1
+  end
+  return q
+end
+
+// Trap-free unsigned 64-bit remainder (`den != 0`).
+fn _dm_urem64 (num:i64, den:i64) -> i64 effects(pure)
+  r = 0
+  i = 63
+  while i >= 0
+    bit = if i == 63 then (if num < 0 then 1 else 0 end) else ((num >> i) & 1) end
+    r_hi = if r < 0 then 1 else 0 end
+    r = (r << 1) | bit
+    if r_hi != 0 || (_dm_uge r den) != 0
+      r = r - den
+    end
+    i -= 1
+  end
+  return r
+end
+
+// Computes trailing-zero count for a non-zero power-of-two `d` (1 <= ctz <= 63).
 fn _dm_ctz_pow2 (d:i64) -> i64 effects(pure)
+  min_i64 = (-9223372036854775807) - 1
+  if d == min_i64
+    return 63
+  end
   s = 0
   v = d
   while (v & 1) == 0
-    v = v >> 1
+    v = _dm_ushr1 v
     s += 1
   end
   return s
+end
 
-// Computes Granlund-Montgomery parameters for constant divisor `d`.
-// Supported range: `1 <= d <= 0x7FFFFFFF` (2^31 - 1).
-// `is_unsigned`: 0 for signed 64-bit truncating division, 1 for full-width u64.
+// Computes Granlund-Montgomery parameters for any non-zero 64-bit constant `d`.
+// `is_unsigned`: 0 for signed 64-bit truncating division (all `d != 0`),
+//                1 for full-width unsigned 64-bit division (all `d != 0`).
 // Returns `DivMagic`:
-//   - `valid == 0`: out-of-range divisor (`d <= 0` or `d > 0x7FFFFFFF`).
-//   - `valid == 1 && multiplier == 0`: power-of-two `d == (1 << shift)` (including `d == 1`).
-//   - `valid == 1 && multiplier != 0`: reciprocal multiply-high + shift parameters.
-// Uses trap-free binary long division (zero `/` or `%` instructions) so every
+//   - `valid == 0`: `d == 0`.
+//   - `valid == 1 && multiplier == 0`:
+//       - signed `d == 1`: `shift == 0, neg_div == 0`
+//       - signed `d == -1`: `shift == 0, neg_div == 1`
+//       - signed `d == INT64_MIN`: `shift == 63, neg_div == 1`
+//       - signed `d == ±2^k` (`1 <= k <= 62`): `shift == k, neg_div == (d < 0)`
+//       - unsigned `d == 2^k` (`0 <= k <= 63`): `shift == k`
+//   - `valid == 1 && multiplier != 0`:
+//       - signed: `q = smulh(x, M); if add_flag: q += x; if sub_flag: q -= x; q >>=s shift; q += (q >>u 63)`.
+//         (For proven `x >= 0 && d > 0`: `q = umulh(x, M) >>u shift` is exact for both `add_flag == 0` and `1`.)
+//       - unsigned: `halve_input` halves `x` first, or `average` averages `x` and `umulh(x, M)`.
+// Uses trap-free unsigned binary long division (zero `/` or `%` instructions) so every
 // compiler backend can call it without requiring `effects(trap)`.
-fn divmagic_plan (d:i64, is_unsigned:i64) -> DivMagic effects(write,alloc)
+fn divmagic_plan (d:i64, is_unsigned:i64) -> DivMagic effects(read,write,alloc)
   dm = alloc DivMagic
   dm.valid = 0
   dm.divisor = d
@@ -87,65 +158,138 @@ fn divmagic_plan (d:i64, is_unsigned:i64) -> DivMagic effects(write,alloc)
   dm.is_unsigned = if is_unsigned != 0 then 1 else 0 end
   dm.halve_input = 0
   dm.average = 0
-  if d <= 0 || d > 0x7FFFFFFF
+  dm.add_flag = 0
+  dm.sub_flag = 0
+  dm.neg_div = 0
+  if d == 0
     return dm
   end
   dm.valid = 1
+  min_i64 = (-9223372036854775807) - 1
+
+  if is_unsigned == 0
+    // Signed 64-bit division (Hacker's Delight 2nd Ed., Fig. 10-1).
+    if d == min_i64
+      dm.shift = 63
+      dm.neg_div = 1
+      return dm
+    end
+    ad = if d < 0 then (0 - d) else d end
+    if d < 0
+      dm.neg_div = 1
+    end
+    if (ad & (ad - 1)) == 0
+      dm.shift = _dm_ctz_pow2 ad
+      return dm
+    end
+    // 3 <= ad <= 2^63 - 1, non-power-of-two.
+    t = min_i64 + (if d < 0 then 1 else 0 end)
+    anc = (t - 1) - (_dm_urem64 t ad)
+    p = 63
+    q1 = _dm_udiv64 min_i64 anc
+    r1 = _dm_urem64 min_i64 anc
+    q2 = _dm_udiv64 min_i64 ad
+    r2 = _dm_urem64 min_i64 ad
+    done = 0
+    while done == 0
+      p += 1
+      q1 = q1 << 1
+      r1 = r1 << 1
+      if (_dm_uge r1 anc) != 0
+        q1 += 1
+        r1 = r1 - anc
+      end
+      q2 = q2 << 1
+      r2 = r2 << 1
+      if (_dm_uge r2 ad) != 0
+        q2 += 1
+        r2 = r2 - ad
+      end
+      delta = ad - r2
+      if !((_dm_ult q1 delta) != 0 || (q1 == delta && r1 == 0))
+        done = 1
+      end
+    end
+    m = q2 + 1
+    if d < 0
+      m = 0 - m
+    end
+    dm.multiplier = m
+    dm.shift = p - 64
+    if d > 0 && m < 0
+      dm.add_flag = 1
+    elif d < 0 && m > 0
+      dm.sub_flag = 1
+    end
+    return dm
+  end
+
+  // Full-width unsigned 64-bit division (Hacker's Delight 2nd Ed., Fig. 10-2).
   if (d & (d - 1)) == 0
     dm.shift = _dm_ctz_pow2 d
     return dm
   end
-  // Compute s = floor(log2 d) so 2^s < d < 2^(s+1) (1 <= s <= 30).
-  bits = d
-  shifts = 0
-  while bits != 0
-    bits = bits >> 1
-    shifts += 1
-  end
-  sh = shifts - 1
-  // Compute q = floor(2^(64+s) / d), r = 2^(64+s) mod d by binary long division.
-  // Invariant: 2^k = q * d + r with 0 <= r < d <= 2^31 - 1 (so r + r never overflows i64).
-  q = 0
-  r = 1
-  steps = 64 + sh
-  i = 0
-  while i < steps
-    q = q << 1
-    r = r + r
-    if r >= d
-      q += 1
-      r -= d
-    end
-    i += 1
-  end
-  halve = 0
+  // Compute nc = 2^64 - 1 - ((2^64 - d) mod d).
+  // Since (2^64 - d) == (0 - d) mod 2^64 and d >= 3, (0 - d) is exact in u64!
+  nc = (-1) - (_dm_urem64 (0 - d) d)
+  p = 63
+  q1 = _dm_udiv64 min_i64 nc
+  r1 = _dm_urem64 min_i64 nc
+  q2 = _dm_udiv64 (min_i64 - 1) d
+  r2 = _dm_urem64 (min_i64 - 1) d
   avg = 0
-  // Rounding the reciprocal up adds (d - r) / (d * 2^(64+s)).
-  // For signed inputs (|x| <= 2^63), the product error is always < 1/d.
-  // Full-width unsigned inputs (x < 2^64) need 1 extra bit when (d - r) > 2^s.
-  if is_unsigned != 0 && (d - r) > (1 << sh)
-    if (d & 1) == 0
-      // floor(x / d) = floor((x >> 1) / (d >> 1)) for even d.
-      halve = 1
-      sh -= 1
+  done = 0
+  while done == 0
+    p += 1
+    if (_dm_uge r1 (nc - r1)) != 0
+      q1 = (q1 << 1) + 1
+      r1 = (r1 << 1) - nc
     else
-      // Retain the low 64 bits of the 65-bit multiplier and fold the implicit
-      // top bit by averaging x and the high product before shifting.
-      avg = 1
-      q = q << 1
-      if (r + r) >= d
-        q += 1
+      q1 = q1 << 1
+      r1 = r1 << 1
+    end
+    if (_dm_uge (r2 + 1) (d - r2)) != 0
+      if (_dm_uge q2 (min_i64 - 1)) != 0
+        avg = 1
       end
+      q2 = (q2 << 1) + 1
+      r2 = ((r2 << 1) + 1) - d
+    else
+      if (_dm_uge q2 min_i64) != 0
+        avg = 1
+      end
+      q2 = q2 << 1
+      r2 = (r2 << 1) + 1
+    end
+    delta = (d - 1) - r2
+    if !(p < 128 && ((_dm_ult q1 delta) != 0 || (q1 == delta && r1 == 0)))
+      done = 1
     end
   end
-  dm.multiplier = q + 1
-  dm.shift = sh
-  dm.halve_input = halve
-  dm.average = avg
+  // Even-divisor halving optimization: if 65-bit avg path was needed and d is even,
+  // floor(x / d) == floor((x >>u 1) / (d >>u 1)) where (x >>u 1) <= 2^63 - 1,
+  // which is exact with signed magic(d >>u 1) and zero averaging!
+  if avg != 0 && (d & 1) == 0
+    dh = _dm_ushr1 d
+    dm_h = divmagic_plan dh 0
+    dm.multiplier = dm_h.multiplier
+    dm.shift = dm_h.shift
+    dm.halve_input = 1
+    dm.average = 0
+    return dm
+  end
+  dm.multiplier = q2 + 1
+  if avg != 0
+    dm.shift = p - 65
+    dm.average = 1
+  else
+    dm.shift = p - 64
+  end
   return dm
+end
 
-// Computes 32-bit narrow reciprocal parameters for `1 <= d <= 0x7FFFFFFF`.
-// For any dividend proven `0 <= x <= 2^31 - 1`, `floor(x / d) == (x * m) >>u shift`
+// Computes 32-bit narrow reciprocal parameters for `1 <= |d| <= 0x7FFFFFFF`.
+// For any dividend proven `0 <= x <= 2^31 - 1`, `floor(x / |d|) == (x * m) >>u shift`
 // with a single 64-bit multiply and zero overflow (ideal for Wasm without mulhi).
 fn divmagic_plan32 (d:i64) -> DivMagic effects(write,alloc)
   dm = alloc DivMagic
@@ -156,15 +300,26 @@ fn divmagic_plan32 (d:i64) -> DivMagic effects(write,alloc)
   dm.is_unsigned = 1
   dm.halve_input = 0
   dm.average = 0
-  if d <= 0 || d > 0x7FFFFFFF
+  dm.add_flag = 0
+  dm.sub_flag = 0
+  dm.neg_div = 0
+  min_i64 = (-9223372036854775807) - 1
+  if d == 0 || d == min_i64
+    return dm
+  end
+  ad = if d < 0 then (0 - d) else d end
+  if d < 0
+    dm.neg_div = 1
+  end
+  if ad > 0x7FFFFFFF
     return dm
   end
   dm.valid = 1
-  if (d & (d - 1)) == 0
-    dm.shift = _dm_ctz_pow2 d
+  if (ad & (ad - 1)) == 0
+    dm.shift = _dm_ctz_pow2 ad
     return dm
   end
-  bits = d
+  bits = ad
   shifts = 0
   while bits != 0
     bits = bits >> 1
@@ -178,15 +333,16 @@ fn divmagic_plan32 (d:i64) -> DivMagic effects(write,alloc)
   while i < steps
     q = q << 1
     r = r + r
-    if r >= d
+    if r >= ad
       q += 1
-      r -= d
+      r -= ad
     end
     i += 1
   end
   dm.multiplier = q + 1
   dm.shift = 32 + sh
   return dm
+end
 
 // Helper: join two upper bounds in the lattice `[0..0x3FFFFFFF] U {-1 (Top)}`.
 fn _dm_join_ub (cur:i64, v:i64) -> i64 effects(pure)
@@ -576,47 +732,107 @@ fn divmagic_compute_ub (cv:vec, start_pc:i64, n_insns:i64, ar:i64, nl:i64) -> i6
   return ub
 
 test divmagic_plan_boundaries_and_known_constants
-  // Out-of-range divisors rejected cleanly
+  min_i64 = (-9223372036854775807) - 1
+  // Zero divisor rejected cleanly
   z0 = divmagic_plan 0 0
   assert_eq z0.valid 0
-  zn = divmagic_plan (-7) 0
-  assert_eq zn.valid 0
-  zbig = divmagic_plan 0x80000000 0
-  assert_eq zbig.valid 0
+  zu0 = divmagic_plan 0 1
+  assert_eq zu0.valid 0
 
-  // Powers of two: multiplier == 0, shift == ctz(d)
+  // Powers of two (positive, negative, large 2^62, and INT64_MIN)
   p1 = divmagic_plan 1 0
   assert_eq p1.valid 1
   assert_eq p1.multiplier 0
   assert_eq p1.shift 0
+  assert_eq p1.neg_div 0
+  pm1 = divmagic_plan (-1) 0
+  assert_eq pm1.valid 1
+  assert_eq pm1.multiplier 0
+  assert_eq pm1.shift 0
+  assert_eq pm1.neg_div 1
   p2 = divmagic_plan 2 0
   assert_eq p2.valid 1
   assert_eq p2.multiplier 0
   assert_eq p2.shift 1
+  assert_eq p2.neg_div 0
+  pm2 = divmagic_plan (-2) 0
+  assert_eq pm2.valid 1
+  assert_eq pm2.multiplier 0
+  assert_eq pm2.shift 1
+  assert_eq pm2.neg_div 1
   p1024 = divmagic_plan 1024 0
   assert_eq p1024.valid 1
   assert_eq p1024.multiplier 0
   assert_eq p1024.shift 10
+  p62 = divmagic_plan (1 << 62) 0
+  assert_eq p62.valid 1
+  assert_eq p62.multiplier 0
+  assert_eq p62.shift 62
+  pmin = divmagic_plan min_i64 0
+  assert_eq pmin.valid 1
+  assert_eq pmin.multiplier 0
+  assert_eq pmin.shift 63
+  assert_eq pmin.neg_div 1
 
-  // Classic signed divisors: 3, 5, 7, 10
-  // d=3: ceil(2^65 / 3) = 0xAAAAAAAAAAAAAAAB, shift = 1
+  // Classic signed divisors (Hacker's Delight Fig. 10-1 optimal minimal shift!)
+  // d=3: M = 0x5555555555555556 (>0), shift = 0, add_flag = 0
   m3 = divmagic_plan 3 0
   assert_eq m3.valid 1
-  assert_eq m3.multiplier (0xAAAAAAAAAAAAAAAB)
-  assert_eq m3.shift 1
-  assert_eq m3.halve_input 0
-  assert_eq m3.average 0
+  assert_eq m3.multiplier 0x5555555555555556
+  assert_eq m3.shift 0
+  assert_eq m3.add_flag 0
+  assert_eq m3.sub_flag 0
 
-  // d=10: ceil(2^67 / 10) = 0xCCCCCCCCCCCCCCCD, shift = 3
+  // d=-3: M = 0x5555555555555555 (>0), shift = 1, sub_flag = 1
+  mm3 = divmagic_plan (-3) 0
+  assert_eq mm3.valid 1
+  assert_eq mm3.multiplier 0x5555555555555555
+  assert_eq mm3.shift 1
+  assert_eq mm3.add_flag 0
+  assert_eq mm3.sub_flag 1
+
+  // d=10: M = 0x6666666666666667 (>0), shift = 2, add_flag = 0
   m10 = divmagic_plan 10 0
   assert_eq m10.valid 1
-  assert_eq m10.multiplier (0xCCCCCCCCCCCCCCCD)
-  assert_eq m10.shift 3
-  assert_eq m10.halve_input 0
-  assert_eq m10.average 0
+  assert_eq m10.multiplier 0x6666666666666667
+  assert_eq m10.shift 2
+  assert_eq m10.add_flag 0
+
+  // d=-7: M = 0xB6DB6DB6DB6DB6DB (<0), shift = 1, add_flag = 0, sub_flag = 0
+  mm7 = divmagic_plan (-7) 0
+  assert_eq mm7.valid 1
+  assert_eq mm7.multiplier (0xB6DB6DB6DB6DB6DB)
+  assert_eq mm7.shift 1
+  assert_eq mm7.add_flag 0
+  assert_eq mm7.sub_flag 0
+
+  // d=100: M = 0xA3D70A3D70A3D70B (<0), shift = 6, add_flag = 1
+  m100 = divmagic_plan 100 0
+  assert_eq m100.valid 1
+  assert_eq m100.multiplier (0xA3D70A3D70A3D70B)
+  assert_eq m100.shift 6
+  assert_eq m100.add_flag 1
+
+  // Large 64-bit signed divisors (> 2^31 - 1, up to ±INT64_MAX)
+  m32p1 = divmagic_plan 4294967297 0
+  assert_eq m32p1.valid 1
+  assert_eq m32p1.multiplier 0x7FFFFFFF80000001
+  assert_eq m32p1.shift 31
+  assert_eq m32p1.add_flag 0
+
+  mmax64 = divmagic_plan 0x7FFFFFFFFFFFFFFF 0
+  assert_eq mmax64.valid 1
+  assert_eq mmax64.multiplier 0x4000000000000001
+  assert_eq mmax64.shift 61
+  assert_eq mmax64.add_flag 0
+
+  mmmax64 = divmagic_plan (-0x7FFFFFFFFFFFFFFF) 0
+  assert_eq mmmax64.valid 1
+  assert_eq mmmax64.multiplier (0xBFFFFFFFFFFFFFFF)
+  assert_eq mmmax64.shift 61
+  assert_eq mmmax64.sub_flag 0
 
   // Full-width unsigned 65-bit odd case: d=7 needs average=1
-  // ceil(2^67 / 7) = 0x12492492492492493 -> low 64 bits = 0x2492492492492493, shift = 2, avg = 1
   u7 = divmagic_plan 7 1
   assert_eq u7.valid 1
   assert_eq u7.average 1
@@ -624,17 +840,21 @@ test divmagic_plan_boundaries_and_known_constants
   assert_eq u7.shift 2
   assert_eq u7.multiplier (0x2492492492492493)
 
-  // Full-width unsigned 65-bit even case: d=14 needs halve_input=1 (2^67 % 14 = 2, 14 - 2 = 12 > 8)
+  // Full-width unsigned 65-bit even case: d=14 halves to d=7 (shift=1, zero average!)
   u14 = divmagic_plan 14 1
   assert_eq u14.valid 1
   assert_eq u14.halve_input 1
   assert_eq u14.average 0
-  assert_eq u14.shift 2
-  assert_eq u14.multiplier (0x924924924924924A)
+  assert_eq u14.shift 1
+  assert_eq u14.multiplier 0x4924924924924925
 
-  // Max supported divisor: 2^31 - 1 = 0x7FFFFFFF
-  mmax = divmagic_plan 0x7FFFFFFF 0
-  assert_eq mmax.valid 1
-  assert_eq mmax.shift 30
-  assert_ne mmax.multiplier 0
+  // Full-width unsigned > 2^31 - 1 and UINT64_MAX
+  u80000001 = divmagic_plan 0x80000001 1
+  assert_eq u80000001.valid 1
+  assert_eq u80000001.shift 29
+  assert_eq u80000001.average 0
+  umax = divmagic_plan (-1) 1
+  assert_eq umax.valid 1
+  assert_eq umax.shift 63
+  assert_eq umax.multiplier (0x8000000000000001)
 end

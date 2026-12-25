@@ -6020,23 +6020,43 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
         dm_mode = if b_is_c != 0 then (divmagic_select_mode rv.div_strategy rv.bounded_mod_max_k op vb a_ub) else (DM_MODE_RAW_DIV) end
         if dm_mode != (DM_MODE_RAW_DIV)
           if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
-          dm = divmagic_plan vb 0
+          min_i64_d = (-9223372036854775807) - 1
+          d_eff = if op == 7 && vb < 0 && vb != min_i64_d then (0 - vb) else vb end
+          dm = divmagic_plan d_eff 0
           if dm_mode == (DM_MODE_POW2)
             sh = dm.shift
             if sh == 0
               if op == 6
-                if ra != dest_reg; rv64_mv code dest_reg ra; end
+                if dm.neg_div != 0
+                  rv64_sub code dest_reg (RV_ZERO) ra
+                elif ra != dest_reg
+                  rv64_mv code dest_reg ra
+                end
               else
                 rv64_addi code dest_reg (RV_ZERO) 0
+              end
+            elif sh == 63 && dm.neg_div != 0
+              rv64_mov_imm64 code (RV_T3) min_i64_d
+              rv64_xor code (RV_T3) ra (RV_T3)
+              if op == 6
+                rv64_seqz code dest_reg (RV_T3)
+              else
+                rv64_snez code (RV_T3) (RV_T3)
+                rv64_sub code (RV_T3) (RV_ZERO) (RV_T3)
+                rv64_and code dest_reg ra (RV_T3)
               end
             elif a_ub >= 0
               if op == 6
                 rv64_srli code dest_reg ra sh
+                if dm.neg_div != 0
+                  rv64_sub code dest_reg (RV_ZERO) dest_reg
+                end
               else
-                if (vb - 1) <= 2047
-                  rv64_andi code dest_reg ra (vb - 1)
+                ad_m1 = (1 << sh) - 1
+                if sh <= 11
+                  rv64_andi code dest_reg ra ad_m1
                 else
-                  rv64_mov_imm64 code (RV_T3) (vb - 1)
+                  rv64_mov_imm64 code (RV_T3) ad_m1
                   rv64_and code dest_reg ra (RV_T3)
                 end
               end
@@ -6046,6 +6066,9 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
               rv64_add code (RV_T4) ra (RV_T3)
               if op == 6
                 rv64_srai code dest_reg (RV_T4) sh
+                if dm.neg_div != 0
+                  rv64_sub code dest_reg (RV_ZERO) dest_reg
+                end
               else
                 rv64_srai code (RV_T4) (RV_T4) sh
                 rv64_slli code (RV_T4) (RV_T4) sh
@@ -6053,12 +6076,12 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
               end
             end
           elif dm_mode == (DM_MODE_BOUNDED_MOD)
-            if a_ub < vb
+            if a_ub < d_eff
               if ra != dest_reg; rv64_mv code dest_reg ra; end
             else
-              steps = if a_ub < (vb << 1) then 1 elif a_ub < (vb + (vb << 1)) then 2 else 3 end
+              steps = if a_ub < (d_eff << 1) then 1 elif a_ub < (d_eff + (d_eff << 1)) then 2 else 3 end
               rv64_mv code dest_reg ra
-              rv64_mov_imm64 code (RV_T3) vb
+              rv64_mov_imm64 code (RV_T3) d_eff
               for si_b in 0..steps
                 j_sk = bytes_len code
                 rv64_bltu code dest_reg (RV_T3) 0
@@ -6070,7 +6093,7 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
             // DM_MODE_MULHI64: RV64M mulhu (nonneg) / mulh (signed) Granlund-Montgomery reciprocal
             qreg = if op == 7 then (RV_T3) else dest_reg end
             rv64_mov_imm64 code (RV_T3) dm.multiplier
-            if a_ub >= 0
+            if a_ub >= 0 && d_eff > 0
               rv64_mulhu code (RV_T3) ra (RV_T3)
               if dm.shift != 0
                 rv64_srli code qreg (RV_T3) dm.shift
@@ -6079,15 +6102,19 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
               end
             else
               rv64_mulh code (RV_T3) ra (RV_T3)
-              rv64_add code (RV_T3) (RV_T3) ra
+              if dm.add_flag != 0
+                rv64_add code (RV_T3) (RV_T3) ra
+              elif dm.sub_flag != 0
+                rv64_sub code (RV_T3) (RV_T3) ra
+              end
               if dm.shift != 0
                 rv64_srai code (RV_T3) (RV_T3) dm.shift
               end
-              rv64_srli code (RV_T4) ra 63
+              rv64_srli code (RV_T4) (RV_T3) 63
               rv64_add code qreg (RV_T3) (RV_T4)
             end
             if op == 7
-              rv64_mov_imm64 code (RV_T4) vb
+              rv64_mov_imm64 code (RV_T4) d_eff
               rv64_mul code (RV_T4) (RV_T3) (RV_T4)
               rv64_sub code dest_reg ra (RV_T4)
             end
@@ -6762,6 +6789,10 @@ fn ultra_emit_riscv64 (u:UltraEnv, fid) effects(read,write,alloc)
   end
   rv = alloc _URv
   _rv_apply_target_desc rv (target_desc_default 5)
+  if u.no_magic_div != 0
+    rv.div_strategy = TD_DIV_NONE
+    rv.bounded_mod_max_k = 0
+  end
   rv.code = bytes_new 256
   rv.data = bytes_new 64
   rv.const_doff = vec_new 8
@@ -6793,6 +6824,10 @@ fn ultra_emit_riscv64 (u:UltraEnv, fid) effects(read,write,alloc)
 fn _rv_emit_native_ex (u:UltraEnv, is_test) effects(read,write,alloc,trap)
   rv = alloc _URv
   _rv_apply_target_desc rv (target_desc_default 5)
+  if u.no_magic_div != 0
+    rv.div_strategy = TD_DIV_NONE
+    rv.bounded_mod_max_k = 0
+  end
   rv.code = bytes_new 65536
   rv.data = bytes_new 4096
   rv.const_doff = vec_new 16
