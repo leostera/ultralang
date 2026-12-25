@@ -3,7 +3,8 @@
 // zero heap allocations on warm frames.
 //
 // Supports:
-//   - Containers: col, row, stack, scroll, grid (Fixed / Fr / Auto column tracks)
+//   - Containers: col, row, stack, scroll, grid (Fixed / Fr / Auto tracks, CSS auto-placement & spanning)
+//   - Per-node 9+1 slot CompactCache (G3b): skips unchanged text/subtree measures, 0 B/frame
 //   - Sizing: UI_SIZE_HUG, UI_SIZE_FIXED, UI_SIZE_FILL + min_w/max_w/min_h/max_h
 //   - Alignment: pad_t/r/b/l, gap, align (START/CENTER/END/STRETCH), justify (START/CENTER/END/BETWEEN)
 //   - Virtualized list: UiVList backed by a 1/64-pt Fenwick tree (O(log N) seek/prefix/resize/push)
@@ -12,6 +13,569 @@
 use ui/core
 use ui/text/bitmap
 
+// =============================================================================
+// Per-Node Layout `CompactCache` (G3b, Taffy-style 9 measure + 1 final slots)
+// Fixed-capacity open-addressed SoA table: 0 B/frame warm steady-state.
+// =============================================================================
+
+const UI_COMPACT_CACHE_SLOTS = 9
+const UI_COMPACT_CACHE_PROBE = 8
+
+struct UiLayoutCache
+  cap:           i64   // power-of-2 entry count
+  mask:          i64   // cap - 1
+  gen:           i64   // O(1) bulk invalidation counter
+  keys:          i64[] // [cap] node_id (0 = empty)
+  gens:          i64[] // [cap] generation stamp
+  sigs:          i64[] // [cap] structural + style + text subtree signature
+  m_valid:       i64[] // [cap] 9-bit bitmask of populated measure slots
+  m_kw:          i64[] // [cap * 9] key avail_w (-1 = unconstrained)
+  m_kh:          i64[] // [cap * 9] key avail_h (-1 = unconstrained)
+  m_vw:          i64[] // [cap * 9] cached meas_w
+  m_vh:          i64[] // [cap * 9] cached meas_h
+  fin_valid:     i64[] // [cap] 0/1 final slot populated
+  fin_aw:        i64[] // [cap] final key avail_w
+  fin_ah:        i64[] // [cap] final key avail_h
+  fin_w:         i64[] // [cap] final out_w
+  fin_h:         i64[] // [cap] final out_h
+  fin_ch:        i64[] // [cap] final content_h
+  fin_smy:       i64[] // [cap] final scroll_max_y
+  hits:          i64
+  misses:        i64
+  stores:        i64
+  evictions:     i64
+  text_skips:    i64
+  subtree_skips: i64
+end
+
+fn _ui_lc_mix (h: i64, x: i64) -> i64 effects(pure)
+  z = (h ^ x) * 1099511628211
+  return z ^ (ushr z 31)
+end
+
+// Map `(avail_w, avail_h)` into Taffy's 9-slot (3x3) constraint bucket `0..8`:
+//   bucket(v): 0 if v < 0 (unconstrained), 1 if v == 0 (min/zero), 2 if v > 0 (definite).
+fn ui_layout_cache_measure_slot (avail_w: i64, avail_h: i64) -> i64 effects(pure)
+  bw = if avail_w < 0 then 0 elif avail_w == 0 then 1 else 2 end
+  bh = if avail_h < 0 then 0 elif avail_h == 0 then 1 else 2 end
+  return bw * 3 + bh
+end
+
+fn ui_layout_cache_new (cap_hint: i64) -> UiLayoutCache effects(read,write,alloc)
+  cap = 64
+  lim = if cap_hint > 64 then cap_hint else 64 end
+  while cap < lim && cap < 65536
+    cap = cap << 1
+  end
+  c = alloc UiLayoutCache
+  c.cap           = cap
+  c.mask          = cap - 1
+  c.gen           = 1
+  c.keys          = array i64 cap
+  c.gens          = array i64 cap
+  c.sigs          = array i64 cap
+  c.m_valid       = array i64 cap
+  c.m_kw          = array i64 (cap * UI_COMPACT_CACHE_SLOTS)
+  c.m_kh          = array i64 (cap * UI_COMPACT_CACHE_SLOTS)
+  c.m_vw          = array i64 (cap * UI_COMPACT_CACHE_SLOTS)
+  c.m_vh          = array i64 (cap * UI_COMPACT_CACHE_SLOTS)
+  c.fin_valid     = array i64 cap
+  c.fin_aw        = array i64 cap
+  c.fin_ah        = array i64 cap
+  c.fin_w         = array i64 cap
+  c.fin_h         = array i64 cap
+  c.fin_ch        = array i64 cap
+  c.fin_smy       = array i64 cap
+  c.hits          = 0
+  c.misses        = 0
+  c.stores        = 0
+  c.evictions     = 0
+  c.text_skips    = 0
+  c.subtree_skips = 0
+  return c
+end
+
+// O(1) bulk invalidation of all entries (0 allocs).
+fn ui_layout_cache_clear (c: UiLayoutCache) -> i64 effects(read,write)
+  if c == 0; return 0; end
+  c.gen = c.gen + 1
+  return c.gen
+end
+
+fn ui_layout_cache_reset_stats (c: UiLayoutCache) -> i64 effects(write)
+  if c == 0; return 0; end
+  c.hits = 0; c.misses = 0; c.stores = 0; c.evictions = 0
+  c.text_skips = 0; c.subtree_skips = 0
+  return 0
+end
+
+fn _ui_lc_find_entry (c: UiLayoutCache, node_id: i64, create: i64) -> i64 effects(read,write)
+  if c == 0 || node_id == 0; return -1; end
+  ks:i64[] = c.keys
+  gs:i64[] = c.gens
+  gen = c.gen
+  mask = c.mask
+  h = _ui_lc_mix 1469598103934665603 node_id
+  first_free = -1
+  for p in 0..UI_COMPACT_CACHE_PROBE
+    idx = (h + p) & mask
+    if gs[idx] == gen && ks[idx] == node_id
+      return idx
+    end
+    if first_free < 0 && gs[idx] != gen
+      first_free = idx
+    end
+  end
+  if create == 0; return -1; end
+  dst = if first_free >= 0 then first_free else (h & mask) end
+  if first_free < 0; c.evictions = c.evictions + 1; end
+  ks[dst] = node_id
+  gs[dst] = gen
+  mv:i64[] = c.m_valid; fv:i64[] = c.fin_valid; ss:i64[] = c.sigs
+  mv[dst] = 0
+  fv[dst] = 0
+  ss[dst] = 0
+  return dst
+end
+
+fn ui_layout_cache_invalidate_node (c: UiLayoutCache, node_id: i64) -> i64 effects(read,write)
+  idx = _ui_lc_find_entry c node_id 0
+  if idx < 0; return 0; end
+  gs:i64[] = c.gens
+  gs[idx] = 0
+  return 1
+end
+
+// Lookup 9-slot measure cache for `(node_id, sig, avail_w, avail_h)`.
+// On hit: writes `out_wh[0] = meas_w`, `out_wh[1] = meas_h` and returns 1.
+fn ui_layout_cache_lookup_measure (c: UiLayoutCache, node_id: i64, sig: i64, avail_w: i64, avail_h: i64, out_wh: i64[]) -> i64 effects(read,write)
+  idx = _ui_lc_find_entry c node_id 0
+  if idx < 0
+    if c != 0; c.misses = c.misses + 1; end
+    return 0
+  end
+  ss:i64[] = c.sigs
+  if ss[idx] != sig
+    c.misses = c.misses + 1
+    return 0
+  end
+  slot = ui_layout_cache_measure_slot avail_w avail_h
+  mv:i64[] = c.m_valid
+  if (mv[idx] & (1 << slot)) == 0
+    c.misses = c.misses + 1
+    return 0
+  end
+  off = idx * UI_COMPACT_CACHE_SLOTS + slot
+  kw:i64[] = c.m_kw; kh:i64[] = c.m_kh
+  if kw[off] != avail_w || kh[off] != avail_h
+    c.misses = c.misses + 1
+    return 0
+  end
+  vw:i64[] = c.m_vw; vh:i64[] = c.m_vh
+  out_wh[0] = vw[off]
+  out_wh[1] = vh[off]
+  c.hits = c.hits + 1
+  return 1
+end
+
+// Store into 9-slot measure cache for `(node_id, sig, avail_w, avail_h)`.
+fn ui_layout_cache_store_measure (c: UiLayoutCache, node_id: i64, sig: i64, avail_w: i64, avail_h: i64, meas_w: i64, meas_h: i64) -> i64 effects(read,write)
+  idx = _ui_lc_find_entry c node_id 1
+  if idx < 0; return 0; end
+  ss:i64[] = c.sigs; mv:i64[] = c.m_valid; fv:i64[] = c.fin_valid
+  if ss[idx] != sig
+    ss[idx] = sig
+    mv[idx] = 0
+    fv[idx] = 0
+  end
+  slot = ui_layout_cache_measure_slot avail_w avail_h
+  off = idx * UI_COMPACT_CACHE_SLOTS + slot
+  kw:i64[] = c.m_kw; kh:i64[] = c.m_kh
+  vw:i64[] = c.m_vw; vh:i64[] = c.m_vh
+  kw[off] = avail_w; kh[off] = avail_h
+  vw[off] = meas_w;  vh[off] = meas_h
+  mv[idx] = mv[idx] | (1 << slot)
+  c.stores = c.stores + 1
+  return 1
+end
+
+// Lookup final-layout slot for `(node_id, sig, avail_w, avail_h)`.
+// On hit: writes `out_4[0..3] = [w, h, content_h, scroll_max_y]` and returns 1.
+fn ui_layout_cache_lookup_final (c: UiLayoutCache, node_id: i64, sig: i64, avail_w: i64, avail_h: i64, out_4: i64[]) -> i64 effects(read,write)
+  idx = _ui_lc_find_entry c node_id 0
+  if idx < 0
+    if c != 0; c.misses = c.misses + 1; end
+    return 0
+  end
+  ss:i64[] = c.sigs; fv:i64[] = c.fin_valid
+  if ss[idx] != sig || fv[idx] == 0
+    c.misses = c.misses + 1
+    return 0
+  end
+  faw:i64[] = c.fin_aw; fah:i64[] = c.fin_ah
+  if faw[idx] != avail_w || fah[idx] != avail_h
+    c.misses = c.misses + 1
+    return 0
+  end
+  fw:i64[] = c.fin_w; fh:i64[] = c.fin_h
+  fch:i64[] = c.fin_ch; fsmy:i64[] = c.fin_smy
+  out_4[0] = fw[idx]; out_4[1] = fh[idx]
+  out_4[2] = fch[idx]; out_4[3] = fsmy[idx]
+  c.hits = c.hits + 1
+  return 1
+end
+
+// Store into final-layout slot for `(node_id, sig, avail_w, avail_h)`.
+fn ui_layout_cache_store_final (c: UiLayoutCache, node_id: i64, sig: i64, avail_w: i64, avail_h: i64, w: i64, h: i64, content_h: i64, scroll_max_y: i64) -> i64 effects(read,write)
+  idx = _ui_lc_find_entry c node_id 1
+  if idx < 0; return 0; end
+  ss:i64[] = c.sigs; mv:i64[] = c.m_valid; fv:i64[] = c.fin_valid
+  if ss[idx] != sig
+    ss[idx] = sig
+    mv[idx] = 0
+    fv[idx] = 0
+  end
+  faw:i64[] = c.fin_aw; fah:i64[] = c.fin_ah
+  fw:i64[] = c.fin_w; fh:i64[] = c.fin_h
+  fch:i64[] = c.fin_ch; fsmy:i64[] = c.fin_smy
+  faw[idx] = avail_w; fah[idx] = avail_h
+  fw[idx] = w; fh[idx] = h
+  fch[idx] = content_h; fsmy[idx] = scroll_max_y
+  fv[idx] = 1
+  c.stores = c.stores + 1
+  return 1
+end
+
+fn ui_layout_cache_set_enabled (u: Ui, enabled: i64) -> i64 effects(read,write)
+  l:UiLaid = u.laid
+  l.cache_disabled = if enabled != 0 then 0 else 1 end
+  return if l.cache_disabled == 0 then 1 else 0 end
+end
+
+fn ui_layout_cache_get (u: Ui) -> UiLayoutCache effects(read)
+  l:UiLaid = u.laid
+  return l.cache
+end
+
+// =============================================================================
+// CSS-Grid Auto-Placement & Spanning (G3c, 64x64 bitmask occupancy, 0 B/frame)
+// =============================================================================
+
+fn __ui_grid_span_mask (col: i64, cspan: i64) -> i64 effects(pure)
+  if cspan <= 0 || col < 0 || col >= 64; return 0; end
+  if cspan >= 64; return (-1); end
+  return ((1 << cspan) - 1) << col
+end
+
+fn __ui_grid_fits (occ: i64[], row: i64, col: i64, rspan: i64, cspan: i64, ncols: i64) -> i64 effects(read)
+  if col < 0 || row < 0 || cspan <= 0 || rspan <= 0; return 0; end
+  if (col + cspan) > ncols || (row + rspan) > 64; return 0; end
+  mask = __ui_grid_span_mask col cspan
+  for dr in 0..rspan
+    if (occ[row + dr] & mask) != 0; return 0; end
+  end
+  return 1
+end
+
+fn __ui_grid_mark (occ: i64[], row: i64, col: i64, rspan: i64, cspan: i64) -> i64 effects(read,write)
+  mask = __ui_grid_span_mask col cspan
+  for dr in 0..rspan
+    if (row + dr) < 64
+      occ[row + dr] = occ[row + dr] | mask
+    end
+  end
+  return 0
+end
+
+// Returns 1 if grid `node` uses custom placement/spanning/flow, 0 if simple 1x1 row-major.
+fn __ui_grid_needs_auto_place (d: UiDecl, node: i64) -> i64 effects(read)
+  dgf:vec = d.grid_flow
+  if dgf[node] != UI_GRID_FLOW_ROW; return 1; end
+  dfc:vec = d.first_child
+  dns:vec = d.next_sib
+  dgi:vec = d.grid_item
+  ch = dfc[node]
+  while ch >= 0
+    if dgi[ch] != 0; return 1; end
+    ch = dns[ch]
+  end
+  return 0
+end
+
+// Places all children of grid `node` into `l.grid_place_tmp` as 5-i64 tuples
+// `[ch_node, col, row, cspan, rspan]` using CSS Grid 3-pass auto-placement
+// (definite (c,r) -> definite row -> auto cursor / dense / col-major).
+// Returns total row count (`nrows`, clamped 0..64). 0 B/frame warm.
+fn __ui_grid_place_children (d: UiDecl, l: UiLaid, node: i64, ncols: i64) -> i64 effects(read,write,alloc,trap)
+  dfc:vec = d.first_child
+  dns:vec = d.next_sib
+  dgf:vec = d.grid_flow
+  dgi:vec = d.grid_item
+  occ = l.grid_occ_tmp
+  gp:vec = l.grid_place_tmp
+  vec_clear gp
+  for r in 0..64; occ[r] = 0; end
+
+  flow = dgf[node]
+  dense = if flow == UI_GRID_FLOW_ROW_DENSE || flow == UI_GRID_FLOW_COL_DENSE then 1 else 0 end
+  col_major = if flow == UI_GRID_FLOW_COL || flow == UI_GRID_FLOW_COL_DENSE then 1 else 0 end
+
+  // Collect children into `gp` (5 i64s per child: ch, col, row, cspan, rspan)
+  cnt = 0
+  ch = dfc[node]
+  while ch >= 0
+    pk = dgi[ch]
+    cs = ui_grid_item_col_start pk
+    rs = ui_grid_item_row_start pk
+    cp = ui_grid_item_col_span pk
+    rp = ui_grid_item_row_span pk
+    if cp > ncols; cp = ncols; end
+    if rp > 64; rp = 64; end
+    vec_push gp ch
+    vec_push gp cs
+    vec_push gp rs
+    vec_push gp cp
+    vec_push gp rp
+    cnt += 1
+    ch = dns[ch]
+  end
+  if cnt == 0; return 0; end
+
+  nrows = 0
+  // Pass 1: Definite (col, row) items
+  for i in 0..cnt
+    base = i * 5
+    cs = gp[base + 1]; rs = gp[base + 2]
+    if cs >= 0 && rs >= 0
+      c = if cs >= ncols then (ncols - 1) else cs end
+      r = if rs >= 64 then 63 else rs end
+      cp = ui_min_i64 gp[base + 3] (ncols - c)
+      rp = ui_min_i64 gp[base + 4] (64 - r)
+      gp[base + 1] = c; gp[base + 2] = r; gp[base + 3] = cp; gp[base + 4] = rp
+      __ui_grid_mark occ r c rp cp
+      if (r + rp) > nrows; nrows = r + rp; end
+    end
+  end
+
+  // Pass 2: Definite row, auto col
+  for i in 0..cnt
+    base = i * 5
+    cs = gp[base + 1]; rs = gp[base + 2]
+    if cs < 0 && rs >= 0
+      r = if rs >= 64 then 63 else rs end
+      cp = ui_min_i64 gp[base + 3] ncols
+      rp = ui_min_i64 gp[base + 4] (64 - r)
+      placed_c = 0
+      for c in 0..(ncols - cp + 1)
+        if (__ui_grid_fits occ r c rp cp ncols) != 0
+          placed_c = c
+          break
+        end
+      end
+      gp[base + 1] = placed_c; gp[base + 2] = r; gp[base + 3] = cp; gp[base + 4] = rp
+      __ui_grid_mark occ r placed_c rp cp
+      if (r + rp) > nrows; nrows = r + rp; end
+    end
+  end
+
+  // Pass 3: Auto row (either definite col or fully auto)
+  cur_r = 0; cur_c = 0
+  // For column-major flow, establish minimum row track count from total cells / ncols
+  col_rows = if nrows > 0 then nrows else 1 end
+  if col_major != 0
+    total_cells = 0
+    for i in 0..cnt
+      total_cells += gp[i * 5 + 3] * gp[i * 5 + 4]
+    end
+    est_r = (total_cells + ncols - 1) / ncols
+    if est_r > col_rows; col_rows = est_r; end
+    if col_rows > 64; col_rows = 64; end
+  end
+
+  for i in 0..cnt
+    base = i * 5
+    cs = gp[base + 1]; rs = gp[base + 2]
+    if rs < 0
+      cp = gp[base + 3]; rp = gp[base + 4]
+      placed_r = 0; placed_c = 0; found = 0
+      if cs >= 0
+        // Definite col, auto row
+        c = if cs >= ncols then (ncols - 1) else cs end
+        cp = ui_min_i64 cp (ncols - c)
+        r_start = if dense != 0 then 0 else cur_r end
+        for r in r_start..(64 - rp + 1)
+          if (__ui_grid_fits occ r c rp cp ncols) != 0
+            placed_r = r; placed_c = c; found = 1
+            break
+          end
+        end
+        if found == 0; placed_r = ui_min_i64 nrows (64 - rp); placed_c = c; end
+        if dense == 0
+          cur_r = placed_r; cur_c = placed_c + cp
+          if cur_c >= ncols; cur_r += 1; cur_c = 0; end
+        end
+      elif col_major == 0
+        // Row-major auto placement (sparse or dense)
+        r_start = if dense != 0 then 0 else cur_r end
+        r = r_start
+        while r <= (64 - rp) && found == 0
+          c_start = if dense == 0 && r == cur_r then cur_c else 0 end
+          c = c_start
+          while c <= (ncols - cp)
+            if (__ui_grid_fits occ r c rp cp ncols) != 0
+              placed_r = r; placed_c = c; found = 1
+              break
+            end
+            c += 1
+          end
+          r += 1
+        end
+        if found == 0; placed_r = ui_min_i64 nrows (64 - rp); placed_c = 0; end
+        if dense == 0
+          cur_r = placed_r; cur_c = placed_c + cp
+          if cur_c >= ncols; cur_r += 1; cur_c = 0; end
+        end
+      else
+        // Column-major auto placement (sparse or dense)
+        c_start = if dense != 0 then 0 else cur_c end
+        c = c_start
+        while c <= (ncols - cp) && found == 0
+          r_start = if dense == 0 && c == cur_c then cur_r else 0 end
+          r = r_start
+          while r <= (col_rows - rp)
+            if (__ui_grid_fits occ r c rp cp ncols) != 0
+              placed_r = r; placed_c = c; found = 1
+              break
+            end
+            r += 1
+          end
+          c += 1
+        end
+        // Expand col_rows up to 64 if needed
+        while found == 0 && col_rows < 64
+          col_rows += 1
+          for c2 in 0..(ncols - cp + 1)
+            r2 = col_rows - rp
+            if r2 >= 0 && (__ui_grid_fits occ r2 c2 rp cp ncols) != 0
+              placed_r = r2; placed_c = c2; found = 1
+              break
+            end
+          end
+        end
+        if found == 0; placed_r = ui_min_i64 nrows (64 - rp); placed_c = 0; end
+        if dense == 0
+          cur_c = placed_c; cur_r = placed_r + rp
+          if cur_r >= col_rows; cur_c += 1; cur_r = 0; end
+        end
+      end
+      gp[base + 1] = placed_c; gp[base + 2] = placed_r; gp[base + 3] = cp; gp[base + 4] = rp
+      __ui_grid_mark occ placed_r placed_c rp cp
+      if (placed_r + rp) > nrows; nrows = placed_r + rp; end
+    end
+  end
+  return nrows
+end
+
+// Distribute spanning items' intrinsic widths across `col_w[base_off .. base_off+ncols-1]`.
+fn __ui_grid_intrinsic_cols_placed (d: UiDecl, l: UiLaid, node: i64, ncols: i64, gap: i64, col_w: i64[], base_off: i64, respect_fixed: i64) -> i64 effects(read,write,trap)
+  gto_v:vec = d.grid_track_off; gtc_v:vec = d.grid_track_cnt
+  tk_v:vec = d.track_kind; tv_v:vec = d.track_val
+  toff = gto_v[node]; tcnt = gtc_v[node]
+  lmw:vec = l.meas_w
+  gp:vec = l.grid_place_tmp
+  cnt = (vec_len gp) / 5
+
+  for c in 0..ncols
+    if respect_fixed != 0 && c < tcnt && tk_v[toff + c] == UI_TRACK_FIXED
+      col_w[base_off + c] = tv_v[toff + c]
+    else
+      col_w[base_off + c] = 0
+    end
+  end
+
+  // Single-column items first
+  for i in 0..cnt
+    b = i * 5
+    ch = gp[b]; col = gp[b + 1]; cp = gp[b + 3]
+    if cp == 1
+      if !(respect_fixed != 0 && col < tcnt && tk_v[toff + col] == UI_TRACK_FIXED)
+        if lmw[ch] > col_w[base_off + col]
+          col_w[base_off + col] = lmw[ch]
+        end
+      end
+    end
+  end
+
+  // Multi-column spanning items distribute deficit across spanned non-FIXED tracks
+  for i in 0..cnt
+    b = i * 5
+    ch = gp[b]; col = gp[b + 1]; cp = gp[b + 3]
+    if cp > 1
+      cur_w = (cp - 1) * gap
+      flex_cnt = 0
+      last_flex = -1
+      for dc in 0..cp
+        cc = col + dc
+        cur_w += col_w[base_off + cc]
+        if !(respect_fixed != 0 && cc < tcnt && tk_v[toff + cc] == UI_TRACK_FIXED)
+          flex_cnt += 1
+          last_flex = cc
+        end
+      end
+      if lmw[ch] > cur_w && flex_cnt > 0
+        def = lmw[ch] - cur_w
+        add_each = def / flex_cnt
+        add_rem = def - (add_each * flex_cnt)
+        for dc in 0..cp
+          cc = col + dc
+          if !(respect_fixed != 0 && cc < tcnt && tk_v[toff + cc] == UI_TRACK_FIXED)
+            col_w[base_off + cc] = col_w[base_off + cc] + add_each + (if cc == last_flex then add_rem else 0 end)
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+// Compute row heights into `col_w[64 .. 64+nrows-1]` for placed spanning items.
+fn __ui_grid_row_heights_placed (l: UiLaid, nrows: i64, gap: i64, col_w: i64[]) -> i64 effects(read,write,trap)
+  lmh:vec = l.meas_h
+  gp:vec = l.grid_place_tmp
+  cnt = (vec_len gp) / 5
+  for r in 0..64; col_w[64 + r] = 0; end
+  // Single-row items first
+  for i in 0..cnt
+    b = i * 5
+    ch = gp[b]; row = gp[b + 2]; rp = gp[b + 4]
+    if rp == 1 && row < 64
+      if lmh[ch] > col_w[64 + row]; col_w[64 + row] = lmh[ch]; end
+    end
+  end
+  // Multi-row spanning items distribute height deficit across spanned rows
+  for i in 0..cnt
+    b = i * 5
+    ch = gp[b]; row = gp[b + 2]; rp = gp[b + 4]
+    if rp > 1 && row < 64
+      end_r = ui_min_i64 64 (row + rp)
+      span_r = end_r - row
+      if span_r > 0
+        cur_h = (span_r - 1) * gap
+        for r in row..end_r; cur_h += col_w[64 + r]; end
+        if lmh[ch] > cur_h
+          def = lmh[ch] - cur_h
+          add_each = def / span_r
+          add_rem = def - (add_each * span_r)
+          for r in row..end_r
+            col_w[64 + r] = col_w[64 + r] + add_each + (if r == (end_r - 1) then add_rem else 0 end)
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
 fn __ui_apply_minmax (v: i64, mn: i64, mx: i64) -> i64 effects(pure)
   r = if v < mn then mn else v end
   if mx > 0 && r > mx; r = mx; end
@@ -19,7 +583,8 @@ fn __ui_apply_minmax (v: i64, mn: i64, mx: i64) -> i64 effects(pure)
 end
 
 // Resolve grid column widths (up to 64 columns) into `col_w[0..ncols-1]` (in 1/64 pt).
-fn __ui_resolve_grid_cols (d: UiDecl, l: UiLaid, node: i64, avail_w: i64, gap: i64, col_w: i64[]) -> i64 effects(read,write,alloc,trap)
+// When `use_placed != 0`, reads intrinsic widths from `l.grid_place_tmp` (G3c spanning).
+fn __ui_resolve_grid_cols_ex (d: UiDecl, l: UiLaid, node: i64, avail_w: i64, gap: i64, col_w: i64[], use_placed: i64) -> i64 effects(read,write,alloc,trap)
   gcols_v:vec = d.grid_cols
   gto_v:vec = d.grid_track_off
   gtc_v:vec = d.grid_track_cnt
@@ -36,16 +601,20 @@ fn __ui_resolve_grid_cols (d: UiDecl, l: UiLaid, node: i64, avail_w: i64, gap: i
   tcnt = gtc_v[node]
 
   // Pass 1: measure intrinsic content width per column (reuse col_w[128..191] -> 0 allocs!)
-  for c in 0..ncols; col_w[128 + c] = 0; end
-  ch = fc_v[node]
-  ci = 0
-  while ch >= 0
-    col = ci % ncols
-    if mw_v[ch] > col_w[128 + col]
-      col_w[128 + col] = mw_v[ch]
+  if use_placed != 0
+    __ui_grid_intrinsic_cols_placed d l node ncols gap col_w 128 0
+  else
+    for c in 0..ncols; col_w[128 + c] = 0; end
+    ch = fc_v[node]
+    ci = 0
+    while ch >= 0
+      col = ci % ncols
+      if mw_v[ch] > col_w[128 + col]
+        col_w[128 + col] = mw_v[ch]
+      end
+      ci += 1
+      ch = ns_v[ch]
     end
-    ci += 1
-    ch = ns_v[ch]
   end
 
   // Pass 2: assign FIXED and AUTO tracks, sum FR weights
@@ -92,6 +661,10 @@ fn __ui_resolve_grid_cols (d: UiDecl, l: UiLaid, node: i64, avail_w: i64, gap: i
   return ncols
 end
 
+fn __ui_resolve_grid_cols (d: UiDecl, l: UiLaid, node: i64, avail_w: i64, gap: i64, col_w: i64[]) -> i64 effects(read,write,alloc,trap)
+  return __ui_resolve_grid_cols_ex d l node avail_w gap col_w 0
+end
+
 // Phase 2: Measure (bottom-up) and Arrange (top-down) Decl -> Laid in 1/64 pt fixed-point units.
 fn ui_layout_run (u: Ui) -> i64 effects(read,write,alloc,trap)
   d:UiDecl = u.decl
@@ -101,7 +674,17 @@ fn ui_layout_run (u: Ui) -> i64 effects(read,write,alloc,trap)
   ui_laid_prepare l n
   if n <= 0; return 0; end
 
+  // Lazily allocate CompactCache once on first frame (0 B/frame on all warm frames!)
+  cache:UiLayoutCache = 0
+  if l.cache_disabled == 0
+    if l.cache == 0
+      l.cache = ui_layout_cache_new 1024
+    end
+    cache = l.cache
+  end
+
   dk:vec = d.kind
+  did:vec = d.id
   dpar:vec = d.parent
   dfc:vec = d.first_child
   dns:vec = d.next_sib
@@ -109,7 +692,7 @@ fn ui_layout_run (u: Ui) -> i64 effects(read,write,alloc,trap)
   dwm:vec = d.w_mode; dwv:vec = d.w_val
   dhm:vec = d.h_mode; dhv:vec = d.h_val
   dto:vec = d.text_off; dtl:vec = d.text_len
-  dgc:vec = d.grid_cols; dsy:vec = d.scroll_y
+  dgc:vec = d.grid_cols; dgf:vec = d.grid_flow; dgi:vec = d.grid_item; dsy:vec = d.scroll_y
   dtb:bytes = d.text_buf
   dtp = bytes_ptr dtb
 
@@ -122,6 +705,7 @@ fn ui_layout_run (u: Ui) -> i64 effects(read,write,alloc,trap)
   lmw:vec = l.meas_w; lmh:vec = l.meas_h
   lx:vec = l.x; ly:vec = l.y; lw:vec = l.w; lh:vec = l.h
   lch:vec = l.content_h; lsmy:vec = l.scroll_max_y
+  lsig:vec = l.sub_sig
 
   wh = l.wh_tmp
   col_w = l.col_w_tmp
@@ -137,91 +721,173 @@ fn ui_layout_run (u: Ui) -> i64 effects(read,write,alloc,trap)
     mw = 0
     mh = 0
 
+    // Compute exact structural + style + content signature for CompactCache (G3b)
+    sig = _ui_lc_mix 1469598103934665603 k
+    sig = _ui_lc_mix sig ((dwm[i] << 4) | dhm[i])
+    sig = _ui_lc_mix sig dwv[i]
+    sig = _ui_lc_mix sig dhv[i]
+    sig = _ui_lc_mix sig ((px << 32) ^ py)
+    sig = _ui_lc_mix sig ((gap << 16) ^ st_fs[sid])
+    sig = _ui_lc_mix sig ((st_minw[sid] << 32) ^ st_maxw[sid])
+    sig = _ui_lc_mix sig ((st_minh[sid] << 32) ^ st_maxh[sid])
+
     if k == UI_NODE_TEXT || k == UI_NODE_BUTTON
-      ui_text_measure u.text_vtable (dtp + dto[i]) dtl[i] st_fs[sid] wh
+      tl = dtl[i]
+      th = if tl > 0 then (mem_hash (dtp + dto[i]) tl) else 0 end
+      sig = _ui_lc_mix sig ((u.text_vtable << 8) ^ u.scale_fp)
+      sig = _ui_lc_mix sig ((tl << 32) ^ th)
+      lsig[i] = sig
+      if cache != 0 && (ui_layout_cache_lookup_measure cache did[i] sig (-1) (-1) wh) != 0
+        lmw[i] = wh[0]
+        lmh[i] = wh[1]
+        cache.text_skips = cache.text_skips + 1
+        i -= 1
+        continue
+      end
+      ui_text_measure u.text_vtable (dtp + dto[i]) tl st_fs[sid] wh
       mw = wh[0] + px
       mh = wh[1] + py
+      if dwm[i] == UI_SIZE_FIXED; mw = dwv[i]; end
+      if dhm[i] == UI_SIZE_FIXED; mh = dhv[i]; end
+      lmw[i] = __ui_apply_minmax mw st_minw[sid] st_maxw[sid]
+      lmh[i] = __ui_apply_minmax mh st_minh[sid] st_maxh[sid]
+      if cache != 0
+        ui_layout_cache_store_measure cache did[i] sig (-1) (-1) lmw[i] lmh[i]
+      end
+      i -= 1
+      continue
     elif k == UI_NODE_RECT || k == UI_NODE_SPACER
       mw = px
       mh = py
-    elif k == UI_NODE_COL || k == UI_NODE_SCROLL
-      ch = dfc[i]
-      cnt = 0
-      sum_h = 0
-      max_w = 0
-      while ch >= 0
-        if lmw[ch] > max_w; max_w = lmw[ch]; end
-        sum_h += lmh[ch]
-        cnt += 1
-        ch = dns[ch]
-      end
-      if cnt > 1; sum_h += (cnt - 1) * gap; end
-      mw = max_w + px
-      mh = sum_h + py
-      lch[i] = sum_h
-    elif k == UI_NODE_ROW
-      ch = dfc[i]
-      cnt = 0
-      sum_w = 0
-      max_h = 0
-      while ch >= 0
-        sum_w += lmw[ch]
-        if lmh[ch] > max_h; max_h = lmh[ch]; end
-        cnt += 1
-        ch = dns[ch]
-      end
-      if cnt > 1; sum_w += (cnt - 1) * gap; end
-      mw = sum_w + px
-      mh = max_h + py
-    elif k == UI_NODE_STACK
-      ch = dfc[i]
-      max_w = 0
-      max_h = 0
-      while ch >= 0
-        if lmw[ch] > max_w; max_w = lmw[ch]; end
-        if lmh[ch] > max_h; max_h = lmh[ch]; end
-        ch = dns[ch]
-      end
-      mw = max_w + px
-      mh = max_h + py
-    elif k == UI_NODE_GRID
-      ncols = dgc[i]
-      if ncols <= 0; ncols = 1; end
-      if ncols > 64; ncols = 64; end
-      for c in 0..ncols; col_w[c] = 0; end
-      gto_v:vec = d.grid_track_off; gtc_v:vec = d.grid_track_cnt
-      tk_v:vec = d.track_kind; tv_v:vec = d.track_val
-      toff = gto_v[i]; tcnt = gtc_v[i]
-      for c in 0..ncols
-        if c < tcnt && tk_v[toff + c] == UI_TRACK_FIXED
-          col_w[c] = tv_v[toff + c]
+      lsig[i] = sig
+    elif k == UI_NODE_COL || k == UI_NODE_SCROLL || k == UI_NODE_ROW || k == UI_NODE_STACK || k == UI_NODE_GRID
+      // Mix child signatures (and grid tracks/flow/item placement for GRID)
+      if k == UI_NODE_GRID
+        sig = _ui_lc_mix sig ((dgc[i] << 8) | dgf[i])
+        gto_s:vec = d.grid_track_off; gtc_s:vec = d.grid_track_cnt
+        tk_s:vec = d.track_kind; tv_s:vec = d.track_val
+        ts_off = gto_s[i]; ts_cnt = gtc_s[i]
+        for ti in 0..ts_cnt
+          sig = _ui_lc_mix sig ((tk_s[ts_off + ti] << 48) ^ tv_s[ts_off + ti])
         end
       end
-      ch = dfc[i]
-      ci = 0
-      nrows = 0
-      for r in 0..64; col_w[64 + r] = 0; end
-      while ch >= 0
-        col = ci % ncols
-        row = ci / ncols
-        if row < 64
-          if row + 1 > nrows; nrows = row + 1; end
-          if lmh[ch] > col_w[64 + row]; col_w[64 + row] = lmh[ch]; end
+      ch_s = dfc[i]
+      while ch_s >= 0
+        sig = _ui_lc_mix sig lsig[ch_s]
+        if k == UI_NODE_GRID
+          sig = _ui_lc_mix sig dgi[ch_s]
         end
-        if !(col < tcnt && tk_v[toff + col] == UI_TRACK_FIXED)
-          if lmw[ch] > col_w[col]; col_w[col] = lmw[ch]; end
-        end
-        ci += 1
-        ch = dns[ch]
+        ch_s = dns[ch_s]
       end
-      sum_cw = 0
-      for c in 0..ncols; sum_cw += col_w[c]; end
-      if ncols > 1; sum_cw += (ncols - 1) * gap; end
-      sum_rh = 0
-      for r in 0..nrows; sum_rh += col_w[64 + r]; end
-      if nrows > 1; sum_rh += (nrows - 1) * gap; end
-      mw = sum_cw + px
-      mh = sum_rh + py
+      lsig[i] = sig
+
+      // Check CompactCache final intrinsic slot (-1, -1) for unchanged container subtrees!
+      if cache != 0
+        if (ui_layout_cache_lookup_final cache did[i] sig (-1) (-1) col_w) != 0
+          lmw[i] = col_w[0]
+          lmh[i] = col_w[1]
+          lch[i] = col_w[2]
+          cache.subtree_skips = cache.subtree_skips + 1
+          i -= 1
+          continue
+        end
+      end
+
+      if k == UI_NODE_COL || k == UI_NODE_SCROLL
+        ch = dfc[i]
+        cnt = 0
+        sum_h = 0
+        max_w = 0
+        while ch >= 0
+          if lmw[ch] > max_w; max_w = lmw[ch]; end
+          sum_h += lmh[ch]
+          cnt += 1
+          ch = dns[ch]
+        end
+        if cnt > 1; sum_h += (cnt - 1) * gap; end
+        mw = max_w + px
+        mh = sum_h + py
+        lch[i] = sum_h
+      elif k == UI_NODE_ROW
+        ch = dfc[i]
+        cnt = 0
+        sum_w = 0
+        max_h = 0
+        while ch >= 0
+          sum_w += lmw[ch]
+          if lmh[ch] > max_h; max_h = lmh[ch]; end
+          cnt += 1
+          ch = dns[ch]
+        end
+        if cnt > 1; sum_w += (cnt - 1) * gap; end
+        mw = sum_w + px
+        mh = max_h + py
+      elif k == UI_NODE_STACK
+        ch = dfc[i]
+        max_w = 0
+        max_h = 0
+        while ch >= 0
+          if lmw[ch] > max_w; max_w = lmw[ch]; end
+          if lmh[ch] > max_h; max_h = lmh[ch]; end
+          ch = dns[ch]
+        end
+        mw = max_w + px
+        mh = max_h + py
+      elif k == UI_NODE_GRID
+        ncols = dgc[i]
+        if ncols <= 0; ncols = 1; end
+        if ncols > 64; ncols = 64; end
+        nrows = 0
+        if (__ui_grid_needs_auto_place d i) != 0
+          nrows = __ui_grid_place_children d l i ncols
+          __ui_grid_intrinsic_cols_placed d l i ncols gap col_w 0 1
+          __ui_grid_row_heights_placed l nrows gap col_w
+        else
+          for c in 0..ncols; col_w[c] = 0; end
+          gto_v:vec = d.grid_track_off; gtc_v:vec = d.grid_track_cnt
+          tk_v:vec = d.track_kind; tv_v:vec = d.track_val
+          toff = gto_v[i]; tcnt = gtc_v[i]
+          for c in 0..ncols
+            if c < tcnt && tk_v[toff + c] == UI_TRACK_FIXED
+              col_w[c] = tv_v[toff + c]
+            end
+          end
+          ch = dfc[i]
+          ci = 0
+          for r in 0..64; col_w[64 + r] = 0; end
+          while ch >= 0
+            col = ci % ncols
+            row = ci / ncols
+            if row < 64
+              if row + 1 > nrows; nrows = row + 1; end
+              if lmh[ch] > col_w[64 + row]; col_w[64 + row] = lmh[ch]; end
+            end
+            if !(col < tcnt && tk_v[toff + col] == UI_TRACK_FIXED)
+              if lmw[ch] > col_w[col]; col_w[col] = lmw[ch]; end
+            end
+            ci += 1
+            ch = dns[ch]
+          end
+        end
+        sum_cw = 0
+        for c in 0..ncols; sum_cw += col_w[c]; end
+        if ncols > 1; sum_cw += (ncols - 1) * gap; end
+        sum_rh = 0
+        for r in 0..nrows; sum_rh += col_w[64 + r]; end
+        if nrows > 1; sum_rh += (nrows - 1) * gap; end
+        mw = sum_cw + px
+        mh = sum_rh + py
+      end
+
+      if dwm[i] == UI_SIZE_FIXED; mw = dwv[i]; end
+      if dhm[i] == UI_SIZE_FIXED; mh = dhv[i]; end
+      lmw[i] = __ui_apply_minmax mw st_minw[sid] st_maxw[sid]
+      lmh[i] = __ui_apply_minmax mh st_minh[sid] st_maxh[sid]
+      if cache != 0
+        ui_layout_cache_store_final cache did[i] sig (-1) (-1) lmw[i] lmh[i] lch[i] 0
+      end
+      i -= 1
+      continue
     end
 
     if dwm[i] == UI_SIZE_FIXED; mw = dwv[i]; end
@@ -395,51 +1061,108 @@ fn ui_layout_run (u: Ui) -> i64 effects(read,write,alloc,trap)
       end
 
     elif k == UI_NODE_GRID
-      ncols = __ui_resolve_grid_cols d l i inner_w gap col_w
-      for r in 0..64; col_w[64 + r] = 0; end
-      ch = dfc[i]
-      ci = 0
-      while ch >= 0
-        row = ci / ncols
-        if row < 64 && lmh[ch] > col_w[64 + row]
-          col_w[64 + row] = lmh[ch]
+      if (__ui_grid_needs_auto_place d i) != 0
+        ncols0 = dgc[i]
+        if ncols0 <= 0; ncols0 = 1; end
+        if ncols0 > 64; ncols0 = 64; end
+        nrows_p = __ui_grid_place_children d l i ncols0
+        ncols = __ui_resolve_grid_cols_ex d l i inner_w gap col_w 1
+        __ui_grid_row_heights_placed l nrows_p gap col_w
+        // Precompute column-x [128..191] and row-y [192..256]
+        cx_acc = inner_x
+        for c in 0..ncols
+          col_w[128 + c] = cx_acc
+          cx_acc += col_w[c] + gap
         end
-        ci += 1
-        ch = dns[ch]
-      end
-      // Precompute column-x [128..191] and row-y [192..256] in col_w_tmp (0 allocs!)
-      cx_acc = inner_x
-      for c in 0..ncols
-        col_w[128 + c] = cx_acc
-        cx_acc += col_w[c] + gap
-      end
-      ry_acc = inner_y
-      for r in 0..64
-        col_w[192 + r] = ry_acc
-        ry_acc += col_w[64 + r] + gap
-      end
-      col_w[256] = ry_acc
-      // Place each child into its (col, row) cell in O(1)
-      ch = dfc[i]
-      ci = 0
-      while ch >= 0
-        col = ci % ncols
-        row = ci / ncols
-        cell_x = col_w[128 + col]
-        cell_y = if row < 64 then col_w[192 + row] else col_w[256] end
-        cell_w = col_w[col]
-        cell_h = if row < 64 then col_w[64 + row] else lmh[ch] end
-        csid = dsi[ch]
-        cw = if dwm[ch] == UI_SIZE_HUG || dwm[ch] == UI_SIZE_FIXED then (ui_min_i64 lmw[ch] cell_w) else cell_w end
-        ch_h = if dhm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then cell_h else lmh[ch] end
-        cw = __ui_apply_minmax cw st_minw[csid] st_maxw[csid]
-        ch_h = __ui_apply_minmax ch_h st_minh[csid] st_maxh[csid]
-        lx[ch] = cell_x
-        ly[ch] = cell_y
-        lw[ch] = cw
-        lh[ch] = ch_h
-        ci += 1
-        ch = dns[ch]
+        ry_acc = inner_y
+        for r in 0..64
+          col_w[192 + r] = ry_acc
+          ry_acc += col_w[64 + r] + gap
+        end
+        col_w[256] = ry_acc
+        gp:vec = l.grid_place_tmp
+        gcnt = (vec_len gp) / 5
+        for gi_i in 0..gcnt
+          b = gi_i * 5
+          ch = gp[b]; col = gp[b + 1]; row = gp[b + 2]; cp = gp[b + 3]; rp = gp[b + 4]
+          cell_x = col_w[128 + col]
+          cell_y = if row < 64 then col_w[192 + row] else col_w[256] end
+          cell_w = if cp > 1 then ((cp - 1) * gap) else 0 end
+          for dc in 0..cp
+            if (col + dc) < ncols; cell_w += col_w[col + dc]; end
+          end
+          cell_h = 0
+          if row < 64
+            end_r = ui_min_i64 64 (row + rp)
+            span_r = end_r - row
+            cell_h = if span_r > 1 then ((span_r - 1) * gap) else 0 end
+            for r2 in row..end_r; cell_h += col_w[64 + r2]; end
+          else
+            cell_h = lmh[ch]
+          end
+          csid = dsi[ch]
+          cw = if dwm[ch] == UI_SIZE_HUG || dwm[ch] == UI_SIZE_FIXED then (ui_min_i64 lmw[ch] cell_w) else cell_w end
+          ch_h = if dhm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then cell_h else lmh[ch] end
+          cw = __ui_apply_minmax cw st_minw[csid] st_maxw[csid]
+          ch_h = __ui_apply_minmax ch_h st_minh[csid] st_maxh[csid]
+          cx = cell_x
+          cy = cell_y
+          if ju == UI_JUSTIFY_CENTER && cell_w > cw; cx = cell_x + ((cell_w - cw) / 2);
+          elif ju == UI_JUSTIFY_END && cell_w > cw; cx = cell_x + (cell_w - cw); end
+          if al == UI_ALIGN_CENTER && cell_h > ch_h; cy = cell_y + ((cell_h - ch_h) / 2);
+          elif al == UI_ALIGN_END && cell_h > ch_h; cy = cell_y + (cell_h - ch_h); end
+          lx[ch] = cx
+          ly[ch] = cy
+          lw[ch] = cw
+          lh[ch] = ch_h
+        end
+      else
+        ncols = __ui_resolve_grid_cols d l i inner_w gap col_w
+        for r in 0..64; col_w[64 + r] = 0; end
+        ch = dfc[i]
+        ci = 0
+        while ch >= 0
+          row = ci / ncols
+          if row < 64 && lmh[ch] > col_w[64 + row]
+            col_w[64 + row] = lmh[ch]
+          end
+          ci += 1
+          ch = dns[ch]
+        end
+        // Precompute column-x [128..191] and row-y [192..256] in col_w_tmp (0 allocs!)
+        cx_acc = inner_x
+        for c in 0..ncols
+          col_w[128 + c] = cx_acc
+          cx_acc += col_w[c] + gap
+        end
+        ry_acc = inner_y
+        for r in 0..64
+          col_w[192 + r] = ry_acc
+          ry_acc += col_w[64 + r] + gap
+        end
+        col_w[256] = ry_acc
+        // Place each child into its (col, row) cell in O(1)
+        ch = dfc[i]
+        ci = 0
+        while ch >= 0
+          col = ci % ncols
+          row = ci / ncols
+          cell_x = col_w[128 + col]
+          cell_y = if row < 64 then col_w[192 + row] else col_w[256] end
+          cell_w = col_w[col]
+          cell_h = if row < 64 then col_w[64 + row] else lmh[ch] end
+          csid = dsi[ch]
+          cw = if dwm[ch] == UI_SIZE_HUG || dwm[ch] == UI_SIZE_FIXED then (ui_min_i64 lmw[ch] cell_w) else cell_w end
+          ch_h = if dhm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then cell_h else lmh[ch] end
+          cw = __ui_apply_minmax cw st_minw[csid] st_maxw[csid]
+          ch_h = __ui_apply_minmax ch_h st_minh[csid] st_maxh[csid]
+          lx[ch] = cell_x
+          ly[ch] = cell_y
+          lw[ch] = cw
+          lh[ch] = ch_h
+          ci += 1
+          ch = dns[ch]
+        end
       end
     end
   end

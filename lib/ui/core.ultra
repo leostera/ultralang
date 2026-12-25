@@ -58,6 +58,42 @@ const UI_TRACK_FIXED = 0
 const UI_TRACK_FR    = 1
 const UI_TRACK_AUTO  = 2
 
+const UI_GRID_FLOW_ROW       = 0
+const UI_GRID_FLOW_ROW_DENSE = 1
+const UI_GRID_FLOW_COL       = 2
+const UI_GRID_FLOW_COL_DENSE = 3
+
+// Pack CSS-Grid item placement `(col_start, row_start, col_span, row_span)` into 1 i64.
+// `col_start` / `row_start` are 0-based indices (`< 0` = auto); spans clamp to `1..64`.
+fn ui_grid_item_pack (col_start: i64, row_start: i64, col_span: i64, row_span: i64) -> i64 effects(pure)
+  cs = if col_start >= 0 then (if col_start > 63 then 64 else (col_start + 1) end) else 0 end
+  rs = if row_start >= 0 then (if row_start > 63 then 64 else (row_start + 1) end) else 0 end
+  cp = if col_span > 1 then (if col_span > 64 then 64 else col_span end) else 1 end
+  rp = if row_span > 1 then (if row_span > 64 then 64 else row_span end) else 1 end
+  if cs == 0 && rs == 0 && cp == 1 && rp == 1; return 0; end
+  return cs | (rs << 16) | (cp << 32) | (rp << 48)
+end
+
+fn ui_grid_item_col_start (packed: i64) -> i64 effects(pure)
+  v = packed & 65535
+  return if v > 0 then (v - 1) else (-1) end
+end
+
+fn ui_grid_item_row_start (packed: i64) -> i64 effects(pure)
+  v = (ushr packed 16) & 65535
+  return if v > 0 then (v - 1) else (-1) end
+end
+
+fn ui_grid_item_col_span (packed: i64) -> i64 effects(pure)
+  v = (ushr packed 32) & 65535
+  return if v > 1 then (if v > 64 then 64 else v end) else 1 end
+end
+
+fn ui_grid_item_row_span (packed: i64) -> i64 effects(pure)
+  v = (ushr packed 48) & 65535
+  return if v > 1 then (if v > 64 then 64 else v end) else 1 end
+end
+
 // --- Default pre-allocated slab capacities (zero heap allocs on warm frames) ---
 const UI_INIT_NODES  = 512
 const UI_INIT_STYLES = 256
@@ -536,6 +572,8 @@ struct UiDecl
   msg_tag:        i64
   msg_arg:        i64
   grid_cols:      i64
+  grid_flow:      i64   // vec<i64> (UI_GRID_FLOW_*)
+  grid_item:      i64   // vec<i64> (packed col_start/row_start/col_span/row_span)
   grid_track_off: i64
   grid_track_cnt: i64
   scroll_y:       i64   // 1/64 pt
@@ -558,7 +596,8 @@ fn ui_decl_new () -> UiDecl effects(read,write,alloc)
   d.w_mode = vec_new c; d.w_val = vec_new c; d.h_mode = vec_new c; d.h_val = vec_new c
   d.text_off = vec_new c; d.text_len = vec_new c
   d.msg_tag = vec_new c; d.msg_arg = vec_new c
-  d.grid_cols = vec_new c; d.grid_track_off = vec_new c; d.grid_track_cnt = vec_new c
+  d.grid_cols = vec_new c; d.grid_flow = vec_new c; d.grid_item = vec_new c
+  d.grid_track_off = vec_new c; d.grid_track_cnt = vec_new c
   d.scroll_y = vec_new c
   d.spatial_id = vec_new c
   d.text_buf = bytes_new UI_INIT_TEXT
@@ -577,7 +616,8 @@ fn ui_decl_reset (d: UiDecl) -> i64 effects(read,write)
   vec_clear d.w_mode; vec_clear d.w_val; vec_clear d.h_mode; vec_clear d.h_val
   vec_clear d.text_off; vec_clear d.text_len
   vec_clear d.msg_tag; vec_clear d.msg_arg
-  vec_clear d.grid_cols; vec_clear d.grid_track_off; vec_clear d.grid_track_cnt
+  vec_clear d.grid_cols; vec_clear d.grid_flow; vec_clear d.grid_item
+  vec_clear d.grid_track_off; vec_clear d.grid_track_cnt
   vec_clear d.scroll_y
   vec_clear d.spatial_id
   bytes_clear d.text_buf
@@ -587,18 +627,23 @@ end
 
 // --- Phase 2: Laid SoA Slab ---
 struct UiLaid
-  count:        i64
-  cap:          i64
-  meas_w:       i64   // vec<i64> (1/64 pt)
-  meas_h:       i64
-  x:            i64
-  y:            i64
-  w:            i64
-  h:            i64
-  content_h:    i64
-  scroll_max_y: i64
-  wh_tmp:       i64[] // reusable 2-element scratch (0 per-frame heap allocs!)
-  col_w_tmp:    i64[] // reusable 64-element grid scratch (0 per-frame heap allocs!)
+  count:          i64
+  cap:            i64
+  meas_w:         i64   // vec<i64> (1/64 pt)
+  meas_h:         i64
+  x:              i64
+  y:              i64
+  w:              i64
+  h:              i64
+  content_h:      i64
+  scroll_max_y:   i64
+  sub_sig:        i64   // vec<i64> per-node subtree signature for CompactCache (G3b)
+  wh_tmp:         i64[] // reusable 2-element scratch (0 per-frame heap allocs!)
+  col_w_tmp:      i64[] // reusable grid scratch (0 per-frame heap allocs!)
+  grid_occ_tmp:   i64[] // reusable 64-row occupancy bitmask for Grid auto-placement (G3c)
+  grid_place_tmp: i64   // vec<i64> reusable per-child placed (col,row,cspan,rspan) scratch (G3c)
+  cache:          i64   // UiLayoutCache handle (G3b, lazy init once; 0 B/frame warm)
+  cache_disabled: i64   // 0=enabled (default), 1=bypass CompactCache
 end
 
 fn ui_laid_new () -> UiLaid effects(read,write,alloc)
@@ -609,8 +654,13 @@ fn ui_laid_new () -> UiLaid effects(read,write,alloc)
   l.meas_w = vec_new c; l.meas_h = vec_new c
   l.x = vec_new c; l.y = vec_new c; l.w = vec_new c; l.h = vec_new c
   l.content_h = vec_new c; l.scroll_max_y = vec_new c
+  l.sub_sig = vec_new c
   l.wh_tmp = array i64 2
   l.col_w_tmp = array i64 258
+  l.grid_occ_tmp = array i64 64
+  l.grid_place_tmp = vec_new 128
+  l.cache = 0
+  l.cache_disabled = 0
   return l
 end
 
@@ -618,10 +668,12 @@ fn ui_laid_prepare (l: UiLaid, n: i64) -> i64 effects(read,write,alloc)
   vec_clear l.meas_w; vec_clear l.meas_h
   vec_clear l.x; vec_clear l.y; vec_clear l.w; vec_clear l.h
   vec_clear l.content_h; vec_clear l.scroll_max_y
+  vec_clear l.sub_sig
   for i in 0..n
     vec_push l.meas_w 0; vec_push l.meas_h 0
     vec_push l.x 0; vec_push l.y 0; vec_push l.w 0; vec_push l.h 0
     vec_push l.content_h 0; vec_push l.scroll_max_y 0
+    vec_push l.sub_sig 0
   end
   l.count = n
   return 0
@@ -702,6 +754,8 @@ struct UiMemoCache
   n_msg_tag:   i64
   n_msg_arg:   i64
   n_grid_cols: i64
+  n_grid_flow: i64
+  n_grid_item: i64
   n_scroll_y:  i64
   n_spatial_id: i64
   text_buf:    i64   // bytes
@@ -732,7 +786,8 @@ fn ui_memo_new () -> UiMemoCache effects(read,write,alloc)
   m.n_w_mode = vec_new nc; m.n_w_val = vec_new nc; m.n_h_mode = vec_new nc; m.n_h_val = vec_new nc
   m.n_text_off = vec_new nc; m.n_text_len = vec_new nc
   m.n_msg_tag = vec_new nc; m.n_msg_arg = vec_new nc
-  m.n_grid_cols = vec_new nc; m.n_scroll_y = vec_new nc; m.n_spatial_id = vec_new nc
+  m.n_grid_cols = vec_new nc; m.n_grid_flow = vec_new nc; m.n_grid_item = vec_new nc
+  m.n_scroll_y = vec_new nc; m.n_spatial_id = vec_new nc
   m.text_buf = bytes_new UI_INIT_TEXT
   m.styles = ui_style_table_new
   m.tmp_style = ui_style_new
@@ -969,6 +1024,8 @@ fn ui_core_push_node (u: Ui, kind: i64, id: i64, style_id: i64, w_mode: i64, w_v
   vec_push d.msg_tag msg_tag
   vec_push d.msg_arg msg_arg
   vec_push d.grid_cols 0
+  vec_push d.grid_flow 0
+  vec_push d.grid_item 0
   vec_push d.grid_track_off 0
   vec_push d.grid_track_cnt 0
   vec_push d.scroll_y 0
@@ -1038,7 +1095,8 @@ fn ui_begin_memo (u: Ui, key_p: i64, key_l: i64, rev: i64) -> i64 effects(read,w
       nwm:vec = m.n_w_mode; nwv:vec = m.n_w_val; nhm:vec = m.n_h_mode; nhv:vec = m.n_h_val
       nto:vec = m.n_text_off; ntl:vec = m.n_text_len
       nmt:vec = m.n_msg_tag; nma:vec = m.n_msg_arg
-      ngc:vec = m.n_grid_cols; nsy:vec = m.n_scroll_y; nsp:vec = m.n_spatial_id
+      ngc:vec = m.n_grid_cols; ngf:vec = m.n_grid_flow; ngi:vec = m.n_grid_item
+      nsy:vec = m.n_scroll_y; nsp:vec = m.n_spatial_id
       mtb:bytes = m.text_buf
       mtp = bytes_ptr mtb
       mst:UiStyleTable = m.styles
@@ -1050,13 +1108,13 @@ fn ui_begin_memo (u: Ui, key_p: i64, key_l: i64, rev: i64) -> i64 effects(read,w
         fsid = ui_core_intern_style u mts
         if pr < 0
           ni = ui_core_push_node u nk[ci] nid[ci] fsid nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
-          gc_v:vec = d.grid_cols; sy_v:vec = d.scroll_y; sp_v:vec = d.spatial_id
-          gc_v[ni] = ngc[ci]; sy_v[ni] = nsy[ci]; sp_v[ni] = nsp[ci]
+          gc_v:vec = d.grid_cols; gf_v:vec = d.grid_flow; gi_v:vec = d.grid_item; sy_v:vec = d.scroll_y; sp_v:vec = d.spatial_id
+          gc_v[ni] = ngc[ci]; gf_v[ni] = ngf[ci]; gi_v[ni] = ngi[ci]; sy_v[ni] = nsy[ci]; sp_v[ni] = nsp[ci]
         else
           vec_push u.parent_stk (base_decl + pr)
           ni = ui_core_push_node u nk[ci] nid[ci] fsid nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
-          gc_v:vec = d.grid_cols; sy_v:vec = d.scroll_y; sp_v:vec = d.spatial_id
-          gc_v[ni] = ngc[ci]; sy_v[ni] = nsy[ci]; sp_v[ni] = nsp[ci]
+          gc_v:vec = d.grid_cols; gf_v:vec = d.grid_flow; gi_v:vec = d.grid_item; sy_v:vec = d.scroll_y; sp_v:vec = d.spatial_id
+          gc_v[ni] = ngc[ci]; gf_v[ni] = ngf[ci]; gi_v[ni] = ngi[ci]; sy_v[ni] = nsy[ci]; sp_v[ni] = nsp[ci]
           vec_pop u.parent_stk
         end
       end
@@ -1107,7 +1165,7 @@ fn ui_end_memo (u: Ui) -> i64 effects(read,write,alloc)
   dk:vec = d.kind; did:vec = d.id; dpar:vec = d.parent; dsi:vec = d.style_id
   dwm:vec = d.w_mode; dwv:vec = d.w_val; dhm:vec = d.h_mode; dhv:vec = d.h_val
   dto:vec = d.text_off; dtl:vec = d.text_len; dsp:vec = d.spatial_id; dmt:vec = d.msg_tag; dma:vec = d.msg_arg
-  dgc:vec = d.grid_cols; dsy:vec = d.scroll_y; dsp:vec = d.spatial_id
+  dgc:vec = d.grid_cols; dgf:vec = d.grid_flow; dgi:vec = d.grid_item; dsy:vec = d.scroll_y; dsp:vec = d.spatial_id
   dtb:bytes = d.text_buf
   dtp = bytes_ptr dtb
   mtb:bytes = m.text_buf
@@ -1133,7 +1191,8 @@ fn ui_end_memo (u: Ui) -> i64 effects(read,write,alloc)
     vec_push m.n_h_mode dhm[di]; vec_push m.n_h_val dhv[di]
     vec_push m.n_text_off mtoff; vec_push m.n_text_len tl
     vec_push m.n_msg_tag dmt[di]; vec_push m.n_msg_arg dma[di]
-    vec_push m.n_grid_cols dgc[di]; vec_push m.n_scroll_y dsy[di]; vec_push m.n_spatial_id dsp[di]
+    vec_push m.n_grid_cols dgc[di]; vec_push m.n_grid_flow dgf[di]; vec_push m.n_grid_item dgi[di]
+    vec_push m.n_scroll_y dsy[di]; vec_push m.n_spatial_id dsp[di]
   end
   m.n_count = off + cnt
 

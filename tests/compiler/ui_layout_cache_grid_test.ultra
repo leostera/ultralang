@@ -1,0 +1,386 @@
+// G3b + G3c tests:
+// - Per-node 9+1 slot Layout `CompactCache` (`UiLayoutCache`): 9 Taffy measure
+//   constraint buckets + 1 final slot, selective subtree/text skipping, O(1)
+//   invalidation, bit-exact parity vs uncached layout, and 0 B/frame warm.
+// - CSS-Grid auto-placement & spanning: explicit `(col, row)`, `col_span` &
+//   `row_span`, 64x64 occupancy bitmask collision avoidance, spanning intrinsic
+//   deficit distribution, sparse vs dense row-major & column-major auto-flow,
+//   memoization replay, and 0 B/frame steady-state.
+
+use ui/core
+use ui/ui
+use ui/layout
+
+fn _lg_build_dashboard (u: Ui, title_p: i64, title_l: i64, pad_pt: i64) -> i64 effects(read,write,alloc)
+  st_root = ui_style_new
+  st_root.pad_t = ui_pt pad_pt; st_root.pad_b = ui_pt pad_pt
+  st_root.pad_l = ui_pt pad_pt; st_root.pad_r = ui_pt pad_pt
+  st_root.gap = ui_pt 8
+  sid_root = ui_core_intern_style u st_root
+
+  st_card = ui_style_new
+  st_card.pad_t = ui_pt 6; st_card.pad_b = ui_pt 6
+  st_card.pad_l = ui_pt 8; st_card.pad_r = ui_pt 8
+  st_card.gap = ui_pt 4
+  st_card.bg = ui_rgb 34 40 52
+  sid_card = ui_core_intern_style u st_card
+
+  st_txt = ui_style_new
+  st_txt.text_color = ui_rgb 240 244 250
+  sid_txt = ui_core_intern_style u st_txt
+
+  ui_col_begin u "root" 4 sid_root UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_row_begin u "hdr" 3 sid_card UI_SIZE_FILL 0 UI_SIZE_HUG 0
+      _ = ui_text u "title" 5 sid_txt title_p title_l
+      _ = ui_spacer u UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 1)
+      _ = ui_button u "btn_ok" 6 sid_card "Apply" 5 1 1
+    ui_row_end u
+
+    g = ui_grid_begin u "grid" 4 sid_root UI_SIZE_FILL 0 UI_SIZE_HUG 0 3
+    ui_grid_track u g UI_TRACK_FIXED (ui_pt 100)
+    ui_grid_track u g UI_TRACK_FR 1
+    ui_grid_track u g UI_TRACK_FIXED (ui_pt 80)
+      banner = ui_col_begin u "banner" 6 sid_card UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 36)
+        _ = ui_text u "btxt" 4 sid_txt "Overview Banner" 15
+      ui_col_end u
+      _ = ui_grid_item_span u banner 3 1
+
+      side = ui_col_begin u "side" 4 sid_card UI_SIZE_FILL 0 UI_SIZE_FILL 0
+        _ = ui_text u "s1" 2 sid_txt "Nav A" 5
+        _ = ui_text u "s2" 2 sid_txt "Nav B" 5
+      ui_col_end u
+      _ = ui_grid_item_place u side 0 1 1 2
+
+      hero = ui_col_begin u "hero" 4 sid_card UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 60)
+        _ = ui_text u "htxt" 4 sid_txt "Main Workspace" 14
+      ui_col_end u
+      _ = ui_grid_item_span u hero 2 1
+
+      _ = ui_rect u "f1" 2 sid_card UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 40)
+      _ = ui_rect u "f2" 2 sid_card UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 40)
+    ui_grid_end u
+
+    ui_col_begin u "unchanged" 9 sid_card UI_SIZE_FILL 0 UI_SIZE_HUG 0
+      for i in 0..8
+        ui_id_push_index u i
+        _ = ui_text u "item" 4 sid_txt "Stable Row Label" 16
+        ui_id_pop u
+      end
+    ui_col_end u
+  ui_col_end u
+  return 0
+end
+
+test ui_compact_cache_9_measure_and_final_slots
+  c = ui_layout_cache_new 64
+  wh = array i64 2
+  f4 = array i64 4
+  nid = 123456789
+  sig = 987654321
+
+  // All 9 Taffy measure constraint buckets {-1, 0, >0} x {-1, 0, >0} coexist independently!
+  vals = array i64 3
+  vals[0] = -1; vals[1] = 0; vals[2] = ui_pt 320
+  for iw in 0..3
+    for ih in 0..3
+      aw = vals[iw]; ah = vals[ih]
+      slot = ui_layout_cache_measure_slot aw ah
+      assert_eq slot (iw * 3 + ih)
+      assert_eq (ui_layout_cache_lookup_measure c nid sig aw ah wh) 0
+      _ = ui_layout_cache_store_measure c nid sig aw ah (1000 + slot) (2000 + slot)
+    end
+  end
+  for iw in 0..3
+    for ih in 0..3
+      aw = vals[iw]; ah = vals[ih]
+      slot = iw * 3 + ih
+      assert_eq (ui_layout_cache_lookup_measure c nid sig aw ah wh) 1
+      assert_eq wh[0] (1000 + slot)
+      assert_eq wh[1] (2000 + slot)
+    end
+  end
+
+  // Final-layout slot coexists with all 9 measure slots
+  assert_eq (ui_layout_cache_lookup_final c nid sig (ui_pt 640) (ui_pt 480) f4) 0
+  _ = ui_layout_cache_store_final c nid sig (ui_pt 640) (ui_pt 480) (ui_pt 600) (ui_pt 420) (ui_pt 900) (ui_pt 480)
+  assert_eq (ui_layout_cache_lookup_final c nid sig (ui_pt 640) (ui_pt 480) f4) 1
+  assert_eq f4[0] (ui_pt 600)
+  assert_eq f4[1] (ui_pt 420)
+  assert_eq f4[2] (ui_pt 900)
+  assert_eq f4[3] (ui_pt 480)
+
+  // Signature change invalidates stale measure & final slots atomically
+  assert_eq (ui_layout_cache_lookup_measure c nid (sig + 1) (-1) (-1) wh) 0
+  assert_eq (ui_layout_cache_lookup_final c nid (sig + 1) (ui_pt 640) (ui_pt 480) f4) 0
+
+  // Per-node invalidation
+  assert_eq (ui_layout_cache_invalidate_node c nid) 1
+  assert_eq (ui_layout_cache_lookup_measure c nid sig (-1) (-1) wh) 0
+
+  // O(1) bulk clear & bounded eviction under >cap keys (0 allocs)
+  for k in 1..200
+    _ = ui_layout_cache_store_measure c k (k * 31) (-1) (-1) k (k * 2)
+  end
+  assert c.evictions > 0
+  _ = ui_layout_cache_clear c
+  assert_eq (ui_layout_cache_lookup_measure c 199 (199 * 31) (-1) (-1) wh) 0
+end
+
+test ui_compact_cache_text_and_subtree_skip_with_bit_exact_parity
+  u_cached = ui_new 640 480
+  u_ref    = ui_new 640 480
+  _ = ui_layout_cache_set_enabled u_ref 0
+
+  // Frame 0 (cold): populate cache
+  _ = ui_core_begin_frame u_cached 640 480
+  _ = _lg_build_dashboard u_cached "Dashboard v1" 12 10
+  n0 = ui_layout_run u_cached
+  assert n0 > 15
+
+  c = ui_layout_cache_get u_cached
+  assert c != 0
+  assert c.stores > 10
+
+  // Frame 1 (warm identical): 100% cache hit on text & subtrees, 0 misses, 0 warm allocs!
+  _ = ui_layout_cache_reset_stats c
+  _ = ui_core_begin_frame u_cached 640 480
+  _ = _lg_build_dashboard u_cached "Dashboard v1" 12 10
+  n1 = ui_layout_run u_cached
+  assert_eq n1 n0
+  assert_eq u_cached.frame_allocs 0
+  assert_eq c.misses 0
+  assert c.text_skips >= 10
+  assert c.subtree_skips >= 5
+
+  // Run uncached reference and assert bit-exact geometry parity for EVERY node!
+  _ = ui_core_begin_frame u_ref 640 480
+  _ = _lg_build_dashboard u_ref "Dashboard v1" 12 10
+  nr = ui_layout_run u_ref
+  assert_eq n1 nr
+  lc:UiLaid = u_cached.laid
+  lr:UiLaid = u_ref.laid
+  cx:vec = lc.x; cy:vec = lc.y; cw:vec = lc.w; ch:vec = lc.h; cmw:vec = lc.meas_w; cmh:vec = lc.meas_h
+  rx:vec = lr.x; ry:vec = lr.y; rw:vec = lr.w; rh:vec = lr.h; rmw:vec = lr.meas_w; rmh:vec = lr.meas_h
+  for i in 0..nr
+    assert_eq cx[i] rx[i]
+    assert_eq cy[i] ry[i]
+    assert_eq cw[i] rw[i]
+    assert_eq ch[i] rh[i]
+    assert_eq cmw[i] rmw[i]
+    assert_eq cmh[i] rmh[i]
+  end
+
+  // Frame 2 (edit ONLY title text): unchanged sibling subtree & leaves still hit!
+  _ = ui_layout_cache_reset_stats c
+  _ = ui_core_begin_frame u_cached 640 480
+  _ = _lg_build_dashboard u_cached "Dashboard Version Two Longer" 28 10
+  _ = ui_layout_run u_cached
+  assert c.text_skips >= 10
+  assert c.subtree_skips >= 4
+  assert c.misses >= 1
+
+  _ = ui_core_begin_frame u_ref 640 480
+  _ = _lg_build_dashboard u_ref "Dashboard Version Two Longer" 28 10
+  _ = ui_layout_run u_ref
+  for i in 0..nr
+    assert_eq cx[i] rx[i]
+    assert_eq cy[i] ry[i]
+    assert_eq cw[i] rw[i]
+    assert_eq ch[i] rh[i]
+  end
+
+  // Frame 3 (mutate padding style): cache invalidates affected nodes & stays bit-exact!
+  _ = ui_core_begin_frame u_cached 640 480
+  _ = _lg_build_dashboard u_cached "Dashboard Version Two Longer" 28 18
+  _ = ui_layout_run u_cached
+  _ = ui_core_begin_frame u_ref 640 480
+  _ = _lg_build_dashboard u_ref "Dashboard Version Two Longer" 28 18
+  _ = ui_layout_run u_ref
+  for i in 0..nr
+    assert_eq cx[i] rx[i]
+    assert_eq cy[i] ry[i]
+    assert_eq cw[i] rw[i]
+    assert_eq ch[i] rh[i]
+  end
+end
+
+test ui_grid_explicit_placement_and_col_row_spanning
+  u = ui_new 400 300
+  st = ui_style_new
+  st.gap = ui_pt 10
+  st0 = ui_style_new
+
+  _ = ui_core_begin_frame u 400 300
+  sid = ui_core_intern_style u st
+  sid0 = ui_core_intern_style u st0
+  // 3 cols: FIXED 100pt, FR 1 (= 200pt), FIXED 80pt; gaps = 2*10 = 20pt -> 100+200+80+20 = 400pt
+  g = ui_grid_begin u "dash" 4 sid UI_SIZE_FIXED (ui_pt 400) UI_SIZE_HUG 0 3
+  ui_grid_track u g UI_TRACK_FIXED (ui_pt 100)
+  ui_grid_track u g UI_TRACK_FR 1
+  ui_grid_track u g UI_TRACK_FIXED (ui_pt 80)
+
+    // Header spans all 3 columns: x=0, y=0, w=400, h=40
+    hdr = ui_rect u "hdr" 3 sid0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 40)
+    _ = ui_grid_item_span u hdr 3 1
+
+    // Sidebar explicitly placed at (col=0, row=1), spans 2 rows (rows 1 & 2)
+    side = ui_rect u "side" 4 sid0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    _ = ui_grid_item_place u side 0 1 1 2
+
+    // Hero auto-placed -> skips (0,1), lands at (col=1, row=1), spans 2 cols (col 1 + col 2)
+    hero = ui_rect u "hero" 4 sid0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 60)
+    _ = ui_grid_item_span u hero 2 1
+
+    // Footer A & B auto-placed -> skip (0,2) occupied by sidebar! Land at (1,2) & (2,2)!
+    fa = ui_rect u "fa" 2 sid0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 50)
+    fb = ui_rect u "fb" 2 sid0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 30)
+  ui_grid_end u
+
+  _ = ui_layout_run u
+  l:UiLaid = u.laid
+  lx:vec = l.x; ly:vec = l.y; lw:vec = l.w; lh:vec = l.h
+
+  // Header: x=0, y=0, w=400, h=40
+  assert_eq lx[hdr] 0
+  assert_eq ly[hdr] 0
+  assert_eq lw[hdr] (ui_pt 400)
+  assert_eq lh[hdr] (ui_pt 40)
+
+  // Hero: col 1..2 -> x=110, y=50, w=200+10+80=290, h=60
+  assert_eq lx[hero] (ui_pt 110)
+  assert_eq ly[hero] (ui_pt 50)
+  assert_eq lw[hero] (ui_pt 290)
+  assert_eq lh[hero] (ui_pt 60)
+
+  // Footer A: (1,2) -> x=110, y=50+60+10=120, w=200, h=50
+  assert_eq lx[fa] (ui_pt 110)
+  assert_eq ly[fa] (ui_pt 120)
+  assert_eq lw[fa] (ui_pt 200)
+  assert_eq lh[fa] (ui_pt 50)
+
+  // Footer B: (2,2) -> x=110+200+10=320, y=120, w=80, h=30
+  assert_eq lx[fb] (ui_pt 320)
+  assert_eq ly[fb] (ui_pt 120)
+  assert_eq lw[fb] (ui_pt 80)
+  assert_eq lh[fb] (ui_pt 30)
+
+  // Sidebar: (0,1..2) -> x=0, y=50, w=100, h=60+10+50=120!
+  assert_eq lx[side] 0
+  assert_eq ly[side] (ui_pt 50)
+  assert_eq lw[side] (ui_pt 100)
+  assert_eq lh[side] (ui_pt 120)
+
+  // Grid HUG height = 40 + 10 + 60 + 10 + 50 = 170pt!
+  assert_eq lh[g] (ui_pt 170)
+
+  // Spanning intrinsic width & height deficit distribution on AUTO tracks!
+  _ = ui_core_begin_frame u 400 300
+  sid = ui_core_intern_style u st
+  sid0 = ui_core_intern_style u st0
+  g2 = ui_grid_begin u "auto_span" 9 sid UI_SIZE_HUG 0 UI_SIZE_HUG 0 2
+  ui_grid_track u g2 UI_TRACK_AUTO 0
+  ui_grid_track u g2 UI_TRACK_AUTO 0
+    // Single-col items are 40pt each; 2-col spanning item is 150pt -> deficit = 150 - (40+10+40) = 60pt -> +30pt per col -> 70pt each!
+    c0 = ui_rect u "c0" 2 sid0 UI_SIZE_FIXED (ui_pt 40) UI_SIZE_FIXED (ui_pt 20)
+    c1 = ui_rect u "c1" 2 sid0 UI_SIZE_FIXED (ui_pt 40) UI_SIZE_FIXED (ui_pt 20)
+    wide = ui_rect u "wide" 4 sid0 UI_SIZE_FIXED (ui_pt 150) UI_SIZE_FIXED (ui_pt 20)
+    _ = ui_grid_item_span u wide 2 1
+  ui_grid_end u
+  _ = ui_layout_run u
+  assert_eq lw[g2] (ui_pt 150)
+  assert_eq lx[c1] (ui_pt 80)
+  assert_eq lw[wide] (ui_pt 150)
+end
+
+test ui_grid_auto_flow_sparse_dense_col_major_and_memo
+  u = ui_new 300 300
+  st = ui_style_new
+
+  // Case 1: Sparse row-major (default) -> 1x1 item C does NOT backfill (2,0) gap!
+  _ = ui_core_begin_frame u 300 300
+  sid = ui_core_intern_style u st
+  g1 = ui_grid_begin u "sp" 2 sid UI_SIZE_FIXED (ui_pt 300) UI_SIZE_HUG 0 3
+  _ = ui_grid_set_flow u g1 UI_GRID_FLOW_ROW
+    a1 = ui_rect u "a" 1 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20); _ = ui_grid_item_span u a1 2 1
+    b1 = ui_rect u "b" 1 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20); _ = ui_grid_item_span u b1 2 1
+    c1 = ui_rect u "c" 1 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+  ui_grid_end u
+  _ = ui_layout_run u
+  l:UiLaid = u.laid
+  lx:vec = l.x; ly:vec = l.y
+  assert_eq lx[a1] 0;           assert_eq ly[a1] 0
+  assert_eq lx[b1] 0;           assert_eq ly[b1] (ui_pt 20)
+  assert_eq lx[c1] (ui_pt 200); assert_eq ly[c1] (ui_pt 20)
+
+  // Case 2: Dense row-major -> 1x1 item C BACKFILLS (col=2, row=0)!
+  _ = ui_core_begin_frame u 300 300
+  sid = ui_core_intern_style u st
+  g2 = ui_grid_begin u "dn" 2 sid UI_SIZE_FIXED (ui_pt 300) UI_SIZE_HUG 0 3
+  _ = ui_grid_set_flow u g2 UI_GRID_FLOW_ROW_DENSE
+    a2 = ui_rect u "a" 1 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20); _ = ui_grid_item_span u a2 2 1
+    b2 = ui_rect u "b" 1 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20); _ = ui_grid_item_span u b2 2 1
+    c2 = ui_rect u "c" 1 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+  ui_grid_end u
+  _ = ui_layout_run u
+  assert_eq lx[a2] 0;           assert_eq ly[a2] 0
+  assert_eq lx[b2] 0;           assert_eq ly[b2] (ui_pt 20)
+  assert_eq lx[c2] (ui_pt 200); assert_eq ly[c2] 0
+
+  // Case 3: Column-major flow -> fills column 0 top-to-bottom before column 1!
+  _ = ui_core_begin_frame u 300 300
+  sid = ui_core_intern_style u st
+  g3 = ui_grid_begin u "cm" 2 sid UI_SIZE_FIXED (ui_pt 300) UI_SIZE_HUG 0 3
+  _ = ui_grid_set_flow u g3 UI_GRID_FLOW_COL
+    m0 = ui_rect u "m0" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+    m1 = ui_rect u "m1" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+    m2 = ui_rect u "m2" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+    m3 = ui_rect u "m3" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+    m4 = ui_rect u "m4" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+    m5 = ui_rect u "m5" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+  ui_grid_end u
+  _ = ui_layout_run u
+  assert_eq lx[m0] 0;           assert_eq ly[m0] 0
+  assert_eq lx[m1] 0;           assert_eq ly[m1] (ui_pt 20)
+  assert_eq lx[m2] (ui_pt 100); assert_eq ly[m2] 0
+  assert_eq lx[m3] (ui_pt 100); assert_eq ly[m3] (ui_pt 20)
+  assert_eq lx[m4] (ui_pt 200); assert_eq ly[m4] 0
+  assert_eq lx[m5] (ui_pt 200); assert_eq ly[m5] (ui_pt 20)
+
+  // Case 4: UiMemoCache preserves grid_flow & grid_item placement/spanning!
+  for frame in 0..2
+    _ = ui_core_begin_frame u 300 300
+    sid = ui_core_intern_style u st
+    if (ui_begin_memo u "memo_grid" 9 1) != 0
+      gm = ui_grid_begin u "mg" 2 sid UI_SIZE_FIXED (ui_pt 300) UI_SIZE_HUG 0 3
+      _ = ui_grid_set_flow u gm UI_GRID_FLOW_ROW_DENSE
+        ma = ui_rect u "ma" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20); _ = ui_grid_item_span u ma 2 1
+        mb = ui_rect u "mb" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20); _ = ui_grid_item_span u mb 2 1
+        mc = ui_rect u "mc" 2 sid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+      ui_grid_end u
+      ui_end_memo u
+    end
+    _ = ui_layout_run u
+    assert_eq lx[3] (ui_pt 200)
+    assert_eq ly[3] 0
+  end
+end
+
+test ui_layout_cache_and_spanning_grid_zero_alloc_steady_state
+  u = ui_new 640 480
+  _ = ui_core_begin_frame u 640 480
+  _ = _lg_build_dashboard u "Steady State" 12 10
+  _ = ui_layout_run u
+
+  c = ui_layout_cache_get u
+  _ = ui_layout_cache_reset_stats c
+
+  for f in 0..200
+    _ = ui_core_begin_frame u 640 480
+    _ = _lg_build_dashboard u "Steady State" 12 10
+    _ = ui_layout_run u
+    assert_eq u.frame_allocs 0
+  end
+  assert_eq c.misses 0
+  assert c.text_skips >= 2000
+  assert c.subtree_skips >= 1000
+end
