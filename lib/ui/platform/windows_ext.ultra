@@ -20,20 +20,25 @@ use ui/platform/macos
 use ui/platform/windows
 
 // ---- Win32 Menu & Accelerator Flags ----
-const _MF_BYCOMMAND  = 0x0000
-const _MF_ENABLED    = 0x0000
-const _MF_STRING     = 0x0000
-const _MF_GRAYED     = 0x0001
-const _MF_DISABLED   = 0x0002
-const _MF_UNCHECKED  = 0x0000
-const _MF_CHECKED    = 0x0008
-const _MF_POPUP      = 0x0010
-const _MF_SEPARATOR  = 0x0800
-const _FVIRTKEY      = 0x01
-const _FSHIFT        = 0x04
-const _FCONTROL      = 0x08
-const _FALT          = 0x10
-const _IDI_APP       = 32512
+const _MF_BYCOMMAND     = 0x0000
+const _MF_ENABLED       = 0x0000
+const _MF_STRING        = 0x0000
+const _MF_GRAYED        = 0x0001
+const _MF_DISABLED      = 0x0002
+const _MF_UNCHECKED     = 0x0000
+const _MF_CHECKED       = 0x0008
+const _MF_POPUP         = 0x0010
+const _MF_BYPOSITION    = 0x0400
+const _MF_SEPARATOR     = 0x0800
+const _TPM_LEFTALIGN    = 0x0000
+const _TPM_TOPALIGN     = 0x0000
+const _TPM_RIGHTBUTTON  = 0x0002
+const _TPM_RETURNCMD    = 0x0100
+const _FVIRTKEY         = 0x01
+const _FSHIFT           = 0x04
+const _FCONTROL         = 0x08
+const _FALT             = 0x10
+const _IDI_APP          = 32512
 
 // ---- IMM32 Constants ----
 const _GCS_COMPSTR     = 0x0008
@@ -139,6 +144,10 @@ struct UiWinExt
   fn_CreateAccelTableW:      i64
   fn_DestroyAccelTable:      i64
   fn_LoadIconW:              i64
+  fn_TrackPopupMenuEx:       i64
+  fn_ClientToScreen:         i64
+  fn_GetMenuItemCount:       i64
+  fn_GetMenuStringW:         i64
   // IMM32 APIs (imm32.dll)
   fn_ImmGetContext:          i64
   fn_ImmReleaseContext:      i64
@@ -182,6 +191,10 @@ fn ui_win_ext_open () -> UiWinExt effects(read,write,alloc,io)
   e.fn_CreateAccelTableW  = dl_sym(hu, "CreateAcceleratorTableW")
   e.fn_DestroyAccelTable  = dl_sym(hu, "DestroyAcceleratorTable")
   e.fn_LoadIconW          = dl_sym(hu, "LoadIconW")
+  e.fn_TrackPopupMenuEx   = dl_sym(hu, "TrackPopupMenuEx")
+  e.fn_ClientToScreen     = dl_sym(hu, "ClientToScreen")
+  e.fn_GetMenuItemCount   = dl_sym(hu, "GetMenuItemCount")
+  e.fn_GetMenuStringW     = dl_sym(hu, "GetMenuStringW")
 
   e.fn_ImmGetContext         = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmGetContext") else 0 end
   e.fn_ImmReleaseContext     = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmReleaseContext") else 0 end
@@ -330,6 +343,67 @@ fn ui_win_menu_destroy_accel (e:UiWinExt, w:UiWinWindow) -> i64 effects(read,wri
   rc = ffi_call(e.fn_DestroyAccelTable, w.haccel)
   w.haccel = 0
   return rc
+end
+
+// Build a standalone live Win32 popup `HMENU` from `m` (caller destroys via `ui_win_menu_destroy`).
+fn ui_win_menu_build_popup (e:UiWinExt, m:UiNativeMenu) -> i64 effects(read,write,alloc,io)
+  if e == 0 || m == 0 || e.fn_CreatePopupMenu == 0; return 0; end
+  hpop = ffi_call(e.fn_CreatePopupMenu)
+  if hpop == 0; return 0; end
+  __uiwext_populate_menu e hpop m
+  return hpop
+end
+
+// Query item count of a live Win32 `HMENU` (`GetMenuItemCount`).
+fn ui_win_menu_item_count (e:UiWinExt, hmenu:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || e.fn_GetMenuItemCount == 0; return -1; end
+  return ((ffi_call(e.fn_GetMenuItemCount, hmenu)) << 32) >> 32
+end
+
+// Query `MF_*` flags of item `idx` by position (`GetMenuState(hmenu, idx, MF_BYPOSITION)`).
+fn ui_win_menu_item_state (e:UiWinExt, hmenu:i64, idx:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || idx < 0 || e.fn_GetMenuState == 0; return -1; end
+  return (ffi_call(e.fn_GetMenuState, hmenu, idx, _MF_BYPOSITION)) & 0xFFFFFFFF
+end
+
+// Read UTF-8 label of item `idx` by position (`GetMenuStringW(..., MF_BYPOSITION)`).
+fn ui_win_menu_item_text (e:UiWinExt, hmenu:i64, idx:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || idx < 0 || out == 0 || e.fn_GetMenuStringW == 0; return -1; end
+  bytes_clear out
+  w16p = bytes_ptr e.w16_tmp
+  u8p  = bytes_ptr e.u8_tmp
+  n_u16 = (ffi_call(e.fn_GetMenuStringW, hmenu, idx, w16p, 512, _MF_BYPOSITION)) & 0xFFFFFFFF
+  if n_u16 == 0; return 0; end
+  n8 = ui_win_utf16le_to_utf8 w16p n_u16 u8p 1024
+  if n8 <= 0; return 0; end
+  bytes_push out u8p n8
+  return n8
+end
+
+// Show `m` as a synchronous native Win32 context menu at client coordinates `(x, y)` via
+// `ClientToScreen` + `TrackPopupMenuEx(..., TPM_RETURNCMD | TPM_RIGHTBUTTON)`.
+// Returns the chosen item's command `tag` (> 0), or `0` if cancelled / unsupported.
+fn ui_win_menu_popup (e:UiWinExt, w:UiWinWindow, m:UiNativeMenu, x:i64, y:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || m == 0 || e.fn_TrackPopupMenuEx == 0; return 0; end
+  hpop = ui_win_menu_build_popup e m
+  if hpop == 0; return 0; end
+  sx = x
+  sy = y
+  if e.fn_ClientToScreen != 0
+    pt = bytes_new 8
+    for i in 0..8; bytes_push_u8 pt 0; end
+    ptp = bytes_ptr pt
+    ptr_write_i32 ptp 0 x
+    ptr_write_i32 ptp 4 y
+    if ((ffi_call(e.fn_ClientToScreen, w.hwnd, ptp)) & 0xFFFFFFFF) != 0
+      sx = ptr_read_i32 ptp 0
+      sy = ptr_read_i32 ptp 4
+    end
+  end
+  flags = _TPM_LEFTALIGN | _TPM_TOPALIGN | _TPM_RETURNCMD | _TPM_RIGHTBUTTON
+  cmd = (ffi_call(e.fn_TrackPopupMenuEx, hpop, flags, sx, sy, w.hwnd, 0)) & 0xFFFFFFFF
+  ui_win_menu_destroy e hpop
+  return cmd
 end
 
 // ---- 2. IMM32 Input Method Editor (IME) ----

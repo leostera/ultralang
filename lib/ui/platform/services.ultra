@@ -1,0 +1,454 @@
+// UltraLang UI Toolkit: Unified Cross-OS Desktop Services Facade (`ui/platform/services`, RFD0033 M4)
+//
+// Single portable API across macOS, Windows, Linux, and deterministic Mock/Headless/Wasm:
+//   - Open external URL (strict `https://` / `http://` / `mailto:` allowlist on all OSes)
+//   - Reveal file in Finder / Explorer / Linux file manager
+//   - Native Open / Save file dialogs (`NSOpenPanel`/`NSSavePanel`, `comdlg32`, Mock)
+//   - Desktop notifications (`UNUserNotificationCenter`, `Shell_NotifyIconW`, `libnotify`, Mock)
+//   - OS Credential Store (macOS Keychain, Windows Credential Manager, Linux `libsecret`, in-memory fallback)
+//   - Clipboard PNG (`NSPasteboard`, Win32 `"PNG"` format, Mock)
+//   - Native Popup Context Menus (`NSMenu popUpMenuPositioningItem:`, Win32 `TrackPopupMenuEx`, Mock)
+//
+// 100% pure UltraLang (`ext:0`), wasm32-compilable & fail-closed on unsupported hosts.
+
+use ui/menu
+use ui/platform/macos
+use ui/platform/macos_ext
+use ui/platform/desktop
+use ui/platform/windows
+use ui/platform/windows_ext
+use ui/platform/windows_desktop
+use ui/platform/linux
+use ui/platform/linux_desktop
+
+const UI_SVC_BACKEND_NONE    = 0
+const UI_SVC_BACKEND_MACOS   = 1
+const UI_SVC_BACKEND_LINUX   = 2
+const UI_SVC_BACKEND_WINDOWS = 3
+const UI_SVC_BACKEND_MOCK    = 4
+
+const UI_SVC_OK              = 0
+const UI_SVC_ERR_INVALID     = -1
+const UI_SVC_ERR_UNSUPPORTED = -2
+const UI_SVC_ERR_FAILED      = -3
+const UI_SVC_ERR_CANCELLED   = -4
+
+struct UiDesktopServices
+  backend:          i64 // UI_SVC_BACKEND_*
+  app_name:         bytes
+  // Live OS handles (only populated for the active backend)
+  mac_plat:         UiMacPlatform
+  mac_owns_plat:    i64
+  mac_pb:           i64
+  win_dsk:          UiWinDesktopCtx
+  win_ext:          UiWinExt
+  linux_notify:     UiLinuxNotifyCtx
+  linux_secret:     UiLinuxSecretCtx
+  // Portable / fallback credential store (Keychain on macOS, memory on Mock/fallback)
+  cred_store:       UiCredStore
+  // Deterministic mock recording state (when backend == UI_SVC_BACKEND_MOCK)
+  mock_urls:        vec   // vec<bytes>
+  mock_reveals:     vec   // vec<bytes>
+  mock_notifs:      vec   // vec<bytes> ("title|body")
+  mock_clip_png:    bytes
+  mock_open_path:   bytes // canned reply for open file dialog
+  mock_save_path:   bytes // canned reply for save file dialog
+  mock_popup_tag:   i64   // canned tag returned by popup context menu
+  mock_popup_cnt:   i64
+  mock_last_popup_x: f64
+  mock_last_popup_y: f64
+end
+
+// Strict cross-OS external URL allowlist: accepts `https://`, `http://`, `mailto:` only;
+// fails closed on empty input, control characters (< 0x20 / 0x7F), or other schemes.
+fn ui_services_url_allowed (url_p: i64, url_l: i64) -> i64 effects(read)
+  return ui_win_desktop_url_allowed url_p url_l
+end
+
+fn __usvc_has_ctrl (p: i64, n: i64) -> i64 effects(read)
+  if p == 0 || n <= 0; return 1; end
+  for i in 0..n
+    ch = ptr_read_u8 p i
+    if ch < 0x20 || ch == 0x7F; return 1; end
+  end
+  return 0
+end
+
+fn __usvc_new_base (backend: i64, app_p: i64, app_l: i64) -> UiDesktopServices effects(read,write,alloc)
+  s = alloc UiDesktopServices
+  s.backend           = backend
+  s.app_name          = bytes_new (if app_l > 0 then app_l else 9 end)
+  if app_p != 0 && app_l > 0
+    bytes_push s.app_name app_p app_l
+  else
+    bytes_push s.app_name "UltraLang" 9
+  end
+  s.mac_plat          = 0
+  s.mac_owns_plat     = 0
+  s.mac_pb            = 0
+  s.win_dsk           = 0
+  s.win_ext           = 0
+  s.linux_notify      = 0
+  s.linux_secret      = 0
+  s.cred_store        = ui_cred_store_new
+  s.mock_urls         = vec_new 4
+  s.mock_reveals      = vec_new 4
+  s.mock_notifs       = vec_new 4
+  s.mock_clip_png     = bytes_new 0
+  s.mock_open_path    = bytes_new 0
+  s.mock_save_path    = bytes_new 0
+  s.mock_popup_tag    = 0
+  s.mock_popup_cnt    = 0
+  s.mock_last_popup_x = 0.0
+  s.mock_last_popup_y = 0.0
+  return s
+end
+
+// Create a deterministic in-memory mock `UiDesktopServices` for headless CI and unit tests.
+fn ui_services_open_mock () -> UiDesktopServices effects(read,write,alloc)
+  return __usvc_new_base UI_SVC_BACKEND_MOCK "MockApp" 7
+end
+
+// Auto-detect and open the active host OS desktop services backend (macOS / Windows / Linux).
+// Falls back cleanly to `UI_SVC_BACKEND_NONE` on Wasm or headless hosts without OS libraries.
+fn ui_services_open (app_p: i64, app_l: i64) -> UiDesktopServices effects(read,write,alloc,io)
+  // 1. macOS Cocoa / Keychain / NSWorkspace
+  if (ui_macos_available) != 0
+    mp = ui_macos_open
+    if mp != 0
+      s = __usvc_new_base UI_SVC_BACKEND_MACOS app_p app_l
+      s.mac_plat      = mp
+      s.mac_owns_plat = 1
+      s.cred_store    = ui_cred_store_new_keychain mp
+      return s
+    end
+  end
+
+  // 2. Windows Win32 (`shell32` / `comdlg32` / `advapi32` / `user32`)
+  wd = ui_win_desktop_open
+  if wd != 0
+    s = __usvc_new_base UI_SVC_BACKEND_WINDOWS app_p app_l
+    s.win_dsk = wd
+    s.win_ext = ui_win_ext_open
+    return s
+  end
+
+  // 3. Linux (`libnotify` / `libsecret` / `xdg-open`)
+  ln = ui_linux_notify_open (if app_p != 0 && app_l > 0 then app_p else "UltraLang" end) (if app_p != 0 && app_l > 0 then app_l else 9 end)
+  ls = ui_linux_secret_open
+  if ln != 0 || ls != 0 || (ui_linux_available) != 0
+    s = __usvc_new_base UI_SVC_BACKEND_LINUX app_p app_l
+    s.linux_notify = ln
+    s.linux_secret = ls
+    return s
+  end
+
+  return __usvc_new_base UI_SVC_BACKEND_NONE app_p app_l
+end
+
+// Wrap an existing `UiMacPlatform` without taking ownership (avoids duplicate AppKit opens).
+fn ui_services_attach_macos (mp: UiMacPlatform, app_p: i64, app_l: i64) -> UiDesktopServices effects(read,write,alloc,io)
+  if mp == 0; return __usvc_new_base UI_SVC_BACKEND_NONE app_p app_l; end
+  s = __usvc_new_base UI_SVC_BACKEND_MACOS app_p app_l
+  s.mac_plat      = mp
+  s.mac_owns_plat = 0
+  s.cred_store    = ui_cred_store_new_keychain mp
+  return s
+end
+
+fn ui_services_backend (s: UiDesktopServices) -> i64 effects(read)
+  if s == 0; return UI_SVC_BACKEND_NONE; end
+  return s.backend
+end
+
+fn ui_services_close (s: UiDesktopServices) -> i64 effects(read,write,alloc,io)
+  if s == 0; return 0; end
+  if s.cred_store != 0
+    ui_cred_store_close s.cred_store
+    s.cred_store = 0
+  end
+  if s.mac_plat != 0 && s.mac_owns_plat != 0
+    ui_macos_close s.mac_plat
+    s.mac_plat = 0
+    s.mac_owns_plat = 0
+  end
+  if s.win_dsk != 0
+    ui_win_desktop_close s.win_dsk
+    s.win_dsk = 0
+  end
+  if s.linux_notify != 0
+    ui_linux_notify_close s.linux_notify
+    s.linux_notify = 0
+  end
+  if s.linux_secret != 0
+    ui_linux_secret_close s.linux_secret
+    s.linux_secret = 0
+  end
+  s.backend = UI_SVC_BACKEND_NONE
+  return 1
+end
+
+// ---- 1. Open External URL & Reveal File ----
+
+fn ui_services_open_url (s: UiDesktopServices, url_p: i64, url_l: i64) -> i64 effects(read,write,alloc,io)
+  if s == 0 || (ui_services_url_allowed url_p url_l) == 0; return UI_SVC_ERR_INVALID; end
+  if s.backend == UI_SVC_BACKEND_MOCK
+    ub = bytes_new url_l
+    bytes_push ub url_p url_l
+    vec_push s.mock_urls ub
+    return UI_SVC_OK
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0
+    rc = ui_desktop_open_url s.mac_plat url_p url_l
+    return if rc == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    rc = ui_win_desktop_open_url s.win_dsk url_p url_l
+    return if rc == UI_WDSK_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_LINUX
+    rc = ui_linux_open_url url_p url_l
+    return if rc == UI_LDSK_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  end
+  return UI_SVC_ERR_UNSUPPORTED
+end
+
+fn ui_services_reveal_file (s: UiDesktopServices, path_p: i64, path_l: i64) -> i64 effects(read,write,alloc,io)
+  if s == 0 || (__usvc_has_ctrl path_p path_l) != 0; return UI_SVC_ERR_INVALID; end
+  if s.backend == UI_SVC_BACKEND_MOCK
+    pb = bytes_new path_l
+    bytes_push pb path_p path_l
+    vec_push s.mock_reveals pb
+    return UI_SVC_OK
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0
+    rc = ui_desktop_reveal_file s.mac_plat path_p path_l
+    return if rc == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    rc = ui_win_desktop_reveal_file s.win_dsk path_p path_l
+    return if rc == UI_WDSK_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_LINUX
+    rc = ui_linux_reveal_file path_p path_l
+    return if rc == UI_LDSK_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  end
+  return UI_SVC_ERR_UNSUPPORTED
+end
+
+// ---- 2. Desktop Notifications ----
+
+fn ui_services_notify (s: UiDesktopServices, win_handle: i64, id_p: i64, id_l: i64, title_p: i64, title_l: i64, body_p: i64, body_l: i64) -> i64 effects(read,write,alloc,io)
+  if s == 0 || title_p == 0 || title_l <= 0; return UI_SVC_ERR_INVALID; end
+  if s.backend == UI_SVC_BACKEND_MOCK
+    nb = bytes_new (title_l + body_l + 2)
+    bytes_push nb title_p title_l
+    bytes_push_u8 nb '|'
+    if body_p != 0 && body_l > 0; bytes_push nb body_p body_l; end
+    vec_push s.mock_notifs nb
+    return UI_SVC_OK
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0
+    n = ui_notification_new id_p id_l title_p title_l body_p body_l
+    rc = ui_macos_notify_post s.mac_plat n
+    return if rc == UI_NOTIFY_OK_UN || rc == UI_NOTIFY_OK_NS then UI_SVC_OK else UI_SVC_ERR_UNSUPPORTED end
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_ext != 0 && win_handle != 0
+    ww:UiWinWindow = win_handle
+    rc = ui_win_notify_toast s.win_ext ww 1 title_p title_l body_p body_l
+    return if rc == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_LINUX && s.linux_notify != 0
+    n = ui_notification_new id_p id_l title_p title_l body_p body_l
+    rc = ui_linux_notify_send_spec s.linux_notify n
+    return if rc == UI_LDSK_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  end
+  return UI_SVC_ERR_UNSUPPORTED
+end
+
+// ---- 3. OS Credential Storage (Keychain / WinCred / libsecret / In-Memory Fallback) ----
+
+fn ui_services_cred_set (s: UiDesktopServices, svc_p: i64, svc_l: i64, acc_p: i64, acc_l: i64, sec_p: i64, sec_l: i64) -> i64 effects(read,write,alloc,io)
+  if s == 0 || svc_p == 0 || svc_l <= 0 || acc_p == 0 || acc_l <= 0; return UI_SVC_ERR_INVALID; end
+  if s.backend == UI_SVC_BACKEND_MOCK || s.backend == UI_SVC_BACKEND_NONE
+    rc = ui_cred_store_set s.cred_store svc_p svc_l acc_p acc_l sec_p sec_l
+    return if rc == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_MACOS
+    rc = ui_cred_set_io s.cred_store svc_p svc_l acc_p acc_l sec_p sec_l
+    return if rc == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    rc = ui_win_cred_set s.win_dsk svc_p svc_l acc_p acc_l sec_p sec_l
+    if rc == UI_WDSK_OK; return UI_SVC_OK; end
+    // Graceful fallback to process store if running in headless Session 0 (ERROR_NO_SUCH_LOGON_SESSION)
+    return if (ui_cred_store_set s.cred_store svc_p svc_l acc_p acc_l sec_p sec_l) == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_LINUX
+    rc = ui_linux_cred_store_set s.cred_store s.linux_secret svc_p svc_l acc_p acc_l sec_p sec_l
+    return if rc == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  end
+  return UI_SVC_ERR_UNSUPPORTED
+end
+
+fn ui_services_cred_get (s: UiDesktopServices, svc_p: i64, svc_l: i64, acc_p: i64, acc_l: i64, out: bytes) -> i64 effects(read,write,alloc,io)
+  if s == 0 || out == 0 || svc_p == 0 || svc_l <= 0 || acc_p == 0 || acc_l <= 0; return -1; end
+  if s.backend == UI_SVC_BACKEND_MOCK || s.backend == UI_SVC_BACKEND_NONE
+    return ui_cred_store_get s.cred_store svc_p svc_l acc_p acc_l out
+  elif s.backend == UI_SVC_BACKEND_MACOS
+    return ui_cred_get_io s.cred_store svc_p svc_l acc_p acc_l out
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    rc = ui_win_cred_get s.win_dsk svc_p svc_l acc_p acc_l out
+    if rc == UI_WDSK_OK; return bytes_len out; end
+    return ui_cred_store_get s.cred_store svc_p svc_l acc_p acc_l out
+  elif s.backend == UI_SVC_BACKEND_LINUX
+    return ui_linux_cred_store_get s.cred_store s.linux_secret svc_p svc_l acc_p acc_l out
+  end
+  return -1
+end
+
+fn ui_services_cred_delete (s: UiDesktopServices, svc_p: i64, svc_l: i64, acc_p: i64, acc_l: i64) -> i64 effects(read,write,alloc,io)
+  if s == 0 || svc_p == 0 || svc_l <= 0 || acc_p == 0 || acc_l <= 0; return 0; end
+  if s.backend == UI_SVC_BACKEND_MOCK || s.backend == UI_SVC_BACKEND_NONE
+    return ui_cred_store_delete s.cred_store svc_p svc_l acc_p acc_l
+  elif s.backend == UI_SVC_BACKEND_MACOS
+    return ui_cred_delete_io s.cred_store svc_p svc_l acc_p acc_l
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    r0 = ui_win_cred_delete s.win_dsk svc_p svc_l acc_p acc_l
+    r1 = ui_cred_store_delete s.cred_store svc_p svc_l acc_p acc_l
+    return if r0 == UI_WDSK_OK || r1 != 0 then 1 else 0 end
+  elif s.backend == UI_SVC_BACKEND_LINUX
+    return ui_linux_cred_store_delete s.cred_store s.linux_secret svc_p svc_l acc_p acc_l
+  end
+  return 0
+end
+
+// ---- 4. Clipboard PNG ----
+
+fn ui_services_clipboard_set_png (s: UiDesktopServices, png_b: bytes) -> i64 effects(read,write,alloc,io)
+  if s == 0 || png_b == 0 || (bytes_len png_b) == 0; return UI_SVC_ERR_INVALID; end
+  if s.backend == UI_SVC_BACKEND_MOCK
+    bytes_clear s.mock_clip_png
+    bytes_push s.mock_clip_png (bytes_ptr png_b) (bytes_len png_b)
+    return UI_SVC_OK
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0
+    pb = s.mac_pb
+    if pb == 0
+      pb = ui_macos_pasteboard_named s.mac_plat "Apple CFPasteboard general" 26
+    end
+    rc = ui_desktop_pasteboard_set_png s.mac_plat pb png_b
+    return if rc == UI_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    rc = ui_win_clipboard_set_png s.win_dsk png_b
+    return if rc == UI_WDSK_OK then UI_SVC_OK else UI_SVC_ERR_FAILED end
+  end
+  return UI_SVC_ERR_UNSUPPORTED
+end
+
+fn ui_services_clipboard_get_png (s: UiDesktopServices, out: bytes) -> i64 effects(read,write,alloc,io)
+  if s == 0 || out == 0; return -1; end
+  bytes_clear out
+  if s.backend == UI_SVC_BACKEND_MOCK
+    n = bytes_len s.mock_clip_png
+    if n > 0; bytes_push out (bytes_ptr s.mock_clip_png) n; end
+    return n
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0
+    pb = s.mac_pb
+    if pb == 0
+      pb = ui_macos_pasteboard_named s.mac_plat "Apple CFPasteboard general" 26
+    end
+    return ui_desktop_pasteboard_get_png s.mac_plat pb out
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    rc = ui_win_clipboard_get_png s.win_dsk out
+    return if rc == UI_WDSK_OK then (bytes_len out) else -1 end
+  end
+  return -1
+end
+
+// ---- 5. Native File Open / Save Dialogs ----
+
+fn ui_services_open_file_dialog (s: UiDesktopServices, win_handle: i64, title_p: i64, title_l: i64, desc_p: i64, desc_l: i64, pat_p: i64, pat_l: i64, out_path: bytes) -> i64 effects(read,write,alloc,io)
+  if s == 0 || out_path == 0; return UI_SVC_ERR_INVALID; end
+  bytes_clear out_path
+  if s.backend == UI_SVC_BACKEND_MOCK
+    n = bytes_len s.mock_open_path
+    if n <= 0; return UI_SVC_ERR_CANCELLED; end
+    bytes_push out_path (bytes_ptr s.mock_open_path) n
+    return UI_SVC_OK
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    hwnd = 0
+    if win_handle != 0
+      ww:UiWinWindow = win_handle
+      hwnd = ww.hwnd
+    end
+    rc = ui_win_desktop_open_file_dialog s.win_dsk hwnd title_p title_l desc_p desc_l pat_p pat_l out_path
+    return if rc == UI_WDSK_OK then UI_SVC_OK elif rc == UI_WDSK_CANCELLED then UI_SVC_ERR_CANCELLED else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0
+    p:UiMacPlatform = s.mac_plat
+    sp = ui_file_dialog_spec_new title_p title_l
+    panel = ui_desktop_build_open_panel p sp
+    if panel == 0; return UI_SVC_ERR_UNSUPPORTED; end
+    ms = p.fn_msg_send
+    rs = p.fn_reg_sel
+    resp = ffi_call(ms, panel, (ffi_call(rs, "runModal")))
+    if resp != 1; return UI_SVC_ERR_CANCELLED; end
+    url = ffi_call(ms, panel, (ffi_call(rs, "URL")))
+    if url == 0; return UI_SVC_ERR_CANCELLED; end
+    ns_path = ffi_call(ms, url, (ffi_call(rs, "path")))
+    if ns_path == 0; return UI_SVC_ERR_CANCELLED; end
+    cptr = ffi_call(ms, ns_path, (ffi_call(rs, "UTF8String")))
+    if cptr == 0; return UI_SVC_ERR_CANCELLED; end
+    n = str_len cptr
+    if n > 0; bytes_push out_path cptr n; end
+    return UI_SVC_OK
+  end
+  return UI_SVC_ERR_UNSUPPORTED
+end
+
+fn ui_services_save_file_dialog (s: UiDesktopServices, win_handle: i64, title_p: i64, title_l: i64, desc_p: i64, desc_l: i64, pat_p: i64, pat_l: i64, def_p: i64, def_l: i64, out_path: bytes) -> i64 effects(read,write,alloc,io)
+  if s == 0 || out_path == 0; return UI_SVC_ERR_INVALID; end
+  bytes_clear out_path
+  if s.backend == UI_SVC_BACKEND_MOCK
+    n = bytes_len s.mock_save_path
+    if n <= 0; return UI_SVC_ERR_CANCELLED; end
+    bytes_push out_path (bytes_ptr s.mock_save_path) n
+    return UI_SVC_OK
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_dsk != 0
+    hwnd = 0
+    if win_handle != 0
+      ww:UiWinWindow = win_handle
+      hwnd = ww.hwnd
+    end
+    rc = ui_win_desktop_save_file_dialog s.win_dsk hwnd title_p title_l desc_p desc_l pat_p pat_l def_p def_l out_path
+    return if rc == UI_WDSK_OK then UI_SVC_OK elif rc == UI_WDSK_CANCELLED then UI_SVC_ERR_CANCELLED else UI_SVC_ERR_FAILED end
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0
+    p:UiMacPlatform = s.mac_plat
+    sp = ui_file_dialog_spec_new title_p title_l
+    if def_p != 0 && def_l > 0; bytes_push sp.default_name def_p def_l; end
+    panel = ui_desktop_build_save_panel p sp
+    if panel == 0; return UI_SVC_ERR_UNSUPPORTED; end
+    ms = p.fn_msg_send
+    rs = p.fn_reg_sel
+    resp = ffi_call(ms, panel, (ffi_call(rs, "runModal")))
+    if resp != 1; return UI_SVC_ERR_CANCELLED; end
+    url = ffi_call(ms, panel, (ffi_call(rs, "URL")))
+    if url == 0; return UI_SVC_ERR_CANCELLED; end
+    ns_path = ffi_call(ms, url, (ffi_call(rs, "path")))
+    if ns_path == 0; return UI_SVC_ERR_CANCELLED; end
+    cptr = ffi_call(ms, ns_path, (ffi_call(rs, "UTF8String")))
+    if cptr == 0; return UI_SVC_ERR_CANCELLED; end
+    n = str_len cptr
+    if n > 0; bytes_push out_path cptr n; end
+    return UI_SVC_OK
+  end
+  return UI_SVC_ERR_UNSUPPORTED
+end
+
+// ---- 6. Native Context Popup Menu ----
+
+// Show `menu` as a native context popup menu at `(x, y)` relative to `win_handle`.
+// Returns the chosen item's action `tag` (> 0), or `0` if dismissed / unsupported.
+fn ui_services_popup_context_menu (s: UiDesktopServices, win_handle: i64, menu: UiNativeMenu, x: f64, y: f64) -> i64 effects(read,write,alloc,io,state)
+  if s == 0 || menu == 0; return 0; end
+  if s.backend == UI_SVC_BACKEND_MOCK
+    s.mock_popup_cnt    = s.mock_popup_cnt + 1
+    s.mock_last_popup_x = x
+    s.mock_last_popup_y = y
+    return s.mock_popup_tag
+  elif s.backend == UI_SVC_BACKEND_MACOS && s.mac_plat != 0 && win_handle != 0
+    mw:UiMacWindow = win_handle
+    return ui_macos_menu_popup s.mac_plat mw menu x y
+  elif s.backend == UI_SVC_BACKEND_WINDOWS && s.win_ext != 0 && win_handle != 0
+    ww:UiWinWindow = win_handle
+    return ui_win_menu_popup s.win_ext ww menu (i64_from_f64 x) (i64_from_f64 y)
+  end
+  return 0
+end
