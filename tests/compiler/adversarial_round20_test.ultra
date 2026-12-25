@@ -1,0 +1,179 @@
+// Adversarial Round 20 regression & stress tests:
+// 1. 882b17e riscv32_bare.ultra: ESP32-C3 RTC_CNTL Super-WDT offsets SWD_WPROTECT(+0xB0) & SWD_CONF(+0xAC)
+// 2. 062f631 tidy_passes.ultra: null-narrow fails closed when inner cond references guarded ptr?
+// 3. 062f631 tidy_passes.ultra: result-idiom fails closed on non-literal/effectful defaults in unwrap_or
+// 4. 062f631 tidy_passes.ultra: unused-local preserves trapping indexing, volatile MMIO reads, ptr_read_*, const_get
+// 5. 062f631 tidy_passes.ultra: unused-use preserves live imports of `reg` and `_`-prefixed symbols
+// 6. Standing rotation: f64/f32 NaN/Inf/subnormal/-0.0, map delete+reinsert+grow, mem_copy/mem_eq
+
+use compiler/ir
+use compiler/boards
+use compiler/riscv32_bare
+use cli/tidy_passes
+
+fn __r20_has (b:bytes, sub, sub_l) -> i64 effects(read)
+  return if (mem_find (bytes_ptr b) (bytes_len b) sub sub_l) >= 0 then 1 else 0 end
+end
+
+fn __r20_sw_imm (insn) -> i64 effects(pure)
+  imm = (((insn >> 25) & 0x7F) << 5) | ((insn >> 7) & 0x1F)
+  return if (imm & 0x800) != 0 then (imm - 4096) else imm end
+end
+
+fn __r20_fcmp64 (a: f64, b: f64) -> i64 effects(pure)
+  r = 0
+  if a == b; r = r | 1; end
+  if a != b; r = r | 2; end
+  if a < b;  r = r | 4; end
+  if a <= b; r = r | 8; end
+  if a > b;  r = r | 16; end
+  if a >= b; r = r | 32; end
+  return r
+end
+
+fn __r20_fcmp32 (a: f32, b: f32) -> i64 effects(pure)
+  r = 0
+  if a == b; r = r | 1; end
+  if a != b; r = r | 2; end
+  if a < b;  r = r | 4; end
+  if a <= b; r = r | 8; end
+  if a > b;  r = r | 16; end
+  if a >= b; r = r | 32; end
+  return r
+end
+
+test r20_esp32c3_swd_wprotect_and_conf_offsets
+  src = "fn main () -> i64 effects(pure)\n  return 0\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  elf = bytes_new 4096
+  err = bytes_new 128
+  assert_eq (ultra_emit_riscv32_board u (BOARD_ESP32_C3) elf err) 1
+  // Locate PT_LOAD file offset from ELF32 header (`e_phoff` @ 28, first Phdr `p_offset` @ +4)
+  ep = bytes_ptr elf
+  phoff = ptr_read_u32 ep 28
+  p_off = ptr_read_u32 ep (phoff + 4)
+  p_sz = ptr_read_u32 ep (phoff + 16)
+  // Scan _start prologue for `sw rs2, imm(t0)` (opcode=0x23, funct3=2, rs1=5)
+  saw_b0_unlock = 0
+  saw_ac_disable = 0
+  saw_b0_relock = 0
+  saw_bad_a4 = 0
+  off = 0
+  lim = if p_sz < 160 then p_sz else 160 end
+  while off + 4 <= lim
+    insn = ptr_read_u32 ep (p_off + off)
+    opc = insn & 0x7F
+    f3 = (insn >> 12) & 7
+    rs1 = (insn >> 15) & 31
+    rs2 = (insn >> 20) & 31
+    if opc == 0x23 && f3 == 2 && rs1 == 5
+      imm = __r20_sw_imm insn
+      if imm == 0xB0 && rs2 == 7; saw_b0_unlock += 1; end
+      if imm == 0xAC && rs2 == 7; saw_ac_disable += 1; end
+      if imm == 0xB0 && rs2 == 0; saw_b0_relock += 1; end
+      if imm == 0xA4; saw_bad_a4 += 1; end
+    end
+    off += 4
+  end
+  assert_eq saw_b0_unlock 1
+  assert_eq saw_ac_disable 1
+  assert_eq saw_b0_relock 1
+  assert_eq saw_bad_a4 0
+
+test r20_tidy_null_narrow_preserves_inner_ptr_deref
+  src = bytes_new 256
+  s = "fn f (p: ptr? i64, x: i64, flag: i64) -> i64 effects(read)\n  if p != 0\n    if p[0] == x\n      return 1\n    end\n  end\n  if p != 0\n    if flag != 0\n      return p[0]\n    end\n  end\n  return 0\nend\n"
+  bytes_push src s (str_len s)
+  r:TidyResult = tidy_source "t.ultra" 7 "lib" 3 src (TIDY_P_NULL_NARROW) 0 1
+  // Inner `if p[0] == x` MUST NOT collapse into `if p != 0 && p[0] == x` (unnarrowed!)
+  assert_eq (__r20_has r.out_src "if p != 0 && p[0] == x" 22) 0
+  assert_eq (__r20_has r.out_src "if p[0] == x" 12) 1
+  // Inner `if flag != 0` DOES NOT mention `p`, so it STILL collapses cleanly
+  assert_eq (__r20_has r.out_src "if p != 0 && flag != 0" 22) 1
+  // Output must actually compile!
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr r.out_src) (bytes_len r.out_src)) 1
+
+test r20_tidy_result_idiom_fail_closed_on_non_literal_default
+  src = bytes_new 512
+  s = "fn side_eff () -> i64 effects(pure)\n  return 99\nend\nfn f1 (r: Option<i64>) -> i64 effects(read)\n  match r\n    Some(v) => return v\n    None => return side_eff()\n  end\nend\nfn f2 (r: Option<i64>, x: i64) -> i64 effects(read, trap)\n  match r\n    Some(v) => return v\n    None => return 10 / x\n  end\nend\nfn f3 (r: Option<i64>) -> i64 effects(read)\n  match r\n    Some(v) => return v\n    None => return -1\n  end\nend\n"
+  bytes_push src s (str_len s)
+  r:TidyResult = tidy_source "t.ultra" 7 "lib" 3 src (TIDY_P_RESULT_IDIOM) 0 1
+  // Effectful/trapping defaults MUST stay lazy match arms
+  assert_eq (__r20_has r.out_src "unwrap_or(side_eff" 18) 0
+  assert_eq (__r20_has r.out_src "unwrap_or(10 / x" 16) 0
+  assert_eq (__r20_has r.out_src "None => return side_eff()" 25) 1
+  // Pure literal default `-1` STILL simplifies
+  assert_eq (__r20_has r.out_src "return r.unwrap_or(-1)" 22) 1
+
+test r20_tidy_unused_local_preserves_traps_and_volatile_mmio
+  src = bytes_new 512
+  s = "const TBL = [1, 2, 3]\nstruct FakeMmio\n  status: u32 volatile @ 0\nend\nfn f (v: vec, m: FakeMmio, a: i64) -> i64 effects(read, trap)\n  t1 = v[999]\n  t2 = m.status\n  t3 = ptr_read_u32 a 0\n  t4 = const_get TBL a\n  dead = a + 1\n  return a\nend\n"
+  bytes_push src s (str_len s)
+  r:TidyResult = tidy_source "t.ultra" 7 "lib" 3 src (TIDY_P_UNUSED_LOCAL) 0 1
+  assert_eq (__r20_has r.out_src "t1 = v[999]" 11) 1
+  assert_eq (__r20_has r.out_src "t2 = m.status" 13) 1
+  assert_eq (__r20_has r.out_src "t3 = ptr_read_u32 a 0" 21) 1
+  assert_eq (__r20_has r.out_src "t4 = const_get TBL a" 20) 1
+  assert_eq (__r20_has r.out_src "dead = a + 1" 12) 0
+
+test r20_tidy_unused_use_preserves_reg_and_underscore_exports
+  mp = "/tmp/ultra_r20_mod_exports.ultra"
+  cp = "/tmp/ultra_r20_consumer.ultra"
+  msrc = "reg r20_ctr 42\nfn __r20_helper () -> i64 effects(pure)\n  return 7\nend\nfn pub_unused () -> i64 effects(pure)\n  return 1\nend\n"
+  assert ((file_write mp (str_len mp) msrc (str_len msrc)) >= 0)
+  csrc = bytes_new 256
+  cs = "use \"./ultra_r20_mod_exports\"\nfn main () -> i64 effects(read, state)\n  return (reg_get r20_ctr) + (__r20_helper())\nend\n"
+  bytes_push csrc cs (str_len cs)
+  r:TidyResult = tidy_source cp (str_len cp) "lib" 3 csrc (TIDY_P_UNUSED_USE) 0 1
+  assert_eq (__r20_has r.out_src "use \"./ultra_r20_mod_exports\"" 29) 1
+
+test r20_float_nan_subnormal_map_tombstone_stress
+  z = 0.0
+  nz = f64_from_bits (-9223372036854775808)
+  inf = 1.0 / z
+  ninf = (0.0 - 1.0) / z
+  nan = z / z
+  sub = f64_from_bits 1
+  nsub = f64_from_bits (-9223372036854775807)
+  assert_eq (__r20_fcmp64 nan nan) 2
+  assert_eq (__r20_fcmp64 nan 1.0) 2
+  assert_eq (__r20_fcmp64 1.0 nan) 2
+  assert_eq (__r20_fcmp64 z nz) 41
+  assert_eq (__r20_fcmp64 sub z) 50
+  assert_eq (__r20_fcmp64 nsub z) 14
+  assert_eq (__r20_fcmp64 inf ninf) 50
+  assert_eq (f64_bits nz) (-9223372036854775808)
+  assert_eq (f64_bits (sub + sub)) 2
+
+  fz = 0.0f32
+  fnz = f32_from_bits 0x80000000
+  fnan = fz / fz
+  fsub = f32_from_bits 1
+  assert_eq (__r20_fcmp32 fnan fnan) 2
+  assert_eq (__r20_fcmp32 fz fnz) 41
+  assert_eq (__r20_fcmp32 fsub fz) 50
+  assert_eq (f32_bits (fsub + fsub)) 2
+
+  m = map_new
+  kb = bytes_new 16
+  for i in 0..300
+    bytes_clear kb; bytes_push kb "k_" 2; bytes_push_i64 kb i
+    map_set_i64 m (bytes_ptr kb) (bytes_len kb) (i * 13 + 7)
+  end
+  for i in 0..200
+    bytes_clear kb; bytes_push kb "k_" 2; bytes_push_i64 kb i
+    _ = map_del m (bytes_ptr kb) (bytes_len kb)
+  end
+  for i in 100..400
+    bytes_clear kb; bytes_push kb "k_" 2; bytes_push_i64 kb i
+    map_set_i64 m (bytes_ptr kb) (bytes_len kb) (i * 17 + 3)
+  end
+  assert_eq (map_len m) 300
+  acc = map_len m
+  for i in 0..400
+    bytes_clear kb; bytes_push kb "k_" 2; bytes_push_i64 kb i
+    acc = acc + (map_get_i64 m (bytes_ptr kb) (bytes_len kb) (-1))
+  end
+  assert_eq acc 1273550

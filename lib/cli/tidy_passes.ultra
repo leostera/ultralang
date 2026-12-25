@@ -930,15 +930,14 @@ end
 
 fn _td_is_known_pure_builtin (wp, wl) -> i64 effects(read)
   if (str_eq wp wl "bytes_len" 9) != 0 || (str_eq wp wl "vec_len" 7) != 0 || (str_eq wp wl "arr_len" 7) != 0 || (str_eq wp wl "map_len" 7) != 0; return 1; end
-  if (str_eq wp wl "const_len" 9) != 0 || (str_eq wp wl "const_get" 9) != 0 || (str_eq wp wl "str_len" 7) != 0; return 1; end
-  if (str_eq wp wl "ptr_read_u8" 11) != 0 || (str_eq wp wl "ptr_read_u16" 12) != 0 || (str_eq wp wl "ptr_read_i32" 12) != 0 || (str_eq wp wl "ptr_read_u32" 12) != 0 || (str_eq wp wl "ptr_read_i64" 12) != 0; return 1; end
+  if (str_eq wp wl "const_len" 9) != 0 || (str_eq wp wl "str_len" 7) != 0; return 1; end
   if (str_eq wp wl "size_of" 7) != 0 || (str_eq wp wl "sizeof" 6) != 0 || (str_eq wp wl "align_of" 8) != 0 || (str_eq wp wl "alignof" 7) != 0 || (str_eq wp wl "offset_of" 9) != 0 || (str_eq wp wl "offsetof" 8) != 0; return 1; end
   if (str_eq wp wl "min" 3) != 0 || (str_eq wp wl "max" 3) != 0 || (str_eq wp wl "abs" 3) != 0 || (str_eq wp wl "str_eq" 6) != 0 || (str_eq wp wl "mem_eq" 6) != 0 || (str_eq wp wl "bytes_ptr" 9) != 0 || (str_eq wp wl "vec_ptr" 7) != 0; return 1; end
   return 0
 end
 
 // Checks if RHS expression `p[0..len]` is provably pure, non-trapping, and side-effect-free.
-// Rejects `/`, `%`, `?`, `;`, `if`, `match`, `alloc`, and any non-whitelisted call (including 0-arg calls)!
+// Rejects `/`, `%`, `?`, `;`, `[`, `]`, `.` (volatile MMIO / OOB / null trap), `if`, `match`, `alloc`, and any non-whitelisted call!
 fn _td_is_pure_rhs (p, len, known_vals) -> i64 effects(read)
   if len <= 0; return 0; end
   i = 0
@@ -961,12 +960,12 @@ fn _td_is_pure_rhs (p, len, known_vals) -> i64 effects(read)
     if (_td_is_ws c) != 0; i += 1; continue; end
     if c == '"'; in_str = 1; i += 1; continue; end
     if c == '\''; in_chr = 1; i += 1; continue; end
-    // Reject trapping/side-effecting operators
-    if c == '/' || c == '%' || c == '?' || c == ';' || c == '{' || c == '}'
+    // Reject trapping/side-effecting operators (indexing `[` may OOB/null trap; `.` may read volatile MMIO)
+    if c == '/' || c == '%' || c == '?' || c == ';' || c == '{' || c == '}' || c == '[' || c == ']' || c == '.'
       return 0
     end
     // Operators reset prev_was_val
-    if c == '+' || c == '-' || c == '*' || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '=' || c == '!' || c == '~' || c == ',' || c == '(' || c == '[' || c == '.'
+    if c == '+' || c == '-' || c == '*' || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '=' || c == '!' || c == '~' || c == ',' || c == '('
       if c == '(' && prev_was_val != 0
         // `ident(...)` call where ident wasn't whitelisted -> reject
         return 0
@@ -975,7 +974,7 @@ fn _td_is_pure_rhs (p, len, known_vals) -> i64 effects(read)
       i += 1
       continue
     end
-    if c == ')' || c == ']'
+    if c == ')'
       prev_was_val = 1
       i += 1
       continue
@@ -1417,41 +1416,45 @@ fn _td_pass_null_narrow_once (src:bytes, out:bytes) -> i64 effects(read,write,al
           ets = _td_trim_start ep ece
           ete = _td_trim_end ep ece
           if ece == el && (_td_indent ep el) == ind1 && (ete - ets) == 3 && (mem_eq (ep + ets) "end" 3) != 0
-            // Emit collapsed `if <ident> != 0 && <cond>`
-            for sp_k in 0..ind1; bytes_push_u8 out ' '; end
-            bytes_push out "if " 3
-            bytes_push out (lp + ts + id_info[0]) id_info[1]
-            bytes_push out " != 0 && " 9
+            // Fail closed if inner condition references the guarded pointer (e.g. `p[0]` or `p.field`):
+            // `if p != 0 && p[0] == x` does not narrow `p` inside the condition expression itself!
             cond_p = np + nts + 3
             cond_l = (nte - nts) - 3
             while cond_l > 0 && (_td_is_ws (ptr_read_u8 cond_p 0)) != 0
               cond_p += 1; cond_l -= 1
             end
-            need_par = _td_has_top_or cond_p cond_l
-            if need_par != 0; bytes_push_u8 out '('; end
-            bytes_push out cond_p cond_l
-            if need_par != 0; bytes_push_u8 out ')'; end
-            bytes_push_u8 out '\n'
-
-            // Dedent inner body lines by `ind2 - ind1`
-            dedent = ind2 - ind1
-            for k in (i + 2)..e_in
-              kp = p + (vec_get ls k)
-              kl = vec_get ll k
-              rm = 0
-              while rm < dedent && rm < kl && (ptr_read_u8 kp rm) == ' '
-                rm += 1
-              end
-              if kl > rm; bytes_push out (kp + rm) (kl - rm); end
+            if (_td_code_has_ident cond_p cond_l (lp + ts + id_info[0]) id_info[1]) == 0
+              // Emit collapsed `if <ident> != 0 && <cond>`
+              for sp_k in 0..ind1; bytes_push_u8 out ' '; end
+              bytes_push out "if " 3
+              bytes_push out (lp + ts + id_info[0]) id_info[1]
+              bytes_push out " != 0 && " 9
+              need_par = _td_has_top_or cond_p cond_l
+              if need_par != 0; bytes_push_u8 out '('; end
+              bytes_push out cond_p cond_l
+              if need_par != 0; bytes_push_u8 out ')'; end
               bytes_push_u8 out '\n'
-            end
 
-            // Emit single closing `end` at ind1 (skipping e_in, keeping e_in + 1)
-            for sp_k in 0..ind1; bytes_push_u8 out ' '; end
-            bytes_push out "end\n" 4
-            changes += 1
-            i = e_in + 2
-            matched = 1
+              // Dedent inner body lines by `ind2 - ind1`
+              dedent = ind2 - ind1
+              for k in (i + 2)..e_in
+                kp = p + (vec_get ls k)
+                kl = vec_get ll k
+                rm = 0
+                while rm < dedent && rm < kl && (ptr_read_u8 kp rm) == ' '
+                  rm += 1
+                end
+                if kl > rm; bytes_push out (kp + rm) (kl - rm); end
+                bytes_push_u8 out '\n'
+              end
+
+              // Emit single closing `end` at ind1 (skipping e_in, keeping e_in + 1)
+              for sp_k in 0..ind1; bytes_push_u8 out ' '; end
+              bytes_push out "end\n" 4
+              changes += 1
+              i = e_in + 2
+              matched = 1
+            end
           end
         end
       end
@@ -2052,6 +2055,70 @@ fn _td_match_unwrap_ok_arm (sp, sl, want_tag) -> i64 effects(read)
   return mem_eq (sp + vs) (sp + k) vl
 end
 
+// True iff `p[0..len]` is a provably side-effect-free, non-trapping literal default
+// (integer/hex/float/char/plain-string literal, optionally negated/parenthesized) safe for eager `unwrap_or(def)`.
+fn _td_is_eager_safe_default (p, len) -> i64 effects(read)
+  s = 0; e = len
+  while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+  while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+  while s + 2 <= e && (ptr_read_u8 p s) == '(' && (ptr_read_u8 p (e - 1)) == ')'
+    dep = 0; wraps = 1
+    for k in s..(e - 1)
+      ch = ptr_read_u8 p k
+      if ch == '('; dep += 1
+      elif ch == ')'; dep -= 1; if dep == 0; wraps = 0; break; end
+      end
+    end
+    if wraps == 0; break; end
+    s += 1; e -= 1
+    while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+    while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+  end
+  if s >= e; return 0; end
+  c0 = ptr_read_u8 p s
+  if c0 == '-' || c0 == '+'
+    s += 1
+    while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+    if s >= e; return 0; end
+    c0 = ptr_read_u8 p s
+  end
+  // Integer / hex / float literal
+  if (_td_is_digit c0) != 0
+    k = s
+    while k < e
+      ch = ptr_read_u8 p k
+      if (_td_is_ident_ch ch) == 0 && ch != '.'; return 0; end
+      k += 1
+    end
+    return 1
+  end
+  // Boolean literals
+  if (str_eq (p + s) (e - s) "true" 4) != 0 || (str_eq (p + s) (e - s) "false" 5) != 0; return 1; end
+  // Plain char literal `'x'` / `'\n'`
+  if c0 == '\'' && e - s >= 3 && (ptr_read_u8 p (e - 1)) == '\''
+    k = s + 1
+    while k < e - 1
+      ch = ptr_read_u8 p k
+      if ch == '\\' && k + 1 < e - 1; k += 2; continue; end
+      if ch == '\''; return 0; end
+      k += 1
+    end
+    return 1
+  end
+  // Plain string literal `"..."` without `{` interpolation
+  if c0 == '"' && e - s >= 2 && (ptr_read_u8 p (e - 1)) == '"'
+    k = s + 1
+    while k < e - 1
+      ch = ptr_read_u8 p k
+      if ch == '\\' && k + 1 < e - 1; k += 2; continue; end
+      if ch == '"' || ch == '{'; return 0; end
+      k += 1
+    end
+    return 1
+  end
+  return 0
+end
+
 // Parses `Err(_) => return <def>` (tag=1) or `None => return <def>` (tag=2).
 // Writes `<def>` off/len in `out_def[0..1]`.
 fn _td_match_unwrap_err_arm (sp, sl, want_tag, out_def:i64[]) -> i64 effects(read,write)
@@ -2071,6 +2138,8 @@ fn _td_match_unwrap_err_arm (sp, sl, want_tag, out_def:i64[]) -> i64 effects(rea
   k += 7
   while k < sl && (_td_is_ws (ptr_read_u8 sp k)) != 0; k += 1; end
   if k >= sl || (_td_has_semi (sp + k) (sl - k)) != 0; return 0; end
+  // Fail closed unless `<def>` is provably pure/non-trapping for eager `unwrap_or(<def>)`
+  if (_td_is_eager_safe_default (sp + k) (sl - k)) == 0; return 0; end
   out_def[0] = k
   out_def[1] = sl - k
   return 1
@@ -2360,19 +2429,18 @@ fn _td_collect_mod_exports (ld:UltracLoader, mod_path:bytes, sym_map, visited, d
 
     // `struct`
     if (_td_parse_struct_hdr lp ln sh) != 0
-      if (ptr_read_u8 lp sh[0]) != '_'
-        map_set_i64 sym_map (lp + sh[0]) sh[1] 1
-      end
+      map_set_i64 sym_map (lp + sh[0]) sh[1] 1
       continue
     end
 
-    // `fn` / `io` / `fiber` / `const` / `lut` / `effect` / `enum` / `protocol`
+    // `fn` / `io` / `fiber` / `const` / `reg` / `lut` / `effect` / `enum` / `protocol`
     kw_l = 0
     is_ep = 0
     if (_td_starts_kw lp ce "fn" 2) != 0; kw_l = 2
     elif (_td_starts_kw lp ce "io" 2) != 0; kw_l = 2
     elif (_td_starts_kw lp ce "fiber" 5) != 0; kw_l = 5
     elif (_td_starts_kw lp ce "const" 5) != 0; kw_l = 5
+    elif (_td_starts_kw lp ce "reg" 3) != 0; kw_l = 3
     elif (_td_starts_kw lp ce "lut" 3) != 0; kw_l = 3
     elif (_td_starts_kw lp ce "effect" 6) != 0; kw_l = 6
     elif (_td_starts_kw lp ce "enum" 4) != 0; kw_l = 4; is_ep = 1
@@ -2384,9 +2452,7 @@ fn _td_collect_mod_exports (ld:UltracLoader, mod_path:bytes, sym_map, visited, d
       if k < ce && (_td_is_ident_start (ptr_read_u8 lp k)) != 0
         ns = k
         while k < ce && (_td_is_ident_ch (ptr_read_u8 lp k)) != 0; k += 1; end
-        if (ptr_read_u8 lp ns) != '_'
-          map_set_i64 sym_map (lp + ns) (k - ns) 1
-        end
+        map_set_i64 sym_map (lp + ns) (k - ns) 1
         if is_ep != 0
           // Single-line enum `{ A, B }` or `(A, B)` or `= A | B`: scan idents on header line too
           if (mem_find (lp + k) (ce - k) "{" 1) >= 0 || (mem_find (lp + k) (ce - k) "(" 1) >= 0 || (mem_find (lp + k) (ce - k) "=" 1) >= 0
