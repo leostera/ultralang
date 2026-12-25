@@ -765,12 +765,13 @@ fn _td_pass_legacy_syntax (src:bytes, out:bytes) -> i64 effects(read,write,alloc
       pos += 1
     end
 
-    // Append pending migrated `effects(...)` before any trailing comment
+    // Append pending migrated `effects(...)` before any trailing comment, or
+    // promote same-line trailing `fn|tx|fiber <hdr> // @effects(...)` -> `effects(...)`
+    lbp = bytes_ptr line_buf
+    lbl = bytes_len line_buf
+    lce = _td_code_end lbp lbl
+    lte = _td_trim_end lbp lce
     if (bytes_len pending_eff) > 0
-      lbp = bytes_ptr line_buf
-      lbl = bytes_len line_buf
-      lce = _td_code_end lbp lbl
-      lte = _td_trim_end lbp lce
       final_lb = bytes_new (lbl + (bytes_len pending_eff) + 8)
       if lte > 0; bytes_push final_lb lbp lte; end
       bytes_push_u8 final_lb ' '
@@ -781,9 +782,40 @@ fn _td_pass_legacy_syntax (src:bytes, out:bytes) -> i64 effects(read,write,alloc
       end
       bytes_clear pending_eff
       bytes_push out (bytes_ptr final_lb) (bytes_len final_lb)
+    elif lte > 0 && lce + 11 <= lbl && (ptr_read_u8 lbp 0) != ' ' && (ptr_read_u8 lbp 0) != '\t' && ((_td_starts_kw lbp lte "fn" 2) != 0 || (_td_starts_kw lbp lte "tx" 2) != 0 || (_td_starts_kw lbp lte "fiber" 5) != 0) && (mem_find lbp lte "effects(" 8) < 0
+      // Check trailing `// @effects(...)` comment on the same header line
+      cm_p = lbp + lce
+      cm_l = lbl - lce
+      rewrote_inline_eff = 0
+      if cm_l >= 11 && (ptr_read_u8 cm_p 0) == '/' && (ptr_read_u8 cm_p 1) == '/'
+        ke = 2
+        while ke < cm_l && (_td_is_ws (ptr_read_u8 cm_p ke)) != 0; ke += 1; end
+        if ke + 9 <= cm_l && (mem_eq (cm_p + ke) "@effects(" 9) != 0
+          ef_s = ke + 1
+          cp = ef_s + 8
+          while cp < cm_l && (ptr_read_u8 cm_p cp) != ')'; cp += 1; end
+          if cp < cm_l && (ptr_read_u8 cm_p cp) == ')'
+            bytes_push out lbp lte
+            bytes_push_u8 out ' '
+            bytes_push out (cm_p + ef_s) (cp - ef_s + 1)
+            // Preserve any trailing comment prose after `)`
+            rk = cp + 1
+            while rk < cm_l && (_td_is_ws (ptr_read_u8 cm_p rk)) != 0; rk += 1; end
+            if rk < cm_l
+              bytes_push out " // " 4
+              bytes_push out (cm_p + rk) (cm_l - rk)
+            end
+            changes += 1
+            rewrote_inline_eff = 1
+          end
+        end
+      end
+      if rewrote_inline_eff == 0
+        bytes_push out lbp lbl
+      end
     else
-      if (bytes_len line_buf) > 0
-        bytes_push out (bytes_ptr line_buf) (bytes_len line_buf)
+      if lbl > 0
+        bytes_push out lbp lbl
       end
     end
     bytes_push_u8 out '\n'
@@ -2866,7 +2898,12 @@ fn _td_pass_report_deprecated (path_p, path_l, src:bytes, r:TidyResult) -> i64 e
       if (_td_starts_kw lp ce "io" 2) != 0 && ce > 2 && (_td_is_ws (ptr_read_u8 lp 2)) != 0
         cnt += _td_push_finding r path_p path_l (i + 1) "deprecated" 10 "deprecated `io` declaration (use `fn ... effects(...)`)" 55
       elif (_td_starts_kw lp ce "extern" 6) != 0 && ce > 6 && (_td_is_ws (ptr_read_u8 lp 6)) != 0
-        cnt += _td_push_finding r path_p path_l (i + 1) "deprecated" 10 "removed legacy `extern` declaration" 35
+        // Only flag removed `extern fn ...`; `extern "<dylib>"` is valid dynamic-library loading
+        ek = 6
+        while ek < ce && (_td_is_ws (ptr_read_u8 lp ek)) != 0; ek += 1; end
+        if ek < ce && (ptr_read_u8 lp ek) != '"'
+          cnt += _td_push_finding r path_p path_l (i + 1) "deprecated" 10 "removed legacy `extern` declaration" 35
+        end
       elif (_td_starts_kw lp ce "table" 5) != 0 && ce > 5 && (_td_is_ws (ptr_read_u8 lp 5)) != 0
         cnt += _td_push_finding r path_p path_l (i + 1) "deprecated" 10 "removed legacy `table` declaration (use `tbl`)" 46
       end
@@ -2931,8 +2968,8 @@ fn _td_pass_report_targets (path_p, path_l, src:bytes, r:TidyResult) -> i64 effe
     sp = lp + ts
     sl = te - ts
 
-    // Constant-false unreachable branches
-    if (mem_eq sp "if 0 != 0" 9) != 0 || (mem_eq sp "if 1 == 0" 9) != 0 || (mem_eq sp "if 0 == 1" 9) != 0 || (mem_eq sp "while 0 != 0" 12) != 0 || (mem_eq sp "while 1 == 0" 12) != 0
+    // Constant-false unreachable branches (exact condition only; skip `if 0 != 0 && side_effect()`)
+    if (sl == 9 && ((mem_eq sp "if 0 != 0" 9) != 0 || (mem_eq sp "if 1 == 0" 9) != 0 || (mem_eq sp "if 0 == 1" 9) != 0)) || (sl == 12 && ((mem_eq sp "while 0 != 0" 12) != 0 || (mem_eq sp "while 1 == 0" 12) != 0))
       cnt += _td_push_finding r path_p path_l (i + 1) "unreachable" 11 "constant-false unreachable branch" 33
     end
     // Stale/removed target literals
@@ -2943,7 +2980,7 @@ fn _td_pass_report_targets (path_p, path_l, src:bytes, r:TidyResult) -> i64 effe
   return cnt
 end
 
-fn _td_pass_report_unused_decls (path_p, path_l, src:bytes, r:TidyResult) -> i64 effects(read,write,alloc)
+fn _td_pass_report_unused_decls (path_p, path_l, src:bytes, r:TidyResult) -> i64 effects(read,write,alloc,io)
   ls = vec_new 128; ll = vec_new 128
   n = _td_split_lines src ls ll
   p = bytes_ptr src
@@ -2955,6 +2992,50 @@ fn _td_pass_report_unused_decls (path_p, path_l, src:bytes, r:TidyResult) -> i64
     ln = vec_get ll i
     ce = _td_code_end lp ln
     _td_scan_line_idents lp ce all_idents 0
+  end
+
+  // In multi-file directory programs (sibling `main.ultra`), also scan sibling `*.ultra` files
+  // so `reg` / `static` declarations in `schema.ultra` used by sibling modules aren't falsely flagged.
+  if path_p != 0 && path_l > 0
+    bdir = bytes_new 128
+    uc_dirname path_p path_l bdir
+    mprobe = bytes_new 160
+    bytes_push mprobe (bytes_ptr bdir) (bytes_len bdir)
+    bytes_push mprobe "/main.ultra" 11
+    if (path_stat (bytes_ptr mprobe) (bytes_len mprobe)) >= 0
+      dlist = dir_list_typed (bytes_ptr bdir) (bytes_len bdir)
+      if dlist != 0
+        dp = bytes_ptr dlist; dl = bytes_len dlist
+        di = 0
+        while di < dl
+          ds = di
+          while di < dl && (ptr_read_u8 dp di) != '\n'; di += 1; end
+          if di - ds > 2 && (ptr_read_u8 dp ds) == 'f' && (ptr_read_u8 dp (ds + 1)) == '\t'
+            np = dp + ds + 2
+            nl = di - ds - 2
+            if (uc_ends_with_ultra np nl) != 0
+              fp = bytes_new 192
+              bytes_push fp (bytes_ptr bdir) (bytes_len bdir)
+              bytes_push_u8 fp '/'
+              bytes_push fp np nl
+              if (str_eq (bytes_ptr fp) (bytes_len fp) path_p path_l) == 0
+                sraw = file_read (bytes_ptr fp) (bytes_len fp)
+                if sraw != 0
+                  sls = vec_new 64; sll = vec_new 64
+                  sn = _td_split_lines sraw sls sll
+                  sp2 = bytes_ptr sraw
+                  for si in 0..sn
+                    slp = sp2 + (vec_get sls si); sln = vec_get sll si
+                    _td_scan_line_idents slp (_td_code_end slp sln) all_idents 0
+                  end
+                end
+              end
+            end
+          end
+          if di < dl; di += 1; end
+        end
+      end
+    end
   end
 
   cnt = 0
