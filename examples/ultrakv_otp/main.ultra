@@ -728,52 +728,116 @@ fn kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
   bytes_clear body
 
   ms_ptr = st.mt_store
-  if (str_eq path_p path_l "/health") != 0
-    if ms_ptr != 0
-      ms_h:MtKvStore = ms_ptr
-      _wh = _mt_kv_write_health ms_h body
-    else
-      fmt_into4 body "{\"status\":\"ok\",\"live_nodes\":{},\"ping_ok\":{},\"restarts\":{},\"registry_count\":{}}\n" (kv_cluster_live_count cl) (kv_cluster_ping_all cl) (kv_cluster_restarts cl) (kv_cluster_registry_count cl)
-    end
-
-  elif (str_eq path_p path_l "/stats") != 0
-    if ms_ptr != 0
-      ms_s:MtKvStore = ms_ptr
-      _ws = _mt_kv_write_stats ms_s st body
-    else
-      packed = kv_cluster_admin_stats cl
-      fmt_into6 body "{\"live_nodes\":{},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{},\"writes\":{}" (packed >> 32) (packed & 0xffffffff) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx cl.committed_writes
-      fmt_into6 body ",\"reads\":{},\"dels\":{},\"sync_msgs\":{},\"epoch\":{},\"registry_count\":{},\"total_reqs\":{}" cl.total_reads cl.total_dels cl.total_sync_msgs cl.epoch (kv_cluster_registry_count cl) (st.total_reqs + 1)
-      fmt_into5 body ",\"active_conns\":{},\"peak_conns\":{},\"node_gens\":[{},{},{}]}\n" st.active_conns st.peak_conns (kv_cluster_node_gen cl 0) (kv_cluster_node_gen cl 1) (kv_cluster_node_gen cl 2)
-    end
-
-  elif path_l > 4 && (mem_eq path_p "/kv/" 4) != 0
-    kp = path_p + 4
-    kl = path_l - 4
-    kh = kv_hash_key kp kl
-
-    if (str_eq meth_p meth_l "PUT") != 0 || (str_eq meth_p meth_l "POST") != 0
-      // Value from `?v=<n>` query param OR request body `<n>`
-      ok_v = _kv_extract_query_v q_p q_l vbox
-      if ok_v == 0 && msg.body_len > 0
-        ok_v = _kv_parse_strict_i64 (ptr_cast(u8, raw + msg.body_off)) msg.body_len vbox
+  match path_p path_l
+    "/health" =>
+      if ms_ptr != 0
+        ms_h:MtKvStore = ms_ptr
+        _wh = _mt_kv_write_health ms_h body
+      else
+        fmt_into4 body "{\"status\":\"ok\",\"live_nodes\":{},\"ping_ok\":{},\"restarts\":{},\"registry_count\":{}}\n" (kv_cluster_live_count cl) (kv_cluster_ping_all cl) (kv_cluster_restarts cl) (kv_cluster_registry_count cl)
       end
-      if ok_v == 0
+
+    "/stats" =>
+      if ms_ptr != 0
+        ms_s:MtKvStore = ms_ptr
+        _ws = _mt_kv_write_stats ms_s st body
+      else
+        packed = kv_cluster_admin_stats cl
+        fmt_into6 body "{\"live_nodes\":{},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{},\"writes\":{}" (packed >> 32) (packed & 0xffffffff) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx cl.committed_writes
+        fmt_into6 body ",\"reads\":{},\"dels\":{},\"sync_msgs\":{},\"epoch\":{},\"registry_count\":{},\"total_reqs\":{}" cl.total_reads cl.total_dels cl.total_sync_msgs cl.epoch (kv_cluster_registry_count cl) (st.total_reqs + 1)
+        fmt_into5 body ",\"active_conns\":{},\"peak_conns\":{},\"node_gens\":[{},{},{}]}\n" st.active_conns st.peak_conns (kv_cluster_node_gen cl 0) (kv_cluster_node_gen cl 1) (kv_cluster_node_gen cl 2)
+      end
+
+    "/kv/{key}" if key.len > 0 =>
+      kp = key.ptr
+      kl = key.len
+      kh = kv_hash_key kp kl
+
+      match meth_p meth_l
+        "PUT" | "POST" =>
+          // Value from `?v=<n>` query param OR request body `<n>`
+          ok_v = _kv_extract_query_v q_p q_l vbox
+          if ok_v == 0 && msg.body_len > 0
+            ok_v = _kv_parse_strict_i64 (ptr_cast(u8, raw + msg.body_off)) msg.body_len vbox
+          end
+          if ok_v == 0
+            status_code = 400
+            reason_p = "Bad Request"
+            reason_l = 11
+            bytes_push body "{\"ok\":false,\"error\":\"missing or invalid v\"}\n"
+          else
+            val = vbox[0]
+            acks = 0
+            if ms_ptr != 0
+              ms_p:MtKvStore = ms_ptr
+              acks = mt_kv_put ms_p kh val
+            else
+              acks = kv_cluster_put cl kh val
+            end
+            if acks >= 2
+              fmt_into4 body "{\"ok\":true,\"key\":{J},\"val\":{},\"acks\":{}}\n" kp kl val acks
+            else
+              status_code = 503
+              reason_p = "Service Unavailable"
+              reason_l = 19
+              bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n"
+            end
+          end
+        "DELETE" =>
+          drc = 0
+          if ms_ptr != 0
+            ms_d:MtKvStore = ms_ptr
+            drc = mt_kv_del ms_d kh
+          else
+            drc = kv_cluster_del cl kh
+          end
+          if drc < 0
+            status_code = 503
+            reason_p = "Service Unavailable"
+            reason_l = 19
+            bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n"
+          else
+            fmt_into3 body "{\"ok\":true,\"key\":{J},\"deleted\":{s}}\n" kp kl (if drc != 0 then "true" else "false" end)
+          end
+        _ =>
+          // GET /kv/<k>
+          found = 0
+          if ms_ptr != 0
+            ms_g:MtKvStore = ms_ptr
+            found = mt_kv_get ms_g kh vbox
+          else
+            found = kv_cluster_get cl kh vbox
+          end
+          if found == 1
+            val = vbox[0]
+            fmt_into3 body "{\"found\":true,\"key\":{J},\"val\":{}}\n" kp kl val
+          else
+            status_code = 404
+            reason_p = "Not Found"
+            reason_l = 9
+            fmt_into2 body "{\"found\":false,\"key\":{J}}\n" kp kl
+          end
+      end
+
+    "/put/{key}/{text}" if key.len > 0 && text.len > 0 =>
+      // GET /put/<k>/<v>
+      if (_kv_parse_strict_i64 text.ptr text.len vbox) == 0
         status_code = 400
         reason_p = "Bad Request"
         reason_l = 11
-        bytes_push body "{\"ok\":false,\"error\":\"missing or invalid v\"}\n"
+        bytes_push body "{\"ok\":false,\"error\":\"invalid integer value\"}\n"
       else
+        kh = kv_hash_key key.ptr key.len
         val = vbox[0]
         acks = 0
         if ms_ptr != 0
-          ms_p:MtKvStore = ms_ptr
-          acks = mt_kv_put ms_p kh val
+          ms_p2:MtKvStore = ms_ptr
+          acks = mt_kv_put ms_p2 kh val
         else
           acks = kv_cluster_put cl kh val
         end
         if acks >= 2
-          fmt_into4 body "{\"ok\":true,\"key\":{J},\"val\":{},\"acks\":{}}\n" kp kl val acks
+          fmt_into4 body "{\"ok\":true,\"key\":{J},\"val\":{},\"acks\":{}}\n" key.ptr key.len val acks
         else
           status_code = 503
           reason_p = "Service Unavailable"
@@ -781,11 +845,21 @@ fn kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
           bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n"
         end
       end
-    elif (str_eq meth_p meth_l "DELETE") != 0
+
+    "/put/{rest}" if rest.len > 0 =>
+      status_code = 400
+      reason_p = "Bad Request"
+      reason_l = 11
+      bytes_push body "{\"ok\":false,\"error\":\"expected /put/<k>/<v>\"}\n" 44
+
+    "/del/{key}" if key.len > 0 =>
+      kp = key.ptr
+      kl = key.len
+      kh = kv_hash_key kp kl
       drc = 0
       if ms_ptr != 0
-        ms_d:MtKvStore = ms_ptr
-        drc = mt_kv_del ms_d kh
+        ms_d2:MtKvStore = ms_ptr
+        drc = mt_kv_del ms_d2 kh
       else
         drc = kv_cluster_del cl kh
       end
@@ -797,123 +871,43 @@ fn kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
       else
         fmt_into3 body "{\"ok\":true,\"key\":{J},\"deleted\":{s}}\n" kp kl (if drc != 0 then "true" else "false" end)
       end
-    else
-      // GET /kv/<k>
-      found = 0
-      if ms_ptr != 0
-        ms_g:MtKvStore = ms_ptr
-        found = mt_kv_get ms_g kh vbox
-      else
-        found = kv_cluster_get cl kh vbox
-      end
-      if found == 1
-        val = vbox[0]
-        fmt_into3 body "{\"found\":true,\"key\":{J},\"val\":{}}\n" kp kl val
-      else
-        status_code = 404
-        reason_p = "Not Found"
-        reason_l = 9
-        fmt_into2 body "{\"found\":false,\"key\":{J}}\n" kp kl
-      end
-    end
 
-  elif path_l > 5 && (mem_eq path_p "/put/" 5) != 0
-    // GET /put/<k>/<v>
-    rest_p = path_p + 5
-    rest_l = path_l - 5
-    slash = mem_find_u8 rest_p rest_l '/'
-    if slash <= 0 || slash >= (rest_l - 1)
-      status_code = 400
-      reason_p = "Bad Request"
-      reason_l = 11
-      bytes_push body "{\"ok\":false,\"error\":\"expected /put/<k>/<v>\"}\n" 44
-    else
-      kp = rest_p
-      kl = slash
-      vp: ptr u8 = ptr_cast(u8, rest_p + slash + 1)
-      vl = rest_l - slash - 1
-      if (_kv_parse_strict_i64 vp vl vbox) == 0
+    "/kill/{node}" if node.len > 0 =>
+      // GET /kill/<0|1|2> -> typed AdminMsg.KillNode -> OTP Monitor + Registry + Supervisor + Sync!
+      if (_kv_parse_strict_i64 node.ptr node.len vbox) == 0
         status_code = 400
         reason_p = "Bad Request"
         reason_l = 11
-        bytes_push body "{\"ok\":false,\"error\":\"invalid integer value\"}\n"
+        bytes_push body "{\"error\":\"expected /kill/<0|1|2>\"}\n"
       else
-        kh = kv_hash_key kp kl
-        val = vbox[0]
-        acks = 0
-        if ms_ptr != 0
-          ms_p2:MtKvStore = ms_ptr
-          acks = mt_kv_put ms_p2 kh val
+        idx = vbox[0]
+        if idx < 0 || idx > 2
+          status_code = 400
+          reason_p = "Bad Request"
+          reason_l = 11
+          bytes_push body "{\"error\":\"node index out of range 0..2\"}\n"
         else
-          acks = kv_cluster_put cl kh val
-        end
-        if acks >= 2
-          fmt_into4 body "{\"ok\":true,\"key\":{J},\"val\":{},\"acks\":{}}\n" kp kl val acks
-        else
-          status_code = 503
-          reason_p = "Service Unavailable"
-          reason_l = 19
-          bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n"
+          if ms_ptr != 0
+            ms_k:MtKvStore = ms_ptr
+            _wk = _mt_kv_write_kill ms_k idx body
+          else
+            krc = kv_cluster_kill_node cl idx
+            fmt_into6 body "{\"killed\":{},\"recovered\":{s},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{}" idx (if krc == 1 then "true" else "false" end) (kv_cluster_restarts cl) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx
+            fmt_into4 body ",\"synced_keys\":{},\"node_gen\":{},\"live_nodes\":{},\"registry_count\":{}}\n" cl.last_sync_count (kv_cluster_node_gen cl idx) (kv_cluster_live_count cl) (kv_cluster_registry_count cl)
+          end
         end
       end
-    end
 
-  elif path_l > 5 && (mem_eq path_p "/del/" 5) != 0
-    kp = path_p + 5
-    kl = path_l - 5
-    kh = kv_hash_key kp kl
-    drc = 0
-    if ms_ptr != 0
-      ms_d2:MtKvStore = ms_ptr
-      drc = mt_kv_del ms_d2 kh
-    else
-      drc = kv_cluster_del cl kh
-    end
-    if drc < 0
-      status_code = 503
-      reason_p = "Service Unavailable"
-      reason_l = 19
-      bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n"
-    else
-      fmt_into3 body "{\"ok\":true,\"key\":{J},\"deleted\":{s}}\n" kp kl (if drc != 0 then "true" else "false" end)
-    end
+    "/quit" =>
+      st.quit_requested = 1
+      ka = 0
+      bytes_push body "{\"status\":\"bye\"}\n"
 
-  elif path_l > 6 && (mem_eq path_p "/kill/" 6) != 0
-    // GET /kill/<0|1|2> -> typed AdminMsg.KillNode -> OTP Monitor + Registry + Supervisor + Sync!
-    if (_kv_parse_strict_i64 (ptr_cast(u8, path_p + 6)) (path_l - 6) vbox) == 0
-      status_code = 400
-      reason_p = "Bad Request"
-      reason_l = 11
-      bytes_push body "{\"error\":\"expected /kill/<0|1|2>\"}\n"
-    else
-      idx = vbox[0]
-      if idx < 0 || idx > 2
-        status_code = 400
-        reason_p = "Bad Request"
-        reason_l = 11
-        bytes_push body "{\"error\":\"node index out of range 0..2\"}\n"
-      else
-        if ms_ptr != 0
-          ms_k:MtKvStore = ms_ptr
-          _wk = _mt_kv_write_kill ms_k idx body
-        else
-          krc = kv_cluster_kill_node cl idx
-          fmt_into6 body "{\"killed\":{},\"recovered\":{s},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{}" idx (if krc == 1 then "true" else "false" end) (kv_cluster_restarts cl) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx
-          fmt_into4 body ",\"synced_keys\":{},\"node_gen\":{},\"live_nodes\":{},\"registry_count\":{}}\n" cl.last_sync_count (kv_cluster_node_gen cl idx) (kv_cluster_live_count cl) (kv_cluster_registry_count cl)
-        end
-      end
-    end
-
-  elif (str_eq path_p path_l "/quit") != 0
-    st.quit_requested = 1
-    ka = 0
-    bytes_push body "{\"status\":\"bye\"}\n"
-
-  else
-    status_code = 404
-    reason_p = "Not Found"
-    reason_l = 9
-    bytes_push body "{\"error\":\"not found\"}\n"
+    _ =>
+      status_code = 404
+      reason_p = "Not Found"
+      reason_l = 9
+      bytes_push body "{\"error\":\"not found\"}\n"
   end
 
   if st.quit_requested != 0
