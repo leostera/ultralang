@@ -267,3 +267,134 @@ test tls13_rustls_layering_key_schedule_and_server_name
   assert sn_ip != 0
   assert_eq sn_ip.kind SERVER_NAME_IP
 end
+
+// Loopback in-memory transport for record-layer RFC 8446 conformance tests
+struct _LoopTransportCtx
+  wire:i64
+  rd_off:i64
+end
+
+fn _loop_tr_write (ctx_raw:i64, data:bytes) -> i64 effects(read,write,alloc)
+  ctx:_LoopTransportCtx = ctx_raw
+  w:bytes = ctx.wire
+  bytes_push w (bytes_as_ptr data) (bytes_len data)
+  return bytes_len data
+
+fn _loop_tr_read (ctx_raw:i64, out:bytes, max_len:i64) -> i64 effects(read,write,alloc)
+  ctx:_LoopTransportCtx = ctx_raw
+  w:bytes = ctx.wire
+  avail = (bytes_len w) - ctx.rd_off
+  if avail <= 0; return 0; end
+  take = if avail < max_len then avail else max_len end
+  bytes_push out ((bytes_as_ptr w) + ctx.rd_off) take
+  ctx.rd_off += take
+  return take
+
+fn _loop_tr_close (ctx_raw:i64) -> i64 effects(pure)
+  return 0
+
+test tls13_record_seq_overflow_fails_closed
+  // 1. Pure boundary check on `tls13_seq_check` (RFC 8446 §5.3)
+  assert_eq (tls13_seq_check 0) TLS13_OK
+  assert_eq (tls13_seq_check (TLS13_MAX_RECORD_SEQ - 1)) TLS13_OK
+  assert_eq (tls13_seq_check TLS13_MAX_RECORD_SEQ) TLS13_ERR_CRYPTO
+  assert_eq (tls13_seq_check (-1)) TLS13_ERR_CRYPTO
+
+  // 2. Drive real AEAD `tls_record_write` + `tls_record_read` across the exact boundary
+  lctx = alloc _LoopTransportCtx
+  lctx.wire = bytes_new 512
+  lctx.rd_off = 0
+  tr = tls13_transport_custom lctx (fn_ref _loop_tr_read) (fn_ref _loop_tr_write) (fn_ref _loop_tr_close) 0
+
+  secret = _t_hex "be30133933577cd2a2b9fdf4fd697e7b6d4e935ad82be60d14db6cb66989b21e" 64
+  wr = tls_record_writer_new
+  rd = tls_record_reader_new
+  _ = tls_cipher_state_set wr.cipher TLS13_CS_AES_128_GCM_SHA256 secret
+  _ = tls_cipher_state_set rd.cipher TLS13_CS_AES_128_GCM_SHA256 secret
+
+  // Last valid sequence number (`TLS13_MAX_RECORD_SEQ - 1`) succeeds and advances to limit
+  wr.cipher.seq = TLS13_MAX_RECORD_SEQ - 1
+  rd.cipher.seq = TLS13_MAX_RECORD_SEQ - 1
+  msg = bytes_new 8; bytes_push msg "ping"
+  assert_eq (tls_record_write tr wr TLS13_REC_APP (bytes_as_ptr msg) 4 0) TLS13_OK
+  assert_eq wr.cipher.seq TLS13_MAX_RECORD_SEQ
+
+  // Next write at `TLS13_MAX_RECORD_SEQ` MUST fail closed (`TLS13_ERR_CRYPTO`) without wrapping
+  assert_eq (tls_record_write tr wr TLS13_REC_APP (bytes_as_ptr msg) 4 0) TLS13_ERR_CRYPTO
+  assert_eq wr.last_err TLS13_ERR_CRYPTO
+  assert_eq wr.cipher.seq TLS13_MAX_RECORD_SEQ
+
+  // Matching read at `TLS13_MAX_RECORD_SEQ - 1` decrypts cleanly and advances to limit
+  out = bytes_new 16
+  assert_eq (tls_record_read tr rd out 0) TLS13_REC_APP
+  assert_eq (bytes_len out) 4
+  assert_eq rd.cipher.seq TLS13_MAX_RECORD_SEQ
+
+  // Push another encrypted record header+body on wire; reader at limit MUST fail closed without wrapping
+  wr2 = tls_record_writer_new
+  _ = tls_cipher_state_set wr2.cipher TLS13_CS_AES_128_GCM_SHA256 secret
+  assert_eq (tls_record_write tr wr2 TLS13_REC_APP (bytes_as_ptr msg) 4 0) TLS13_OK
+  assert_eq (tls_record_read tr rd out 0) TLS13_ERR_CRYPTO
+  assert_eq rd.last_err TLS13_ERR_CRYPTO
+  assert_eq rd.cipher.seq TLS13_MAX_RECORD_SEQ
+end
+
+test tls13_record_ccs_state_rfc8446_enforcement
+  // 1. Default reader (`allow_ccs == 0`, pre-ClientHello or Traffic): plaintext CCS MUST be rejected
+  //    with `TLS13_ALERT_UNEXPECTED_MSG` (RFC 8446 §5).
+  c1 = alloc _LoopTransportCtx; c1.wire = bytes_new 64; c1.rd_off = 0
+  tr1 = tls13_transport_custom c1 (fn_ref _loop_tr_read) (fn_ref _loop_tr_write) (fn_ref _loop_tr_close) 0
+  w1:bytes = c1.wire
+  bytes_push_u8 w1 TLS13_REC_CCS; bytes_push_u8 w1 0x03; bytes_push_u8 w1 0x03
+  bytes_push_u8 w1 0x00; bytes_push_u8 w1 0x01; bytes_push_u8 w1 0x01
+  rd1 = tls_record_reader_new
+  assert_eq rd1.allow_ccs 0
+  out1 = bytes_new 32
+  assert_eq (tls_record_read tr1 rd1 out1 0) TLS13_ERR_RECORD
+  assert_eq rd1.last_alert TLS13_ALERT_UNEXPECTED_MSG
+
+  // 2. Handshake window (`allow_ccs == 1`): single-byte CCS 0x01 is skipped and following
+  //    Handshake record is delivered cleanly.
+  c2 = alloc _LoopTransportCtx; c2.wire = bytes_new 64; c2.rd_off = 0
+  tr2 = tls13_transport_custom c2 (fn_ref _loop_tr_read) (fn_ref _loop_tr_write) (fn_ref _loop_tr_close) 0
+  w2:bytes = c2.wire
+  bytes_push_u8 w2 TLS13_REC_CCS; bytes_push_u8 w2 0x03; bytes_push_u8 w2 0x03
+  bytes_push_u8 w2 0x00; bytes_push_u8 w2 0x01; bytes_push_u8 w2 0x01
+  bytes_push_u8 w2 TLS13_REC_HANDSHAKE; bytes_push_u8 w2 0x03; bytes_push_u8 w2 0x03
+  bytes_push_u8 w2 0x00; bytes_push_u8 w2 0x02; bytes_push_u8 w2 0xAB; bytes_push_u8 w2 0xCD
+  rd2 = tls_record_reader_new
+  _ = tls_record_reader_set_allow_ccs rd2 1
+  out2 = bytes_new 32
+  assert_eq (tls_record_read tr2 rd2 out2 0) TLS13_REC_HANDSHAKE
+  assert_eq (bytes_len out2) 2
+  assert_eq out2[0] 0xAB
+  assert_eq out2[1] 0xCD
+
+  // 3. Handshake window (`allow_ccs == 1`) with non-0x01 CCS payload -> rejected with `unexpected_message`
+  c3 = alloc _LoopTransportCtx; c3.wire = bytes_new 64; c3.rd_off = 0
+  tr3 = tls13_transport_custom c3 (fn_ref _loop_tr_read) (fn_ref _loop_tr_write) (fn_ref _loop_tr_close) 0
+  w3:bytes = c3.wire
+  bytes_push_u8 w3 TLS13_REC_CCS; bytes_push_u8 w3 0x03; bytes_push_u8 w3 0x03
+  bytes_push_u8 w3 0x00; bytes_push_u8 w3 0x01; bytes_push_u8 w3 0x02
+  rd3 = tls_record_reader_new
+  _ = tls_record_reader_set_allow_ccs rd3 1
+  out3 = bytes_new 32
+  assert_eq (tls_record_read tr3 rd3 out3 0) TLS13_ERR_RECORD
+  assert_eq rd3.last_alert TLS13_ALERT_UNEXPECTED_MSG
+
+  // 4. Protected (AEAD-encrypted) inner ChangeCipherSpec -> MUST abort with `unexpected_message`
+  //    even while `allow_ccs == 1` (RFC 8446 §5).
+  c4 = alloc _LoopTransportCtx; c4.wire = bytes_new 128; c4.rd_off = 0
+  tr4 = tls13_transport_custom c4 (fn_ref _loop_tr_read) (fn_ref _loop_tr_write) (fn_ref _loop_tr_close) 0
+  secret = _t_hex "be30133933577cd2a2b9fdf4fd697e7b6d4e935ad82be60d14db6cb66989b21e" 64
+  wr4 = tls_record_writer_new
+  rd4 = tls_record_reader_new
+  _ = tls_cipher_state_set wr4.cipher TLS13_CS_AES_128_GCM_SHA256 secret
+  _ = tls_cipher_state_set rd4.cipher TLS13_CS_AES_128_GCM_SHA256 secret
+  _ = tls_record_reader_set_allow_ccs rd4 1
+  ccs_byte = bytes_new 2; bytes_push_u8 ccs_byte 1
+  assert_eq (tls_record_write tr4 wr4 TLS13_REC_CCS (bytes_as_ptr ccs_byte) 1 0) TLS13_OK
+  out4 = bytes_new 32
+  assert_eq (tls_record_read tr4 rd4 out4 0) TLS13_ERR_RECORD
+  assert_eq rd4.last_alert TLS13_ALERT_UNEXPECTED_MSG
+end

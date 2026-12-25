@@ -15,6 +15,19 @@ use crypto/provider
 const TLS13_TRANSPORT_TCP = 0
 const TLS13_TRANSPORT_CUSTOM = 1
 
+// RFC 8446 §5.3 & §5.5: sequence numbers MUST NOT wrap.
+// Guard strictly below signed i64 overflow (2^63 - 1) and within RFC 8446's
+// 2^64 - 1 wire limit so `cs.seq + 1` can never wrap and fails closed with
+// `TLS13_ERR_CRYPTO` before AEAD seal/open.
+const TLS13_MAX_RECORD_SEQ = 4611686018427387903
+
+// Returns `TLS13_OK` iff `0 <= seq < TLS13_MAX_RECORD_SEQ`, else `TLS13_ERR_CRYPTO`.
+fn tls13_seq_check (seq:i64) -> i64 effects(pure)
+  if seq < 0 || seq >= TLS13_MAX_RECORD_SEQ
+    return TLS13_ERR_CRYPTO
+  end
+  return TLS13_OK
+
 struct Tls13Transport
   kind:i64
   ctx:i64
@@ -103,6 +116,7 @@ struct TlsRecordReader
   hs_off:i64
   dec_scratch:i64
   bytes_rx:i64
+  allow_ccs:i64
   last_alert:i64
   last_err:i64
   established:i64
@@ -117,10 +131,16 @@ fn tls_record_reader_new () -> TlsRecordReader effects(read,write,alloc)
   r.hs_off = 0
   r.dec_scratch = bytes_new 16640
   r.bytes_rx = 0
+  r.allow_ccs = 0
   r.last_alert = -1
   r.last_err = TLS13_OK
   r.established = 0
   return r
+
+fn tls_record_reader_set_allow_ccs (rd:TlsRecordReader, allow:i64) -> i64 effects(read,write)
+  if rd == 0; return 0; end
+  rd.allow_ccs = if allow != 0 then 1 else 0 end
+  return rd.allow_ccs
 
 struct TlsRecordWriter
   cipher:TlsRecordCipherState
@@ -255,6 +275,10 @@ fn tls_record_write (tr:Tls13Transport, w:TlsRecordWriter, ctype:i64, payload_p:
       rec_p = bytes_as_ptr rec
       kb:bytes = cs.key
       ivb:bytes = cs.iv
+      if (tls13_seq_check cs.seq) != TLS13_OK
+        w.last_err = TLS13_ERR_CRYPTO
+        return TLS13_ERR_CRYPTO
+      end
       if (tls13_aead_seal cs.suite (bytes_as_ptr kb) (bytes_as_ptr ivb) cs.seq rec_p 5 (bytes_as_ptr inner) inner_len (rec_p + 5) (rec_p + 5 + inner_len)) != 0
         w.last_err = TLS13_ERR_CRYPTO
         return TLS13_ERR_CRYPTO
@@ -292,9 +316,12 @@ fn tls_record_read (tr:Tls13Transport, rd:TlsRecordReader, out_payload:bytes, de
     rc2 = tls_reader_fill_raw tr rd (5 + rlen) deadline_ns
     if rc2 != TLS13_OK; rd.last_err = rc2; return rc2; end
     base = rd.rx_raw_off
-    // Middlebox compatibility ChangeCipherSpec allowed only during handshake (RFC 8446 §5)
+    // Middlebox compatibility ChangeCipherSpec (RFC 8446 §5):
+    // Permitted ONLY between first ClientHello and peer's Finished (`rd.allow_ccs != 0 && rd.established == 0`)
+    // and ONLY as single-byte payload 0x01; otherwise abort with `unexpected_message`.
     if ctype == TLS13_REC_CCS
-      if rd.established != 0 || rlen != 1 || raw[base + 5] != 1
+      if rd.established != 0 || rd.allow_ccs == 0 || rlen != 1 || raw[base + 5] != 1
+        rd.last_alert = TLS13_ALERT_UNEXPECTED_MSG
         rd.last_err = TLS13_ERR_RECORD
         return TLS13_ERR_RECORD
       end
@@ -335,6 +362,10 @@ fn tls_record_read (tr:Tls13Transport, rd:TlsRecordReader, out_payload:bytes, de
     raw_p = bytes_as_ptr raw
     kb:bytes = cs.key
     ivb:bytes = cs.iv
+    if (tls13_seq_check cs.seq) != TLS13_OK
+      rd.last_err = TLS13_ERR_CRYPTO
+      return TLS13_ERR_CRYPTO
+    end
     if (tls13_aead_open cs.suite (bytes_as_ptr kb) (bytes_as_ptr ivb) cs.seq (raw_p + base) 5 (raw_p + base + 5) pt_len (raw_p + base + 5 + pt_len) (bytes_as_ptr pt)) != 0
       rd.rx_raw_off = base + 5 + rlen
       rd.last_err = TLS13_ERR_CRYPTO
@@ -353,7 +384,9 @@ fn tls_record_read (tr:Tls13Transport, rd:TlsRecordReader, out_payload:bytes, de
       return TLS13_ERR_RECORD
     end
     inner_type = pt[k]
+    // RFC 8446 §5: reject protected ChangeCipherSpec and any non-{APP,HANDSHAKE,ALERT} inner type.
     if inner_type != TLS13_REC_APP && inner_type != TLS13_REC_HANDSHAKE && inner_type != TLS13_REC_ALERT
+      rd.last_alert = TLS13_ALERT_UNEXPECTED_MSG
       rd.last_err = TLS13_ERR_RECORD
       return TLS13_ERR_RECORD
     end
