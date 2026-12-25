@@ -5725,6 +5725,7 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
 
   // Pass 2: loop-weighted slot hotness + per-slot def/use/first_def_bb for shared dominance & nonnull_ext.
   def_cnt = array i64 nl_sz
+  use_cnt = array i64 nl_sz
   first_def_idx = array i64 nl_sz
   first_def_bb = array i64 nl_sz
   s_def_idx = array i64 nl_sz
@@ -5779,16 +5780,19 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
     end
     if u0 >= 0 && u0 < nl
       slot_wt[u0] = slot_wt[u0] + w
+      use_cnt[u0] = use_cnt[u0] + 1
       if first_use_idx[u0] < 0; first_use_idx[u0] = si; end
       last_use_idx[u0] = si
     end
     if u1 >= 0 && u1 < nl
       slot_wt[u1] = slot_wt[u1] + w
+      use_cnt[u1] = use_cnt[u1] + 1
       if first_use_idx[u1] < 0; first_use_idx[u1] = si; end
       last_use_idx[u1] = si
     end
     if u2 >= 0 && u2 < nl
       slot_wt[u2] = slot_wt[u2] + w
+      use_cnt[u2] = use_cnt[u2] + 1
       if first_use_idx[u2] < 0; first_use_idx[u2] = si; end
       last_use_idx[u2] = si
     end
@@ -5892,6 +5896,11 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   insn_nonnull = tp.insn_nonnull
   bb_guard_nn = tp.bb_guard_nn
   slot_ub = tp.slot_ub
+  tp_peep_hits = tp.peep_hits
+  tp_pk = tp.peep_kind
+  tp_pa1 = tp.peep_aux
+  tp_pa2 = tp.peep_aux2
+  tp_pe = tp.peep_end
 
   const_seen = array i64 nl_sz
   const_val = array i64 nl_sz
@@ -5998,7 +6007,187 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
       end
     end
 
-    if op == 1
+    did_peep_rv = 0
+    if tp_peep_hits > 0
+      pp_k = tp_pk[idx]
+      if pp_k != 0
+        pp_end = tp_pe[idx]
+        if pp_end > idx && pp_end < n_insns
+          pp_abs_else = (-1)
+          if pp_k == 15
+            pp_j1 = idx + 1
+            while pp_j1 < pp_end && is_target[pp_j1] == 0 && (cv[start_pc + (pp_j1 << 2)] == 1 || (cv[start_pc + (pp_j1 << 2)] == 2 && cv[start_pc + (pp_j1 << 2) + 1] == cv[start_pc + (pp_j1 << 2) + 2]))
+              pp_j1 += 1
+            end
+            if pp_j1 < pp_end && cv[start_pc + (pp_j1 << 2)] == 27
+              pp_abs_else = (cv[start_pc + (pp_j1 << 2) + 2] - start_pc) >> 2
+            end
+          end
+          pp_ok = 1
+          for pk_i in (idx + 1)..(pp_end + 1)
+            if (is_target[pk_i] != 0 && pk_i != pp_abs_else) || (jt_n > 0 && jt_is_tgt[pk_i] != 0)
+              pp_ok = 0; break
+            end
+            if pk_i < pp_end
+              pk_p = start_pc + (pk_i << 2)
+              // Only skip intermediate CONSTs if they are single-use inside the window
+              if cv[pk_p] == 1 && (cv[pk_p + 1] < ar || def_cnt[cv[pk_p + 1]] != 1 || use_cnt[cv[pk_p + 1]] != 1)
+                pp_ok = 0; break
+              end
+            end
+          end
+          if pp_ok != 0
+            // 1) TP_PEEP_BF_EXTRACT -> RV64I `srli+andi` (w<=11) or `slli+srli` (zero `li`!)
+            if pp_k == 1 && (op == 18 || op == 48) && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+              pp_sv = tp_pa1[idx]
+              pp_w = tp_pa2[idx]
+              pp_out = cv[start_pc + (pp_end << 2) + 1]
+              if pp_sv >= 0 && pp_sv < 64 && pp_w > 0 && (pp_sv + pp_w) <= 64 && pp_out >= 0 && pp_out < nl && a >= 0 && a < nl
+                pp_dr = if reg_of_slot[pp_out] >= 0 then reg_of_slot[pp_out] else (RV_T2) end
+                pp_ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+                if pp_w <= 11
+                  if pp_sv > 0
+                    rv64_srli code (RV_T3) pp_ra pp_sv
+                    rv64_andi code pp_dr (RV_T3) ((1 << pp_w) - 1)
+                  else
+                    rv64_andi code pp_dr pp_ra ((1 << pp_w) - 1)
+                  end
+                else
+                  pp_lsh = 64 - pp_sv - pp_w
+                  if pp_lsh > 0
+                    rv64_slli code (RV_T3) pp_ra pp_lsh
+                    rv64_srli code pp_dr (RV_T3) (64 - pp_w)
+                  else
+                    rv64_srli code pp_dr pp_ra pp_sv
+                  end
+                end
+                _rv_store_slot code pp_out pp_dr reg_of_slot slot_off
+                if const_seen[pp_out] != (-1); const_seen[pp_out] = 0; end
+                while idx < pp_end
+                  pc += 4; idx += 1
+                  pc_offs[idx] = bytes_len code
+                end
+                did_peep_rv = 1
+              end
+            // 2) TP_PEEP_UBFIZ -> RV64I `slli (64-w); srli (64-w-s)` (2 insns, zero `li`!)
+            elif pp_k == 14 && op == 14 && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+              pp_p1 = tp_pa1[idx]
+              pp_sv = pp_p1 & 63
+              pp_w = (pp_p1 >> 8) & 63
+              pp_xs = tp_pa2[idx]
+              pp_out = cv[start_pc + (pp_end << 2) + 1]
+              if pp_sv > 0 && pp_sv < 64 && pp_w > 0 && (pp_sv + pp_w) <= 64 && pp_xs >= 0 && pp_xs < nl && pp_out >= 0 && pp_out < nl
+                pp_dr = if reg_of_slot[pp_out] >= 0 then reg_of_slot[pp_out] else (RV_T2) end
+                pp_rx = _rv_load_slot code pp_xs (RV_T0) reg_of_slot slot_off 1
+                rv64_slli code (RV_T3) pp_rx (64 - pp_w)
+                rv64_srli code pp_dr (RV_T3) (64 - pp_w - pp_sv)
+                _rv_store_slot code pp_out pp_dr reg_of_slot slot_off
+                if const_seen[pp_out] != (-1); const_seen[pp_out] = 0; end
+                while idx < pp_end
+                  pc += 4; idx += 1
+                  pc_offs[idx] = bytes_len code
+                end
+                did_peep_rv = 1
+              end
+            // 3) TP_PEEP_OVF_UADD -> RV64I `add + bltu+jal` (if JZ) or `add + sltu`
+            elif pp_k == 6 && op == 3 && dst >= 0 && dst < nl && a >= 0 && a < nl && b >= 0 && b < nl
+              pp_cs = tp_pa1[idx]
+              pp_ujz = tp_pa2[idx]
+              if pp_cs >= 0 && pp_cs < nl && (pp_ujz == 0 || (use_cnt[pp_cs] == 1 && cv[start_pc + (pp_end << 2)] == 27 && cv[start_pc + (pp_end << 2) + 1] == pp_cs))
+                pp_slive = if use_cnt[dst] > 1 && (pp_ujz != 0 || dst != pp_cs) then 1 else 0 end
+                pp_ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+                pp_rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
+                if pp_ra == (RV_T2); rv64_mv code (RV_T0) pp_ra; pp_ra = RV_T0; end
+                rv64_add code (RV_T3) pp_ra pp_rb
+                if pp_slive != 0
+                  _rv_store_slot code dst (RV_T3) reg_of_slot slot_off
+                  if const_seen[dst] != (-1); const_seen[dst] = 0; end
+                end
+                if pp_ujz != 0
+                  pp_utgt = (cv[start_pc + (pp_end << 2) + 2] - start_pc) >> 2
+                  // JZ jumps when NOT overflow (`s >=u a`), so skip `jal` when `bltu s, a`!
+                  rv64_bltu code (RV_T3) pp_ra 8
+                  vec_push fix_off (bytes_len code)
+                  vec_push fix_tgt pp_utgt
+                  rv64_jal code (RV_ZERO) 0
+                else
+                  pp_rc = if reg_of_slot[pp_cs] >= 0 then reg_of_slot[pp_cs] else (RV_T2) end
+                  rv64_sltu code pp_rc (RV_T3) pp_ra
+                  _rv_store_slot code pp_cs pp_rc reg_of_slot slot_off
+                  if const_seen[pp_cs] != (-1); const_seen[pp_cs] = 0; end
+                end
+                while idx < pp_end
+                  pc += 4; idx += 1
+                  pc_offs[idx] = bytes_len code
+                end
+                did_peep_rv = 1
+              end
+            // 4) TP_PEEP_AND_TEST_JZ -> RV64I `andi` (12-bit imm) / `and` + `bne`/`beq` + `jal`
+            elif pp_k == 8 && op == 14 && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && cv[start_pc + (pp_end << 2)] == 27
+              pp_cmp = tp_pa1[idx]
+              if pp_cmp == 8 || pp_cmp == 9
+                pp_jok = 1
+                pp_jz_s = cv[start_pc + (pp_end << 2) + 1]
+                if pp_jz_s != dst && (pp_jz_s < ar || pp_jz_s >= nl || def_cnt[pp_jz_s] != 1 || use_cnt[pp_jz_s] != 1)
+                  pp_jok = 0
+                end
+                if pp_jok != 0
+                  pp_ac = if const_seen[a] == const_gen || const_seen[a] == (-1) then 1 else 0 end
+                  pp_bc = if const_seen[b] == const_gen || const_seen[b] == (-1) then 1 else 0 end
+                  if pp_bc != 0 && const_val[b] >= (-2048) && const_val[b] <= 2047
+                    pp_rx = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+                    rv64_andi code (RV_T3) pp_rx const_val[b]
+                  elif pp_ac != 0 && const_val[a] >= (-2048) && const_val[a] <= 2047
+                    pp_rx = _rv_load_slot code b (RV_T0) reg_of_slot slot_off 1
+                    rv64_andi code (RV_T3) pp_rx const_val[a]
+                  else
+                    pp_rx = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+                    pp_rm = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
+                    rv64_and code (RV_T3) pp_rx pp_rm
+                  end
+                  pp_tgt = (cv[start_pc + (pp_end << 2) + 2] - start_pc) >> 2
+                  if pp_cmp == 8
+                    rv64_beq code (RV_T3) (RV_ZERO) 8
+                  else
+                    rv64_bne code (RV_T3) (RV_ZERO) 8
+                  end
+                  vec_push fix_off (bytes_len code)
+                  vec_push fix_tgt pp_tgt
+                  rv64_jal code (RV_ZERO) 0
+                  while idx < pp_end
+                    pc += 4; idx += 1
+                    pc_offs[idx] = bytes_len code
+                  end
+                  did_peep_rv = 1
+                end
+              end
+            // 5) TP_PEEP_ABS -> branchless 3-insn RV64I `srai t3, x, 63; xor d, x, t3; sub d, d, t3`
+            elif pp_k == 15 && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+              pp_xs = tp_pa1[idx]
+              pp_ad = tp_pa2[idx]
+              if pp_xs >= 0 && pp_xs < nl && pp_ad >= 0 && pp_ad < nl
+                pp_dr = if reg_of_slot[pp_ad] >= 0 then reg_of_slot[pp_ad] else (RV_T2) end
+                pp_rx = _rv_load_slot code pp_xs (RV_T0) reg_of_slot slot_off 1
+                rv64_srai code (RV_T3) pp_rx 63
+                rv64_xor code pp_dr pp_rx (RV_T3)
+                rv64_sub code pp_dr pp_dr (RV_T3)
+                _rv_store_slot code pp_ad pp_dr reg_of_slot slot_off
+                if const_seen[pp_ad] != (-1); const_seen[pp_ad] = 0; end
+                while idx < pp_end
+                  pc += 4; idx += 1
+                  pc_offs[idx] = bytes_len code
+                end
+                did_peep_rv = 1
+              end
+            end
+          end
+        end
+      end
+    end
+
+    if did_peep_rv != 0
+      did_peep_rv = did_peep_rv
+    elif op == 1
       // CONST dst, imm64=a
       rv64_mov_imm64 code dest_reg a
       _rv_store_slot code dst dest_reg reg_of_slot slot_off
@@ -6225,25 +6414,24 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
         rv64_snez code dest_reg (RV_T3)
       end
       if op == 21
-        // MIN(a, b)
+        // Branchless RV64I MIN(a, b): slt t3, a, b; neg t3, t3; xor t4, a, b; and t3, t3, t4; xor rd, b, t3
         if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
         if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
-        rv64_mv code dest_reg ra
-        j_mn = bytes_len code
-        rv64_ble_ok = 0
-        rv64_bge code rb ra 0
-        rv64_mv code dest_reg rb
-        rv64_patch_branch code j_mn (bytes_len code)
+        rv64_slt code (RV_T3) ra rb
+        rv64_neg code (RV_T3) (RV_T3)
+        rv64_xor code (RV_T4) ra rb
+        rv64_and code (RV_T3) (RV_T3) (RV_T4)
+        rv64_xor code dest_reg rb (RV_T3)
       end
       if op == 22
-        // MAX(a, b)
+        // Branchless RV64I MAX(a, b): slt t3, b, a; neg t3, t3; xor t4, a, b; and t3, t3, t4; xor rd, b, t3
         if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
         if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
-        rv64_mv code dest_reg ra
-        j_mx = bytes_len code
-        rv64_bge code ra rb 0
-        rv64_mv code dest_reg rb
-        rv64_patch_branch code j_mx (bytes_len code)
+        rv64_slt code (RV_T3) rb ra
+        rv64_neg code (RV_T3) (RV_T3)
+        rv64_xor code (RV_T4) ra rb
+        rv64_and code (RV_T3) (RV_T3) (RV_T4)
+        rv64_xor code dest_reg rb (RV_T3)
       end
       end
       _rv_store_slot code dst dest_reg reg_of_slot slot_off

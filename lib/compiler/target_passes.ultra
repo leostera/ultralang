@@ -152,6 +152,18 @@ end
 fn TP_PEEP_SHIFT_ID () -> i64 effects(pure)
   return 11
 end
+fn TP_PEEP_MADD () -> i64 effects(pure)
+  return 12
+end
+fn TP_PEEP_OVF_SADD () -> i64 effects(pure)
+  return 13
+end
+fn TP_PEEP_UBFIZ () -> i64 effects(pure)
+  return 14
+end
+fn TP_PEEP_ABS () -> i64 effects(pure)
+  return 15
+end
 
 struct TargetPlan
   has_mod_or_buf: i64
@@ -3157,6 +3169,23 @@ fn __tp_peep_shifted_mask_w (m: i64, s: i64) -> i64 effects(pure)
   return w
 end
 
+// Return bit width `w` in `1..63` and set `out_lsb[0] = s` in `0..63` iff `m == (((1 << w) - 1) << s)` with `s + w <= 64`, else `0`.
+// Matches ARM64 rotated logical immediates (e.g. `0x7`, `0xFF`, `0xF0`, `0xFF00`, `0xFF00000000`).
+fn target_pass_peephole_rotmask_sw (m: i64, out_lsb:i64[]) -> i64 effects(write)
+  if m == 0 || m == (-1); return 0; end
+  s = 0
+  v = m
+  while (v & 1) == 0 && s < 64
+    v = (v >> 1) & 0x7FFFFFFFFFFFFFFF
+    s += 1
+  end
+  if s >= 64; return 0; end
+  w = __tp_peep_low_mask_w v
+  if w <= 0 || w >= 64 || (s + w) > 64; return 0; end
+  out_lsb[0] = s
+  return w
+end
+
 // Logical shift right for 64-bit values (`0 <= s < 64`).
 fn __tp_peep_ushr (v: i64, s: i64) -> i64 effects(pure)
   if s <= 0; return v; end
@@ -3427,6 +3456,29 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
         end
       end
 
+      // Rule 14: Unsigned bitfield insert in zero `(x & ((1<<w)-1)) << s` -> ARM64 `UBFIZ` / RV64 `slli+srli`
+      // Placed right after Rule 2a (`BFI`) so full `BFI` wins whenever OR'd with `d & ~(m << s)`.
+      if op == 14 && dst >= ar && dst < nl && def_cnt[dst] == 1 && op1 == 17 && a1 == dst
+        sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b1 j1 cok
+        if cok[0] != 0 && sv > 0 && sv < 64
+          mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+          x_s = a
+          if cok[0] == 0
+            mv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a i cok
+            x_s = b
+          end
+          if cok[0] != 0
+            w = __tp_peep_low_mask_w mv
+            if w > 0 && w < 64 && (sv + w) <= 64 && (__tp_peep_slot_undef_between cv start_pc i j1 x_s) != 0
+              pk[i] = 14; pa1[i] = sv | (w << 8); pa2[i] = x_s; pe[i] = j1
+              hits += 1
+              if stats != 0; stats[0] += 1; stats[14] += 1; end
+              i = j1 + 1; continue
+            end
+          end
+        end
+      end
+
       // Rule 2b: Bitfield insert `(v << s) | d` with constant shift `0 < s < 64`
       if op == 17 && op1 == 15 && (a1 == dst || b1 == dst)
         sv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
@@ -3476,6 +3528,68 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
         i = j1 + 1; continue
       end
 
+      // Rule 15: Branchless `abs(x)` diamond (`if x < 0 then -x else x end` or `if x >= 0 then x else -x end`)
+      if (op == 10 || op == 11 || op == 12 || op == 13) && op1 == 27 && d1 == dst && dst >= ar && dst < nl && def_cnt[dst] == 1
+        zv = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b i cok
+        if cok[0] != 0 && zv == 0 && a >= 0 && a < nl
+          j_else = (a1 - start_pc) >> 2
+          if j_else > j1 + 1 && j_else <= j1 + 5 && j_else < n_insns
+            other_j = 0
+            for q in 0..n_insns
+              if q != j1
+                qop = cv[start_pc + (q << 2)]
+                if (qop == 26 || qop == 27) && ((cv[start_pc + (q << 2) + 2] - start_pc) >> 2) == j_else
+                  other_j = 1; break
+                end
+              end
+            end
+            if other_j == 0
+              j_jmp = j_else - 1
+              if is_target[j_jmp] == 0 && cv[start_pc + (j_jmp << 2)] == 26
+                j_end = (cv[start_pc + (j_jmp << 2) + 2] - start_pc) >> 2
+                if j_end > j_else && j_end <= j_else + 4 && j_end <= n_insns
+                  t1 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+                  t2 = if t1 < j_jmp then (__tp_peep_next_nc cv start_pc n_insns is_target t1) else n_insns end
+                  e1 = j_else
+                  while e1 < j_end && (e1 == j_else || is_target[e1] == 0) && cv[start_pc + (e1 << 2)] == 1; e1 += 1; end
+                  e2 = if e1 < j_end then (__tp_peep_next_nc cv start_pc n_insns is_target e1) else n_insns end
+                  abs_dst = (-1)
+                  is_lt_arm = if op == 10 || op == 11 then 1 else 0 end
+                  if is_lt_arm != 0
+                    // then = -a, else = a
+                    t_neg_dst = (-1)
+                    if t1 < j_jmp && t2 == j_jmp && cv[start_pc + (t1 << 2)] == 23 && cv[start_pc + (t1 << 2) + 2] == a
+                      t_neg_dst = cv[start_pc + (t1 << 2) + 1]
+                    elif t1 < j_jmp && t2 < j_jmp && (__tp_peep_next_nc cv start_pc n_insns is_target t2) == j_jmp && cv[start_pc + (t1 << 2)] == 23 && cv[start_pc + (t1 << 2) + 2] == a && cv[start_pc + (t2 << 2)] == 2 && cv[start_pc + (t2 << 2) + 2] == cv[start_pc + (t1 << 2) + 1]
+                      t_neg_dst = cv[start_pc + (t2 << 2) + 1]
+                    end
+                    if t_neg_dst >= 0 && e1 < j_end && e2 == j_end && cv[start_pc + (e1 << 2)] == 2 && cv[start_pc + (e1 << 2) + 1] == t_neg_dst && cv[start_pc + (e1 << 2) + 2] == a
+                      abs_dst = t_neg_dst
+                    end
+                  else
+                    // then = a, else = -a
+                    if t1 < j_jmp && t2 == j_jmp && cv[start_pc + (t1 << 2)] == 2 && cv[start_pc + (t1 << 2) + 2] == a
+                      t_mov_dst = cv[start_pc + (t1 << 2) + 1]
+                      if e1 < j_end && e2 == j_end && cv[start_pc + (e1 << 2)] == 23 && cv[start_pc + (e1 << 2) + 1] == t_mov_dst && cv[start_pc + (e1 << 2) + 2] == a
+                        abs_dst = t_mov_dst
+                      elif e1 < j_end && e2 < j_end && (__tp_peep_next_nc cv start_pc n_insns is_target e2) == j_end && cv[start_pc + (e1 << 2)] == 23 && cv[start_pc + (e1 << 2) + 2] == a && cv[start_pc + (e2 << 2)] == 2 && cv[start_pc + (e2 << 2) + 1] == t_mov_dst && cv[start_pc + (e2 << 2) + 2] == cv[start_pc + (e1 << 2) + 1]
+                        abs_dst = t_mov_dst
+                      end
+                    end
+                  end
+                  if abs_dst >= 0 && abs_dst < nl && abs_dst != dst
+                    pk[i] = 15; pa1[i] = a; pa2[i] = abs_dst; pe[i] = j_end - 1
+                    hits += 1
+                    if stats != 0; stats[0] += 1; stats[15] += 1; end
+                    i = j_end; continue
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
       // Rule 6: Unsigned add overflow check (`s = a + b; ult(s, a)` / `ult(s, b)` / `ugt(a, s)` / `ugt(b, s)`, + optional `JZ`)
       if op == 3
         is_uadd = 0
@@ -3496,6 +3610,61 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
         end
       end
 
+      // Rule 13: Signed add/sub overflow check (`s = a +/- b; ((s^a)&(s^b)) < 0` or `((a^b)&(s^a)) < 0`, + optional `JZ`)
+      if (op == 3 || op == 4) && dst != a && dst != b && op1 == 16 && d1 >= ar && d1 < nl && def_cnt[d1] == 1
+        j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
+        j3 = if j2 < n_insns && is_target[j2] == 0 then (__tp_peep_next_nc cv start_pc n_insns is_target j2) else n_insns end
+        j4 = if j3 < n_insns && is_target[j3] == 0 then (__tp_peep_next_nc cv start_pc n_insns is_target j3) else n_insns end
+        if j4 < n_insns && is_target[j2] == 0 && is_target[j3] == 0 && is_target[j4] == 0
+          p2 = start_pc + (j2 << 2); p3 = start_pc + (j3 << 2); p4 = start_pc + (j4 << 2)
+          op2 = cv[p2]; d2 = cv[p2 + 1]; a2 = cv[p2 + 2]; b2 = cv[p2 + 3]
+          op3 = cv[p3]; d3 = cv[p3 + 1]; a3 = cv[p3 + 2]; b3 = cv[p3 + 3]
+          op4 = cv[p4]; d4 = cv[p4 + 1]; a4 = cv[p4 + 2]; b4 = cv[p4 + 3]
+          if op2 == 16 && d2 >= ar && d2 < nl && def_cnt[d2] == 1 && op3 == 14 && d3 >= ar && d3 < nl && def_cnt[d3] == 1 && ((a3 == d1 && b3 == d2) || (a3 == d2 && b3 == d1))
+            so_match = 0
+            if op == 3
+              // {s ^ a, s ^ b} in either order
+              p1_sa = if (a1 == dst && b1 == a) || (a1 == a && b1 == dst) then 1 else 0 end
+              p1_sb = if (a1 == dst && b1 == b) || (a1 == b && b1 == dst) then 1 else 0 end
+              p2_sa = if (a2 == dst && b2 == a) || (a2 == a && b2 == dst) then 1 else 0 end
+              p2_sb = if (a2 == dst && b2 == b) || (a2 == b && b2 == dst) then 1 else 0 end
+              if (p1_sa != 0 && p2_sb != 0) || (p1_sb != 0 && p2_sa != 0); so_match = 1; end
+            else
+              // {a ^ b, s ^ a} in either order
+              p1_ab = if (a1 == a && b1 == b) || (a1 == b && b1 == a) then 1 else 0 end
+              p1_sa = if (a1 == dst && b1 == a) || (a1 == a && b1 == dst) then 1 else 0 end
+              p2_ab = if (a2 == a && b2 == b) || (a2 == b && b2 == a) then 1 else 0 end
+              p2_sa = if (a2 == dst && b2 == a) || (a2 == a && b2 == dst) then 1 else 0 end
+              if (p1_ab != 0 && p2_sa != 0) || (p1_sa != 0 && p2_ab != 0); so_match = 1; end
+            end
+            if so_match != 0
+              lt0_ok = 0
+              if op4 == 10 && a4 == d3
+                z4 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx b4 j4 cok
+                if cok[0] != 0 && z4 == 0; lt0_ok = 1; end
+              elif op4 == 12 && b4 == d3
+                z4 = __tp_peep_const_of cv start_pc nl ar def_cnt first_def_idx a4 j4 cok
+                if cok[0] != 0 && z4 == 0; lt0_ok = 1; end
+              end
+              if lt0_ok != 0 && (__tp_peep_slot_undef_between cv start_pc i j4 a) != 0 && (__tp_peep_slot_undef_between cv start_pc i j4 b) != 0
+                so_end = j4
+                so_jz = 0
+                j5 = __tp_peep_next_nc cv start_pc n_insns is_target j4
+                if j5 < n_insns && is_target[j5] == 0 && cv[start_pc + (j5 << 2)] == 27 && cv[start_pc + (j5 << 2) + 1] == d4 && d4 >= ar && d4 < nl && def_cnt[d4] == 1
+                  so_end = j5
+                  so_jz = 1
+                end
+                is_sub_f = if op == 4 then 1 else 0 end
+                pk[i] = 13; pa1[i] = (d4 & 0xFFFFFFFF) | (is_sub_f << 32); pa2[i] = so_jz; pe[i] = so_end
+                hits += 1
+                if stats != 0; stats[0] += 1; stats[13] += 1; end
+                i = so_end + 1; continue
+              end
+            end
+          end
+        end
+      end
+
       // Rule 7: Mul overflow check (`p = a * b; q = p / a; c = (q != b)`)
       if op == 5 && op1 == 6 && a1 == dst && (b1 == a || b1 == b)
         j2 = __tp_peep_next_nc cv start_pc n_insns is_target j1
@@ -3507,6 +3676,26 @@ fn target_pass_peephole_analyze (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, a
             hits += 1
             if stats != 0; stats[0] += 1; stats[7] += 1; end
             i = j2 + 1; continue
+          end
+        end
+      end
+
+      // Rule 12: Multiply-Add / Multiply-Sub (`a * b + c` -> MADD/LEA, `c - a * b` -> MSUB)
+      if op == 5 && dst >= ar && dst < nl && def_cnt[dst] == 1
+        if op1 == 3 && (a1 == dst || b1 == dst)
+          c_s = if a1 == dst then b1 else a1 end
+          if c_s >= 0 && c_s < nl && c_s != dst && (__tp_peep_slot_undef_between cv start_pc i j1 a) != 0 && (__tp_peep_slot_undef_between cv start_pc i j1 b) != 0 && (__tp_peep_slot_undef_between cv start_pc i j1 c_s) != 0
+            pk[i] = 12; pa1[i] = 0; pa2[i] = c_s; pe[i] = j1
+            hits += 1
+            if stats != 0; stats[0] += 1; stats[12] += 1; end
+            i = j1 + 1; continue
+          end
+        elif op1 == 4 && b1 == dst && a1 != dst && a1 >= 0 && a1 < nl
+          if (__tp_peep_slot_undef_between cv start_pc i j1 a) != 0 && (__tp_peep_slot_undef_between cv start_pc i j1 b) != 0 && (__tp_peep_slot_undef_between cv start_pc i j1 a1) != 0
+            pk[i] = 12; pa1[i] = 1; pa2[i] = a1; pe[i] = j1
+            hits += 1
+            if stats != 0; stats[0] += 1; stats[12] += 1; end
+            i = j1 + 1; continue
           end
         end
       end
