@@ -1,8 +1,8 @@
 // Pure-UltraLang `ultra tidy` transformation & analysis passes (`ext:0`, S0-compilable).
-// Implements 4 pass groups (17 passes total), each idempotent, semantics-preserving,
+// Implements 4 pass groups (18 passes total), each idempotent, semantics-preserving,
 // and fail-closed on anything ambiguous:
 //   Group 1 (dead):   unused-use, dup-decl, dead-code, unused-local, unused-param
-//   Group 2 (idioms): null-narrow, stack-array, mmio-ptr, volatile-layout, result-idiom, legacy-syntax
+//   Group 2 (idioms): null-narrow, stack-array, mmio-ptr, volatile-layout, result-idiom, ptr-idioms, legacy-syntax
 //   Group 3 (format): whitespace, trailing-comma, comment-space
 //   Group 4 (report): report-deprecated, report-targets, report-unused-decls
 
@@ -60,8 +60,11 @@ end
 fn TIDY_IDX_REPORT_UNUSED_DECLS () -> i64 effects(pure)
   return 16
 end
-fn TIDY_NUM_PASSES () -> i64 effects(pure)
+fn TIDY_IDX_PTR_IDIOMS () -> i64 effects(pure)
   return 17
+end
+fn TIDY_NUM_PASSES () -> i64 effects(pure)
+  return 18
 end
 
 fn TIDY_P_UNUSED_USE () -> i64 effects(pure)
@@ -115,12 +118,15 @@ end
 fn TIDY_P_REPORT_UNUSED_DECLS () -> i64 effects(pure)
   return 65536
 end
+fn TIDY_P_PTR_IDIOMS () -> i64 effects(pure)
+  return 131072
+end
 
 fn TIDY_GRP_DEAD () -> i64 effects(pure)
   return 31
 end
 fn TIDY_GRP_IDIOMS () -> i64 effects(pure)
-  return 2016
+  return 133088
 end
 fn TIDY_GRP_FORMAT () -> i64 effects(pure)
   return 14336
@@ -129,7 +135,7 @@ fn TIDY_GRP_REPORT () -> i64 effects(pure)
   return 114688
 end
 fn TIDY_ALL_PASSES () -> i64 effects(pure)
-  return 131071
+  return 262143
 end
 
 struct TidyResult
@@ -138,7 +144,7 @@ struct TidyResult
   out_src:      i64 // bytes
   report:       i64 // bytes
   report_count: i64
-  pass_counts:  i64 // vec of 17 i64
+  pass_counts:  i64 // vec of 18 i64
 end
 
 fn tidy_result_new () effects(read,write,alloc)
@@ -148,8 +154,9 @@ fn tidy_result_new () effects(read,write,alloc)
   r.out_src = bytes_new 1024
   r.report = bytes_new 256
   r.report_count = 0
-  pc = vec_new 17
-  for i in 0..17; vec_push pc 0; end
+  np = TIDY_NUM_PASSES
+  pc = vec_new np
+  for i in 0..np; vec_push pc 0; end
   r.pass_counts = pc
   return r
 end
@@ -3099,15 +3106,1471 @@ fn _td_pass_report_unused_decls (path_p, path_l, src:bytes, r:TidyResult) -> i64
   return cnt
 end
 
-// ============================================================================
-// Pipeline Orchestrator: `tidy_source`
-// ============================================================================
-
 fn _td_swap_into (cur:bytes, tmp:bytes) -> i64 effects(read,write,alloc)
   bytes_clear cur
   if (bytes_len tmp) > 0; bytes_push cur (bytes_ptr tmp) (bytes_len tmp); end
   return 0
 end
+
+// ============================================================================
+// PASS 17: ptr-idioms (RFD0036 Wave-2 typed pointer & bytes/vec migration)
+// ============================================================================
+// Rewrites legacy `ptr_read_*` / `ptr_write_*` / `bytes_get` / `bytes_set` /
+// `bytes_ptr` / `vec_ptr` into typed `ptr T` / `p[i]` / `p[i] = v` wherever
+// the pointee type is statically inferable; collapses redundant `ptr_cast(T, p)`
+// when `p` is already `ptr T`; and simplifies `ptr_cast(T, ptr_add p c)[i]`.
+// Fail-closed: skips anything ambiguous, nullable `ptr? T`, compact `Vec<u8/..>`,
+// negative constant offsets, or unaligned byte offsets on multi-byte pointers.
+
+// Type codes:
+//   0 = unknown/ambiguous, 1 = bytes, 2 = vec (Vec<i64>), 99 = compact non-i64 Vec<T>,
+//   10 = ptr u8, 11 = ptr i8, 12 = ptr u16, 13 = ptr i16, 14 = ptr u32,
+//   15 = ptr i32, 16 = ptr i64, 17 = ptr u64, 18 = ptr f32, 19 = ptr f64,
+//   20 = bytes_ptr candidate, 21 = vec_ptr candidate.
+
+fn _td_ptr_type_code (p, len) -> i64 effects(read)
+  if len == 2
+    if (mem_eq p "u8" 2) != 0; return 10; end
+    if (mem_eq p "i8" 2) != 0; return 11; end
+  elif len == 3
+    if (mem_eq p "u16" 3) != 0; return 12; end
+    if (mem_eq p "i16" 3) != 0; return 13; end
+    if (mem_eq p "u32" 3) != 0; return 14; end
+    if (mem_eq p "i32" 3) != 0; return 15; end
+    if (mem_eq p "i64" 3) != 0; return 16; end
+    if (mem_eq p "u64" 3) != 0; return 17; end
+    if (mem_eq p "f32" 3) != 0; return 18; end
+    if (mem_eq p "f64" 3) != 0; return 19; end
+  end
+  return 0
+end
+
+fn _td_ptr_elem_size (code) -> i64 effects(pure)
+  if code == 10 || code == 11; return 1; end
+  if code == 12 || code == 13; return 2; end
+  if code == 14 || code == 15 || code == 18; return 4; end
+  if code == 16 || code == 17 || code == 19; return 8; end
+  return 0
+end
+
+fn _td_ptr_elem_shift (code) -> i64 effects(pure)
+  if code == 10 || code == 11; return 0; end
+  if code == 12 || code == 13; return 1; end
+  if code == 14 || code == 15 || code == 18; return 2; end
+  if code == 16 || code == 17 || code == 19; return 3; end
+  return 0
+end
+
+fn _td_ptr_read_op_code (p, len) -> i64 effects(read)
+  if len < 11 || len > 12 || (mem_eq p "ptr_read_" 9) == 0; return 0; end
+  return _td_ptr_type_code (p + 9) (len - 9)
+end
+
+fn _td_ptr_write_op_code (p, len) -> i64 effects(read)
+  if len < 12 || len > 13 || (mem_eq p "ptr_write_" 10) == 0; return 0; end
+  return _td_ptr_type_code (p + 10) (len - 10)
+end
+
+// Parses a type annotation slice `p[s..e]`.
+// Returns 1(bytes), 2(vec/Vec<i64>), 99(other Vec<...>), 10..19(ptr T),
+// 50(struct name written into `struct_out`), or 0(unknown/nullable ptr? T).
+fn _td_ptr_parse_type_ann (p, s, e, struct_out:bytes) -> i64 effects(read,write,alloc)
+  while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+  while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+  tl = e - s
+  if tl <= 0; return 0; end
+  tp = p + s
+  if tl == 5 && (mem_eq tp "bytes" 5) != 0; return 1; end
+  if tl == 3 && (mem_eq tp "vec" 3) != 0; return 2; end
+  if tl == 8 && (mem_eq tp "Vec<i64>" 8) != 0; return 2; end
+  if tl >= 5 && (mem_eq tp "Vec<" 4) != 0 && (ptr_read_u8 tp (tl - 1)) == '>'
+    // Check `Vec< i64 >` vs compact non-i64 `Vec<u8/i8/u16/i16/u32/i32/f32>`
+    ks = 4; ke = tl - 1
+    while ks < ke && (_td_is_ws (ptr_read_u8 tp ks)) != 0; ks += 1; end
+    while ke > ks && (_td_is_ws (ptr_read_u8 tp (ke - 1))) != 0; ke -= 1; end
+    if ke - ks == 3 && (mem_eq (tp + ks) "i64" 3) != 0; return 2; end
+    return 99
+  end
+  // Non-null `ptr <T>` (reject `ptr?` nullable!)
+  if tl >= 6 && (mem_eq tp "ptr" 3) != 0 && (_td_is_ws (ptr_read_u8 tp 3)) != 0
+    k = 3
+    while k < tl && (_td_is_ws (ptr_read_u8 tp k)) != 0; k += 1; end
+    return _td_ptr_type_code (tp + k) (tl - k)
+  end
+  // Struct type name: single uppercase-leading identifier
+  c0 = ptr_read_u8 tp 0
+  if c0 >= 'A' && c0 <= 'Z'
+    ok_id = 1
+    for k in 1..tl
+      if (_td_is_ident_ch (ptr_read_u8 tp k)) == 0; ok_id = 0; break; end
+    end
+    if ok_id != 0
+      if struct_out != 0
+        bytes_clear struct_out
+        bytes_push struct_out tp tl
+      end
+      return 50
+    end
+  end
+  return 0
+end
+
+// Collects `"StructName.field" -> type_code` from top-level `struct` definitions in the file.
+fn _td_ptr_collect_struct_fields (p, ls:vec, ll:vec, n, field_ty) -> i64 effects(read,write,alloc)
+  sh = array i64 3
+  key = bytes_new 64
+  dummy = bytes_new 32
+  i = 0
+  while i < n
+    lp = p + (vec_get ls i)
+    ln = vec_get ll i
+    if (_td_parse_struct_hdr lp ln sh) != 0
+      sn_p = lp + sh[0]
+      sn_l = sh[1]
+      j = i + 1
+      while j < n
+        jp = p + (vec_get ls j)
+        jl = vec_get ll j
+        if jl > 0 && (ptr_read_u8 jp 0) != ' ' && (ptr_read_u8 jp 0) != '\t'; break; end
+        jce = _td_code_end jp jl
+        jts = _td_trim_start jp jce
+        jte = _td_trim_end jp jce
+        if jts < jte
+          sp = jp + jts
+          sl = jte - jts
+          if (_td_is_ident_start (ptr_read_u8 sp 0)) != 0
+            k = 0
+            while k < sl && (_td_is_ident_ch (ptr_read_u8 sp k)) != 0; k += 1; end
+            fl = k
+            while k < sl && (_td_is_ws (ptr_read_u8 sp k)) != 0; k += 1; end
+            if k < sl && (ptr_read_u8 sp k) == ':'
+              // Stop before `@ offset` or `volatile` or `: bitwidth`
+              ty_s = k + 1
+              ty_e = sl
+              at_p = mem_find (sp + ty_s) (ty_e - ty_s) "@" 1
+              if at_p >= 0; ty_e = ty_s + at_p; end
+              tc = _td_ptr_parse_type_ann sp ty_s ty_e dummy
+              if tc > 0 && tc != 50
+                bytes_clear key
+                bytes_push key sn_p sn_l
+                bytes_push_u8 key '.'
+                bytes_push key sp fl
+                map_set_i64 field_ty (bytes_ptr key) (bytes_len key) tc
+              end
+            end
+          end
+        end
+        j += 1
+      end
+      i = j
+      continue
+    end
+    i += 1
+  end
+  return 0
+end
+
+// Finds matching closing delimiter `close_c` for `open_c` at `p[open_pos]`, respecting strings/chars.
+// Returns index of matching `close_c`, or -1 if unbalanced.
+fn _td_ptr_find_match (p, lim, open_pos, open_c, close_c) -> i64 effects(read)
+  depth = 1
+  i = open_pos + 1
+  in_str = 0
+  in_chr = 0
+  while i < lim
+    c = ptr_read_u8 p i
+    if in_str != 0
+      if c == '\\' && i + 1 < lim; i += 2; continue; end
+      if c == '"'; in_str = 0; end
+      i += 1; continue
+    end
+    if in_chr != 0
+      if c == '\\' && i + 1 < lim; i += 2; continue; end
+      if c == '\''; in_chr = 0; end
+      i += 1; continue
+    end
+    if c == '"'; in_str = 1; i += 1; continue; end
+    if c == '\''; in_chr = 1; i += 1; continue; end
+    if c == open_c; depth += 1
+    elif c == close_c
+      depth -= 1
+      if depth == 0; return i; end
+    end
+    i += 1
+  end
+  return -1
+end
+
+// Parses one postfix-chain atom starting at `p[start]` (ident/number/parenthesized expr + `.fld` / `[idx]`).
+// Returns end index (> start) or -1 if invalid.
+fn _td_ptr_atom_end (p, lim, start) -> i64 effects(read)
+  if start >= lim; return -1; end
+  c = ptr_read_u8 p start
+  i = start
+  if c == '('
+    cl = _td_ptr_find_match p lim i '(' ')'
+    if cl < 0; return -1; end
+    i = cl + 1
+  elif (_td_is_ident_start c) != 0
+    while i < lim && (_td_is_ident_ch (ptr_read_u8 p i)) != 0; i += 1; end
+  elif (_td_is_digit c) != 0
+    if c == '0' && i + 1 < lim && ((ptr_read_u8 p (i + 1)) == 'x' || (ptr_read_u8 p (i + 1)) == 'X')
+      i += 2
+      while i < lim && ((_td_is_hex (ptr_read_u8 p i)) != 0 || (ptr_read_u8 p i) == '_'); i += 1; end
+    else
+      while i < lim && ((_td_is_digit (ptr_read_u8 p i)) != 0 || (ptr_read_u8 p i) == '_'); i += 1; end
+    end
+  elif c == '\''
+    i += 1
+    while i < lim
+      cc = ptr_read_u8 p i
+      if cc == '\\' && i + 1 < lim; i += 2; continue; end
+      if cc == '\''; i += 1; break; end
+      i += 1
+    end
+    if i <= start + 1 || (ptr_read_u8 p (i - 1)) != '\''; return -1; end
+  else
+    return -1
+  end
+  // Postfix `.ident`, `[...]`, or call-paren `(...)` directly attached (no spaces)
+  while i < lim
+    nc = ptr_read_u8 p i
+    if nc == '.' && i + 1 < lim && (_td_is_ident_start (ptr_read_u8 p (i + 1))) != 0
+      i += 1
+      while i < lim && (_td_is_ident_ch (ptr_read_u8 p i)) != 0; i += 1; end
+    elif nc == '['
+      cl2 = _td_ptr_find_match p lim i '[' ']'
+      if cl2 < 0; return -1; end
+      i = cl2 + 1
+    elif nc == '('
+      cl3 = _td_ptr_find_match p lim i '(' ')'
+      if cl3 < 0; return -1; end
+      i = cl3 + 1
+    else
+      break
+    end
+  end
+  return i
+end
+
+// Strips matching outer `(...)` and surrounding ws from `p[s..e]`, storing result in `out_se[0..1]`.
+fn _td_ptr_strip_parens (p, s, e, out_se:i64[]) -> i64 effects(read,write)
+  while 1
+    while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+    while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+    if s + 1 < e && (ptr_read_u8 p s) == '(' && (_td_ptr_find_match p e s '(' ')') == e - 1
+      s += 1
+      e -= 1
+    else
+      break
+    end
+  end
+  out_se[0] = s
+  out_se[1] = e
+  return if s < e then 1 else 0 end
+end
+
+// Parses a non-negative integer literal (decimal or `0x...`). Returns 1 on match with value in `out_v[0]`.
+fn _td_ptr_parse_nonneg_int (p, s, e, out_v:i64[]) -> i64 effects(read,write)
+  while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+  while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+  if s >= e; return 0; end
+  v = 0
+  if s + 2 < e && (ptr_read_u8 p s) == '0' && ((ptr_read_u8 p (s + 1)) == 'x' || (ptr_read_u8 p (s + 1)) == 'X')
+    k = s + 2
+    while k < e
+      c = ptr_read_u8 p k
+      if c == '_'; k += 1; continue; end
+      if c >= '0' && c <= '9'; v = (v << 4) | (c - '0')
+      elif c >= 'a' && c <= 'f'; v = (v << 4) | (c - 'a' + 10)
+      elif c >= 'A' && c <= 'F'; v = (v << 4) | (c - 'A' + 10)
+      else; return 0
+      end
+      k += 1
+    end
+    out_v[0] = v
+    return 1
+  end
+  k = s
+  while k < e
+    c = ptr_read_u8 p k
+    if c == '_'; k += 1; continue; end
+    if c < '0' || c > '9'; return 0; end
+    if v > 900000000000000000; return 0; end
+    v = v * 10 + (c - '0')
+    k += 1
+  end
+  out_v[0] = v
+  return 1
+end
+
+// Checks if `p[s..e]` has any top-level (depth 0) occurrence of `;` or `,`.
+fn _td_ptr_has_delim (p, s, e) -> i64 effects(read)
+  i = s
+  in_str = 0; in_chr = 0
+  while i < e
+    c = ptr_read_u8 p i
+    if in_str != 0
+      if c == '\\' && i + 1 < e; i += 2; continue; end
+      if c == '"'; in_str = 0; end
+      i += 1; continue
+    end
+    if in_chr != 0
+      if c == '\\' && i + 1 < e; i += 2; continue; end
+      if c == '\''; in_chr = 0; end
+      i += 1; continue
+    end
+    if c == '"'; in_str = 1; i += 1; continue; end
+    if c == '\''; in_chr = 1; i += 1; continue; end
+    if c == ';' || c == ','; return 1; end
+    i += 1
+  end
+  return 0
+end
+
+// Converts byte offset `p[s..e]` into element index for element size `sz` (`1,2,4,8`) and shift `sh` (`0,1,2,3`).
+// Rejects negative constant indices (e.g. `-1`). Writes element index into `out_idx`. Returns 1 if safe.
+fn _td_ptr_scale_off (p, s, e, sz, sh, out_idx:bytes) -> i64 effects(read,write,alloc)
+  se = array i64 2
+  if (_td_ptr_strip_parens p s e se) == 0; return 0; end
+  s = se[0]; e = se[1]
+  if (_td_ptr_has_delim p s e) != 0; return 0; end
+  if (ptr_read_u8 p s) == '-'; return 0; end
+  // Reject bare space-separated calls inside offset unless parenthesized
+  bytes_clear out_idx
+  if sz == 1
+    bytes_push out_idx (p + s) (e - s)
+    return 1
+  end
+
+  // Case 1: non-negative integer literal divisible by `sz` (power-of-two: 2, 4, 8)
+  iv = array i64 1
+  if (_td_ptr_parse_nonneg_int p s e iv) != 0
+    if (iv[0] & (sz - 1)) == 0
+      bytes_push_i64 out_idx (iv[0] >> sh)
+      return 1
+    end
+    return 0
+  end
+
+  // Scan top-level operators at depth 0
+  dep = 0
+  sh_pos = -1
+  sh_cnt = 0
+  mul_pos = -1
+  mul_cnt = 0
+  has_lo_op = 0
+  i = s
+  in_str = 0; in_chr = 0
+  while i < e
+    c = ptr_read_u8 p i
+    if in_str != 0
+      if c == '\\' && i + 1 < e; i += 2; continue; end
+      if c == '"'; in_str = 0; end
+      i += 1; continue
+    end
+    if in_chr != 0
+      if c == '\\' && i + 1 < e; i += 2; continue; end
+      if c == '\''; in_chr = 0; end
+      i += 1; continue
+    end
+    if c == '"'; in_str = 1; i += 1; continue; end
+    if c == '\''; in_chr = 1; i += 1; continue; end
+    if c == '(' || c == '['; dep += 1
+    elif c == ')' || c == ']'; if dep > 0; dep -= 1; end
+    elif dep == 0
+      if c == '<' && i + 1 < e && (ptr_read_u8 p (i + 1)) == '<'
+        sh_pos = i; sh_cnt += 1; i += 2; continue
+      elif c == '*'
+        mul_pos = i; mul_cnt += 1
+      elif c == '+' || c == '-' || c == '|' || c == '^' || c == '&' || c == '/' || c == '%' || c == '>' || c == '<' || c == '=' || c == '!'
+        has_lo_op = 1
+      end
+    end
+    i += 1
+  end
+
+  // Case 2: `<lhs> << <sh>` (no other top-level binary ops)
+  if sh_cnt == 1 && mul_cnt == 0 && has_lo_op == 0
+    if (_td_ptr_parse_nonneg_int p (sh_pos + 2) e iv) != 0 && iv[0] == sh
+      se2 = array i64 2
+      if (_td_ptr_strip_parens p s sh_pos se2) != 0 && (ptr_read_u8 p se2[0]) != '-'
+        bytes_push out_idx (p + se2[0]) (se2[1] - se2[0])
+        return 1
+      end
+    end
+    return 0
+  end
+
+  // Case 3: `<lhs> * <sz>` or `<sz> * <rhs>` (no lower-precedence top-level ops)
+  if mul_cnt == 1 && sh_cnt == 0 && has_lo_op == 0
+    if (_td_ptr_parse_nonneg_int p (mul_pos + 1) e iv) != 0 && iv[0] == sz
+      se2 = array i64 2
+      if (_td_ptr_strip_parens p s mul_pos se2) != 0 && (ptr_read_u8 p se2[0]) != '-'
+        bytes_push out_idx (p + se2[0]) (se2[1] - se2[0])
+        return 1
+      end
+    elif (_td_ptr_parse_nonneg_int p s mul_pos iv) != 0 && iv[0] == sz
+      se2 = array i64 2
+      if (_td_ptr_strip_parens p (mul_pos + 1) e se2) != 0 && (ptr_read_u8 p se2[0]) != '-'
+        bytes_push out_idx (p + se2[0]) (se2[1] - se2[0])
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+// Looks up static type code of an expression `p[s..e]` (`ident` or `ident.field`).
+fn _td_ptr_lookup_ty (p, s, e, var_ty, var_st, st_names:vec, field_ty) -> i64 effects(read,write,alloc)
+  while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+  while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+  if s >= e || (_td_is_ident_start (ptr_read_u8 p s)) == 0; return 0; end
+  k = s
+  while k < e && (_td_is_ident_ch (ptr_read_u8 p k)) != 0; k += 1; end
+  if k == e
+    return map_get_i64 var_ty (p + s) (e - s) 0
+  end
+  // `ident.field`
+  if (ptr_read_u8 p k) == '.' && k + 1 < e && (_td_is_ident_start (ptr_read_u8 p (k + 1))) != 0
+    f2 = k + 1
+    while f2 < e && (_td_is_ident_ch (ptr_read_u8 p f2)) != 0; f2 += 1; end
+    if f2 == e
+      sid = map_get_i64 var_st (p + s) (k - s) 0
+      if sid > 0
+        snb:bytes = vec_get st_names (sid - 1)
+        fkey = bytes_new ((bytes_len snb) + (f2 - k) + 2)
+        bytes_push fkey (bytes_ptr snb) (bytes_len snb)
+        bytes_push_u8 fkey '.'
+        bytes_push fkey (p + k + 1) (f2 - k - 1)
+        return map_get_i64 field_ty (bytes_ptr fkey) (bytes_len fkey) 0
+      end
+    end
+  end
+  return 0
+end
+
+// Splits code slice `p[0..ce]` into top-level `;`-separated statements (`st_s`, `st_e`).
+fn _td_ptr_split_stmts (p, ce, st_s:vec, st_e:vec) -> i64 effects(read,write,alloc)
+  vec_clear st_s
+  vec_clear st_e
+  cur = 0
+  i = 0
+  dep = 0
+  in_str = 0; in_chr = 0
+  while i < ce
+    c = ptr_read_u8 p i
+    if in_str != 0
+      if c == '\\' && i + 1 < ce; i += 2; continue; end
+      if c == '"'; in_str = 0; end
+      i += 1; continue
+    end
+    if in_chr != 0
+      if c == '\\' && i + 1 < ce; i += 2; continue; end
+      if c == '\''; in_chr = 0; end
+      i += 1; continue
+    end
+    if c == '"'; in_str = 1; i += 1; continue; end
+    if c == '\''; in_chr = 1; i += 1; continue; end
+    if c == '(' || c == '['; dep += 1
+    elif c == ')' || c == ']'; if dep > 0; dep -= 1; end
+    elif c == ';' && dep == 0
+      vec_push st_s cur
+      vec_push st_e i
+      cur = i + 1
+    end
+    i += 1
+  end
+  vec_push st_s cur
+  vec_push st_e ce
+  return vec_len st_s
+end
+
+// Checks if `p[s..e]` is a simple `lhs [: Type] = rhs` or compound `lhs +=/-= rhs` assignment.
+// Returns: 1 for `=`, 2 for `+=`/`-=`, 3 for other compound assign, 0 if not an assignment.
+// Writes `out[0..5]`: `[lhs_s, lhs_e, ty_s, ty_e, rhs_s, rhs_e]`.
+fn _td_ptr_parse_stmt_assign (p, s, e, out:i64[]) -> i64 effects(read,write)
+  while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+  while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+  if s >= e || (_td_is_ident_start (ptr_read_u8 p s)) == 0; return 0; end
+  k = s
+  while k < e && (_td_is_ident_ch (ptr_read_u8 p k)) != 0; k += 1; end
+  le = k
+  kl0 = le - s
+  if (kl0 == 2 && (mem_eq (p + s) "if" 2) != 0) || (kl0 == 4 && (mem_eq (p + s) "elif" 4) != 0) || (kl0 == 5 && ((mem_eq (p + s) "while" 5) != 0 || (mem_eq (p + s) "match" 5) != 0 || (mem_eq (p + s) "const" 5) != 0 || (mem_eq (p + s) "guard" 5) != 0)) || (kl0 == 3 && ((mem_eq (p + s) "for" 3) != 0 || (mem_eq (p + s) "use" 3) != 0)) || (kl0 == 6 && ((mem_eq (p + s) "return" 6) != 0 || (mem_eq (p + s) "assert" 6) != 0))
+    return 0
+  end
+  while k < e && (_td_is_ws (ptr_read_u8 p k)) != 0; k += 1; end
+  ts = 0; te = 0
+  if k < e && (ptr_read_u8 p k) == ':'
+    k += 1
+    ts = k
+    while k < e && (ptr_read_u8 p k) != '='; k += 1; end
+    te = k
+  end
+  if k >= e; return 0; end
+  c = ptr_read_u8 p k
+  if c == '='
+    if k + 1 < e && ((ptr_read_u8 p (k + 1)) == '=' || (ptr_read_u8 p (k + 1)) == '>'); return 0; end
+    rs = k + 1
+    while rs < e && (_td_is_ws (ptr_read_u8 p rs)) != 0; rs += 1; end
+    out[0] = s; out[1] = le; out[2] = ts; out[3] = te; out[4] = rs; out[5] = e
+    return 1
+  end
+  if k + 1 < e && (ptr_read_u8 p (k + 1)) == '=' && (c == '+' || c == '-')
+    rs = k + 2
+    while rs < e && (_td_is_ws (ptr_read_u8 p rs)) != 0; rs += 1; end
+    out[0] = s; out[1] = le; out[2] = 0; out[3] = 0; out[4] = rs; out[5] = e
+    return 2
+  end
+  if (k + 1 < e && (ptr_read_u8 p (k + 1)) == '=' && (c == '*' || c == '/' || c == '%' || c == '|' || c == '&' || c == '^')) || (k + 2 < e && (ptr_read_u8 p (k + 2)) == '=' && ((c == '<' && (ptr_read_u8 p (k + 1)) == '<') || (c == '>' && (ptr_read_u8 p (k + 1)) == '>')))
+    out[0] = s; out[1] = le; out[2] = 0; out[3] = 0; out[4] = k; out[5] = e
+    return 3
+  end
+  return 0
+end
+
+// Checks if `rhs` (`p[rs..re]`) is `ptr_cast(T, ...)` and returns `kind(T)` (`10..19`), else 0.
+fn _td_ptr_rhs_ptr_cast_kind (p, rs, re) -> i64 effects(read)
+  if re - rs < 12 || (mem_eq (p + rs) "ptr_cast(" 9) == 0; return 0; end
+  cp = _td_ptr_find_match p re (rs + 8) '(' ')'
+  if cp != re - 1; return 0; end
+  cm = -1
+  for k in (rs + 9)..cp
+    if (ptr_read_u8 p k) == ','; cm = k; break; end
+  end
+  if cm < 0; return 0; end
+  ts = rs + 9; te = cm
+  while ts < te && (_td_is_ws (ptr_read_u8 p ts)) != 0; ts += 1; end
+  while te > ts && (_td_is_ws (ptr_read_u8 p (te - 1))) != 0; te -= 1; end
+  if te - ts >= 6 && (mem_eq (p + ts) "ptr" 3) != 0 && (_td_is_ws (ptr_read_u8 p (ts + 3))) != 0
+    ts += 3
+    while ts < te && (_td_is_ws (ptr_read_u8 p ts)) != 0; ts += 1; end
+  end
+  return _td_ptr_type_code (p + ts) (te - ts)
+end
+
+// Parses `ptr_cast(<T>, <arg>)` starting at `p[pos]` (`mem_eq (p + pos) "ptr_cast(" 9`).
+// Writes `[kind_T, arg_s, arg_e, close_paren_pos]` into `out[0..3]`. Returns 1 on match.
+fn _td_ptr_parse_ptr_cast (p, lim, pos, out:i64[]) -> i64 effects(read,write)
+  if pos + 11 > lim || (mem_eq (p + pos) "ptr_cast(" 9) == 0; return 0; end
+  cp = _td_ptr_find_match p lim (pos + 8) '(' ')'
+  if cp < 0; return 0; end
+  cm = -1
+  dep = 0
+  for k in (pos + 9)..cp
+    c = ptr_read_u8 p k
+    if c == '(' || c == '['; dep += 1
+    elif c == ')' || c == ']'; if dep > 0; dep -= 1; end
+    elif c == ',' && dep == 0; cm = k; break
+    end
+  end
+  if cm < 0; return 0; end
+  ts = pos + 9; te = cm
+  while ts < te && (_td_is_ws (ptr_read_u8 p ts)) != 0; ts += 1; end
+  while te > ts && (_td_is_ws (ptr_read_u8 p (te - 1))) != 0; te -= 1; end
+  if te - ts >= 6 && (mem_eq (p + ts) "ptr" 3) != 0 && (_td_is_ws (ptr_read_u8 p (ts + 3))) != 0
+    ts += 3
+    while ts < te && (_td_is_ws (ptr_read_u8 p ts)) != 0; ts += 1; end
+  end
+  tk = _td_ptr_type_code (p + ts) (te - ts)
+  if tk == 0; return 0; end
+  as0 = cm + 1; ae0 = cp
+  while as0 < ae0 && (_td_is_ws (ptr_read_u8 p as0)) != 0; as0 += 1; end
+  while ae0 > as0 && (_td_is_ws (ptr_read_u8 p (ae0 - 1))) != 0; ae0 -= 1; end
+  if as0 >= ae0; return 0; end
+  out[0] = tk; out[1] = as0; out[2] = ae0; out[3] = cp
+  return 1
+end
+
+// Parses `ptr_add p c` or `ptr_add(p, c)` in `p[s..e]`.
+// Writes `[base_s, base_e, off_s, off_e]` into `out[0..3]`. Returns 1 on exact match.
+fn _td_ptr_parse_ptr_add (p, s, e, out:i64[]) -> i64 effects(read,write,alloc)
+  se = array i64 2
+  if (_td_ptr_strip_parens p s e se) == 0; return 0; end
+  s = se[0]; e = se[1]
+  if e - s < 10 || (mem_eq (p + s) "ptr_add" 7) == 0; return 0; end
+  k = s + 7
+  if k < e && (ptr_read_u8 p k) == '('
+    cp = _td_ptr_find_match p e k '(' ')'
+    if cp != e - 1; return 0; end
+    cm = -1
+    dep = 0
+    for j in (k + 1)..cp
+      c = ptr_read_u8 p j
+      if c == '(' || c == '['; dep += 1
+      elif c == ')' || c == ']'; if dep > 0; dep -= 1; end
+      elif c == ',' && dep == 0; cm = j; break
+      end
+    end
+    if cm < 0; return 0; end
+    bs = k + 1; be = cm
+    while bs < be && (_td_is_ws (ptr_read_u8 p bs)) != 0; bs += 1; end
+    while be > bs && (_td_is_ws (ptr_read_u8 p (be - 1))) != 0; be -= 1; end
+    os = cm + 1; oe = cp
+    while os < oe && (_td_is_ws (ptr_read_u8 p os)) != 0; os += 1; end
+    while oe > os && (_td_is_ws (ptr_read_u8 p (oe - 1))) != 0; oe -= 1; end
+    if bs >= be || os >= oe; return 0; end
+    out[0] = bs; out[1] = be; out[2] = os; out[3] = oe
+    return 1
+  end
+  if k >= e || (_td_is_ws (ptr_read_u8 p k)) == 0; return 0; end
+  while k < e && (_td_is_ws (ptr_read_u8 p k)) != 0; k += 1; end
+  be = _td_ptr_atom_end p e k
+  if be < 0 || be >= e || (_td_is_ws (ptr_read_u8 p be)) == 0; return 0; end
+  os = be
+  while os < e && (_td_is_ws (ptr_read_u8 p os)) != 0; os += 1; end
+  oe = _td_ptr_atom_end p e os
+  if oe != e; return 0; end
+  out[0] = k; out[1] = be; out[2] = os; out[3] = oe
+  return 1
+end
+
+// Checks if `p[s..e]` is `base + rest` or `base - rest` with NO lower-precedence binary ops (`==`,`!=`,`<`,`>`,`&`,`|`,`^`,`,`,`;`)
+// and `base` is an ident whose `var_ty` is `want_ty`.
+fn _td_ptr_is_u8_arith (p, s, e, var_ty, want_ty) -> i64 effects(read)
+  if s >= e || (_td_is_ident_start (ptr_read_u8 p s)) == 0; return 0; end
+  k = s
+  while k < e && (_td_is_ident_ch (ptr_read_u8 p k)) != 0; k += 1; end
+  if (map_get_i64 var_ty (p + s) (k - s) 0) != want_ty; return 0; end
+  while k < e && (_td_is_ws (ptr_read_u8 p k)) != 0; k += 1; end
+  if k >= e; return 0; end
+  op = ptr_read_u8 p k
+  if op != '+' && op != '-'; return 0; end
+  // Check remainder has no top-level comparisons/bitwise/delimiters and is non-empty
+  r = k + 1
+  while r < e && (_td_is_ws (ptr_read_u8 p r)) != 0; r += 1; end
+  if r >= e; return 0; end
+  // Reject `p - q` where `q` is ALSO a `ptr u8` (pointer difference is `i64`, NOT `ptr u8`!)
+  if op == '-'
+    if (_td_is_ident_start (ptr_read_u8 p r)) != 0
+      rk = r
+      while rk < e && (_td_is_ident_ch (ptr_read_u8 p rk)) != 0; rk += 1; end
+      if rk == e && (map_get_i64 var_ty (p + r) (rk - r) 0) == want_ty; return 0; end
+    end
+  end
+  dep = 0; in_str = 0; in_chr = 0
+  for j in r..e
+    c = ptr_read_u8 p j
+    if in_str != 0
+      if c == '\\'; continue; end
+      if c == '"'; in_str = 0; end
+      continue
+    end
+    if in_chr != 0
+      if c == '\\'; continue; end
+      if c == '\''; in_chr = 0; end
+      continue
+    end
+    if c == '"'; in_str = 1; continue; end
+    if c == '\''; in_chr = 1; continue; end
+    if c == '(' || c == '['; dep += 1
+    elif c == ')' || c == ']'; if dep > 0; dep -= 1; end
+    elif dep == 0
+      if c == '=' || c == '!' || c == '<' || c == '>' || c == '&' || c == '|' || c == '^' || c == ',' || c == ';'; return 0; end
+    end
+  end
+  return 1
+end
+
+// Checks if `(` at `p[open_pos]` is a grouping paren (NOT a function call paren like `foo(...)`).
+fn _td_ptr_is_group_lparen (p, open_pos) -> i64 effects(read)
+  if open_pos <= 0; return 1; end
+  prev = ptr_read_u8 p (open_pos - 1)
+  if (_td_is_ident_ch prev) != 0 || prev == ')' || prev == ']'; return 0; end
+  return 1
+end
+
+// Rewrites one `;`-separated statement `p[s..e]` into `out`, returning change count.
+fn _td_ptr_rewrite_stmt (p, s, e, var_ty, var_st, st_names:vec, field_ty, promote_map, out:bytes) -> i64 effects(read,write,alloc)
+  changes = 0
+  cur = bytes_new ((e - s) + 32)
+  if e > s; bytes_push cur (p + s) (e - s); end
+  tmp = bytes_new ((e - s) + 32)
+  ai = array i64 6
+  pc_i = array i64 4
+  pa_i = array i64 4
+  idx_b = bytes_new 64
+  iv1 = array i64 1
+  iv2 = array i64 1
+
+  // Step 1: Promoted `p = bytes_ptr <arg>` -> `p = bytes_as_ptr <arg>` / `p = vec_ptr <v>` -> `p = vec_as_ptr <v>`
+  cp = bytes_ptr cur; cl = bytes_len cur
+  ak = _td_ptr_parse_stmt_assign cp 0 cl ai
+  if ak == 1 && ai[2] == 0
+    if (map_get_i64 promote_map (cp + ai[0]) (ai[1] - ai[0]) 0) != 0
+      rs = ai[4]; re = ai[5]
+      if re - rs > 10 && (mem_eq (cp + rs) "bytes_ptr" 9) != 0 && (_td_is_ws (ptr_read_u8 cp (rs + 9))) != 0
+        bytes_clear tmp
+        bytes_push tmp cp rs
+        bytes_push tmp "bytes_as_ptr" 12
+        bytes_push tmp (cp + rs + 9) (cl - (rs + 9))
+        _td_swap_into cur tmp
+        changes += 1
+      elif re - rs > 8 && (mem_eq (cp + rs) "vec_ptr" 7) != 0 && (_td_is_ws (ptr_read_u8 cp (rs + 7))) != 0
+        bytes_clear tmp
+        bytes_push tmp cp rs
+        bytes_push tmp "vec_as_ptr" 10
+        bytes_push tmp (cp + rs + 7) (cl - (rs + 7))
+        _td_swap_into cur tmp
+        changes += 1
+      end
+    end
+  end
+
+  // Step 2: `ptr_cast(...)` rewrites (loop to fixpoint, bounded)
+  for iter in 0..8
+    cp = bytes_ptr cur; cl = bytes_len cur
+    bytes_clear tmp
+    step_c = 0
+    pos = 0
+    in_str = 0; in_chr = 0
+    while pos < cl
+      c = ptr_read_u8 cp pos
+      if in_str != 0
+        bytes_push_u8 tmp c
+        if c == '\\' && pos + 1 < cl; bytes_push_u8 tmp (ptr_read_u8 cp (pos + 1)); pos += 2; continue; end
+        if c == '"'; in_str = 0; end
+        pos += 1; continue
+      end
+      if in_chr != 0
+        bytes_push_u8 tmp c
+        if c == '\\' && pos + 1 < cl; bytes_push_u8 tmp (ptr_read_u8 cp (pos + 1)); pos += 2; continue; end
+        if c == '\''; in_chr = 0; end
+        pos += 1; continue
+      end
+      if c == '"'; in_str = 1; bytes_push_u8 tmp c; pos += 1; continue; end
+      if c == '\''; in_chr = 1; bytes_push_u8 tmp c; pos += 1; continue; end
+
+      // Check for `ptr_cast(` at standalone ident boundary (not preceded by ident ch or `.`)
+      if c == 'p' && pos + 11 <= cl && (mem_eq (cp + pos) "ptr_cast(" 9) != 0 && (pos == 0 || ((_td_is_ident_ch (ptr_read_u8 cp (pos - 1))) == 0 && (ptr_read_u8 cp (pos - 1)) != '.'))
+        if (_td_ptr_parse_ptr_cast cp cl pos pc_i) != 0
+          tk = pc_i[0]; as0 = pc_i[1]; ae0 = pc_i[2]; cp_end = pc_i[3]
+
+          // 2a. `ptr_cast(u8, bytes_ptr <atom>)` -> `bytes_as_ptr <atom>`
+          if tk == 10 && ae0 - as0 > 10 && (mem_eq (cp + as0) "bytes_ptr" 9) != 0 && (_td_is_ws (ptr_read_u8 cp (as0 + 9))) != 0
+            k2 = as0 + 9
+            while k2 < ae0 && (_td_is_ws (ptr_read_u8 cp k2)) != 0; k2 += 1; end
+            if (_td_ptr_atom_end cp ae0 k2) == ae0
+              bytes_push tmp "(bytes_as_ptr " 14
+              bytes_push tmp (cp + k2) (ae0 - k2)
+              bytes_push_u8 tmp ')'
+              pos = cp_end + 1; step_c += 1; continue
+            end
+          end
+
+          // 2b. `ptr_cast(i64, vec_ptr <v>)` -> `vec_as_ptr <v>` (when v is not compact Vec<T>)
+          if tk == 16 && ae0 - as0 > 8 && (mem_eq (cp + as0) "vec_ptr" 7) != 0 && (_td_is_ws (ptr_read_u8 cp (as0 + 7))) != 0
+            k2 = as0 + 7
+            while k2 < ae0 && (_td_is_ws (ptr_read_u8 cp k2)) != 0; k2 += 1; end
+            if (_td_ptr_atom_end cp ae0 k2) == ae0 && (_td_ptr_lookup_ty cp k2 ae0 var_ty var_st st_names field_ty) != 99
+              bytes_push tmp "(vec_as_ptr " 12
+              bytes_push tmp (cp + k2) (ae0 - k2)
+              bytes_push_u8 tmp ')'
+              pos = cp_end + 1; step_c += 1; continue
+            end
+          end
+
+          // 2c. `ptr_cast(T, ptr_add p c)[idx]` -> `p[c + idx]` (when p is already ptr T)
+          //     or `ptr_cast(T, ptr_add p 0)[idx]` -> `ptr_cast(T, p)[idx]`
+          if cp_end + 1 < cl && (ptr_read_u8 cp (cp_end + 1)) == '[' && (_td_ptr_parse_ptr_add cp as0 ae0 pa_i) != 0
+            b_cl = _td_ptr_find_match cp cl (cp_end + 1) '[' ']'
+            if b_cl > cp_end + 2
+              bs = pa_i[0]; be = pa_i[1]; os = pa_i[2]; oe = pa_i[3]
+              ix_s = cp_end + 2; ix_e = b_cl
+              while ix_s < ix_e && (_td_is_ws (ptr_read_u8 cp ix_s)) != 0; ix_s += 1; end
+              while ix_e > ix_s && (_td_is_ws (ptr_read_u8 cp (ix_e - 1))) != 0; ix_e -= 1; end
+              bty = _td_ptr_lookup_ty cp bs be var_ty var_st st_names field_ty
+              if bty == tk && ix_s < ix_e && (ptr_read_u8 cp os) != '-' && (ptr_read_u8 cp ix_s) != '-'
+                bytes_push tmp (cp + bs) (be - bs)
+                bytes_push_u8 tmp '['
+                c_is_int = _td_ptr_parse_nonneg_int cp os oe iv1
+                i_is_int = _td_ptr_parse_nonneg_int cp ix_s ix_e iv2
+                if c_is_int != 0 && i_is_int != 0
+                  bytes_push_i64 tmp (iv1[0] + iv2[0])
+                elif c_is_int != 0 && iv1[0] == 0
+                  bytes_push tmp (cp + ix_s) (ix_e - ix_s)
+                elif i_is_int != 0 && iv2[0] == 0
+                  bytes_push tmp (cp + os) (oe - os)
+                else
+                  bytes_push tmp (cp + os) (oe - os)
+                  bytes_push tmp " + " 3
+                  bytes_push tmp (cp + ix_s) (ix_e - ix_s)
+                end
+                bytes_push_u8 tmp ']'
+                pos = b_cl + 1; step_c += 1; continue
+              elif (_td_ptr_parse_nonneg_int cp os oe iv1) != 0 && iv1[0] == 0
+                // `ptr_cast(T, ptr_add p 0)[idx]` -> `ptr_cast(T, p)[idx]`
+                bytes_push tmp (cp + pos) (as0 - pos)
+                bytes_push tmp (cp + bs) (be - bs)
+                bytes_push tmp (cp + cp_end) (b_cl + 1 - cp_end)
+                pos = b_cl + 1; step_c += 1; continue
+              end
+            end
+          end
+
+          // 2d. Redundant `ptr_cast(T, p)` when `p` is ALREADY `ptr T`
+          if (_td_ptr_lookup_ty cp as0 ae0 var_ty var_st st_names field_ty) == tk
+            bytes_push tmp (cp + as0) (ae0 - as0)
+            pos = cp_end + 1; step_c += 1; continue
+          end
+
+          // 2e. Redundant `ptr_cast(u8, p + off)` / `ptr_cast(u8, p - off)` when `p` is ALREADY `ptr u8`
+          if tk == 10 && (_td_ptr_is_u8_arith cp as0 ae0 var_ty 10) != 0
+            // Already wrapped in parens? Don't double-wrap!
+            wrapped = if pos > 0 && (ptr_read_u8 cp (pos - 1)) == '(' && cp_end + 1 < cl && (ptr_read_u8 cp (cp_end + 1)) == ')' then 1 else 0 end
+            if wrapped != 0
+              bytes_push tmp (cp + as0) (ae0 - as0)
+            else
+              bytes_push_u8 tmp '('
+              bytes_push tmp (cp + as0) (ae0 - as0)
+              bytes_push_u8 tmp ')'
+            end
+            pos = cp_end + 1; step_c += 1; continue
+          end
+
+          // 2f. Redundant `ptr_cast(T, ptr_add p c)` when `p` is ALREADY `ptr T`
+          if (_td_ptr_parse_ptr_add cp as0 ae0 pa_i) != 0
+            if (_td_ptr_lookup_ty cp pa_i[0] pa_i[1] var_ty var_st st_names field_ty) == tk
+              wrapped2 = if pos > 0 && (ptr_read_u8 cp (pos - 1)) == '(' && cp_end + 1 < cl && (ptr_read_u8 cp (cp_end + 1)) == ')' then 1 else 0 end
+              if wrapped2 != 0
+                bytes_push tmp (cp + as0) (ae0 - as0)
+              else
+                bytes_push_u8 tmp '('
+                bytes_push tmp (cp + as0) (ae0 - as0)
+                bytes_push_u8 tmp ')'
+              end
+              pos = cp_end + 1; step_c += 1; continue
+            end
+          end
+        end
+      end
+
+      bytes_push_u8 tmp c
+      pos += 1
+    end
+    if step_c == 0; break; end
+    changes += step_c
+    _td_swap_into cur tmp
+  end
+
+  // Step 3: Statement-level `ptr_write_<T> p off val` -> `p[idx] = val`
+  //         and `bytes_set b idx val` -> `b[idx] = val`
+  cp = bytes_ptr cur; cl = bytes_len cur
+  ws_s = _td_trim_start cp cl
+  ws_e = _td_trim_end cp cl
+  if ws_s < ws_e && (_td_is_ident_start (ptr_read_u8 cp ws_s)) != 0
+    kw_e = ws_s
+    while kw_e < ws_e && (_td_is_ident_ch (ptr_read_u8 cp kw_e)) != 0; kw_e += 1; end
+    kw_l = kw_e - ws_s
+    wcode = _td_ptr_write_op_code (cp + ws_s) kw_l
+    is_bset = if kw_l == 9 && (mem_eq (cp + ws_s) "bytes_set" 9) != 0 then 1 else 0 end
+    if (wcode > 0 || is_bset != 0) && kw_e < ws_e && (_td_is_ws (ptr_read_u8 cp kw_e)) != 0
+      a1_s = kw_e
+      while a1_s < ws_e && (_td_is_ws (ptr_read_u8 cp a1_s)) != 0; a1_s += 1; end
+      a1_e = _td_ptr_atom_end cp ws_e a1_s
+      if a1_e > a1_s && a1_e < ws_e && (_td_is_ws (ptr_read_u8 cp a1_e)) != 0
+        a2_s = a1_e
+        while a2_s < ws_e && (_td_is_ws (ptr_read_u8 cp a2_s)) != 0; a2_s += 1; end
+        a2_e = _td_ptr_atom_end cp ws_e a2_s
+        if a2_e > a2_s && a2_e < ws_e && (_td_is_ws (ptr_read_u8 cp a2_e)) != 0
+          val_s = a2_e
+          while val_s < ws_e && (_td_is_ws (ptr_read_u8 cp val_s)) != 0; val_s += 1; end
+          if val_s < ws_e
+            want_t = if is_bset != 0 then 1 else wcode end
+            got_t = _td_ptr_lookup_ty cp a1_s a1_e var_ty var_st st_names field_ty
+            if got_t == want_t
+              sz = if is_bset != 0 then 1 else _td_ptr_elem_size wcode end
+              sh = if is_bset != 0 then 0 else _td_ptr_elem_shift wcode end
+              if (_td_ptr_scale_off cp a2_s a2_e sz sh idx_b) != 0
+                bytes_clear tmp
+                if ws_s > 0; bytes_push tmp cp ws_s; end
+                bytes_push tmp (cp + a1_s) (a1_e - a1_s)
+                bytes_push_u8 tmp '['
+                bytes_push tmp (bytes_ptr idx_b) (bytes_len idx_b)
+                bytes_push tmp "] = " 4
+                bytes_push tmp (cp + val_s) (ws_e - val_s)
+                if ws_e < cl; bytes_push tmp (cp + ws_e) (cl - ws_e); end
+                _td_swap_into cur tmp
+                changes += 1
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  // Step 4: Expression-level `ptr_read_<T> p off` -> `p[idx]` and `bytes_get b idx` -> `b[idx]`
+  for iter2 in 0..16
+    cp = bytes_ptr cur; cl = bytes_len cur
+    bytes_clear tmp
+    step_c = 0
+    pos = 0
+    in_str = 0; in_chr = 0
+    while pos < cl
+      c = ptr_read_u8 cp pos
+      if in_str != 0
+        bytes_push_u8 tmp c
+        if c == '\\' && pos + 1 < cl; bytes_push_u8 tmp (ptr_read_u8 cp (pos + 1)); pos += 2; continue; end
+        if c == '"'; in_str = 0; end
+        pos += 1; continue
+      end
+      if in_chr != 0
+        bytes_push_u8 tmp c
+        if c == '\\' && pos + 1 < cl; bytes_push_u8 tmp (ptr_read_u8 cp (pos + 1)); pos += 2; continue; end
+        if c == '\''; in_chr = 0; end
+        pos += 1; continue
+      end
+      if c == '"'; in_str = 1; bytes_push_u8 tmp c; pos += 1; continue; end
+      if c == '\''; in_chr = 1; bytes_push_u8 tmp c; pos += 1; continue; end
+
+      // Check for grouping `(ptr_read_<T> p off)` or `(bytes_get b idx)` -> unwrap parens into `p[idx]`
+      if c == '(' && (_td_ptr_is_group_lparen cp pos) != 0
+        cl_p = _td_ptr_find_match cp cl pos '(' ')'
+        if cl_p > pos + 11
+          in_s = pos + 1
+          while in_s < cl_p && (_td_is_ws (ptr_read_u8 cp in_s)) != 0; in_s += 1; end
+          in_e = cl_p
+          while in_e > in_s && (_td_is_ws (ptr_read_u8 cp (in_e - 1))) != 0; in_e -= 1; end
+          ke = in_s
+          while ke < in_e && (_td_is_ident_ch (ptr_read_u8 cp ke)) != 0; ke += 1; end
+          kl = ke - in_s
+          rcode = _td_ptr_read_op_code (cp + in_s) kl
+          is_bget = if kl == 9 && (mem_eq (cp + in_s) "bytes_get" 9) != 0 then 1 else 0 end
+          if (rcode > 0 || is_bget != 0) && ke < in_e && (_td_is_ws (ptr_read_u8 cp ke)) != 0
+            a1_s = ke
+            while a1_s < in_e && (_td_is_ws (ptr_read_u8 cp a1_s)) != 0; a1_s += 1; end
+            a1_e = _td_ptr_atom_end cp in_e a1_s
+            if a1_e > a1_s && a1_e < in_e && (_td_is_ws (ptr_read_u8 cp a1_e)) != 0
+              a2_s = a1_e
+              while a2_s < in_e && (_td_is_ws (ptr_read_u8 cp a2_s)) != 0; a2_s += 1; end
+              a2_e = _td_ptr_atom_end cp in_e a2_s
+              if a2_e == in_e
+                want_t = if is_bget != 0 then 1 else rcode end
+                if (_td_ptr_lookup_ty cp a1_s a1_e var_ty var_st st_names field_ty) == want_t
+                  sz = if is_bget != 0 then 1 else _td_ptr_elem_size rcode end
+                  sh = if is_bget != 0 then 0 else _td_ptr_elem_shift rcode end
+                  if (_td_ptr_scale_off cp a2_s a2_e sz sh idx_b) != 0
+                    bytes_push tmp (cp + a1_s) (a1_e - a1_s)
+                    bytes_push_u8 tmp '['
+                    bytes_push tmp (bytes_ptr idx_b) (bytes_len idx_b)
+                    bytes_push_u8 tmp ']'
+                    pos = cl_p + 1; step_c += 1; continue
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      // Check for bare `ptr_read_<T> p off` or `bytes_get b idx`
+      if (c == 'p' || c == 'b') && (pos == 0 || ((_td_is_ident_ch (ptr_read_u8 cp (pos - 1))) == 0 && (ptr_read_u8 cp (pos - 1)) != '.'))
+        ke = pos
+        while ke < cl && (_td_is_ident_ch (ptr_read_u8 cp ke)) != 0; ke += 1; end
+        kl = ke - pos
+        rcode = _td_ptr_read_op_code (cp + pos) kl
+        is_bget = if kl == 9 && (mem_eq (cp + pos) "bytes_get" 9) != 0 then 1 else 0 end
+        if (rcode > 0 || is_bget != 0) && ke < cl && (_td_is_ws (ptr_read_u8 cp ke)) != 0
+          a1_s = ke
+          while a1_s < cl && (_td_is_ws (ptr_read_u8 cp a1_s)) != 0; a1_s += 1; end
+          a1_e = _td_ptr_atom_end cp cl a1_s
+          if a1_e > a1_s && a1_e < cl && (_td_is_ws (ptr_read_u8 cp a1_e)) != 0
+            a2_s = a1_e
+            while a2_s < cl && (_td_is_ws (ptr_read_u8 cp a2_s)) != 0; a2_s += 1; end
+            a2_e = _td_ptr_atom_end cp cl a2_s
+            if a2_e > a2_s
+              want_t = if is_bget != 0 then 1 else rcode end
+              if (_td_ptr_lookup_ty cp a1_s a1_e var_ty var_st st_names field_ty) == want_t
+                sz = if is_bget != 0 then 1 else _td_ptr_elem_size rcode end
+                sh = if is_bget != 0 then 0 else _td_ptr_elem_shift rcode end
+                if (_td_ptr_scale_off cp a2_s a2_e sz sh idx_b) != 0
+                  bytes_push tmp (cp + a1_s) (a1_e - a1_s)
+                  bytes_push_u8 tmp '['
+                  bytes_push tmp (bytes_ptr idx_b) (bytes_len idx_b)
+                  bytes_push_u8 tmp ']'
+                  pos = a2_e; step_c += 1; continue
+                end
+              end
+            end
+          end
+        end
+      end
+
+      bytes_push_u8 tmp c
+      pos += 1
+    end
+    if step_c == 0; break; end
+    changes += step_c
+    _td_swap_into cur tmp
+  end
+
+  if (bytes_len cur) > 0; bytes_push out (bytes_ptr cur) (bytes_len cur); end
+  return changes
+end
+
+// Scans one statement `p[s..e]` to check for qualifying Wave-2 consumers of `bytes_ptr`/`vec_ptr`
+// candidates (`20` -> `10`, `21` -> `16`) and disqualifying unsafe uses (`atomic_*` / `ffi_call`).
+fn _td_ptr_scan_consumers (p, s, e, var_ty, has_cons, bad_map) -> i64 effects(read,write,alloc)
+  idx_b = bytes_new 64
+  pc_i = array i64 4
+  pos = s
+  in_str = 0; in_chr = 0
+  while pos < e
+    c = ptr_read_u8 p pos
+    if in_str != 0
+      if c == '\\' && pos + 1 < e; pos += 2; continue; end
+      if c == '"'; in_str = 0; end
+      pos += 1; continue
+    end
+    if in_chr != 0
+      if c == '\\' && pos + 1 < e; pos += 2; continue; end
+      if c == '\''; in_chr = 0; end
+      pos += 1; continue
+    end
+    if c == '"'; in_str = 1; pos += 1; continue; end
+    if c == '\''; in_chr = 1; pos += 1; continue; end
+
+    if (_td_is_ident_start c) != 0 && (pos == s || ((_td_is_ident_ch (ptr_read_u8 p (pos - 1))) == 0 && (ptr_read_u8 p (pos - 1)) != '.'))
+      ke = pos
+      while ke < e && (_td_is_ident_ch (ptr_read_u8 p ke)) != 0; ke += 1; end
+      kl = ke - pos
+
+      // Disqualify candidates passed to `atomic_*` or `ffi_call`
+      if (kl > 7 && (mem_eq (p + pos) "atomic_" 7) != 0) || (kl == 8 && (mem_eq (p + pos) "ffi_call" 8) != 0)
+        // Mark any ident in remainder of this statement as unsafe for promotion
+        j = ke
+        while j < e
+          if (_td_is_ident_start (ptr_read_u8 p j)) != 0
+            js = j
+            while j < e && (_td_is_ident_ch (ptr_read_u8 p j)) != 0; j += 1; end
+            vt0 = map_get_i64 var_ty (p + js) (j - js) 0
+            if vt0 == 20 || vt0 == 21
+              map_set_i64 bad_map (p + js) (j - js) 1
+            end
+          else
+            j += 1
+          end
+        end
+        pos = ke; continue
+      end
+
+      // `ptr_cast(u8, p)` / `ptr_cast(u8, p + off)` / `ptr_cast(i64, p)`
+      if kl == 8 && (mem_eq (p + pos) "ptr_cast" 8) != 0 && ke < e && (ptr_read_u8 p ke) == '('
+        if (_td_ptr_parse_ptr_cast p e pos pc_i) != 0
+          tk = pc_i[0]; as0 = pc_i[1]; ae0 = pc_i[2]
+          if tk == 10
+            if (map_get_i64 var_ty (p + as0) (ae0 - as0) 0) == 20
+              map_set_i64 has_cons (p + as0) (ae0 - as0) 1
+            elif (_td_ptr_is_u8_arith p as0 ae0 var_ty 20) != 0
+              bk = as0
+              while bk < ae0 && (_td_is_ident_ch (ptr_read_u8 p bk)) != 0; bk += 1; end
+              map_set_i64 has_cons (p + as0) (bk - as0) 1
+            end
+          elif tk == 16 && (map_get_i64 var_ty (p + as0) (ae0 - as0) 0) == 21
+            map_set_i64 has_cons (p + as0) (ae0 - as0) 1
+          end
+        end
+        pos = ke; continue
+      end
+
+      // `ptr_read_u8` / `ptr_write_u8` on `bytes_ptr` cand (`20`),
+      // `ptr_read_i64` / `ptr_write_i64` (with scaled offset) on `vec_ptr` cand (`21`)
+      rc = _td_ptr_read_op_code (p + pos) kl
+      wc = _td_ptr_write_op_code (p + pos) kl
+      op_c = if rc > 0 then rc else wc end
+      if (op_c == 10 || op_c == 16) && ke < e && (_td_is_ws (ptr_read_u8 p ke)) != 0
+        a1_s = ke
+        while a1_s < e && (_td_is_ws (ptr_read_u8 p a1_s)) != 0; a1_s += 1; end
+        a1_e = _td_ptr_atom_end p e a1_s
+        if a1_e > a1_s && a1_e < e && (_td_is_ws (ptr_read_u8 p a1_e)) != 0
+          vt = map_get_i64 var_ty (p + a1_s) (a1_e - a1_s) 0
+          if (op_c == 10 && vt == 20) || (op_c == 16 && vt == 21)
+            a2_s = a1_e
+            while a2_s < e && (_td_is_ws (ptr_read_u8 p a2_s)) != 0; a2_s += 1; end
+            a2_e = _td_ptr_atom_end p e a2_s
+            if a2_e > a2_s
+              sz = _td_ptr_elem_size op_c
+              sh = _td_ptr_elem_shift op_c
+              if (_td_ptr_scale_off p a2_s a2_e sz sh idx_b) != 0
+                map_set_i64 has_cons (p + a1_s) (a1_e - a1_s) 1
+              end
+            end
+          end
+        end
+      end
+      pos = ke; continue
+    end
+    pos += 1
+  end
+  return 0
+end
+
+// Records header parameters (`name: Type`) of fn line `hp[0..hl]` into `var_ty` and `var_st`.
+fn _td_ptr_parse_fn_param_types (hp, hl, var_ty, var_st, st_names:vec) -> i64 effects(read,write,alloc)
+  hce = _td_code_end hp hl
+  lp = 0
+  while lp < hce && (ptr_read_u8 hp lp) != '('; lp += 1; end
+  if lp >= hce; return 0; end
+  rp = _td_ptr_find_match hp hce lp '(' ')'
+  if rp < 0; return 0; end
+  st_tmp = bytes_new 32
+  k = lp + 1
+  while k < rp
+    while k < rp && ((_td_is_ws (ptr_read_u8 hp k)) != 0 || (ptr_read_u8 hp k) == ','); k += 1; end
+    if k >= rp; break; end
+    if k + 8 <= rp && (mem_eq (hp + k) "consume" 7) != 0 && (_td_is_ws (ptr_read_u8 hp (k + 7))) != 0
+      k += 8
+      while k < rp && (_td_is_ws (ptr_read_u8 hp k)) != 0; k += 1; end
+    end
+    ns = k
+    while k < rp && (_td_is_ident_ch (ptr_read_u8 hp k)) != 0; k += 1; end
+    nl = k - ns
+    while k < rp && (_td_is_ws (ptr_read_u8 hp k)) != 0; k += 1; end
+    // Find end of this param (next top-level `,` or `rp`)
+    pe = k
+    ang = 0; brk = 0
+    while pe < rp
+      c = ptr_read_u8 hp pe
+      if c == '<'; ang += 1
+      elif c == '>'; if ang > 0; ang -= 1; end
+      elif c == '['; brk += 1
+      elif c == ']'; if brk > 0; brk -= 1; end
+      elif c == ',' && ang == 0 && brk == 0; break
+      end
+      pe += 1
+    end
+    if nl > 0 && k < pe && (ptr_read_u8 hp k) == ':'
+      tc = _td_ptr_parse_type_ann hp (k + 1) pe st_tmp
+      if tc == 50
+        sid = vec_len st_names
+        nb = bytes_new ((bytes_len st_tmp) + 1)
+        bytes_push nb (bytes_ptr st_tmp) (bytes_len st_tmp)
+        vec_push st_names nb
+        map_set_i64 var_st (hp + ns) nl (sid + 1)
+      elif tc > 0
+        map_set_i64 var_ty (hp + ns) nl tc
+      end
+    end
+    k = pe + 1
+  end
+  return 0
+end
+
+// Infers static type of RHS expression `p[rs..re]`.
+fn _td_ptr_infer_rhs (p, rs, re, var_ty, var_st, st_names:vec, field_ty, st_out:bytes) -> i64 effects(read,write,alloc)
+  while rs < re && (_td_is_ws (ptr_read_u8 p rs)) != 0; rs += 1; end
+  while re > rs && (_td_is_ws (ptr_read_u8 p (re - 1))) != 0; re -= 1; end
+  rl = re - rs
+  if rl <= 0; return 0; end
+  rp = p + rs
+  if (_td_starts_kw rp rl "bytes_new" 9) != 0 || (_td_starts_kw rp rl "file_read" 9) != 0 || (_td_starts_kw rp rl "io_read_all" 11) != 0 || (_td_starts_kw rp rl "fmt" 3) != 0
+    return 1
+  end
+  if (_td_starts_kw rp rl "vec_new" 7) != 0; return 2; end
+  if (_td_starts_kw rp rl "bytes_as_ptr" 12) != 0 || (_td_starts_kw rp rl "str_as_ptr" 10) != 0; return 10; end
+  if (_td_starts_kw rp rl "vec_as_ptr" 10) != 0; return 16; end
+  if (_td_starts_kw rp rl "bytes_ptr" 9) != 0 && rl > 10 && (_td_is_ws (ptr_read_u8 rp 9)) != 0
+    ak = 9
+    while ak < rl && (_td_is_ws (ptr_read_u8 rp ak)) != 0; ak += 1; end
+    if (_td_ptr_atom_end rp rl ak) == rl; return 20; end
+    return 0
+  end
+  if (_td_starts_kw rp rl "vec_ptr" 7) != 0 && rl > 8 && (_td_is_ws (ptr_read_u8 rp 7)) != 0
+    ak = 7
+    while ak < rl && (_td_is_ws (ptr_read_u8 rp ak)) != 0; ak += 1; end
+    if (_td_ptr_atom_end rp rl ak) == rl
+      if (_td_ptr_lookup_ty rp ak rl var_ty var_st st_names field_ty) != 99
+        return 21
+      end
+    end
+    return 0
+  end
+  pck = _td_ptr_rhs_ptr_cast_kind p rs re
+  if pck > 0; return pck; end
+  pa_i = array i64 4
+  if (_td_ptr_parse_ptr_add p rs re pa_i) != 0
+    bt = _td_ptr_lookup_ty p pa_i[0] pa_i[1] var_ty var_st st_names field_ty
+    if bt >= 10 && bt <= 19; return bt; end
+    return 0
+  end
+  // `alloc StructName`
+  if (_td_starts_kw rp rl "alloc" 5) != 0 && rl > 6 && (_td_is_ws (ptr_read_u8 rp 5)) != 0
+    ak = 5
+    while ak < rl && (_td_is_ws (ptr_read_u8 rp ak)) != 0; ak += 1; end
+    tc = _td_ptr_parse_type_ann rp ak rl st_out
+    if tc == 50; return 50; end
+  end
+  // `p + off` / `p - off` where `p` is `ptr u8` (10)
+  if (_td_ptr_is_u8_arith p rs re var_ty 10) != 0; return 10; end
+  // Direct copy of typed var or struct field (`q = p`, `q = s.field`)
+  lt = _td_ptr_lookup_ty p rs re var_ty var_st st_names field_ty
+  if lt == 1 || lt == 2 || lt == 99 || (lt >= 10 && lt <= 19)
+    return lt
+  end
+  return 0
+end
+
+// Collects all top-level `fn`/`tx`/`fiber`/`test` spans, supporting BOTH col-0 `end`-terminated
+// and idiomatic end-less UltraLang functions/tests (terminated by the next col-0 top-level decl or EOF).
+fn _td_ptr_find_fn_spans (p, ls:vec, ll:vec, f_start:vec, f_end:vec, f_kind:vec) -> i64 effects(read,write,alloc)
+  n = vec_len ls
+  flags = array i64 1
+  i = 0
+  while i < n
+    lp = p + (vec_get ls i)
+    ln = vec_get ll i
+    k = _td_top_block_kind lp ln
+    if k != 0
+      j = i + 1
+      depth = 0
+      end_line = n
+      while j < n
+        jp = p + (vec_get ls j)
+        jl = vec_get ll j
+        jce = _td_code_end jp jl
+        jts = _td_trim_start jp jce
+        jte = _td_trim_end jp jce
+        if jts < jte
+          if depth == 0 && jl > 0 && (ptr_read_u8 jp 0) != ' ' && (ptr_read_u8 jp 0) != '\t'
+            if jte == 3 && (mem_eq jp "end" 3) != 0
+              end_line = j
+              break
+            end
+            if (_td_top_block_kind jp jl) != 0 || (_td_starts_kw jp jce "struct" 6) != 0 || (_td_starts_kw jp jce "enum" 4) != 0 || (_td_starts_kw jp jce "state" 5) != 0 || (_td_starts_kw jp jce "protocol" 8) != 0 || (_td_starts_kw jp jce "const" 5) != 0 || (_td_starts_kw jp jce "lut" 3) != 0 || (_td_starts_kw jp jce "use" 3) != 0 || (_td_starts_kw jp jce "ext" 3) != 0 || (_td_starts_kw jp jce "extern" 6) != 0 || (_td_starts_kw jp jce "comptime" 8) != 0 || (_td_starts_kw jp jce "inv" 3) != 0 || (_td_starts_kw jp jce "reg" 3) != 0 || (_td_starts_kw jp jce "tbl" 3) != 0 || (_td_starts_kw jp jce "rel" 3) != 0 || (_td_starts_kw jp jce "queue" 5) != 0
+              end_line = j
+              break
+            end
+          end
+          d = _td_line_block_delta jp jce flags
+          depth += d
+          if depth < 0
+            end_line = -1
+            break
+          end
+        end
+        j += 1
+      end
+      if end_line > i
+        vec_push f_start i
+        vec_push f_end end_line
+        vec_push f_kind k
+        if end_line < n && (_td_top_block_kind (p + (vec_get ls end_line)) (vec_get ll end_line)) != 0
+          i = end_line
+        else
+          i = end_line + 1
+        end
+        continue
+      end
+    end
+    i += 1
+  end
+  return vec_len f_start
+end
+
+fn _td_pass_ptr_idioms (src:bytes, out:bytes) -> i64 effects(read,write,alloc)
+  ls = vec_new 128; ll = vec_new 128
+  n = _td_split_lines src ls ll
+  p = bytes_ptr src
+
+  field_ty = map_new
+  _td_ptr_collect_struct_fields p ls ll n field_ty
+
+  f_start = vec_new 64; f_end = vec_new 64; f_kind = vec_new 64
+  nf = _td_ptr_find_fn_spans p ls ll f_start f_end f_kind
+
+  repl_map = map_new
+  repl_lines = vec_new 32
+  st_s = vec_new 8; st_e = vec_new 8
+  ai = array i64 6
+  st_tmp = bytes_new 32
+  changes = 0
+
+  for fi in 0..nf
+    s = vec_get f_start fi
+    e = vec_get f_end fi
+    if e <= s + 1; continue; end
+
+    var_ty = map_new
+    var_st = map_new
+    st_names = vec_new 8
+    seen_assign = map_new
+    bad_map = map_new
+    has_cons = map_new
+    promote_map = map_new
+
+    // Parse param type annotations from header
+    _td_ptr_parse_fn_param_types (p + (vec_get ls s)) (vec_get ll s) var_ty var_st st_names
+
+    // Sub-pass A1: infer local types & detect unsafe reassignments
+    for i in (s + 1)..e
+      lp = p + (vec_get ls i)
+      ln = vec_get ll i
+      ce = _td_code_end lp ln
+      ns = _td_ptr_split_stmts lp ce st_s st_e
+      for si in 0..ns
+        ak = _td_ptr_parse_stmt_assign lp (vec_get st_s si) (vec_get st_e si) ai
+        if ak == 0; continue; end
+        vp = lp + ai[0]; vl = ai[1] - ai[0]
+        prev_ty = map_get_i64 var_ty vp vl 0
+        was_seen = map_has seen_assign vp vl
+
+        if ak == 2
+          // `p += ...` / `p -= ...`: only safe for `ptr u8` (10) or `bytes_ptr` cand (20)
+          if prev_ty != 10 && prev_ty != 20
+            map_set_i64 bad_map vp vl 1
+          end
+          continue
+        end
+        if ak == 3
+          map_set_i64 bad_map vp vl 1
+          continue
+        end
+
+        // `ak == 1`: simple `v [: T] = rhs`
+        new_ty = 0
+        if ai[2] > 0 && ai[3] > ai[2]
+          tc = _td_ptr_parse_type_ann lp ai[2] ai[3] st_tmp
+          if tc == 50
+            sid = vec_len st_names
+            nb = bytes_new ((bytes_len st_tmp) + 1)
+            bytes_push nb (bytes_ptr st_tmp) (bytes_len st_tmp)
+            vec_push st_names nb
+            map_set_i64 var_st vp vl (sid + 1)
+          else
+            new_ty = tc
+          end
+        else
+          new_ty = _td_ptr_infer_rhs lp ai[4] ai[5] var_ty var_st st_names field_ty st_tmp
+          if new_ty == 50
+            sid = vec_len st_names
+            nb = bytes_new ((bytes_len st_tmp) + 1)
+            bytes_push nb (bytes_ptr st_tmp) (bytes_len st_tmp)
+            vec_push st_names nb
+            map_set_i64 var_st vp vl (sid + 1)
+            new_ty = 0
+          end
+        end
+
+        if was_seen == 0 && prev_ty == 0
+          map_set_i64 seen_assign vp vl 1
+          if new_ty > 0
+            map_set_i64 var_ty vp vl new_ty
+          end
+        else
+          // Reassignment of already-bound var or param
+          if (prev_ty == 10 || prev_ty == 20) && (_td_ptr_is_u8_arith lp ai[4] ai[5] var_ty prev_ty) != 0
+            // `p = p + off` / `p = p - off` keeps `ptr u8` safe!
+          elif new_ty > 0 && new_ty == prev_ty && prev_ty != 20 && prev_ty != 21
+            // Same exact type reassignment (e.g. `b = bytes_new ...`) stays safe
+          else
+            map_set_i64 bad_map vp vl 1
+          end
+        end
+      end
+    end
+
+    // Sub-pass A2: scan for qualifying Wave-2 consumers of `bytes_ptr`/`vec_ptr` candidates
+    for i in (s + 1)..e
+      lp = p + (vec_get ls i)
+      ln = vec_get ll i
+      ce = _td_code_end lp ln
+      ns = _td_ptr_split_stmts lp ce st_s st_e
+      for si in 0..ns
+        _td_ptr_scan_consumers lp (vec_get st_s si) (vec_get st_e si) var_ty has_cons bad_map
+      end
+    end
+
+    // Sub-pass A3: finalize `var_ty` (promote qualifying non-bad candidates, clear bad/unpromoted)
+    nvt = map_len var_ty
+    for vi in 0..nvt
+      kp = map_key_ptr var_ty vi
+      kl = map_key_len var_ty vi
+      vt = map_val_i64 var_ty vi
+      if (map_has bad_map kp kl) != 0
+        map_set_i64 var_ty kp kl 0
+      elif vt == 20
+        if (map_has has_cons kp kl) != 0
+          map_set_i64 promote_map kp kl 1
+          map_set_i64 var_ty kp kl 10
+        else
+          map_set_i64 var_ty kp kl 0
+        end
+      elif vt == 21
+        if (map_has has_cons kp kl) != 0
+          map_set_i64 promote_map kp kl 1
+          map_set_i64 var_ty kp kl 16
+        else
+          map_set_i64 var_ty kp kl 0
+        end
+      end
+    end
+
+    // Sub-pass A4: propagate newly promoted `ptr u8`/`ptr i64` to derived `q = p + off` locals
+    for i in (s + 1)..e
+      lp = p + (vec_get ls i)
+      ln = vec_get ll i
+      ce = _td_code_end lp ln
+      ns = _td_ptr_split_stmts lp ce st_s st_e
+      for si in 0..ns
+        ak = _td_ptr_parse_stmt_assign lp (vec_get st_s si) (vec_get st_e si) ai
+        if ak == 1 && ai[2] == 0
+          vp = lp + ai[0]; vl = ai[1] - ai[0]
+          if (map_has bad_map vp vl) == 0 && (map_get_i64 var_ty vp vl 0) == 0
+            nt = _td_ptr_infer_rhs lp ai[4] ai[5] var_ty var_st st_names field_ty st_tmp
+            if nt >= 10 && nt <= 19
+              map_set_i64 var_ty vp vl nt
+            end
+          end
+        end
+      end
+    end
+
+    // Sub-pass B: rewrite statements in lines `s+1..e`
+    for i in (s + 1)..e
+      lp = p + (vec_get ls i)
+      ln = vec_get ll i
+      ce = _td_code_end lp ln
+      if ce <= 0; continue; end
+      ns = _td_ptr_split_stmts lp ce st_s st_e
+      new_line = bytes_new (ln + 32)
+      line_c = 0
+      for si in 0..ns
+        if si > 0; bytes_push_u8 new_line ';'; end
+        line_c += _td_ptr_rewrite_stmt lp (vec_get st_s si) (vec_get st_e si) var_ty var_st st_names field_ty promote_map new_line
+      end
+      if line_c > 0
+        if ce < ln; bytes_push new_line (lp + ce) (ln - ce); end
+        rid = vec_len repl_lines
+        vec_push repl_lines new_line
+        kbuf = bytes_new 16; bytes_push_i64 kbuf i
+        map_set_i64 repl_map (bytes_ptr kbuf) (bytes_len kbuf) (rid + 1)
+        changes += line_c
+      end
+    end
+  end
+
+  bytes_clear out
+  kbuf2 = bytes_new 16
+  for i in 0..n
+    bytes_clear kbuf2; bytes_push_i64 kbuf2 i
+    rid1 = map_get_i64 repl_map (bytes_ptr kbuf2) (bytes_len kbuf2) 0
+    if rid1 > 0
+      nb:bytes = vec_get repl_lines (rid1 - 1)
+      bytes_push out (bytes_ptr nb) (bytes_len nb)
+    else
+      ln = vec_get ll i
+      if ln > 0; bytes_push out (p + (vec_get ls i)) ln; end
+    end
+    bytes_push_u8 out '\n'
+  end
+  return changes
+end
+
+// ============================================================================
+// Pipeline Orchestrator: `tidy_source`
+// ============================================================================
 
 // Runs enabled tidy passes on `src` (file at `path_p/path_l`) in canonical idempotent order.
 // `s0_safe`: 1 disables post-S0 syntax rewrites (`stack-array`, `mmio-ptr`, `volatile-layout`, Result unwrap_or).
@@ -3181,6 +4644,11 @@ fn tidy_source (path_p, path_l, lib_dir_p, lib_dir_l, src:bytes, pass_mask, s0_s
   if (pass_mask & (TIDY_P_RESULT_IDIOM)) != 0
     c = _td_pass_result_idiom cur tmp allow_post_s0
     if c > 0; _td_add_pass_count r (TIDY_IDX_RESULT_IDIOM) c; _td_swap_into cur tmp; end
+  end
+  // 10b. ptr-idioms (post-S0: RFD0036 Wave-2 typed pointer & bytes/vec migration)
+  if allow_post_s0 != 0 && (pass_mask & (TIDY_P_PTR_IDIOMS)) != 0
+    c = _td_pass_ptr_idioms cur tmp
+    if c > 0; _td_add_pass_count r (TIDY_IDX_PTR_IDIOMS) c; _td_swap_into cur tmp; end
   end
   // 11. unused-use
   if (pass_mask & (TIDY_P_UNUSED_USE)) != 0
