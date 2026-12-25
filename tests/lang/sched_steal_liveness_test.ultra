@@ -1,0 +1,240 @@
+// End-to-end 3-Worker Work-Stealing Run-Queue Scheduler Liveness Specification
+// Models a 3-worker scheduler (`worker_id in {0, 1, 2}`):
+//   - Worker 0 is pinned on a long-running local task (toggling `w0_busy: 0..1` / `deque_lock: 0..1`)
+//     while a runnable fiber (`task_state: 0=RUNNABLE, 1=RUNNING, 2=DONE`) sits in W0's deque.
+//   - Idle thief workers `1` and `2` run parameterized `STEAL(wid)` (explicitly testing
+//     per-instance fairness `args_idx = 2 > 1`!), then `RUN_DONE(wid)`.
+//
+// Proves:
+//   - `live (RUNNABLE) ~> RUNNING` and chained `RUNNABLE ~> RUNNING ~> DONE` under `wf STEAL(2)` + `wf RUN_DONE(2)`
+//   - Negative mutation 1: non-stealing workers cause concrete starvation lasso (`live_verify_lasso == 1`)
+//   - Negative mutation 2: victim deque lock contention defeats `wf STEAL(2)`, while per-instance
+//     `sf STEAL(2)` (`args_idx = 2`) proves progress via Emerson-Lei pruning (`prunes >= 1`)!
+
+use std/checker_live
+
+// =============================================================================
+// 1. COI-Verified Work-Stealing Scheduler Safety Spec (`ultra check`)
+// =============================================================================
+
+state WorkStealScheduler
+reg task_state 0..2 0
+reg owner 0..2 0
+reg deque_lock 0..1 0
+reg stolen 0..1 0
+
+inv sched_task_valid reg_bound task_state <= 2
+inv sched_owner_valid reg_bound owner <= 2
+inv sched_stolen_implies_thief expr stolen == 0 || owner >= 1
+inv sched_running_implies_stolen expr task_state != 1 || (stolen == 1 && owner >= 1)
+inv sched_runnable_owned_by_w0 expr task_state != 0 || (owner == 0 && stolen == 0)
+
+tx W0_LOCK_DEQUE () effects(state)
+  guard deque_lock == 0 && task_state == 0
+  deque_lock = 1
+
+tx W0_UNLOCK_DEQUE () effects(state)
+  guard deque_lock == 1
+  deque_lock = 0
+
+tx STEAL (wid:1..2) effects(state)
+  guard task_state == 0 && deque_lock == 0
+  owner = wid
+  stolen = 1
+  task_state = 1
+
+tx RUN_DONE () effects(state)
+  guard task_state == 1 && owner >= 1
+  task_state = 2
+
+// =============================================================================
+// 2. Reachable BFS CSR Graph Builder (Parameterized `STEAL(wid)` with wid=1,2)
+// =============================================================================
+// Dense state encoding: sid = ((task_state * 3 + owner) * 2 + deque_lock) * 2 + stolen (0..35)
+
+const SCH_TX_W0_TICK = 0      // W0 local work on another fiber (keeps W0 occupied)
+const SCH_TX_LOCK = 1         // W0 locks victim deque
+const SCH_TX_UNLOCK = 2       // W0 unlocks victim deque
+const SCH_TX_STEAL = 3        // parameterized: args_idx = worker_id in {1, 2}
+const SCH_TX_RUN_DONE = 4     // parameterized: args_idx = worker_id in {1, 2}
+
+fn __sch_enc (ts:i64, own:i64, lk:i64, st:i64) -> i64 effects(pure)
+  return ((ts * 3 + own) * 2 + lk) * 2 + st
+
+fn __sch_push (enc_to_id:vec, id_to_enc:vec, q:vec, enc:i64) -> i64 effects(read,write,alloc)
+  id = vec_get enc_to_id enc
+  if id >= 0
+    return id
+  end
+  nid = vec_len id_to_enc
+  vec_set enc_to_id enc nid
+  vec_push id_to_enc enc
+  vec_push q nid
+  return nid
+
+// `mode`:
+//   0 = clean non-blocking steal (W0 ticks locally without locking out thieves)
+//   1 = broken thief bug (worker 2 never steals, worker 1 never steals -> permanent starvation!)
+//   2 = victim deque lock contention (W0 toggles deque_lock 0 <-> 1, repeatedly disabling STEAL(2)!)
+fn __sch_build_graph (mode:i64, out_id_to_enc:vec) -> LiveGraph effects(read,write,alloc)
+  enc_to_id = vec_new 36
+  for _i in 0..36
+    vec_push enc_to_id -1
+  end
+  vec_clear out_id_to_enc
+  q = vec_new 36
+
+  g = live_graph_new 0 1
+  n0 = bytes_new 12; bytes_push n0 "W0_TICK"; live_graph_set_tx_name g SCH_TX_W0_TICK n0
+  n1 = bytes_new 12; bytes_push n1 "LOCK_DQ"; live_graph_set_tx_name g SCH_TX_LOCK n1
+  n2 = bytes_new 12; bytes_push n2 "UNLOCK_DQ"; live_graph_set_tx_name g SCH_TX_UNLOCK n2
+  n3 = bytes_new 12; bytes_push n3 "STEAL"; live_graph_set_tx_name g SCH_TX_STEAL n3
+  n4 = bytes_new 12; bytes_push n4 "RUN_DONE"; live_graph_set_tx_name g SCH_TX_RUN_DONE n4
+
+  s0 = __sch_push enc_to_id out_id_to_enc q (__sch_enc 0 0 0 0)
+  live_graph_add_init g s0
+
+  qh = 0
+  while qh < (vec_len q)
+    u = vec_get q qh
+    qh += 1
+    enc = vec_get out_id_to_enc u
+    st = enc % 2
+    t1 = enc / 2
+    lk = t1 % 2
+    t2 = t1 / 2
+    own = t2 % 3
+    ts = t2 / 3
+
+    if ts == 0
+      if mode == 2
+        // Contended victim deque: W0 acquires & releases deque lock while task is runnable
+        if lk == 0
+          vl = __sch_push enc_to_id out_id_to_enc q (__sch_enc 0 0 1 0)
+          live_graph_add_edge g u vl SCH_TX_LOCK -1
+          // Thieves 1 and 2 can steal when deque is unlocked
+          v1 = __sch_push enc_to_id out_id_to_enc q (__sch_enc 1 1 0 1)
+          live_graph_add_edge g u v1 SCH_TX_STEAL 1
+          v2 = __sch_push enc_to_id out_id_to_enc q (__sch_enc 1 2 0 1)
+          live_graph_add_edge g u v2 SCH_TX_STEAL 2
+        else
+          vu = __sch_push enc_to_id out_id_to_enc q (__sch_enc 0 0 0 0)
+          live_graph_add_edge g u vu SCH_TX_UNLOCK -1
+        end
+      else
+        // W0 runs local work (toggles lk bit as phase of W0's own local fiber)
+        vt = __sch_push enc_to_id out_id_to_enc q (__sch_enc 0 0 (1 - lk) 0)
+        live_graph_add_edge g u vt SCH_TX_W0_TICK -1
+        if mode == 0
+          // Both worker 1 and worker 2 can steal regardless of W0's local phase
+          v1 = __sch_push enc_to_id out_id_to_enc q (__sch_enc 1 1 lk 1)
+          live_graph_add_edge g u v1 SCH_TX_STEAL 1
+          v2 = __sch_push enc_to_id out_id_to_enc q (__sch_enc 1 2 lk 1)
+          live_graph_add_edge g u v2 SCH_TX_STEAL 2
+        end
+      end
+    elif ts == 1 && own >= 1
+      vd = __sch_push enc_to_id out_id_to_enc q (__sch_enc 2 own lk st)
+      live_graph_add_edge g u vd SCH_TX_RUN_DONE own
+    end
+  end
+
+  live_graph_set_num_states g (vec_len out_id_to_enc)
+  live_graph_set_exhaustive g 1
+  live_graph_seal g
+  return g
+
+// =============================================================================
+// 3. End-to-End Work-Stealing Scheduler Liveness Tests
+// =============================================================================
+
+test sched_work_steal_progress_chain_under_per_instance_wf_worker2
+  id_to_enc = vec_new 36
+  g = __sch_build_graph 0 id_to_enc
+  n = vec_len id_to_enc
+  assert (n >= 6)
+
+  runnable = vec_new n
+  running = vec_new n
+  done = vec_new n
+  for i in 0..n
+    ts = (vec_get id_to_enc i) / 12
+    if ts == 0; vec_push runnable 1; else; vec_push runnable 0; end
+    if ts == 1; vec_push running 1; else; vec_push running 0; end
+    if ts == 2; vec_push done 1; else; vec_push done 0; end
+  end
+
+  // 1. Under `wf *` alone: W0 looping W0_TICK satisfies `wf *` while runnable task starves!
+  live_graph_add_wf_all g
+  r_starve = live_check_leads_to g runnable running
+  assert_eq (live_result_status r_starve) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO runnable running r_starve) 1
+
+  // 2. Under per-instance `wf STEAL(2)` (args_idx = 2 > 1!) + `wf RUN_DONE(1)` + `wf RUN_DONE(2)`:
+  //    Full progress chain `RUNNABLE ~> RUNNING ~> DONE` HOLDS!
+  live_graph_clear_fairness g
+  live_graph_add_wf_tx_args g SCH_TX_STEAL 2
+  live_graph_add_wf_tx_args g SCH_TX_RUN_DONE 1
+  live_graph_add_wf_tx_args g SCH_TX_RUN_DONE 2
+
+  chain = vec_new 3
+  vec_push chain runnable
+  vec_push chain running
+  vec_push chain done
+  r_chain = live_check_leads_to_chain g chain
+  assert_eq (live_result_status r_chain) LIVE_OK
+  assert_eq (live_result_exhaustive r_chain) 1
+  assert ((live_result_sccs r_chain) >= 2)
+end
+
+test sched_non_stealing_worker_starvation_caught
+  id_to_enc = vec_new 36
+  g = __sch_build_graph 1 id_to_enc
+  n = vec_len id_to_enc
+
+  runnable = vec_new n
+  running = vec_new n
+  for i in 0..n
+    ts = (vec_get id_to_enc i) / 12
+    if ts == 0; vec_push runnable 1; else; vec_push runnable 0; end
+    if ts == 1; vec_push running 1; else; vec_push running 0; end
+  end
+
+  live_graph_add_wf_all g
+  r_bug = live_check_leads_to g runnable running
+  assert_eq (live_result_status r_bug) LIVE_FAIL
+  assert_eq r_bug.fair_cycle_size 2
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO runnable running r_bug) 1
+end
+
+test sched_deque_lock_contention_requires_per_instance_sf_worker2
+  id_to_enc = vec_new 36
+  g = __sch_build_graph 2 id_to_enc
+  n = vec_len id_to_enc
+
+  runnable = vec_new n
+  running = vec_new n
+  for i in 0..n
+    ts = (vec_get id_to_enc i) / 12
+    if ts == 0; vec_push runnable 1; else; vec_push runnable 0; end
+    if ts == 1; vec_push running 1; else; vec_push running 0; end
+  end
+
+  // 1. Under `wf UNLOCK_DQ` + `wf STEAL(2)`: LOCK_DQ <-> UNLOCK_DQ disables STEAL(2) while
+  //    deque is locked => weakly-fair starvation lasso!
+  live_graph_add_wf_tx g SCH_TX_UNLOCK
+  live_graph_add_wf_tx_args g SCH_TX_STEAL 2
+  r_wf = live_check_leads_to g runnable running
+  assert_eq (live_result_status r_wf) LIVE_FAIL
+  assert_eq r_wf.fair_cycle_size 2
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO runnable running r_wf) 1
+
+  // 2. Under per-instance `sf STEAL(2)` (`args_idx = 2`) + `wf UNLOCK_DQ`:
+  //    Emerson-Lei prunes unlocked state where STEAL(2) is infinitely often enabled => HOLDS!
+  live_graph_clear_fairness g
+  live_graph_add_wf_tx g SCH_TX_UNLOCK
+  live_graph_add_sf_tx_args g SCH_TX_STEAL 2
+  r_sf = live_check_leads_to g runnable running
+  assert_eq (live_result_status r_sf) LIVE_OK
+  assert ((live_result_prunes r_sf) >= 1)
+end

@@ -1,0 +1,239 @@
+// End-to-end Actor Supervision & Restart Loop Liveness Specification
+// Mirrors `lib/actor/{actor,supervise}.ultra`:
+//   - Actor phase (`actor_phase`): 0=INIT, 1=RUNNING, 2=CRASHED, 3=STOPPED
+//   - Supervisor phase (`sup_phase`): 0=ACTIVE, 1=ESCALATED
+//   - Bounded restart budget (`restarts: 0..2`)
+//
+// Proves:
+//   - `live (CRASHED && restarts < 2) ~> RUNNING` (every in-budget crash restarts!)
+//   - `live (CRASHED) ~> (RUNNING || ESCALATED)` (every crash resolves; no wedge!)
+//   - `live (CRASHED && restarts == 2) ~> ESCALATED` (exhausted budget escalates; no livelock!)
+// Negative mutations:
+//   - Never-restarting supervisor starves crashed child (concrete starvation lasso)
+//   - Uncapped budget-resetting supervisor creates infinite crash-restart livelock lasso
+
+use std/checker_live
+
+// =============================================================================
+// 1. COI-Verified Supervisor Restart Safety Spec (`ultra check`)
+// =============================================================================
+
+state ActorSupervisorLiveness
+reg actor_phase 0..3 0
+reg sup_phase 0..1 0
+reg restarts 0..2 0
+
+inv sup_phase_valid reg_bound actor_phase <= 3
+inv sup_budget_bounded reg_bound restarts <= 2
+inv sup_escalated_needs_exhausted expr sup_phase == 0 || (restarts == 2 && actor_phase == 3)
+inv sup_no_running_when_escalated expr sup_phase == 0 || actor_phase != 1
+
+tx SPAWN () effects(state)
+  guard sup_phase == 0 && actor_phase == 0
+  actor_phase = 1
+
+tx CRASH () effects(state)
+  guard sup_phase == 0 && actor_phase == 1
+  actor_phase = 2
+
+tx SUP_RESTART () effects(state)
+  guard sup_phase == 0 && actor_phase == 2 && restarts < 2
+  restarts += 1
+  actor_phase = 1
+
+tx SUP_ESCALATE () effects(state)
+  guard sup_phase == 0 && actor_phase == 2 && restarts == 2
+  sup_phase = 1
+  actor_phase = 3
+
+tx NORMAL_STOP () effects(state)
+  guard sup_phase == 0 && actor_phase == 1
+  actor_phase = 3
+
+// =============================================================================
+// 2. Reachable BFS CSR Graph Builder & Liveness Driver
+// =============================================================================
+// Dense state encoding: sid = (actor_phase * 2 + sup_phase) * 3 + restarts (0..23)
+
+const SUP_TX_SPAWN = 0
+const SUP_TX_CRASH = 1
+const SUP_TX_RESTART = 2
+const SUP_TX_ESCALATE = 3
+const SUP_TX_STOP = 4
+const SUP_TX_IDLE_POLL = 5
+
+fn __sup_enc (aph:i64, sph:i64, rst:i64) -> i64 effects(pure)
+  return (aph * 2 + sph) * 3 + rst
+
+fn __sup_push (enc_to_id:vec, id_to_enc:vec, q:vec, enc:i64) -> i64 effects(read,write,alloc)
+  id = vec_get enc_to_id enc
+  if id >= 0
+    return id
+  end
+  nid = vec_len id_to_enc
+  vec_set enc_to_id enc nid
+  vec_push id_to_enc enc
+  vec_push q nid
+  return nid
+
+// `bug_mode`:
+//   0 = valid bounded OTP supervisor (restarts up to 2, then escalates cleanly)
+//   1 = starving supervisor bug (omits SUP_RESTART; child stays CRASHED forever)
+//   2 = uncapped restart-budget bug (resets restarts=0 on crash -> infinite crash/restart livelock!)
+fn __sup_build_graph (bug_mode:i64, out_id_to_enc:vec) -> LiveGraph effects(read,write,alloc)
+  enc_to_id = vec_new 24
+  for _i in 0..24
+    vec_push enc_to_id -1
+  end
+  vec_clear out_id_to_enc
+  q = vec_new 24
+
+  g = live_graph_new 0 1
+  n1 = bytes_new 12; bytes_push n1 "CRASH"; live_graph_set_tx_name g SUP_TX_CRASH n1
+  n2 = bytes_new 16; bytes_push n2 "SUP_RESTART"; live_graph_set_tx_name g SUP_TX_RESTART n2
+  n3 = bytes_new 16; bytes_push n3 "SUP_ESCALATE"; live_graph_set_tx_name g SUP_TX_ESCALATE n3
+  n5 = bytes_new 16; bytes_push n5 "IDLE_POLL"; live_graph_set_tx_name g SUP_TX_IDLE_POLL n5
+
+  s0 = __sup_push enc_to_id out_id_to_enc q (__sup_enc 0 0 0)
+  live_graph_add_init g s0
+
+  qh = 0
+  while qh < (vec_len q)
+    u = vec_get q qh
+    qh += 1
+    enc = vec_get out_id_to_enc u
+    rst = enc % 3
+    t = enc / 3
+    sph = t % 2
+    aph = t / 2
+
+    if sph == 0 && aph == 0
+      v = __sup_push enc_to_id out_id_to_enc q (__sup_enc 1 0 rst)
+      live_graph_add_edge g u v SUP_TX_SPAWN -1
+    elif sph == 0 && aph == 1
+      vc = __sup_push enc_to_id out_id_to_enc q (__sup_enc 2 0 rst)
+      live_graph_add_edge g u vc SUP_TX_CRASH -1
+      vs = __sup_push enc_to_id out_id_to_enc q (__sup_enc 3 0 rst)
+      live_graph_add_edge g u vs SUP_TX_STOP -1
+    elif sph == 0 && aph == 2
+      if bug_mode == 1
+        // Bug: never-restarting supervisor only polls without restarting crashed child!
+        live_graph_add_edge g u u SUP_TX_IDLE_POLL -1
+      elif bug_mode == 2
+        // Bug: supervisor forgets to increment restart budget -> infinite crash-restart loop!
+        vr = __sup_push enc_to_id out_id_to_enc q (__sup_enc 1 0 0)
+        live_graph_add_edge g u vr SUP_TX_RESTART -1
+      else
+        if rst < 2
+          vr = __sup_push enc_to_id out_id_to_enc q (__sup_enc 1 0 (rst + 1))
+          live_graph_add_edge g u vr SUP_TX_RESTART -1
+        else
+          ve = __sup_push enc_to_id out_id_to_enc q (__sup_enc 3 1 rst)
+          live_graph_add_edge g u ve SUP_TX_ESCALATE -1
+        end
+      end
+    end
+  end
+
+  live_graph_set_num_states g (vec_len out_id_to_enc)
+  live_graph_set_exhaustive g 1
+  live_graph_seal g
+  return g
+
+// =============================================================================
+// 3. End-to-End Supervisor Liveness Tests (Progress + Starvation + Livelock)
+// =============================================================================
+
+test supervisor_restart_and_escalation_liveness_holds
+  id_to_enc = vec_new 24
+  g = __sup_build_graph 0 id_to_enc
+  n = vec_len id_to_enc
+  assert (n >= 8)
+
+  crash_under_budget = vec_new n
+  crash_any = vec_new n
+  crash_exhausted = vec_new n
+  running = vec_new n
+  escalated = vec_new n
+  running_or_esc = vec_new n
+  stopped_or_esc = vec_new n
+
+  for i in 0..n
+    enc = vec_get id_to_enc i
+    rst = enc % 3
+    t = enc / 3
+    sph = t % 2
+    aph = t / 2
+    if aph == 2 && rst < 2; vec_push crash_under_budget 1; else; vec_push crash_under_budget 0; end
+    if aph == 2; vec_push crash_any 1; else; vec_push crash_any 0; end
+    if aph == 2 && rst == 2; vec_push crash_exhausted 1; else; vec_push crash_exhausted 0; end
+    if aph == 1; vec_push running 1; else; vec_push running 0; end
+    if sph == 1; vec_push escalated 1; else; vec_push escalated 0; end
+    if aph == 1 || sph == 1; vec_push running_or_esc 1; else; vec_push running_or_esc 0; end
+    if aph == 3 || sph == 1; vec_push stopped_or_esc 1; else; vec_push stopped_or_esc 0; end
+  end
+
+  live_graph_add_wf_tx g SUP_TX_SPAWN
+  live_graph_add_wf_tx g SUP_TX_RESTART
+  live_graph_add_wf_tx g SUP_TX_ESCALATE
+  live_graph_add_wf_tx g SUP_TX_STOP
+
+  lc = live_checker_new g
+  p1 = bytes_new 24; bytes_push p1 "crash_restarts_in_budget"
+  p2 = bytes_new 24; bytes_push p2 "crash_resolves_always"
+  p3 = bytes_new 24; bytes_push p3 "exhausted_escalates"
+  p4 = bytes_new 24; bytes_push p4 "no_infinite_crash_loop"
+  live_checker_add_leads_to lc p1 crash_under_budget running
+  live_checker_add_leads_to lc p2 crash_any running_or_esc
+  live_checker_add_leads_to lc p3 crash_exhausted escalated
+  live_checker_add_eventually lc p4 stopped_or_esc
+
+  assert_eq (live_checker_run lc) LIVE_OK
+  assert_eq (live_checker_props_checked lc) 4
+  assert_eq (live_checker_exhaustive lc) 1
+end
+
+test supervisor_never_restarting_starvation_caught
+  id_to_enc = vec_new 24
+  g = __sup_build_graph 1 id_to_enc
+  n = vec_len id_to_enc
+
+  crash_under_budget = vec_new n
+  running = vec_new n
+  for i in 0..n
+    enc = vec_get id_to_enc i
+    rst = enc % 3
+    aph = enc / 6
+    if aph == 2 && rst < 2; vec_push crash_under_budget 1; else; vec_push crash_under_budget 0; end
+    if aph == 1; vec_push running 1; else; vec_push running 0; end
+  end
+
+  live_graph_add_wf_all g
+  r_bug = live_check_leads_to g crash_under_budget running
+  assert_eq (live_result_status r_bug) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO crash_under_budget running r_bug) 1
+end
+
+test supervisor_uncapped_restart_crash_livelock_caught
+  id_to_enc = vec_new 24
+  g = __sup_build_graph 2 id_to_enc
+  n = vec_len id_to_enc
+
+  stopped_or_esc = vec_new n
+  for i in 0..n
+    enc = vec_get id_to_enc i
+    t = enc / 3
+    sph = t % 2
+    aph = t / 2
+    if aph == 3 || sph == 1; vec_push stopped_or_esc 1; else; vec_push stopped_or_esc 0; end
+  end
+
+  // Even under `wf *` + `wf STOP`, CRASH <-> RUNNING resets budget forever, disabling STOP
+  // in CRASH so `eventually(STOPPED || ESCALATED)` FAILS with a 2-state crash-loop lasso!
+  live_graph_add_wf_all g
+  live_graph_add_wf_tx g SUP_TX_STOP
+  r_loop = live_check_eventually g stopped_or_esc
+  assert_eq (live_result_status r_loop) LIVE_FAIL
+  assert_eq r_loop.fair_cycle_size 2
+  assert_eq (live_verify_lasso g LIVE_PROP_EVENTUALLY stopped_or_esc stopped_or_esc r_loop) 1
+end

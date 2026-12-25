@@ -1,0 +1,271 @@
+// End-to-end Package Resolver & Cache Liveness Specification (RFD0039)
+// Models `lib/pkg/{cache,resolve}.ultra` + `lib/cli/pkg_cmd.ultra`:
+//   - Phases (`phase`):
+//       0=INIT, 1=LOCK_ACQUIRED, 2=FETCH_START, 3=VERIFY, 4=COMMIT, 5=SERVED, 6=FAILED
+//   - RFD0039 Exit Codes (`exit_code`):
+//       0=PKG_EXIT_OK, 3=PKG_EXIT_RESOLVE, 4=PKG_EXIT_OFFLINE, 5=PKG_EXIT_INTEGRITY, 6=PENDING
+//   - Bounded mirror retry (`mirror_idx: 0..2`)
+//
+// Safety invariants checked by `ultra check` (COI-sliced BFS).
+// Liveness properties checked via `std/checker_live` over the exact reachable BFS graph
+// (ready for direct `wf`/`sf`/`live`/`eventually` syntax once `checker.ultra` wires the hook):
+//   wf *
+//   live       pkg_fetch_terminates  (phase == 2) ~> (phase == 5 || phase == 6)
+//   eventually pkg_terminal_exit     (exit_code == 0 || exit_code == 3 || exit_code == 4 || exit_code == 5)
+
+use std/checker_live
+
+// =============================================================================
+// 1. COI-Verified Pkg Resolver/Cache Safety Spec (`ultra check`)
+// =============================================================================
+
+state PkgResolverLiveness
+reg phase 0..6 0
+reg mirror_idx 0..2 0
+reg hash_ok 0..1 0
+reg exit_code 0..6 6
+
+inv pkg_phase_valid reg_bound phase <= 6
+inv pkg_mirror_valid reg_bound mirror_idx <= 2
+inv pkg_served_requires_ok_and_hash expr phase != 5 || (exit_code == 0 && hash_ok == 1)
+inv pkg_failed_has_error_exit expr phase != 6 || (exit_code == 3 || exit_code == 4 || exit_code == 5)
+inv pkg_pending_while_active expr phase >= 5 || exit_code == 6
+
+tx RESOLVE_CYCLE_ERR () effects(state)
+  guard phase == 0
+  phase = 6
+  exit_code = 3
+
+tx ACQUIRE_LOCK () effects(state)
+  guard phase == 0
+  phase = 1
+
+tx CACHE_HIT_SERVE () effects(state)
+  guard phase == 1
+  hash_ok = 1
+  phase = 5
+  exit_code = 0
+
+tx FETCH_START () effects(state)
+  guard phase == 1
+  phase = 2
+
+tx FETCH_OK () effects(state)
+  guard phase == 2
+  phase = 3
+
+tx MIRROR_RETRY () effects(state)
+  guard phase == 2 && mirror_idx < 2
+  mirror_idx += 1
+
+tx MIRRORS_EXHAUSTED () effects(state)
+  guard phase == 2 && mirror_idx == 2
+  phase = 6
+  exit_code = 4
+
+tx VERIFY_OK () effects(state)
+  guard phase == 3
+  hash_ok = 1
+  phase = 4
+
+tx VERIFY_MISMATCH () effects(state)
+  guard phase == 3
+  hash_ok = 0
+  phase = 6
+  exit_code = 5
+
+tx ATOMIC_COMMIT_SERVE () effects(state)
+  guard phase == 4 && hash_ok == 1
+  phase = 5
+  exit_code = 0
+
+// =============================================================================
+// 2. Reachable BFS CSR Graph Builder & Liveness Driver
+// =============================================================================
+// Dense state encoding: sid = ((phase * 3 + mirror_idx) * 2 + hash_ok) * 7 + exit_code (0..293)
+
+const PKG_TX_RESOLVE_ERR = 0
+const PKG_TX_ACQUIRE_LOCK = 1
+const PKG_TX_CACHE_HIT = 2
+const PKG_TX_FETCH_START = 3
+const PKG_TX_FETCH_OK = 4
+const PKG_TX_MIRROR_RETRY = 5
+const PKG_TX_MIRRORS_EXH = 6
+const PKG_TX_VERIFY_OK = 7
+const PKG_TX_VERIFY_BAD = 8
+const PKG_TX_COMMIT_SERVE = 9
+
+fn __pkg_enc (ph:i64, mir:i64, hok:i64, rc:i64) -> i64 effects(pure)
+  return ((ph * 3 + mir) * 2 + hok) * 7 + rc
+
+fn __pkg_push (enc_to_id:vec, id_to_enc:vec, q:vec, enc:i64) -> i64 effects(read,write,alloc)
+  id = vec_get enc_to_id enc
+  if id >= 0
+    return id
+  end
+  nid = vec_len id_to_enc
+  vec_set enc_to_id enc nid
+  vec_push id_to_enc enc
+  vec_push q nid
+  return nid
+
+// `bug_unbounded_retry`:
+//   0 = bounded mirrors (0 -> 1 -> 2 -> OFFLINE exit=4)
+//   1 = unbounded mirror wrap-around bug (mirror 0 <-> mirror 1 forever; FETCH_OK only succeeds
+//       on mirror 1, so under `wf FETCH_OK` alone it livelocks between mirrors 0 and 1!)
+fn __pkg_build_graph (bug_unbounded_retry:i64, out_id_to_enc:vec) -> LiveGraph effects(read,write,alloc)
+  enc_to_id = vec_new 294
+  for _i in 0..294
+    vec_push enc_to_id -1
+  end
+  vec_clear out_id_to_enc
+  q = vec_new 64
+
+  g = live_graph_new 0 1
+  n4 = bytes_new 16; bytes_push n4 "FETCH_OK"; live_graph_set_tx_name g PKG_TX_FETCH_OK n4
+  n5 = bytes_new 16; bytes_push n5 "MIRROR_RETRY"; live_graph_set_tx_name g PKG_TX_MIRROR_RETRY n5
+  n6 = bytes_new 20; bytes_push n6 "MIRRORS_EXHAUSTED"; live_graph_set_tx_name g PKG_TX_MIRRORS_EXH n6
+
+  s0 = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 0 0 0 6)
+  live_graph_add_init g s0
+
+  qh = 0
+  while qh < (vec_len q)
+    u = vec_get q qh
+    qh += 1
+    enc = vec_get out_id_to_enc u
+    rc = enc % 7
+    t1 = enc / 7
+    hok = t1 % 2
+    t2 = t1 / 2
+    mir = t2 % 3
+    ph = t2 / 3
+
+    if ph == 0
+      v_err = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 6 mir 0 3)
+      live_graph_add_edge g u v_err PKG_TX_RESOLVE_ERR -1
+      v_lk = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 1 mir 0 6)
+      live_graph_add_edge g u v_lk PKG_TX_ACQUIRE_LOCK -1
+    elif ph == 1
+      v_hit = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 5 mir 1 0)
+      live_graph_add_edge g u v_hit PKG_TX_CACHE_HIT -1
+      v_fs = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 2 mir 0 6)
+      live_graph_add_edge g u v_fs PKG_TX_FETCH_START -1
+    elif ph == 2
+      if bug_unbounded_retry == 0
+        v_ok = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 3 mir 0 6)
+        live_graph_add_edge g u v_ok PKG_TX_FETCH_OK -1
+        if mir < 2
+          v_r = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 2 (mir + 1) 0 6)
+          live_graph_add_edge g u v_r PKG_TX_MIRROR_RETRY -1
+        else
+          v_ex = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 6 mir 0 4)
+          live_graph_add_edge g u v_ex PKG_TX_MIRRORS_EXH -1
+        end
+      else
+        // Bug: mirror 0 always fails over to mirror 1; mirror 1 can succeed OR wrap back to 0!
+        if mir == 0
+          v_r = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 2 1 0 6)
+          live_graph_add_edge g u v_r PKG_TX_MIRROR_RETRY -1
+        else
+          v_ok = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 3 mir 0 6)
+          live_graph_add_edge g u v_ok PKG_TX_FETCH_OK -1
+          v_wrap = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 2 0 0 6)
+          live_graph_add_edge g u v_wrap PKG_TX_MIRROR_RETRY -1
+        end
+      end
+    elif ph == 3
+      v_vok = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 4 mir 1 6)
+      live_graph_add_edge g u v_vok PKG_TX_VERIFY_OK -1
+      v_bad = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 6 mir 0 5)
+      live_graph_add_edge g u v_bad PKG_TX_VERIFY_BAD -1
+    elif ph == 4 && hok == 1
+      v_srv = __pkg_push enc_to_id out_id_to_enc q (__pkg_enc 5 mir 1 0)
+      live_graph_add_edge g u v_srv PKG_TX_COMMIT_SERVE -1
+    end
+  end
+
+  live_graph_set_num_states g (vec_len out_id_to_enc)
+  live_graph_set_exhaustive g 1
+  live_graph_seal g
+  return g
+
+// =============================================================================
+// 3. End-to-End Pkg Resolver Liveness Tests
+// =============================================================================
+
+test pkg_resolver_cache_liveness_progress_holds_under_wf_all
+  id_to_enc = vec_new 64
+  g = __pkg_build_graph 0 id_to_enc
+  n = vec_len id_to_enc
+  assert (n >= 12)
+
+  fetch_m = vec_new n
+  done_or_fail = vec_new n
+  term_exit = vec_new n
+  for i in 0..n
+    enc = vec_get id_to_enc i
+    rc = enc % 7
+    ph = enc / 42
+    if ph == 2; vec_push fetch_m 1; else; vec_push fetch_m 0; end
+    if ph == 5 || ph == 6; vec_push done_or_fail 1; else; vec_push done_or_fail 0; end
+    if rc == 0 || rc == 3 || rc == 4 || rc == 5; vec_push term_exit 1; else; vec_push term_exit 0; end
+  end
+
+  // 1. Without fairness: stuttering before exit violates `eventually(exit in {0,3,4,5})`
+  r_nf = live_check_eventually g term_exit
+  assert_eq (live_result_status r_nf) LIVE_FAIL
+  assert_eq (live_verify_lasso g LIVE_PROP_EVENTUALLY term_exit term_exit r_nf) 1
+
+  // 2. Under `wf *`: both `live (FETCH_START) ~> DONE_OR_FAIL` and `eventually(exit in {0,3,4,5})` HOLD!
+  live_graph_add_wf_all g
+  lc = live_checker_new g
+  p1 = bytes_new 24; bytes_push p1 "pkg_fetch_to_done_or_fail"
+  p2 = bytes_new 24; bytes_push p2 "pkg_terminal_exit_code"
+  live_checker_add_leads_to lc p1 fetch_m done_or_fail
+  live_checker_add_eventually lc p2 term_exit
+
+  assert_eq (live_checker_run lc) LIVE_OK
+  assert_eq (live_checker_status lc) LIVE_OK
+  assert_eq (live_checker_exhaustive lc) 1
+  assert_eq (live_checker_props_checked lc) 2
+  assert ((live_checker_sccs lc) > 0)
+end
+
+test pkg_unbounded_mirror_retry_livelock_caught_and_sf_resolved
+  id_to_enc = vec_new 64
+  g = __pkg_build_graph 1 id_to_enc
+  n = vec_len id_to_enc
+
+  fetch_m = vec_new n
+  done_or_fail = vec_new n
+  for i in 0..n
+    enc = vec_get id_to_enc i
+    ph = enc / 42
+    if ph == 2; vec_push fetch_m 1; else; vec_push fetch_m 0; end
+    if ph == 5 || ph == 6; vec_push done_or_fail 1; else; vec_push done_or_fail 0; end
+  end
+
+  // 1. Under `wf *` + `wf FETCH_OK`: mirror 0 disables FETCH_OK, so mirror 0 <-> mirror 1
+  //    is a weakly-fair infinite mirror retry livelock!
+  live_graph_add_wf_all g
+  live_graph_add_wf_tx g PKG_TX_FETCH_OK
+  lc = live_checker_new g
+  pname = bytes_new 28; bytes_push pname "pkg_fetch_to_done_or_fail"
+  live_checker_add_leads_to lc pname fetch_m done_or_fail
+  assert_eq (live_checker_run lc) LIVE_FAIL
+  assert_eq lc.last_result.fair_cycle_size 2
+  assert_eq (live_verify_lasso g LIVE_PROP_LEADS_TO fetch_m done_or_fail lc.last_result) 1
+
+  vname = bytes_new 32
+  assert ((live_checker_violated_name lc vname) > 0)
+  trace = bytes_new 128
+  assert ((live_checker_lasso_trace lc trace) > 10)
+
+  // 2. Under `sf FETCH_OK`: mirror 1 repeatedly enables FETCH_OK => Emerson-Lei prunes
+  //    mirror 1, destroying the 0 <-> 1 retry cycle => `live FETCH_START ~> DONE_OR_FAIL` HOLDS!
+  live_graph_add_sf_tx g PKG_TX_FETCH_OK
+  r_sf = live_check_leads_to g fetch_m done_or_fail
+  assert_eq (live_result_status r_sf) LIVE_OK
+  assert ((live_result_prunes r_sf) >= 1)
+end
