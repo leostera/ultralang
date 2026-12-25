@@ -1,9 +1,11 @@
 name: Release (verified pure-Ultra artifacts)
 
 # Explicit dispatch validates candidate_sha (must be an ancestor of event SHA or
-# origin/main with green 3-host CI + green Evals), then builds and stages verified
-# 32-asset release bundles. Tagging and GitHub Release publication remain separate
-# manual steps (dry-run only; never tags or publishes).
+# origin/main with green 3-host CI + green Evals), builds & validates all 11 native OS
+# installers via `ultrac bundle --format` across Linux x86_64/arm64, macOS universal,
+# and Windows x86_64, then stages verified 43-asset release bundles (32 base + 11 native
+# installers). Tagging and GitHub Release publication remain separate manual steps
+# (dry-run only; never tags or publishes).
 on:
   workflow_dispatch:
     inputs:
@@ -21,6 +23,11 @@ on:
         required: false
         default: ''
         type: string
+      dry_run:
+        description: 'Dry-run staging only: build, validate, and upload release artifacts without tagging or publishing'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -45,11 +52,18 @@ jobs:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
+          DRY_RUN: ${{ inputs.dry_run }}
           EVENT_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+
+          # 0. Non-publishing guard: release.yml is staging/dry-run only
+          if [[ "$DRY_RUN" != "true" ]]; then
+            echo "::error::release.yml is staging/dry-run only (set dry_run=true); publication is performed via tools/release/cut.sh"
+            exit 1
+          fi
 
           # 1. Exact 40-char hex SHA required
           if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -141,7 +155,7 @@ jobs:
             echo "::error::Refusing to stage release assets for $CANDIDATE_SHA: required CI/Evals checks are not all green"
             exit 1
           fi
-          echo "validate-candidate: PASS ($CANDIDATE_SHA is a valid ancestor with 3/3 green CI + 2/2 green Evals)"
+          echo "validate-candidate: PASS ($CANDIDATE_SHA is a valid ancestor with 3/3 green CI + 2/2 green Evals, dry_run=true)"
 
   artifacts:
     needs: validate-candidate
@@ -151,9 +165,285 @@ jobs:
       candidate_sha: ${{ inputs.candidate_sha }}
       allow_ancestor: true
 
-  stage-release-assets:
-    name: Stage & Verify 32 Release Assets (dry-run)
+  installers-linux:
+    name: Native Installers (linux-${{ matrix.arch }})
     needs: [validate-candidate, artifacts]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            deb_arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            deb_arch: arm64
+    steps:
+      - name: Download verified Linux proof artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pure-ultra-linux-${{ matrix.arch }}-${{ inputs.candidate_sha }}
+          path: ${{ runner.temp }}/proof
+
+      - name: Ensure desktop-file-validate is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v desktop-file-validate >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq desktop-file-utils
+          fi
+
+      - name: Build and live-validate .deb, .rpm, and AppImage via ultrac bundle
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ULTRAC="$RUNNER_TEMP/proof/work/proof/bootstrap/targets/ultrac-linux-${ARCH}"
+          chmod +x "$ULTRAC"
+          RAW_VER="$("$ULTRAC" --version | awk '{print $2}' | sed 's/^v//')"
+          VER="${RELEASE_TAG#v}"
+          if [[ -z "$VER" ]]; then VER="$RAW_VER"; fi
+          echo "Building Linux-${ARCH} native installers for version ${VER} using $ULTRAC"
+
+          OUT="$RUNNER_TEMP/installers-out"
+          WORK="$RUNNER_TEMP/installers-verify"
+          mkdir -p "$OUT" "$WORK"
+
+          DEB="$OUT/ultralang-linux-${ARCH}.deb"
+          RPM="$OUT/ultralang-linux-${ARCH}.rpm"
+          APPIMG="$OUT/ultralang-linux-${ARCH}.AppImage"
+
+          "$ULTRAC" bundle --format deb --binary "$ULTRAC" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" --arch "$ARCH" --description "UltraLang native compiler" -o "$DEB"
+          "$ULTRAC" bundle --format rpm --binary "$ULTRAC" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" --arch "$ARCH" --description "UltraLang native compiler" -o "$RPM"
+          "$ULTRAC" bundle --format appimage --binary "$ULTRAC" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" --arch "$ARCH" --description "UltraLang native compiler" -o "$APPIMG"
+          chmod +x "$APPIMG"
+
+          echo "=== Validate .deb ==="
+          file "$DEB"
+          dpkg-deb -I "$DEB"
+          dpkg-deb -c "$DEB"
+          mkdir -p "$WORK/dpkg-root" "$WORK/dpkg-admin/updates" "$WORK/dpkg-admin/info" "$WORK/dpkg-admin/triggers"
+          touch "$WORK/dpkg-admin/status"
+          dpkg --admindir="$WORK/dpkg-admin" --instdir="$WORK/dpkg-root" --force-not-root --force-script-chrootless -i "$DEB"
+          desktop-file-validate "$WORK/dpkg-root/usr/share/applications/dev.ultralang.UltraLang.desktop"
+          DEB_EXEC="$("$WORK/dpkg-root/usr/bin/ultrac" --version)"
+          echo "PROOF_DEB_${ARCH}: size=$(stat -c%s "$DEB")B arch=${DEB_ARCH} exec=${DEB_EXEC}"
+
+          echo "=== Validate .rpm ==="
+          RPM_FILE="$(file "$RPM")"
+          echo "$RPM_FILE"
+          GZ_OFF="$(LC_ALL=C grep -aob $'\x1f\x8b\x08' "$RPM" | awk -F: '$1 >= 96 { print $1; exit }')"
+          test -n "$GZ_OFF"
+          mkdir -p "$WORK/rpm-root"
+          dd if="$RPM" bs=1 skip="$GZ_OFF" status=none | gzip -dc | (cd "$WORK/rpm-root" && cpio -idmv)
+          desktop-file-validate "$WORK/rpm-root/usr/share/applications/dev.ultralang.UltraLang.desktop"
+          RPM_EXEC="$("$WORK/rpm-root/usr/bin/ultrac" --version)"
+          echo "PROOF_RPM_${ARCH}: size=$(stat -c%s "$RPM")B gzip_off=${GZ_OFF} exec=${RPM_EXEC}"
+
+          echo "=== Validate AppImage ==="
+          file "$APPIMG"
+          mkdir -p "$WORK/appimg-test"
+          (
+            cd "$WORK/appimg-test"
+            "$APPIMG" --appimage-extract
+            desktop-file-validate squashfs-root/dev.ultralang.UltraLang.desktop
+            AR_EXEC="$(./squashfs-root/AppRun --version)"
+            DIR_EXEC="$("$APPIMG" --version)"
+            echo "PROOF_APPIMAGE_${ARCH}: size=$(stat -c%s "$APPIMG")B apprun=${AR_EXEC} direct=${DIR_EXEC}"
+          )
+          ls -lh "$OUT"
+
+      - name: Upload verified Linux native installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-installers-linux-${{ matrix.arch }}-${{ inputs.candidate_sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}/installers-out/
+
+  installers-macos:
+    name: Native Installers (macos-universal)
+    needs: [validate-candidate, artifacts]
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source (for lib/ui/app/bundle.ultra)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download verified macOS proof artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pure-ultra-macos-arm64-${{ inputs.candidate_sha }}
+          path: ${{ runner.temp }}/proof
+
+      - name: Build Universal .app and live-validate .dmg and .pkg via ultrac bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ULTRAC_A64="$RUNNER_TEMP/proof/proof/bootstrap/targets/ultrac-macos-arm64"
+          ULTRAC_X64="$RUNNER_TEMP/proof/proof/bootstrap/targets/ultrac-macos-x86_64"
+          chmod +x "$ULTRAC_A64" "$ULTRAC_X64"
+          RAW_VER="$("$ULTRAC_A64" --version | awk '{print $2}' | sed 's/^v//')"
+          VER="${RELEASE_TAG#v}"
+          if [[ -z "$VER" ]]; then VER="$RAW_VER"; fi
+          echo "Building macOS universal .app + .dmg + .pkg for version ${VER}"
+
+          OUT="$RUNNER_TEMP/installers-out"
+          WORK="$RUNNER_TEMP/installers-verify"
+          mkdir -p "$OUT" "$WORK"
+
+          APP_DIR="$WORK/UltraLang.app"
+          cat > "$WORK/mk_app.ultra" << 'EOF'
+          use ui/app/bundle
+          fn main () -> i64 effects(read,write,alloc,io,trap)
+            if (arg_count) < 4; return 2; end
+            ver_p = arg_ptr 0; ver_l = arg_len 0
+            a64_p = arg_ptr 1; a64_l = arg_len 1
+            x64_p = arg_ptr 2; x64_l = arg_len 2
+            out_p = arg_ptr 3; out_l = arg_len 3
+            out_b = bytes_new (out_l + 1); bytes_push out_b out_p out_l
+            spec:UiAppBundleSpec = ui_app_bundle_spec_new "dev.ultralang.UltraLang" 23 "UltraLang" 9 "ultrac" 6
+            bytes_clear spec.version; bytes_push spec.version ver_p ver_l
+            bytes_clear spec.short_version; bytes_push spec.short_version ver_p ver_l
+            bytes_clear spec.binary_path; bytes_push spec.binary_path a64_p a64_l
+            bytes_clear spec.binary_path_x64; bytes_push spec.binary_path_x64 x64_p x64_l
+            spec.ad_hoc_sign = 1
+            spec.hardened_runtime = 1
+            log = bytes_new 256
+            rc = ui_app_bundle_write (bytes_as_ptr out_b) (bytes_len out_b) spec log
+            if rc != 0; io_write 2 (bytes_as_ptr log) (bytes_len log); return 1; end
+            return 0
+          end
+          EOF
+
+          "$ULTRAC_A64" build --native --lib-dir "$GITHUB_WORKSPACE/lib" "$WORK/mk_app.ultra" -o "$WORK/mk_app"
+          "$WORK/mk_app" "$VER" "$ULTRAC_A64" "$ULTRAC_X64" "$APP_DIR"
+          LIPO_INFO="$(lipo -info "$APP_DIR/Contents/MacOS/ultrac")"
+          echo "$LIPO_INFO"
+          codesign --verify --deep --strict "$APP_DIR"
+
+          DMG="$OUT/ultralang-macos-universal.dmg"
+          PKG="$OUT/ultralang-macos-universal.pkg"
+          "$ULTRAC_A64" bundle --format dmg --app "$APP_DIR" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" -o "$DMG"
+          "$ULTRAC_A64" bundle --format pkg --app "$APP_DIR" --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version "$VER" -o "$PKG"
+
+          echo "=== Validate .dmg ==="
+          MNT="$WORK/dmg_mnt"
+          mkdir -p "$MNT"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          test "$(readlink "$MNT/Applications")" = "/Applications"
+          codesign --verify --deep --strict "$MNT/UltraLang.app"
+          DMG_EXEC="$("$MNT/UltraLang.app/Contents/MacOS/ultrac" --version)"
+          hdiutil detach "$MNT" >/dev/null
+          echo "PROOF_DMG_UNIVERSAL: size=$(stat -f%z "$DMG")B lipo=[$LIPO_INFO] exec=${DMG_EXEC}"
+
+          echo "=== Validate .pkg ==="
+          pkgutil --expand "$PKG" "$WORK/pkg_expanded"
+          find "$WORK/pkg_expanded" -maxdepth 3 | sort
+          test -f "$WORK/pkg_expanded/Distribution"
+          lsbom "$WORK/pkg_expanded/"*.pkg/Bom | head -n 15
+          installer -pkginfo -pkg "$PKG"
+          echo "PROOF_PKG_UNIVERSAL: size=$(stat -f%z "$PKG")B expanded=Distribution+Bom+Payload+Scripts"
+          ls -lh "$OUT"
+
+      - name: Upload verified macOS native installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-installers-macos-${{ inputs.candidate_sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}/installers-out/
+
+  installers-windows:
+    name: Native Installers (windows-x86_64)
+    needs: [validate-candidate, artifacts]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download verified cross-built Windows ultrac.exe
+        uses: actions/download-artifact@v4
+        with:
+          name: pure-ultra-linux-x86_64-${{ inputs.candidate_sha }}
+          path: ${{ runner.temp }}\proof
+
+      - name: Build and live-validate .msi, .msix, and .zip via ultrac bundle
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ultrac = Join-Path $env:RUNNER_TEMP 'proof\work\proof\bootstrap\targets\ultrac-windows-x86_64.exe'
+          if (-not (Test-Path $ultrac)) { throw "missing $ultrac" }
+          $rawVer = (& $ultrac --version).Trim().Split(' ')[-1].TrimStart('v')
+          $ver = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart('v') } else { $rawVer }
+          Write-Host "Building Windows-x86_64 native installers for version $ver using $ultrac"
+
+          $outDir = Join-Path $env:RUNNER_TEMP 'installers-out'
+          $workDir = Join-Path $env:RUNNER_TEMP 'installers-verify'
+          New-Item -ItemType Directory -Force $outDir, $workDir | Out-Null
+
+          $msi = Join-Path $outDir 'ultralang-windows-x86_64.msi'
+          $msix = Join-Path $outDir 'ultralang-windows-x86_64.msix'
+          $zip = Join-Path $outDir 'ultralang-windows-x86_64.zip'
+
+          & $ultrac bundle --format msi --binary $ultrac --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch x86_64 --description "UltraLang native compiler" -o $msi
+          if ($LASTEXITCODE -ne 0) { throw "msi bundle failed ($LASTEXITCODE)" }
+          & $ultrac bundle --format msix --binary $ultrac --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch x86_64 --description "UltraLang native compiler" -o $msix
+          if ($LASTEXITCODE -ne 0) { throw "msix bundle failed ($LASTEXITCODE)" }
+          & $ultrac bundle --format zip --binary $ultrac --id dev.ultralang.UltraLang --name "UltraLang" --exec ultrac --version $ver --arch x86_64 --description "UltraLang native compiler" -o $zip
+          if ($LASTEXITCODE -ne 0) { throw "zip bundle failed ($LASTEXITCODE)" }
+
+          Write-Host "=== Validate .msi ==="
+          $msiOut = Join-Path $workDir 'msi-out'
+          $msiLog = Join-Path $workDir 'msi.log'
+          $p = Start-Process -FilePath msiexec.exe -ArgumentList '/a', $msi, "TARGETDIR=$msiOut", '/qn', '/l*v', $msiLog -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Select-String -Path $msiLog -Pattern 'Error|Return value 3' | Select-Object -Last 10
+            throw "msiexec /a failed with exit code $($p.ExitCode)"
+          }
+          $msiExec = (& (Join-Path $msiOut 'UltraApp\ultrac.exe') --version).Trim()
+          Write-Host "PROOF_MSI_X86_64: size=$((Get-Item $msi).Length)B msiexec_rc=0 exec=$msiExec"
+
+          Write-Host "=== Validate .msix ==="
+          $makeappx = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $makeappx) { throw "Windows SDK makeappx.exe not found" }
+          $msixOut = Join-Path $workDir 'msix-out'
+          & $makeappx unpack /p $msix /d $msixOut /o
+          if ($LASTEXITCODE -ne 0) { throw "makeappx unpack failed ($LASTEXITCODE)" }
+          $msixExec = (& (Join-Path $msixOut 'ultrac.exe') --version).Trim()
+          Write-Host "PROOF_MSIX_X86_64: size=$((Get-Item $msix).Length)B unpack=OK exec=$msixExec"
+
+          Write-Host "=== Validate .zip ==="
+          $zipOut = Join-Path $workDir 'zip-out'
+          Expand-Archive -Path $zip -DestinationPath $zipOut
+          if (-not (Test-Path (Join-Path $zipOut 'ultrac.exe.manifest'))) { throw "missing ultrac.exe.manifest in zip" }
+          $zipExec = (& (Join-Path $zipOut 'ultrac.exe') --version).Trim()
+          Write-Host "PROOF_ZIP_X86_64: size=$((Get-Item $zip).Length)B manifest=OK exec=$zipExec"
+
+          Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
+
+      - name: Upload verified Windows native installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-installers-windows-x86_64-${{ inputs.candidate_sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}\installers-out\
+
+  stage-release-assets:
+    name: Stage & Verify 43 Release Assets (dry-run)
+    needs: [validate-candidate, artifacts, installers-linux, installers-macos, installers-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -178,12 +468,12 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq time
           fi
 
-      - name: Download verified proof artifacts from all 3 hosts
+      - name: Download verified proof and native installer artifacts
         uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/host-artifacts
 
-      - name: Cross-host verify, stage 32 assets, collect metrics & render delta table
+      - name: Cross-host verify, stage 43 assets (32 base + 11 native installers), collect metrics & render delta table
         shell: bash
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
@@ -194,12 +484,25 @@ jobs:
         run: |
           set -euo pipefail
           ART="$RUNNER_TEMP/host-artifacts"
-          STAGE="$RUNNER_TEMP/release-assets-32"
+          STAGE="$RUNNER_TEMP/release-assets"
+          INST_DIR="$RUNNER_TEMP/native-installers"
+          mkdir -p "$INST_DIR"
+
+          for sub in \
+            "native-installers-linux-x86_64-${CANDIDATE_SHA}" \
+            "native-installers-linux-arm64-${CANDIDATE_SHA}" \
+            "native-installers-macos-${CANDIDATE_SHA}" \
+            "native-installers-windows-x86_64-${CANDIDATE_SHA}"
+          do
+            cp "$ART/$sub/"* "$INST_DIR/"
+          done
+
           args=(
             --out "$STAGE"
             --macos-arm64 "$ART/pure-ultra-macos-arm64-${CANDIDATE_SHA}/proof/bootstrap"
             --linux-arm64 "$ART/pure-ultra-linux-arm64-${CANDIDATE_SHA}/work/proof/bootstrap"
             --linux-x86_64 "$ART/pure-ultra-linux-x86_64-${CANDIDATE_SHA}/work/proof/bootstrap"
+            --installers-dir "$INST_DIR"
             --installer "$GITHUB_WORKSPACE/sites/ultra.leostera.dev/install.sh"
           )
           if [[ -n "$RELEASE_TAG" ]]; then
@@ -259,6 +562,32 @@ jobs:
           printf '\n' >> "$NOTES_OUT"
           cat "$METRICS_TABLE" >> "$NOTES_OUT"
           cat "$NOTES_OUT" >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo ""
+            echo "### Staged Native OS Installers (11/11)"
+            echo ""
+            echo "| Artifact | Size (bytes) | SHA-256 |"
+            echo "|---|---:|---|"
+            for f in \
+              ultralang-linux-x86_64.deb \
+              ultralang-linux-x86_64.rpm \
+              ultralang-linux-x86_64.AppImage \
+              ultralang-linux-arm64.deb \
+              ultralang-linux-arm64.rpm \
+              ultralang-linux-arm64.AppImage \
+              ultralang-macos-universal.dmg \
+              ultralang-macos-universal.pkg \
+              ultralang-windows-x86_64.msi \
+              ultralang-windows-x86_64.msix \
+              ultralang-windows-x86_64.zip
+            do
+              sz="$(stat -c%s "$STAGE/$f")"
+              h="$(sha256sum "$STAGE/$f" | awk '{print $1}')"
+              echo "| \`$f\` | $sz | \`${h:0:16}...\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
           ls -lh "$STAGE" "$METRICS_JSON" "$METRICS_ANCHOR_JSON" "$NOTES_OUT"
 
       - name: Upload collected release metrics JSON (candidate + v0.83.0 anchor)
@@ -279,10 +608,10 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/release-notes.md
 
-      - name: Upload verified 32-asset release staging bundle
+      - name: Upload verified 43-asset release staging bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-assets-32-${{ inputs.candidate_sha }}
+          name: release-assets-${{ inputs.candidate_sha }}
           retention-days: 14
           if-no-files-found: error
-          path: ${{ runner.temp }}/release-assets-32/
+          path: ${{ runner.temp }}/release-assets/

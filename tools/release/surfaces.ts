@@ -574,6 +574,35 @@ function planSurfaces(
   );
   edits.push(makeEdit("tools/ultraboot/ci/stage-release-assets.sh", stageShBefore, stageShAfter));
 
+  // 10. lib/binfmt/pkg.ultra & lib/cli/bundle.ultra (two-part default version without leading 'v')
+  const bareVer = version.replace(/^v/, "");
+  const pkgUltraBefore = readReq("lib/binfmt/pkg.ultra");
+  const pkgUltraAfter = replaceExactCount(
+    pkgUltraBefore,
+    /(s\.version\s*=\s*_pkg_bytes ")[0-9]+\.[0-9]+(?:\.[0-9]+)?(" )[0-9]+/g,
+    `$1${bareVer}$2${bareVer.length}`,
+    1,
+    "lib/binfmt/pkg.ultra default version"
+  );
+  edits.push(makeEdit("lib/binfmt/pkg.ultra", pkgUltraBefore, pkgUltraAfter));
+
+  const cliBunBefore = readReq("lib/cli/bundle.ultra");
+  let cliBunAfter = replaceExactCount(
+    cliBunBefore,
+    /(--version <M\.m>\s+Two-part version string \(default: )[0-9]+\.[0-9]+(?:\.[0-9]+)?(\))/g,
+    `$1${bareVer}$2`,
+    1,
+    "lib/cli/bundle.ultra usage default version"
+  );
+  cliBunAfter = replaceExactCount(
+    cliBunAfter,
+    /(bytes_push ver_b ")[0-9]+\.[0-9]+(?:\.[0-9]+)?(")/g,
+    `$1${bareVer}$2`,
+    1,
+    "lib/cli/bundle.ultra ver_b default"
+  );
+  edits.push(makeEdit("lib/cli/bundle.ultra", cliBunBefore, cliBunAfter));
+
   return edits;
 }
 

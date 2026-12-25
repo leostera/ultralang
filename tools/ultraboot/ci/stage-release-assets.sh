@@ -1,5 +1,6 @@
 #!/bin/sh
-# Assemble & verify the exact 32 GitHub Release assets from ultraboot proof dirs.
+# Assemble & verify the GitHub Release assets from ultraboot proof dirs
+# (32 base assets, or 43 assets when --installers-dir supplies the 11 native OS installers).
 # Never tags or publishes; safe for release dry-runs locally and in release.yml.
 
 set -eu
@@ -8,6 +9,7 @@ OUT_DIR=""
 MAC_DIR=""
 LIN_ARM_DIR=""
 LIN_X64_DIR=""
+INSTALLERS_DIR=""
 INSTALLER=""
 NOTES_FILE=""
 RELEASE_VERSION=""
@@ -18,11 +20,12 @@ while [ "$#" -gt 0 ]; do
     --macos-arm64) MAC_DIR="$2"; shift 2 ;;
     --linux-arm64) LIN_ARM_DIR="$2"; shift 2 ;;
     --linux-x86_64) LIN_X64_DIR="$2"; shift 2 ;;
+    --installers-dir) INSTALLERS_DIR="$2"; shift 2 ;;
     --installer) INSTALLER="$2"; shift 2 ;;
     --notes-file) NOTES_FILE="$2"; shift 2 ;;
     --version) RELEASE_VERSION="$2"; shift 2 ;;
     *)
-      printf 'usage: %s --out <dir> --macos-arm64 <proof> [--linux-arm64 <proof>] [--linux-x86_64 <proof>] [--installer <install.sh>] [--notes-file <md>] [--version <vM.N>]\n' "$0" >&2
+      printf 'usage: %s --out <dir> --macos-arm64 <proof> [--linux-arm64 <proof>] [--linux-x86_64 <proof>] [--installers-dir <dir>] [--installer <install.sh>] [--notes-file <md>] [--version <vM.N>]\n' "$0" >&2
       exit 2
       ;;
   esac
@@ -127,6 +130,21 @@ fi
 
 cp "${PRIMARY}/manifest.json" "${OUT_DIR}/manifest.json"
 
+EXPECTED_COUNT=32
+VERIFY_EXTRA=""
+if [ -n "$INSTALLERS_DIR" ]; then
+  [ -d "$INSTALLERS_DIR" ] || { printf 'error: --installers-dir not found: %s\n' "$INSTALLERS_DIR" >&2; exit 1; }
+  NATIVE_INSTALLERS="ultralang-linux-x86_64.deb ultralang-linux-x86_64.rpm ultralang-linux-x86_64.AppImage ultralang-linux-arm64.deb ultralang-linux-arm64.rpm ultralang-linux-arm64.AppImage ultralang-macos-universal.dmg ultralang-macos-universal.pkg ultralang-windows-x86_64.msi ultralang-windows-x86_64.msix ultralang-windows-x86_64.zip"
+  for inst in $NATIVE_INSTALLERS; do
+    src="${INSTALLERS_DIR}/${inst}"
+    [ -s "$src" ] || { printf 'error: missing or empty native installer %s\n' "$src" >&2; exit 1; }
+    cp "$src" "${OUT_DIR}/${inst}"
+  done
+  EXPECTED_COUNT=43
+  VERIFY_EXTRA="--with-installers"
+  printf 'stage: 11/11 native OS installers staged from %s\n' "$INSTALLERS_DIR"
+fi
+
 (
   cd "$OUT_DIR"
   : > SHA256SUMS.txt
@@ -136,13 +154,14 @@ cp "${PRIMARY}/manifest.json" "${OUT_DIR}/manifest.json"
 )
 
 COUNT="$(ls -1 "$OUT_DIR" | wc -l | awk '{print $1}')"
-if [ "$COUNT" -ne 32 ]; then
-  printf 'error: expected exactly 32 staged release assets, got %s\n' "$COUNT" >&2
+if [ "$COUNT" -ne "$EXPECTED_COUNT" ]; then
+  printf 'error: expected exactly %s staged release assets, got %s\n' "$EXPECTED_COUNT" "$COUNT" >&2
   exit 1
 fi
-printf 'stage: 32/32 release assets staged & checksummed in %s\n' "$OUT_DIR"
+printf 'stage: %s/%s release assets staged & checksummed in %s\n' "$COUNT" "$EXPECTED_COUNT" "$OUT_DIR"
 
 if [ -n "$INSTALLER" ]; then
   SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
-  sh "${SCRIPT_DIR}/verify-packaging.sh" --proof-dir "$OUT_DIR" --installer "$INSTALLER"
+  # shellcheck disable=SC2086
+  sh "${SCRIPT_DIR}/verify-packaging.sh" --proof-dir "$OUT_DIR" --installer "$INSTALLER" $VERIFY_EXTRA
 fi

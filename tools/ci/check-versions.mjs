@@ -271,6 +271,8 @@ export function checkVersions(rootDir) {
     { file: "sites/ultra.leostera.dev/metrics.json", re: /"version":\s*"(v[0-9]+\.[0-9]+(?:\.[0-9]+)?)"/, label: "site metrics.json version" },
     { file: "README.md", re: /^### Latest release snapshot \(`(v[0-9]+\.[0-9]+(?:\.[0-9]+)?)`,/m, label: "README.md snapshot header" },
     { file: "lib/ui/app/bundle.ultra", re: /else "([0-9]+\.[0-9]+(?:\.[0-9]+)?)" end/, label: "bundle.ultra default short_version", prefixV: true },
+    { file: "lib/binfmt/pkg.ultra", re: /s\.version\s*=\s*_pkg_bytes "([0-9]+\.[0-9]+(?:\.[0-9]+)?)"/, label: "pkg.ultra default version", prefixV: true },
+    { file: "lib/cli/bundle.ultra", re: /--version <M\.m>\s+Two-part version string \(default: ([0-9]+\.[0-9]+(?:\.[0-9]+)?)\)/, label: "cli/bundle.ultra default version", prefixV: true },
   ];
 
   const foundSurfaces = [];
@@ -378,6 +380,8 @@ function runSelfTest() {
       mk("sites/ultra.leostera.dev/metrics.json", "{\"version\": \"v0.89\", \"previous_tag\": \"v0.88.2\", \"anchor_tag\": \"v0.83.0\"}\n");
       mk("README.md", "### Latest release snapshot (`v0.89`, `abc1234`, `linux-x86_64`)\nHistory: v0.88.0, v0.88.1, v0.88.2.\n");
       mk("lib/ui/app/bundle.ultra", "sv = if x then y else \"0.89\" end\n// Windows manifest version=\"0.89.0.0\"\n");
+      mk("lib/binfmt/pkg.ultra", "s.version = _pkg_bytes \"0.89\" 4\n");
+      mk("lib/cli/bundle.ultra", "io_write 1 \"  --version <M.m>       Two-part version string (default: 0.89)\\n\"\n");
       mk("bootstrap/seed.json", "{\"release\": \"v0.83.0\"}\n");
     };
 

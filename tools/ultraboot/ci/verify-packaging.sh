@@ -14,6 +14,7 @@ set -eu
 PROOF_DIR=""
 INSTALLER=""
 HOST=""
+WITH_INSTALLERS=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -29,8 +30,12 @@ while [ "$#" -gt 0 ]; do
       HOST="$2"
       shift 2
       ;;
+    --with-installers)
+      WITH_INSTALLERS=1
+      shift 1
+      ;;
     *)
-      printf 'usage: %s --proof-dir <dir> --installer <install.sh> [--host <target>]\n' "$0" >&2
+      printf 'usage: %s --proof-dir <dir> --installer <install.sh> [--host <target>] [--with-installers]\n' "$0" >&2
       exit 2
       ;;
   esac
@@ -160,7 +165,15 @@ ${req}
     esac
   done
 done
-printf 'packaging: 32/32 release assets verified (10 tarballs + 10 ultrac-* + 10 ultra-* + SHA256SUMS + manifest.json)\n'
+if [ "$WITH_INSTALLERS" -eq 1 ]; then
+  NATIVE_INSTALLERS="ultralang-linux-x86_64.deb ultralang-linux-x86_64.rpm ultralang-linux-x86_64.AppImage ultralang-linux-arm64.deb ultralang-linux-arm64.rpm ultralang-linux-arm64.AppImage ultralang-macos-universal.dmg ultralang-macos-universal.pkg ultralang-windows-x86_64.msi ultralang-windows-x86_64.msix ultralang-windows-x86_64.zip"
+  for inst in $NATIVE_INSTALLERS; do
+    verify_sum "${PROOF_DIR}/${inst}" "$inst" "$inst"
+  done
+  printf 'packaging: 43/43 release assets verified (32 base + 11 native OS installers)\n'
+else
+  printf 'packaging: 32/32 release assets verified (10 tarballs + 10 ultrac-* + 10 ultra-* + SHA256SUMS + manifest.json)\n'
+fi
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ultralang-pkg-verify.XXXXXX")"
 trap 'rm -rf "$TMP_WORK"' EXIT INT TERM

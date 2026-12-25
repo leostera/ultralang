@@ -30,9 +30,9 @@ Orchestrates an entire major.minor release cut (e.g. v0.89) in 8 fail-closed ste
                     manual, ultrac, spec.txt, ultraboot manifest, stage script).
   4. Site build     Run `sites/ultra.leostera.dev/build.sh`, assert zero stale numbers,
                     commit + ff-push release prep to origin/main if updated, wait for 6/6 CI.
-  5. Release        Dispatch `release.yml` with inline notes, wait for 5/5 green, verify 32
-                    assets + SHA256SUMS.txt, tag `<tag>` + push tag, publish GitHub release
-                    (`--latest`), verify 32 assets live & previous release no longer Latest.
+  5. Release        Dispatch `release.yml` with inline notes, wait for all jobs green, verify 43
+                    assets (32 base + 11 native OS installers) + SHA256SUMS.txt, tag `<tag>` + push tag, publish GitHub release
+                    (`--latest`), verify 43 assets live & previous release no longer Latest.
   6. Site deploy    Refresh personal Cloudflare auth + `wrangler deploy`, verify live
                     `https://ultra.leostera.dev/metrics.json` version & Edition 13 score.
   7. GH metadata    Print `gh repo edit` description/homepage preview (only applied with
@@ -340,22 +340,23 @@ else
 fi
 
 # ==============================================================================
-# Step 5: Tag, dispatch release.yml, verify 32 assets & publish GitHub Release
+# Step 5: Tag, dispatch release.yml, verify 43 assets & publish GitHub Release
 # ==============================================================================
-step 5 "Tag ${TAG}, dispatch release.yml (inline notes + dual metrics tables), publish & verify 32 assets"
+step 5 "Tag ${TAG}, dispatch release.yml (inline notes + dual metrics tables + native installers), publish & verify 43 assets"
 
 if [[ "$MODE" == "dry-run" ]]; then
-  show_cmd "gh workflow run release.yml --repo $REPO -f candidate_sha=$RELEASE_SHA -f release_tag=$TAG -f \"release_notes=<inline notes>\""
+  show_cmd "gh workflow run release.yml --repo $REPO -f candidate_sha=$RELEASE_SHA -f release_tag=$TAG -f dry_run=true -f \"release_notes=<inline notes>\""
   show_cmd "gh run watch <run_id> --repo $REPO --exit-status"
-  show_cmd "gh run download <run_id> --repo $REPO -n release-assets-32-${RELEASE_SHA} -D \$TMP/assets && gh run download <run_id> --repo $REPO -n release-notes-${RELEASE_SHA} -D \$TMP/notes"
-  show_cmd "(cd \$TMP/assets && shasum -a 256 -c SHA256SUMS.txt)  # assert 32 files, manifest release_version==$TAG"
+  show_cmd "gh run download <run_id> --repo $REPO -n release-assets-${RELEASE_SHA} -D \$TMP/assets && gh run download <run_id> --repo $REPO -n release-notes-${RELEASE_SHA} -D \$TMP/notes"
+  show_cmd "(cd \$TMP/assets && shasum -a 256 -c SHA256SUMS.txt)  # assert 43 files (32 base + 11 native installers), manifest release_version==$TAG"
   show_cmd "git tag -a $TAG $RELEASE_SHA -m \"UltraLang $TAG\" && git push origin refs/tags/$TAG"
   show_cmd "gh release create $TAG \$TMP/assets/* --repo $REPO --title \"UltraLang $TAG\" --notes-file \$TMP/notes/release-notes.md --latest"
-  show_cmd "Verify: gh release view $TAG reports 32 assets & isLatest=true; v0.88.2 isLatest=false"
+  show_cmd "Verify: gh release view $TAG reports 43 assets & isLatest=true; v0.88.2 isLatest=false"
 else
   gh workflow run release.yml --repo "$REPO" \
     -f candidate_sha="$RELEASE_SHA" \
     -f release_tag="$TAG" \
+    -f dry_run=true \
     -f "release_notes=$NOTES_TEXT"
   sleep 10
   RUN_ID="$(gh run list --repo "$REPO" --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
@@ -366,11 +367,11 @@ else
   ASSETS_DIR="$WORK_TMP/assets"
   NOTES_DL_DIR="$WORK_TMP/notes"
   mkdir -p "$ASSETS_DIR" "$NOTES_DL_DIR"
-  gh run download "$RUN_ID" --repo "$REPO" -n "release-assets-32-${RELEASE_SHA}" -D "$ASSETS_DIR"
+  gh run download "$RUN_ID" --repo "$REPO" -n "release-assets-${RELEASE_SHA}" -D "$ASSETS_DIR"
   gh run download "$RUN_ID" --repo "$REPO" -n "release-notes-${RELEASE_SHA}" -D "$NOTES_DL_DIR"
 
   ASSET_COUNT="$(find "$ASSETS_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-  [[ "$ASSET_COUNT" -eq 32 ]] || fail "expected 32 staged release assets, found $ASSET_COUNT"
+  [[ "$ASSET_COUNT" -eq 43 ]] || fail "expected 43 staged release assets, found $ASSET_COUNT"
   (cd "$ASSETS_DIR" && (command -v sha256sum >/dev/null && sha256sum -c SHA256SUMS.txt || shasum -a 256 -c SHA256SUMS.txt))
   MAN_VER="$(jq -r '.release_version // ""' "$ASSETS_DIR/manifest.json")"
   [[ "$MAN_VER" == "$TAG" ]] || fail "manifest.json release_version='$MAN_VER' != expected '$TAG'"
@@ -384,12 +385,12 @@ else
     --latest
 
   PUB_COUNT="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets | length')"
-  [[ "$PUB_COUNT" -eq 32 ]] || fail "published release $TAG has $PUB_COUNT assets (expected 32)"
+  [[ "$PUB_COUNT" -eq 43 ]] || fail "published release $TAG has $PUB_COUNT assets (expected 43)"
   NEW_LATEST="$(gh release view "$TAG" --repo "$REPO" --json isLatest --jq '.isLatest')"
   [[ "$NEW_LATEST" == "true" ]] || fail "published release $TAG isLatest=$NEW_LATEST (expected true)"
   OLD_LATEST="$(gh release view v0.88.2 --repo "$REPO" --json isLatest --jq '.isLatest')"
   [[ "$OLD_LATEST" == "false" ]] || fail "v0.88.2 is still marked Latest!"
-  printf '  OK   published %s (32 assets, isLatest=true, v0.88.2 isLatest=false)\n' "$TAG"
+  printf '  OK   published %s (43 assets: 32 base + 11 native installers, isLatest=true, v0.88.2 isLatest=false)\n' "$TAG"
 fi
 
 # ==============================================================================
@@ -444,5 +445,5 @@ printf '  metadata_applied: %s\n' "$([[ "$MODE" == "apply" && "$APPLY_METADATA" 
 if [[ "$MODE" == "dry-run" ]]; then
   printf '  status:           DRY-RUN PASS (zero git/GitHub/Cloudflare mutations performed)\n'
 else
-  printf '  status:           RELEASE %s PUBLISHED & VERIFIED (32/32 assets + live site)\n' "$TAG"
+  printf '  status:           RELEASE %s PUBLISHED & VERIFIED (43/43 assets + live site)\n' "$TAG"
 fi
