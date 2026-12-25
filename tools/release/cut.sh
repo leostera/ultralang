@@ -8,6 +8,7 @@ set -euo pipefail
 TAG="v0.89"
 MODE="dry-run"
 APPLY_METADATA=0
+DRY_RUN_SHA=""
 REPO="leostera/ultralang"
 NOTES_TEXT=""
 NOTES_FILE=""
@@ -50,6 +51,7 @@ Options:
   --notes-file <path>     Read inline release notes from temp file outside repo
   --metrics <path>        Pre-collected release-metrics.json (optional for preflight/cut)
   --anchor-metrics <path> Pre-collected v0.83.0 anchor JSON (default: evals/release-metrics/v0.83.0.json)
+  --sha <40-hex>          With --dry-run only, preview a green ancestor SHA of origin/main
   --ultrac <bin>          Path to verified ultrac binary (or set ULTRAC_BIN)
   --ultra <bin>           Path to verified ultra binary (or set ULTRA_BIN)
   --repo <owner/name>     GitHub repository (default: leostera/ultralang)
@@ -88,6 +90,7 @@ while [[ $# -gt 0 ]]; do
     --notes-file) NOTES_FILE="${2:-}"; shift 2 ;;
     --metrics) METRICS_OVERRIDE="${2:-}"; shift 2 ;;
     --anchor-metrics) ANCHOR_OVERRIDE="${2:-}"; shift 2 ;;
+    --sha) DRY_RUN_SHA="${2:-}"; shift 2 ;;
     --ultrac) ULTRAC_BIN="${2:-}"; shift 2 ;;
     --ultra) ULTRA_BIN="${2:-}"; shift 2 ;;
     --repo) REPO="${2:-}"; shift 2 ;;
@@ -178,13 +181,27 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 printf '  OK   working tree clean\n'
 
+if [[ -n "$DRY_RUN_SHA" ]]; then
+  if [[ "$MODE" != "dry-run" ]]; then
+    fail "--sha is only allowed with --dry-run (--apply always cuts exact HEAD == origin/main)"
+  fi
+  if [[ ! "$DRY_RUN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    fail "invalid --sha '$DRY_RUN_SHA' (expected 40-char lowercase hex commit SHA)"
+  fi
+fi
+
 git fetch origin main --tags >/dev/null 2>&1 || fail "git fetch origin main --tags failed"
 HEAD_SHA="$(git rev-parse HEAD)"
 ORIGIN_MAIN_SHA="$(git rev-parse origin/main)"
-if [[ "$HEAD_SHA" != "$ORIGIN_MAIN_SHA" ]]; then
+if [[ -n "$DRY_RUN_SHA" ]]; then
+  git merge-base --is-ancestor "$DRY_RUN_SHA" origin/main || fail "--sha $DRY_RUN_SHA is not an ancestor of origin/main"
+  HEAD_SHA="$DRY_RUN_SHA"
+  printf '  OK   dry-run --sha %s is an ancestor of origin/main (%s)\n' "${HEAD_SHA:0:7}" "${ORIGIN_MAIN_SHA:0:7}"
+elif [[ "$HEAD_SHA" != "$ORIGIN_MAIN_SHA" ]]; then
   fail "HEAD ($HEAD_SHA) != origin/main ($ORIGIN_MAIN_SHA); fast-forward to origin/main first"
+else
+  printf '  OK   HEAD == origin/main (%s)\n' "${HEAD_SHA:0:7}"
 fi
-printf '  OK   HEAD == origin/main (%s)\n' "${HEAD_SHA:0:7}"
 
 if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
   fail "tag ${TAG} already exists locally (immutable release history)"
