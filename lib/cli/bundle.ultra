@@ -23,7 +23,9 @@ fn _cb_usage () -> i64 effects(read,io)
   io_write 1 "  --maintainer <text>   Maintainer string\n"
   io_write 1 "  --description <text>  One-line description\n"
   io_write 1 "  cf-worker options: <entry.ultra> --account <id> --route <pattern> --zone <zone>\n"
-  io_write 1 "                     [--do-class <Class> --do-binding <NAME>] [--compat-date <YYYY-MM-DD>] [--lib-dir <dir>] [--verify-opt]\n"
+  io_write 1 "                     [--do-class <Class> --do-binding <NAME>] [--kv <NAME[=ID]>] [--r2 <NAME[=BUCKET]>]\n"
+  io_write 1 "                     [--d1 <NAME[=ID]>] [--queue <NAME[=QUEUE]>] [--ai <NAME>] [--wasm-ptr-i32]\n"
+  io_write 1 "                     [--compat-date <YYYY-MM-DD>] [--lib-dir <dir>] [--verify-opt]\n"
   io_write 1 "  -o <out>              Output installer path (or Build Output root dir for cf-worker)\n"
   return 0
 end
@@ -176,11 +178,79 @@ fn _cb_cstr (b:bytes) -> ptr u8 effects(read,write,alloc,trap)
   return ptr_cast(u8, bytes_as_ptr c)
 end
 
-fn _cb_build_cf_worker (entry_b:bytes, lib_b:bytes, acc_b:bytes, route_b:bytes, zone_b:bytes, wname_b:bytes, cdate_b:bytes, docls_b:bytes, dobind_b:bytes, out_b:bytes, verify_opt:i64) -> i64 effects(read,write,alloc,io,trap)
+fn _cb_parse_bind_arg (raw_p:i64, raw_l:i64, kind:i64, name_out:bytes, val_out:bytes) -> i64 effects(read,write,alloc,trap)
+  bytes_clear name_out
+  bytes_clear val_out
+  if raw_l <= 0
+    return 1
+  end
+  p = ptr_cast(u8, raw_p)
+  eq_pos = -1
+  for i in 0..raw_l
+    if p[i] == 61
+      eq_pos = i
+      break
+    end
+  end
+  if eq_pos >= 0
+    if kind == (CF_SPEC_AI)
+      return 2
+    end
+    if eq_pos == 0 || eq_pos + 1 >= raw_l
+      return 1
+    end
+    bytes_push name_out raw_p eq_pos
+    bytes_push val_out (raw_p + eq_pos + 1) (raw_l - eq_pos - 1)
+  else
+    bytes_push name_out raw_p raw_l
+  end
+  return 0
+end
+
+fn _cb_build_cf_worker (entry_b:bytes, lib_b:bytes, acc_b:bytes, route_b:bytes, zone_b:bytes, wname_b:bytes, cdate_b:bytes, docls_b:bytes, dobind_b:bytes, bind_k:vec, bind_n:vec, bind_v:vec, ptr_i32:i64, out_b:bytes, verify_opt:i64) -> i64 effects(read,write,alloc,io,trap)
   if (bytes_len entry_b) == 0 || (bytes_len acc_b) == 0 || (bytes_len route_b) == 0 || (bytes_len zone_b) == 0
     io_write 2 "ultra bundle (cf-worker): requires <entry.ultra>, --account <id>, --route <pattern>, --zone <zone>, and -o <dir>\n"
     return 1
   end
+  has_doc = if (bytes_len docls_b) > 0 then 1 else 0 end
+  has_dob = if (bytes_len dobind_b) > 0 then 1 else 0 end
+  if has_doc != has_dob
+    io_write 2 "ultra bundle (cf-worker): --do-class and --do-binding must be specified together\n"
+    return 1
+  end
+
+  wname_use = bytes_new 64
+  if (bytes_len wname_b) > 0
+    bytes_push wname_use (bytes_as_ptr wname_b) (bytes_len wname_b)
+  else
+    bytes_push wname_use "ultra-worker"
+  end
+
+  spec:CfBundleSpec = cf_bundle_spec_new (_cb_cstr acc_b) (_cb_cstr wname_use) (_cb_cstr cdate_b) (_cb_cstr route_b) (_cb_cstr zone_b) (_cb_cstr docls_b) (_cb_cstr dobind_b) "worker.wasm" (_cb_cstr out_b)
+  cf_bundle_set_ptr_i32 spec ptr_i32
+
+  nb = vec_len bind_k
+  for bi in 0..nb
+    bk = bind_k[bi]
+    bn_b:bytes = bind_n[bi]
+    bv_b:bytes = bind_v[bi]
+    bn_c = _cb_cstr bn_b
+    bv_c = _cb_cstr bv_b
+    arc = cf_bundle_add_binding spec bk bn_c bv_c
+    if arc != 0
+      io_write 2 "ultra bundle (cf-worker): invalid or duplicate binding '"
+      io_write 2 (bytes_as_ptr bn_b) (bytes_len bn_b)
+      if arc == 4
+        io_write 2 "' (duplicate binding name)\n"
+      elif arc == 3
+        io_write 2 "' (invalid resource id/name)\n"
+      else
+        io_write 2 "' (expected [A-Za-z_][A-Za-z0-9_]*)\n"
+      end
+      return 1
+    end
+  end
+
   if (bytes_len lib_b) == 0
     uc_cli_default_lib_dir lib_b
   end
@@ -208,7 +278,7 @@ fn _cb_build_cf_worker (entry_b:bytes, lib_b:bytes, acc_b:bytes, route_b:bytes, 
   // export-rooted DCE + Workers-tuned memory bounds (2..2048 pages = 128 KiB..128 MiB).
   exps_b = bytes_new 128
   bytes_push exps_b "cf_req_buf,cf_resp_buf,cf_resp_len,cf_resp_status,cf_resp_ct,worker_fetch"
-  if (bytes_len docls_b) > 0
+  if has_doc != 0
     bytes_push exps_b ",do_handle"
   end
   wopts:WasmEmitOpts = wasm_emit_opts_default 0 1 (TD_PROF_DEFAULT)
@@ -216,6 +286,7 @@ fn _cb_build_cf_worker (entry_b:bytes, lib_b:bytes, acc_b:bytes, route_b:bytes, 
   wopts.exports_l = bytes_len exps_b
   wopts.min_pages = 2
   wopts.max_pages = 2048
+  wopts.ptr_i32 = ptr_i32
   wasm_b:bytes = native_target_emit_wasm_ex u 8 (TD_PROF_DEFAULT) 1 wopts
   wn = bytes_len wasm_b
   if wn <= 0
@@ -223,14 +294,6 @@ fn _cb_build_cf_worker (entry_b:bytes, lib_b:bytes, acc_b:bytes, route_b:bytes, 
     return 1
   end
 
-  wname_use = bytes_new 64
-  if (bytes_len wname_b) > 0
-    bytes_push wname_use (bytes_as_ptr wname_b) (bytes_len wname_b)
-  else
-    bytes_push wname_use "ultra-worker"
-  end
-
-  spec:CfBundleSpec = cf_bundle_spec_new (_cb_cstr acc_b) (_cb_cstr wname_use) (_cb_cstr cdate_b) (_cb_cstr route_b) (_cb_cstr zone_b) (_cb_cstr docls_b) (_cb_cstr dobind_b) "worker.wasm" (_cb_cstr out_b)
   rc = cf_bundle_emit spec
   if rc != 0
     io_write 2 "ultra bundle (cf-worker): cf_bundle_emit failed\n"
@@ -288,6 +351,11 @@ fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
   dobind_b = bytes_new 64
   lib_b    = bytes_new 128
   vopt     = 0
+  ptr_i32  = 0
+  cf_flags = 0
+  bind_k   = vec_new 8
+  bind_n   = vec_new 8
+  bind_v   = vec_new 8
 
   i = base + 1
   while i < argc
@@ -323,19 +391,37 @@ fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
     elif (str_eq ap al "--description") != 0 && i + 1 < argc
       bytes_clear dsc_b; bytes_push dsc_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
     elif (str_eq ap al "--entry") != 0 && i + 1 < argc
-      bytes_clear entry_b; bytes_push entry_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear entry_b; bytes_push entry_b (arg_ptr (i + 1)) (arg_len (i + 1)); cf_flags = 1; i += 2
     elif (str_eq ap al "--account") != 0 && i + 1 < argc
-      bytes_clear acc_b; bytes_push acc_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear acc_b; bytes_push acc_b (arg_ptr (i + 1)) (arg_len (i + 1)); cf_flags = 1; i += 2
     elif (str_eq ap al "--route") != 0 && i + 1 < argc
-      bytes_clear route_b; bytes_push route_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear route_b; bytes_push route_b (arg_ptr (i + 1)) (arg_len (i + 1)); cf_flags = 1; i += 2
     elif (str_eq ap al "--zone") != 0 && i + 1 < argc
-      bytes_clear zone_b; bytes_push zone_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear zone_b; bytes_push zone_b (arg_ptr (i + 1)) (arg_len (i + 1)); cf_flags = 1; i += 2
     elif (str_eq ap al "--compat-date") != 0 && i + 1 < argc
-      bytes_clear cdate_b; bytes_push cdate_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear cdate_b; bytes_push cdate_b (arg_ptr (i + 1)) (arg_len (i + 1)); cf_flags = 1; i += 2
     elif (str_eq ap al "--do-class") != 0 && i + 1 < argc
-      bytes_clear docls_b; bytes_push docls_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear docls_b; bytes_push docls_b (arg_ptr (i + 1)) (arg_len (i + 1)); cf_flags = 1; i += 2
     elif (str_eq ap al "--do-binding") != 0 && i + 1 < argc
-      bytes_clear dobind_b; bytes_push dobind_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
+      bytes_clear dobind_b; bytes_push dobind_b (arg_ptr (i + 1)) (arg_len (i + 1)); cf_flags = 1; i += 2
+    elif ((str_eq ap al "--kv") != 0 || (str_eq ap al "--r2") != 0 || (str_eq ap al "--d1") != 0 || (str_eq ap al "--queue") != 0 || (str_eq ap al "--ai") != 0) && i + 1 < argc
+      bk = if (str_eq ap al "--kv") != 0 then CF_SPEC_KV elif (str_eq ap al "--r2") != 0 then CF_SPEC_R2 elif (str_eq ap al "--d1") != 0 then CF_SPEC_D1 elif (str_eq ap al "--queue") != 0 then CF_SPEC_QUEUE else CF_SPEC_AI end
+      bn_b = bytes_new 64
+      bv_b = bytes_new 64
+      prc = _cb_parse_bind_arg (arg_ptr (i + 1)) (arg_len (i + 1)) bk bn_b bv_b
+      if prc != 0
+        io_write 2 "ultra bundle (cf-worker): malformed binding argument for '"
+        io_write 2 ap al
+        io_write 2 "'\n"
+        return 1
+      end
+      vec_push bind_k bk
+      vec_push bind_n bn_b
+      vec_push bind_v bv_b
+      cf_flags = 1
+      i += 2
+    elif (str_eq ap al "--wasm-ptr-i32") != 0
+      ptr_i32 = 1; cf_flags = 1; i += 1
     elif ((str_eq ap al "--lib-dir") != 0 || (str_eq ap al "--std-dir") != 0) && i + 1 < argc
       bytes_clear lib_b; bytes_push lib_b (arg_ptr (i + 1)) (arg_len (i + 1)); i += 2
     elif (str_eq ap al "--verify-opt") != 0
@@ -359,7 +445,12 @@ fn native_cli_bundle () -> i64 effects(read,write,alloc,io,trap)
 
   if (str_eq (bytes_as_ptr fmt_b) (bytes_len fmt_b) "cf-worker") != 0
     wname_arg = if name_set != 0 then name_b else bytes_new 0 end
-    return _cb_build_cf_worker entry_b lib_b acc_b route_b zone_b wname_arg cdate_b docls_b dobind_b out_b vopt
+    return _cb_build_cf_worker entry_b lib_b acc_b route_b zone_b wname_arg cdate_b docls_b dobind_b bind_k bind_n bind_v ptr_i32 out_b vopt
+  end
+
+  if cf_flags != 0
+    io_write 2 "ultra bundle: cf-worker flags (--kv/--r2/--d1/--queue/--ai/--do-*/--account/--route/--zone/--wasm-ptr-i32) require --format cf-worker\n"
+    return 1
   end
 
   arp = bytes_as_ptr arch_b; arl = bytes_len arch_b
