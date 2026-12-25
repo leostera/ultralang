@@ -42,12 +42,12 @@ fn _sha512_push_be64 (out:bytes, v) effects(read,write,alloc)
   end
   0
 
-fn sha512_compress_blocks (st: ptr i64, data_p: ptr u8, num_blocks) effects(read,write,alloc)
+fn sha512_compress_blocks (st: ptr i64, data_p: ptr u8, num_blocks) effects(read,write)
   h0 = st[0]; h1 = st[1]
   h2 = st[2]; h3 = st[3]
   h4 = st[4]; h5 = st[5]
   h6 = st[6]; h7 = st[7]
-  w = array i64 16
+  w = stack_array i64 16
 
   bp = data_p
   blk = 0
@@ -209,6 +209,109 @@ fn sha512_256_hex (data_p: ptr u8, data_len) effects(read,write,alloc)
   out = bytes_new 64
   sha512_family_bits_hex out 512256 data_p (n << 3)
   out
+
+// ---- Zero-allocation ptr u8 + streaming SHA-384 API (RFD0039 / TLS 1.3 0x1302) ----
+// Caller provides `st = stack_array i64 SHA384_STREAM_WORDS` (26 x i64 = 208 bytes):
+//   st[0..7]  = H0..H7 (64-bit state words)
+//   st[8..23] = 128-byte pending block buffer
+//   st[24]    = pending byte count (0..127)
+//   st[25]    = total bytes processed
+const SHA384_STREAM_WORDS = 26
+
+fn _sha384_store_be64 (out: ptr u8, off: i64, v: i64) -> i64 effects(write)
+  out[off]     = (ushr v 56) & 255
+  out[off + 1] = (ushr v 48) & 255
+  out[off + 2] = (ushr v 40) & 255
+  out[off + 3] = (ushr v 32) & 255
+  out[off + 4] = (ushr v 24) & 255
+  out[off + 5] = (ushr v 16) & 255
+  out[off + 6] = (ushr v 8)  & 255
+  out[off + 7] = v & 255
+  return 0
+end
+
+fn sha384_stream_init (st: ptr i64) -> i64 effects(write)
+  comptime for i in 0..8
+    st[i] = _SHA512_IV[8 + i]
+  end
+  st[24] = 0
+  st[25] = 0
+  return 0
+end
+
+fn sha384_stream_update (st: ptr i64, data_p: ptr? u8, data_len: i64) -> i64 effects(read,write)
+  if data_p == 0; return 0; end
+  if data_len <= 0; return 0; end
+  buf: ptr u8 = ptr_cast(u8, ptr_add st 8)
+  blen = st[24]
+  st[25] = st[25] + data_len
+  pos = 0
+  if blen > 0
+    need = 128 - blen
+    if data_len < need
+      mem_copy (ptr_add buf blen) data_p data_len
+      st[24] = blen + data_len
+      return 0
+    end
+    mem_copy (ptr_add buf blen) data_p need
+    sha512_compress_blocks st buf 1
+    pos = need
+    st[24] = 0
+  end
+  rem = data_len - pos
+  nblk = rem >> 7
+  if nblk > 0
+    sha512_compress_blocks st (ptr_add data_p pos) nblk
+    pos = pos + (nblk << 7)
+    rem = data_len - pos
+  end
+  if rem > 0
+    mem_copy buf (ptr_add data_p pos) rem
+    st[24] = rem
+  end
+  return 0
+end
+
+fn sha384_stream_final (st: ptr i64, out48: ptr u8) -> i64 effects(read,write)
+  buf: ptr u8 = ptr_cast(u8, ptr_add st 8)
+  blen = st[24]
+  bit_len = st[25] << 3
+  pad = stack_array u8 256
+  if blen > 0; mem_copy pad buf blen; end
+  pad[blen] = 0x80
+  total_pad = if blen < 112 then 128 else 256 end
+  for i in (blen + 1)..(total_pad - 8)
+    pad[i] = 0
+  end
+  lo_off = total_pad - 8
+  _ = _sha384_store_be64 pad lo_off bit_len
+  sha512_compress_blocks st pad (total_pad >> 7)
+  for i in 0..6
+    _ = _sha384_store_be64 out48 (i << 3) st[i]
+  end
+  return 48
+end
+
+// Non-destructive SHA-384 transcript snapshot (copies stream state on stack and finalizes).
+fn sha384_stream_snapshot (st: ptr i64, out48: ptr u8) -> i64 effects(read,write)
+  tmp = stack_array i64 26
+  for i in 0..26
+    tmp[i] = st[i]
+  end
+  return sha384_stream_final tmp out48
+end
+
+// Zero-allocation one-shot SHA-384 digest into caller-provided 48-byte buffer.
+// Returns 48 on success, 0 on negative length or null data with positive length.
+fn sha384_digest (out48: ptr u8, data_p: ptr? u8, data_len: i64) -> i64 effects(read,write)
+  if data_len < 0 || (data_len > 0 && data_p == 0); return 0; end
+  st = stack_array i64 26
+  _ = sha384_stream_init st
+  if data_len > 0
+    _ = sha384_stream_update st data_p data_len
+  end
+  return sha384_stream_final st out48
+end
 
 test sha384_nist_vectors
   h0 = sha384_hex "" 0
