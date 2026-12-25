@@ -1,0 +1,133 @@
+// Tests for rustls-shaped TLS 1.3 `crypto/provider` facade (RFD0039 T1):
+// suite metadata, X25519 kx keypair/agree, RFC 8446 §5.3 nonce XOR, per-suite
+// AEAD record protection (0x1301 & 0x1303), traffic key derivation, Finished
+// verify_data, and KeyUpdate traffic-secret ratcheting.
+
+use crypto/provider
+
+fn _hex_nib (c: i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57; return c - 48; end
+  if c >= 97 && c <= 102; return c - 87; end
+  if c >= 65 && c <= 70; return c - 55; end
+  return 0
+end
+
+fn _hex_decode (out: ptr u8, hex: ptr u8, hex_len: i64) -> i64 effects(read,write)
+  n = hex_len >> 1
+  for i in 0..n
+    hi = _hex_nib (hex[i << 1] & 255)
+    lo = _hex_nib (hex[(i << 1) + 1] & 255)
+    out[i] = ((hi << 4) | lo) & 255
+  end
+  return n
+end
+
+fn _eq_hex (buf: ptr u8, n: i64, hex: ptr u8, hex_len: i64) -> i64 effects(read,write)
+  if (n << 1) != hex_len; return 0; end
+  exp = stack_array u8 64
+  _ = _hex_decode exp hex hex_len
+  return ct_eq_ptr buf exp n
+end
+
+test provider_cipher_suite_metadata_and_nonce
+  assert (tls13_cipher_supported TLS13_AES_128_GCM_SHA256) == 1
+  assert (tls13_cipher_supported TLS13_CHACHA20_POLY1305_SHA256) == 1
+  assert (tls13_cipher_supported 0x1302) == 0
+  assert (tls13_cipher_key_len TLS13_AES_128_GCM_SHA256) == 16
+  assert (tls13_cipher_key_len TLS13_CHACHA20_POLY1305_SHA256) == 32
+  assert (tls13_cipher_key_len 0x9999) == 0
+  assert (tls13_cipher_iv_len TLS13_AES_128_GCM_SHA256) == 12
+  assert (tls13_cipher_tag_len TLS13_CHACHA20_POLY1305_SHA256) == 16
+
+  // RFC 8446 §5.3 nonce XOR check: seq=0 returns iv; seq=0x0102030405060708 XORs bytes 4..11
+  iv = stack_array u8 12
+  n0 = stack_array u8 12
+  n1 = stack_array u8 12
+  _ = _hex_decode iv "5bd3c71b836e0b76bb73265f" 24
+  assert (tls13_make_nonce n0 iv 0) == 12
+  assert (ct_eq_ptr n0 iv 12) == 1
+  assert (tls13_make_nonce n1 iv 1) == 12
+  assert (_eq_hex n1 12 "5bd3c71b836e0b76bb73265e" 24) == 1
+  seq_big = (0x01020304 << 32) | 0x05060708
+  assert (tls13_make_nonce n1 iv seq_big) == 12
+  assert (_eq_hex n1 12 "5bd3c71b826c0872be752157" 24) == 1
+end
+
+test provider_kx_x25519_keypair_and_agree
+  c_priv = stack_array u8 32
+  c_pub  = stack_array u8 32
+  s_priv = stack_array u8 32
+  s_pub  = stack_array u8 32
+  sh_cs  = stack_array u8 32
+  sh_sc  = stack_array u8 32
+
+  assert (kx_x25519_generate_keypair c_priv c_pub) == 0
+  assert (kx_x25519_generate_keypair s_priv s_pub) == 0
+  assert (ct_eq_ptr c_pub s_pub 32) == 0
+  assert (kx_x25519_agree sh_cs c_priv s_pub) == 0
+  assert (kx_x25519_agree sh_sc s_priv c_pub) == 0
+  assert (ct_eq_ptr sh_cs sh_sc 32) == 1
+
+  // Low-order peer public key must fail closed with -1
+  zero_pub = stack_array u8 32
+  for i in 0..32; zero_pub[i] = 0; end
+  assert (kx_x25519_agree sh_cs c_priv zero_pub) == -1
+end
+
+test provider_tls13_record_aead_and_key_schedule
+  // RFC 8448 §3 server handshake traffic secret -> keys, Finished verify_data, KeyUpdate
+  s_hs = stack_array u8 32
+  _ = _hex_decode s_hs "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38" 64
+
+  key_aes = stack_array u8 16
+  iv_aes  = stack_array u8 12
+  assert (tls13_derive_traffic_keys TLS13_AES_128_GCM_SHA256 s_hs key_aes iv_aes) == 0
+  assert (_eq_hex key_aes 16 "3fce516009c21727d0f2e4e86ee403bc" 32) == 1
+  assert (_eq_hex iv_aes  12 "5d313eb2671276ee13000b30" 24) == 1
+
+  key_cc = stack_array u8 32
+  iv_cc  = stack_array u8 12
+  assert (tls13_derive_traffic_keys TLS13_CHACHA20_POLY1305_SHA256 s_hs key_cc iv_cc) == 0
+  assert (ct_eq_ptr iv_cc iv_aes 12) == 1
+  assert (tls13_derive_traffic_keys 0x1302 s_hs key_cc iv_cc) == -1
+
+  // Finished verify_data matches RFC 8448 §3
+  fin_key = stack_array u8 32
+  cv_hash = stack_array u8 32
+  vdata   = stack_array u8 32
+  assert (tls13_derive_finished_key fin_key s_hs) == 0
+  assert (_eq_hex fin_key 32 "008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8" 64) == 1
+  _ = _hex_decode cv_hash "209145a96ee8e2a122ff810047cc952684658d6049e86429426d847c8c921d0c" 64
+  assert (tls13_verify_data vdata fin_key cv_hash) == 0
+  assert (_eq_hex vdata 32 "a403d0891e6cb3534bdfbf6e344af20c3cc2594aa5409b9347b65486ea680bd4" 64) == 1
+
+  // KeyUpdate ratchets traffic secret deterministically
+  next_s = stack_array u8 32
+  assert (tls13_update_traffic_secret next_s s_hs) == 0
+  assert (ct_eq_ptr next_s s_hs 32) == 0
+
+  // Record seal/open roundtrips across both suites + sequence-number binding + unknown suite fail-closed
+  aad = stack_array u8 5
+  aad[0] = 0x17; aad[1] = 0x03; aad[2] = 0x03; aad[3] = 0x00; aad[4] = 0x45
+  pt  = "GET /pkg/ultralang/cf@v0.1.0.tar.gz HTTP/1.1\r\nHost: ultra.leostera.dev\r\n\r\n"
+  ct  = stack_array u8 74
+  dec = stack_array u8 74
+  tag = stack_array u8 16
+
+  // Suite 0x1301 (AES-128-GCM)
+  assert (tls13_aead_seal TLS13_AES_128_GCM_SHA256 key_aes iv_aes 7 aad 5 pt 74 ct tag) == 0
+  assert (tls13_aead_open TLS13_AES_128_GCM_SHA256 key_aes iv_aes 7 aad 5 ct 74 tag dec) == 0
+  assert (ct_eq_ptr dec pt 74) == 1
+  // Wrong sequence number must fail authentication
+  assert (tls13_aead_open TLS13_AES_128_GCM_SHA256 key_aes iv_aes 8 aad 5 ct 74 tag dec) == -1
+
+  // Suite 0x1303 (ChaCha20-Poly1305)
+  assert (tls13_aead_seal TLS13_CHACHA20_POLY1305_SHA256 key_cc iv_cc 42 aad 5 pt 74 ct tag) == 0
+  assert (tls13_aead_open TLS13_CHACHA20_POLY1305_SHA256 key_cc iv_cc 42 aad 5 ct 74 tag dec) == 0
+  assert (ct_eq_ptr dec pt 74) == 1
+  assert (tls13_aead_open TLS13_CHACHA20_POLY1305_SHA256 key_cc iv_cc 41 aad 5 ct 74 tag dec) == -1
+
+  // Unknown suite & negative sequence fail closed
+  assert (tls13_aead_seal 0x1302 key_cc iv_cc 0 aad 5 pt 74 ct tag) == -1
+  assert (tls13_aead_seal TLS13_AES_128_GCM_SHA256 key_aes iv_aes -1 aad 5 pt 74 ct tag) == -1
+end
