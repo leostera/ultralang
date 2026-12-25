@@ -1,0 +1,219 @@
+// Pure-Ultra SSRF origin URL validator (`sites/ultra-pkg-proxy/src/ultra/ssrf.ultra`).
+// Enforces RFD0039 §4.4: HTTPS only, port 443 only, no credentials, no IP literals
+// (IPv4 dotted/octal/hex/integer, IPv6), no localhost / .local / .internal / metadata.
+
+use ./encoding
+
+fn _ssrf_to_lower (c:i64) -> i64 effects(pure)
+  return if c >= 65 && c <= 90 then c + 32 else c end
+
+fn _ssrf_eq_ci (p:ptr u8, off:i64, n:i64, lit:ptr u8, lit_n:i64) -> i64 effects(read)
+  if n != lit_n
+    return 0
+  end
+  for i in 0..n
+    if (_ssrf_to_lower (p[off + i])) != lit[i]
+      return 0
+    end
+  end
+  return 1
+
+fn _ssrf_ends_ci (p:ptr u8, off:i64, n:i64, lit:ptr u8, lit_n:i64) -> i64 effects(read)
+  if n < lit_n
+    return 0
+  end
+  base = off + n - lit_n
+  for i in 0..lit_n
+    if (_ssrf_to_lower (p[base + i])) != lit[i]
+      return 0
+    end
+  end
+  return 1
+
+fn _ssrf_is_hex (c:i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57; return 1; end
+  if c >= 97 && c <= 102; return 1; end
+  if c >= 65 && c <= 70; return 1; end
+  return 0
+
+// Check if a label looks like a numeric IPv4 part (decimal, octal 0..., hex 0x...)
+fn _ssrf_is_ipv4_part (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n <= 0
+    return 0
+  end
+  // Hex 0x...
+  if n >= 3 && p[off] == 48 && (p[off + 1] == 120 || p[off + 1] == 88)
+    for i in 2..n
+      if (_ssrf_is_hex (p[off + i])) == 0
+        return 0
+      end
+    end
+    return 1
+  end
+  // All decimal digits (covers decimal and octal 0177)
+  for i in 0..n
+    if p[off + i] < 48 || p[off + i] > 57
+      return 0
+    end
+  end
+  return 1
+
+// Returns 1 if host looks like any IPv4 literal (dotted, shorthand, octal, hex, single integer)
+// or IPv6 literal (contains ':').
+fn _ssrf_is_ip_literal (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n <= 0
+    return 1
+  end
+  // Bracketed or raw IPv6
+  if p[off] == 91 || p[off + n - 1] == 93
+    return 1
+  end
+  for i in 0..n
+    if p[off + i] == 58
+      return 1
+    end
+  end
+  // Split by '.' and check if 1..4 parts are ALL numeric IPv4 parts
+  parts = 0
+  all_num = 1
+  cur = 0
+  for i in 0..n
+    if p[off + i] == 46
+      if i == cur
+        return 0
+      end
+      if (_ssrf_is_ipv4_part p (off + cur) (i - cur)) == 0
+        all_num = 0
+      end
+      parts = parts + 1
+      cur = i + 1
+    end
+  end
+  if cur < n
+    if (_ssrf_is_ipv4_part p (off + cur) (n - cur)) == 0
+      all_num = 0
+    end
+    parts = parts + 1
+  end
+  if all_num != 0 && parts >= 1 && parts <= 4
+    return 1
+  end
+  return 0
+
+// Validate an upstream origin URL.
+// Returns HTTP status: 200 = allowed, 400 = malformed URL, 403 = blocked by SSRF policy.
+fn pkg_validate_origin_url (url:ptr u8, n:i64, err:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear err
+  if n < 8 || n > 2048
+    pkg_u_push_cstr err "invalid origin URL"
+    return 400
+  end
+
+  // Find "://"
+  scheme_end = -1
+  for i in 0..n
+    if i + 2 < n && url[i] == 58 && url[i + 1] == 47 && url[i + 2] == 47
+      scheme_end = i
+      break
+    end
+  end
+  if scheme_end <= 0
+    pkg_u_push_cstr err "invalid origin URL"
+    return 400
+  end
+
+  // Scheme must be https (case-insensitive)
+  if (_ssrf_eq_ci url 0 scheme_end "https" 5) == 0
+    pkg_u_push_cstr err "blocked non-HTTPS scheme"
+    return 403
+  end
+
+  auth_start = scheme_end + 3
+  auth_end = n
+  for i in auth_start..n
+    c = url[i]
+    if c == 47 || c == 63 || c == 35
+      auth_end = i
+      break
+    end
+  end
+  if auth_end <= auth_start
+    pkg_u_push_cstr err "invalid origin URL: empty host"
+    return 400
+  end
+
+  // Reject credentials (user:pass@)
+  for i in auth_start..auth_end
+    if url[i] == 64
+      pkg_u_push_cstr err "blocked URL credentials"
+      return 403
+    end
+  end
+
+  // Separate host and optional port
+  host_start = auth_start
+  host_end = auth_end
+  port_start = -1
+  if url[auth_start] == 91
+    // Bracketed IPv6 literal -> blocked
+    pkg_u_push_cstr err "blocked IP literal host"
+    return 403
+  end
+  for i in auth_start..auth_end
+    if url[i] == 58
+      host_end = i
+      port_start = i + 1
+      break
+    end
+  end
+
+  if port_start >= 0
+    port_n = auth_end - port_start
+    if port_n > 0 && (pkg_u_eq_lit url port_start port_n "443" 3) == 0
+      pkg_u_push_cstr err "blocked non-443 port"
+      return 403
+    end
+  end
+
+  // Strip trailing dots on host before policy checks
+  h_len = host_end - host_start
+  while h_len > 0 && url[host_start + h_len - 1] == 46
+    h_len = h_len - 1
+  end
+  if h_len <= 0 || h_len > 253
+    pkg_u_push_cstr err "blocked empty or invalid host"
+    return 403
+  end
+
+  // Reject IP literals (IPv4 dotted/octal/hex/integer, IPv6)
+  if (_ssrf_is_ip_literal url host_start h_len) != 0
+    pkg_u_push_cstr err "blocked IP literal host"
+    return 403
+  end
+
+  // Reject localhost / metadata / single-label / internal TLDs
+  if (_ssrf_eq_ci url host_start h_len "localhost" 9) != 0 || (_ssrf_ends_ci url host_start h_len ".localhost" 10) != 0 || (_ssrf_ends_ci url host_start h_len ".local" 6) != 0 || (_ssrf_ends_ci url host_start h_len ".internal" 9) != 0 || (_ssrf_ends_ci url host_start h_len ".home.arpa" 10) != 0 || (_ssrf_eq_ci url host_start h_len "metadata" 8) != 0 || (_ssrf_eq_ci url host_start h_len "instance-data" 13) != 0 || (_ssrf_eq_ci url host_start h_len "metadata.google.internal" 24) != 0
+    pkg_u_push_cstr err "blocked internal host"
+    return 403
+  end
+
+  has_dot = 0
+  for i in 0..h_len
+    c = _ssrf_to_lower (url[host_start + i])
+    if c == 46
+      has_dot = 1
+      if i == 0 || url[host_start + i - 1] == 46
+        pkg_u_push_cstr err "blocked invalid hostname"
+        return 403
+      end
+    else if (c < 97 || c > 122) && (c < 48 || c > 57) && c != 45
+      pkg_u_push_cstr err "blocked invalid hostname"
+      return 403
+    end
+  end
+  if has_dot == 0
+    pkg_u_push_cstr err "blocked single-label hostname"
+    return 403
+  end
+
+  return 200

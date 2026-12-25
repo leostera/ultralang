@@ -1,0 +1,812 @@
+// Pure-Ultra case-escaping (!a <-> A), module/version/sha256 validation,
+// semver comparison, and RFD0039 route parsing (`sites/ultra-pkg-proxy/src/ultra/encoding.ultra`).
+
+fn pkg_u_is_digit (c:i64) -> i64 effects(pure)
+  return if c >= 48 && c <= 57 then 1 else 0 end
+
+fn pkg_u_is_lower (c:i64) -> i64 effects(pure)
+  return if c >= 97 && c <= 122 then 1 else 0 end
+
+fn pkg_u_is_upper (c:i64) -> i64 effects(pure)
+  return if c >= 65 && c <= 90 then 1 else 0 end
+
+fn pkg_u_is_hex_lower (c:i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57; return 1; end
+  if c >= 97 && c <= 102; return 1; end
+  return 0
+
+fn pkg_u_is_alnum (c:i64) -> i64 effects(pure)
+  if c >= 48 && c <= 57; return 1; end
+  if c >= 65 && c <= 90; return 1; end
+  if c >= 97 && c <= 122; return 1; end
+  return 0
+
+fn pkg_u_mem_eq (a:ptr u8, a_off:i64, b:ptr u8, b_off:i64, n:i64) -> i64 effects(read)
+  for i in 0..n
+    if a[a_off + i] != b[b_off + i]
+      return 0
+    end
+  end
+  return 1
+
+fn pkg_u_eq_lit (p:ptr u8, off:i64, n:i64, lit:ptr u8, lit_n:i64) -> i64 effects(read)
+  if n != lit_n
+    return 0
+  end
+  return pkg_u_mem_eq p off lit 0 n
+
+fn pkg_u_starts_lit (p:ptr u8, off:i64, n:i64, lit:ptr u8, lit_n:i64) -> i64 effects(read)
+  if n < lit_n
+    return 0
+  end
+  return pkg_u_mem_eq p off lit 0 lit_n
+
+fn pkg_u_ends_lit (p:ptr u8, off:i64, n:i64, lit:ptr u8, lit_n:i64) -> i64 effects(read)
+  if n < lit_n
+    return 0
+  end
+  return pkg_u_mem_eq p (off + n - lit_n) lit 0 lit_n
+
+fn pkg_u_cstr_len (s:ptr? u8) -> i64 effects(read)
+  if s == 0
+    return 0
+  end
+  p = ptr_cast(u8, s)
+  i = 0
+  while p[i] != 0
+    i = i + 1
+  end
+  return i
+
+fn pkg_u_push_cstr (out:bytes, s:ptr? u8) -> i64 effects(read,write,alloc)
+  if s == 0
+    return 0
+  end
+  p = ptr_cast(u8, s)
+  n = pkg_u_cstr_len s
+  if n > 0
+    bytes_push out p n
+  end
+  return n
+
+fn pkg_u_push_slice (out:bytes, p:ptr u8, off:i64, n:i64) -> i64 effects(read,write,alloc)
+  if n > 0
+    bytes_push out (ptr_add p off) n
+  end
+  return n
+
+fn pkg_u_push_json_str (out:bytes, p:ptr u8, off:i64, n:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out 34
+  for i in 0..n
+    c = p[off + i]
+    if c == 34 || c == 92
+      bytes_push_u8 out 92
+      bytes_push_u8 out c
+    else if c == 10
+      bytes_push_u8 out 92
+      bytes_push_u8 out 110
+    else if c == 13
+      bytes_push_u8 out 92
+      bytes_push_u8 out 114
+    else if c == 9
+      bytes_push_u8 out 92
+      bytes_push_u8 out 116
+    else
+      bytes_push_u8 out c
+    end
+  end
+  bytes_push_u8 out 34
+  return bytes_len out
+
+fn pkg_u_push_json_cstr (out:bytes, s:ptr u8) -> i64 effects(read,write,alloc)
+  n = pkg_u_cstr_len s
+  return pkg_u_push_json_str out s 0 n
+
+// Escape uppercase ASCII A-Z to !a-!z (RFD0039 Section 4.1).
+fn pkg_escape_module (p:ptr u8, off:i64, n:i64, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  for i in 0..n
+    c = p[off + i]
+    if c >= 65 && c <= 90
+      bytes_push_u8 out 33
+      bytes_push_u8 out (c + 32)
+    else
+      bytes_push_u8 out c
+    end
+  end
+  return bytes_len out
+
+// Unescape !a-!z to A-Z. Returns 1 on success, 0 on invalid escape or uppercase.
+fn pkg_unescape_module (p:ptr u8, off:i64, n:i64, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  bytes_clear err
+  i = 0
+  while i < n
+    c = p[off + i]
+    if c >= 65 && c <= 90
+      pkg_u_push_cstr err "unescaped uppercase letter in escaped module path"
+      return 0
+    end
+    if c == 0
+      pkg_u_push_cstr err "NUL byte in module path"
+      return 0
+    end
+    if c == 33
+      if i + 1 >= n
+        pkg_u_push_cstr err "trailing '!' in escaped module path"
+        return 0
+      end
+      nxt = p[off + i + 1]
+      if nxt < 97 || nxt > 122
+        pkg_u_push_cstr err "invalid '!' escape sequence in module path"
+        return 0
+      end
+      bytes_push_u8 out (nxt - 32)
+      i = i + 2
+    else
+      bytes_push_u8 out c
+      i = i + 1
+    end
+  end
+  return 1
+
+fn pkg_is_valid_sha256_hex (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n != 64
+    return 0
+  end
+  for i in 0..64
+    if (pkg_u_is_hex_lower (p[off + i])) == 0
+      return 0
+    end
+  end
+  return 1
+
+fn pkg_u_parse_nonneg_part (p:ptr u8, off:i64, end_pos:i64) -> i64 effects(read)
+  // Returns >= 0 parsed integer or -1 if invalid (empty, leading zero on multi-digit, non-digit)
+  len = end_pos - off
+  if len <= 0 || len > 9
+    return -1
+  end
+  if len > 1 && p[off] == 48
+    return -1
+  end
+  val = 0
+  for i in 0..len
+    c = p[off + i]
+    if c < 48 || c > 57
+      return -1
+    end
+    val = val * 10 + (c - 48)
+  end
+  return val
+
+// Two-part compiler/std release version: vMAJOR.MINOR (no leading zeros, no patch).
+fn pkg_is_valid_two_part_version (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n < 4 || n > 24 || p[off] != 118
+    return 0
+  end
+  dot = -1
+  for i in 1..n
+    if p[off + i] == 46
+      if dot >= 0
+        return 0
+      end
+      dot = i
+    end
+  end
+  if dot < 2 || dot + 1 >= n
+    return 0
+  end
+  maj = pkg_u_parse_nonneg_part p (off + 1) (off + dot)
+  min = pkg_u_parse_nonneg_part p (off + dot + 1) (off + n)
+  return if maj >= 0 && min >= 0 then 1 else 0 end
+
+fn pkg_u_is_ident_char (c:i64) -> i64 effects(pure)
+  if (pkg_u_is_alnum c) != 0 || c == 45
+    return 1
+  end
+  return 0
+
+fn pkg_u_valid_dotted_idents (p:ptr u8, off:i64, end_pos:i64) -> i64 effects(read)
+  if off >= end_pos
+    return 0
+  end
+  seg_len = 0
+  i = off
+  while i < end_pos
+    c = p[i]
+    if c == 46
+      if seg_len == 0
+        return 0
+      end
+      seg_len = 0
+    else
+      if (pkg_u_is_ident_char c) == 0
+        return 0
+      end
+      seg_len = seg_len + 1
+    end
+    i = i + 1
+  end
+  return if seg_len > 0 then 1 else 0 end
+
+// Package version: vMAJOR.MINOR, vMAJOR.MINOR.PATCH[-pre][+build], or pseudo-version.
+fn pkg_is_valid_package_version (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n < 4 || n > 128 || p[off] != 118
+    return 0
+  end
+  if (pkg_is_valid_two_part_version p off n) != 0
+    return 1
+  end
+  // Find first dot, second dot, optional '-', optional '+'
+  d1 = -1
+  d2 = -1
+  dash = -1
+  plus = -1
+  i = 1
+  while i < n
+    c = p[off + i]
+    if c == 46 && dash < 0 && plus < 0
+      if d1 < 0
+        d1 = i
+      else if d2 < 0
+        d2 = i
+      else
+        return 0
+      end
+    else if c == 45 && dash < 0 && plus < 0
+      dash = i
+    else if c == 43 && plus < 0
+      plus = i
+    end
+    i = i + 1
+  end
+  if d1 < 2 || d2 <= d1 + 1
+    return 0
+  end
+  patch_end = n
+  if dash >= 0
+    patch_end = dash
+  else if plus >= 0
+    patch_end = plus
+  end
+  if patch_end <= d2 + 1
+    return 0
+  end
+  if (pkg_u_parse_nonneg_part p (off + 1) (off + d1)) < 0; return 0; end
+  if (pkg_u_parse_nonneg_part p (off + d1 + 1) (off + d2)) < 0; return 0; end
+  if (pkg_u_parse_nonneg_part p (off + d2 + 1) (off + patch_end)) < 0; return 0; end
+  if dash >= 0
+    pre_end = if plus >= 0 then plus else n end
+    if (pkg_u_valid_dotted_idents p (off + dash + 1) (off + pre_end)) == 0
+      return 0
+    end
+  end
+  if plus >= 0
+    if (pkg_u_valid_dotted_idents p (off + plus + 1) (off + n)) == 0
+      return 0
+    end
+  end
+  return 1
+
+// Extract 12-hex commit from pseudo-version `v0.0.0-YYYYMMDDHHMMSS-<12hex>`.
+// Returns 12 if pseudo-version, 0 otherwise.
+fn pkg_extract_pseudo_commit (p:ptr u8, off:i64, n:i64, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  // Minimum: "vX.Y.Z-" (7) + 14 digits + "-" (1) + 12 hex = 34
+  if n < 34 || p[off] != 118
+    return 0
+  end
+  // Find trailing "-<12hex>" preceded by "-<14digits>"
+  dash2 = n - 13
+  dash1 = dash2 - 15
+  if dash1 < 6
+    return 0
+  end
+  if p[off + dash2] != 45 || p[off + dash1] != 45
+    return 0
+  end
+  // Verify prefix before dash1 is vMAJOR.MINOR.PATCH
+  if (pkg_is_valid_package_version p off dash1) == 0
+    return 0
+  end
+  // Verify 14 decimal digits
+  for i in 0..14
+    if (pkg_u_is_digit (p[off + dash1 + 1 + i])) == 0
+      return 0
+    end
+  end
+  // Verify 12 lowercase hex chars
+  for i in 0..12
+    if (pkg_u_is_hex_lower (p[off + dash2 + 1 + i])) == 0
+      return 0
+    end
+  end
+  bytes_push out (ptr_add p (off + dash2 + 1)) 12
+  return 12
+
+fn pkg_is_valid_release_asset (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n < 1 || n > 128
+    return 0
+  end
+  if p[off] == 46
+    return 0
+  end
+  for i in 0..n
+    c = p[off + i]
+    ok = 0
+    if (pkg_u_is_alnum c) != 0 || c == 46 || c == 95 || c == 45
+      ok = 1
+    end
+    if ok == 0
+      return 0
+    end
+    if i > 0 && c == 46 && p[off + i - 1] == 46
+      return 0
+    end
+  end
+  return 1
+
+fn pkg_u_valid_mod_seg (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n < 1 || n > 128
+    return 0
+  end
+  if (pkg_u_eq_lit p off n "." 1) != 0 || (pkg_u_eq_lit p off n ".." 2) != 0
+    return 0
+  end
+  for i in 0..n
+    c = p[off + i]
+    ok = 0
+    if (pkg_u_is_alnum c) != 0 || c == 46 || c == 95 || c == 45 || c == 126
+      ok = 1
+    end
+    if ok == 0
+      return 0
+    end
+  end
+  return 1
+
+fn pkg_u_valid_first_party_pkg (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n < 1 || n > 64
+    return 0
+  end
+  if (pkg_u_is_lower (p[off])) == 0
+    return 0
+  end
+  for i in 1..n
+    c = p[off + i]
+    if (pkg_u_is_lower c) == 0 && (pkg_u_is_digit c) == 0 && c != 45 && c != 95
+      return 0
+    end
+  end
+  return 1
+
+fn pkg_u_valid_host_seg (p:ptr u8, off:i64, n:i64) -> i64 effects(read)
+  if n < 1 || n > 253
+    return 0
+  end
+  has_dot = 0
+  for i in 0..n
+    c = p[off + i]
+    if c == 46
+      has_dot = 1
+    else if (pkg_u_is_lower c) == 0 && (pkg_u_is_digit c) == 0 && c != 45
+      return 0
+    end
+  end
+  if has_dot == 0
+    return 0
+  end
+  if p[off] == 46 || p[off + n - 1] == 46
+    return 0
+  end
+  return 1
+
+// Compare two semver strings: returns -1 if a < b, 0 if a == b, 1 if a > b.
+fn pkg_compare_versions (a:ptr u8, a_off:i64, a_n:i64, b:ptr u8, b_off:i64, b_n:i64) -> i64 effects(read)
+  // Extract major, minor, patch, pre_start/pre_len for a and b
+  amaj = 0; amin = 0; apatch = 0; apre_s = a_n; apre_e = a_n
+  bmaj = 0; bmin = 0; bpatch = 0; bpre_s = b_n; bpre_e = b_n
+
+  // Parse a
+  d1 = -1; d2 = -1; dash = -1; plus = -1
+  for i in 1..a_n
+    c = a[a_off + i]
+    if c == 46 && dash < 0 && plus < 0
+      if d1 < 0; d1 = i; else if d2 < 0; d2 = i; end
+    else if c == 45 && dash < 0 && plus < 0
+      dash = i
+    else if c == 43 && plus < 0
+      plus = i
+    end
+  end
+  if d1 > 1
+    amaj = pkg_u_parse_nonneg_part a (a_off + 1) (a_off + d1)
+    end_min = a_n
+    if d2 > 0
+      end_min = d2
+    else if dash > 0
+      end_min = dash
+    else if plus > 0
+      end_min = plus
+    end
+    amin = pkg_u_parse_nonneg_part a (a_off + d1 + 1) (a_off + end_min)
+    if d2 > 0
+      end_p = a_n
+      if dash > 0
+        end_p = dash
+      else if plus > 0
+        end_p = plus
+      end
+      apatch = pkg_u_parse_nonneg_part a (a_off + d2 + 1) (a_off + end_p)
+    end
+    if dash > 0
+      apre_s = dash + 1
+      apre_e = if plus > 0 then plus else a_n end
+    end
+  end
+
+  // Parse b
+  d1 = -1; d2 = -1; dash = -1; plus = -1
+  for i in 1..b_n
+    c = b[b_off + i]
+    if c == 46 && dash < 0 && plus < 0
+      if d1 < 0; d1 = i; else if d2 < 0; d2 = i; end
+    else if c == 45 && dash < 0 && plus < 0
+      dash = i
+    else if c == 43 && plus < 0
+      plus = i
+    end
+  end
+  if d1 > 1
+    bmaj = pkg_u_parse_nonneg_part b (b_off + 1) (b_off + d1)
+    end_min = b_n
+    if d2 > 0
+      end_min = d2
+    else if dash > 0
+      end_min = dash
+    else if plus > 0
+      end_min = plus
+    end
+    bmin = pkg_u_parse_nonneg_part b (b_off + d1 + 1) (b_off + end_min)
+    if d2 > 0
+      end_p = b_n
+      if dash > 0
+        end_p = dash
+      else if plus > 0
+        end_p = plus
+      end
+      bpatch = pkg_u_parse_nonneg_part b (b_off + d2 + 1) (b_off + end_p)
+    end
+    if dash > 0
+      bpre_s = dash + 1
+      bpre_e = if plus > 0 then plus else b_n end
+    end
+  end
+
+  if amaj != bmaj; return if amaj < bmaj then -1 else 1 end; end
+  if amin != bmin; return if amin < bmin then -1 else 1 end; end
+  if apatch != bpatch; return if apatch < bpatch then -1 else 1 end; end
+
+  ahas_pre = if apre_s < apre_e then 1 else 0 end
+  bhas_pre = if bpre_s < bpre_e then 1 else 0 end
+  if ahas_pre == 0 && bhas_pre == 0; return 0; end
+  if ahas_pre == 0; return 1; end
+  if bhas_pre == 0; return -1; end
+
+  alen = apre_e - apre_s
+  blen = bpre_e - bpre_s
+  mlen = if alen < blen then alen else blen end
+  for i in 0..mlen
+    ca = a[a_off + apre_s + i]
+    cb = b[b_off + bpre_s + i]
+    if ca != cb
+      return if ca < cb then -1 else 1 end
+    end
+  end
+  if alen != blen
+    return if alen < blen then -1 else 1 end
+  end
+  return 0
+
+// Helper: emit JSON for parsed module descriptor into `out`, return 1 if ok, 0 if bad (writes error to `err`).
+fn pkg_u_emit_module_json (p:ptr u8, off:i64, n:i64, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear err
+  if n <= 0 || n > 512
+    pkg_u_push_cstr err "invalid module path length"
+    return 0
+  end
+  if p[off] == 47 || p[off + n - 1] == 47
+    pkg_u_push_cstr err "module path must not start or end with '/'"
+    return 0
+  end
+
+  unesc = bytes_new (n + 8)
+  if (pkg_unescape_module p off n unesc err) == 0
+    return 0
+  end
+  up = bytes_as_ptr unesc
+  un = bytes_len unesc
+
+  // Case 1: "std"
+  if (pkg_u_eq_lit up 0 un "std" 3) != 0
+    pkg_u_push_cstr out "{\"kind\":\"std\",\"escaped\":\"std\",\"unescaped\":\"std\",\"subpath\":\"\"}"
+    return 1
+  end
+
+  // Split unescaped into segments (store start/len in small arrays, max 16 segments)
+  seg_s = vec_new 8
+  seg_l = vec_new 8
+  cur = 0
+  for i in 0..un
+    if up[i] == 47
+      if i == cur
+        pkg_u_push_cstr err "empty segment in module path"
+        return 0
+      end
+      vec_push seg_s cur
+      vec_push seg_l (i - cur)
+      cur = i + 1
+    end
+  end
+  if cur >= un
+    pkg_u_push_cstr err "empty trailing segment in module path"
+    return 0
+  end
+  vec_push seg_s cur
+  vec_push seg_l (un - cur)
+  nsegs = vec_len seg_s
+
+  s0 = vec_get seg_s 0
+  l0 = vec_get seg_l 0
+
+  // Case 2: first-party "ultralang/<pkg>"
+  if (pkg_u_eq_lit up s0 l0 "ultralang" 9) != 0
+    if nsegs != 2
+      pkg_u_push_cstr err "first-party module must be ultralang/<pkg>"
+      return 0
+    end
+    s1 = vec_get seg_s 1
+    l1 = vec_get seg_l 1
+    if (pkg_u_valid_first_party_pkg up s1 l1) == 0
+      pkg_u_push_cstr err "invalid first-party package name"
+      return 0
+    end
+    pkg_u_push_cstr out "{\"kind\":\"first-party\",\"pkg\":"
+    pkg_u_push_json_str out up s1 l1
+    pkg_u_push_cstr out ",\"escaped\":"
+    pkg_u_push_json_str out p off n
+    pkg_u_push_cstr out ",\"unescaped\":"
+    pkg_u_push_json_str out up 0 un
+    pkg_u_push_cstr out ",\"subpath\":\"\"}"
+    return 1
+  end
+
+  // Case 3: third-party "<host>/<owner>/<repo>[/subpath...]"
+  if nsegs < 3
+    pkg_u_push_cstr err "module path must be <host>/<owner>/<repo>[/subpath]"
+    return 0
+  end
+  if (pkg_u_valid_host_seg up s0 l0) == 0
+    pkg_u_push_cstr err "invalid module host"
+    return 0
+  end
+  for k in 1..nsegs
+    sk = vec_get seg_s k
+    lk = vec_get seg_l k
+    if (pkg_u_valid_mod_seg up sk lk) == 0
+      pkg_u_push_cstr err "invalid module path segment"
+      return 0
+    end
+  end
+
+  s1 = vec_get seg_s 1
+  l1 = vec_get seg_l 1
+  s2 = vec_get seg_s 2
+  l2 = vec_get seg_l 2
+  sub_off = 0
+  sub_len = 0
+  if nsegs > 3
+    sub_off = vec_get seg_s 3
+    sub_len = un - sub_off
+  end
+
+  pkg_u_push_cstr out "{\"kind\":\"third-party\",\"host\":"
+  pkg_u_push_json_str out up s0 l0
+  pkg_u_push_cstr out ",\"owner\":"
+  pkg_u_push_json_str out up s1 l1
+  pkg_u_push_cstr out ",\"repo\":"
+  pkg_u_push_json_str out up s2 l2
+  pkg_u_push_cstr out ",\"subpath\":"
+  pkg_u_push_json_str out up sub_off sub_len
+  pkg_u_push_cstr out ",\"escaped\":"
+  pkg_u_push_json_str out p off n
+  pkg_u_push_cstr out ",\"unescaped\":"
+  pkg_u_push_json_str out up 0 un
+  pkg_u_push_cstr out "}"
+  return 1
+
+fn pkg_u_emit_bad_req (out:bytes, msg:ptr u8) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  pkg_u_push_cstr out "{\"kind\":\"bad-request\",\"error\":"
+  pkg_u_push_json_cstr out msg
+  pkg_u_push_cstr out "}"
+  return bytes_len out
+
+fn pkg_u_emit_bad_req_bytes (out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  pkg_u_push_cstr out "{\"kind\":\"bad-request\",\"error\":"
+  pkg_u_push_json_str out (bytes_as_ptr err) 0 (bytes_len err)
+  pkg_u_push_cstr out "}"
+  return bytes_len out
+
+// Parse a `/pkg/*` or `/pkg/_staging/*` URL pathname into a JSON route object.
+fn pkg_parse_route (p:ptr u8, n:i64, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  off = 0
+  if (pkg_u_starts_lit p 0 n "/pkg/_staging/" 14) != 0
+    off = 14
+  else if (pkg_u_starts_lit p 0 n "/pkg/" 5) != 0
+    off = 5
+  else
+    pkg_u_push_cstr out "{\"kind\":\"not-found\"}"
+    return bytes_len out
+  end
+
+  rn = n - off
+  if rn <= 0
+    return pkg_u_emit_bad_req out "malformed path"
+  end
+  // Reject '//', '\\', NUL
+  for i in 0..rn
+    c = p[off + i]
+    if c == 92 || c == 0
+      return pkg_u_emit_bad_req out "malformed path"
+    end
+    if i > 0 && c == 47 && p[off + i - 1] == 47
+      return pkg_u_emit_bad_req out "malformed path"
+    end
+  end
+
+  // 1. blobs/sha256/<64-hex>
+  if (pkg_u_starts_lit p off rn "blobs/" 6) != 0
+    if (pkg_u_starts_lit p off rn "blobs/sha256/" 13) == 0
+      return pkg_u_emit_bad_req out "expected /pkg/blobs/sha256/<64-lowercase-hex>"
+    end
+    hex_off = off + 13
+    hex_n = rn - 13
+    if (pkg_is_valid_sha256_hex p hex_off hex_n) == 0
+      return pkg_u_emit_bad_req out "expected /pkg/blobs/sha256/<64-lowercase-hex>"
+    end
+    pkg_u_push_cstr out "{\"kind\":\"blob\",\"sha256\":"
+    pkg_u_push_json_str out p hex_off hex_n
+    pkg_u_push_cstr out "}"
+    return bytes_len out
+  end
+
+  // 2. index
+  if (pkg_u_eq_lit p off rn "index" 5) != 0
+    pkg_u_push_cstr out "{\"kind\":\"index\"}"
+    return bytes_len out
+  end
+
+  // 3. releases/<vMAJOR.MINOR>/<asset>
+  if (pkg_u_starts_lit p off rn "releases/" 9) != 0
+    // Find the single slash after releases/
+    sl = -1
+    for i in 9..rn
+      if p[off + i] == 47
+        if sl >= 0
+          return pkg_u_emit_bad_req out "expected /pkg/releases/<vMAJOR.MINOR>/<asset>"
+        end
+        sl = i
+      end
+    end
+    if sl <= 9 || sl + 1 >= rn
+      return pkg_u_emit_bad_req out "expected /pkg/releases/<vMAJOR.MINOR>/<asset>"
+    end
+    ver_off = off + 9
+    ver_n = sl - 9
+    asset_off = off + sl + 1
+    asset_n = rn - sl - 1
+    if (pkg_is_valid_two_part_version p ver_off ver_n) == 0
+      return pkg_u_emit_bad_req out "invalid release version (expected vMAJOR.MINOR)"
+    end
+    if (pkg_is_valid_release_asset p asset_off asset_n) == 0
+      return pkg_u_emit_bad_req out "invalid release asset name"
+    end
+    pkg_u_push_cstr out "{\"kind\":\"release\",\"version\":"
+    pkg_u_push_json_str out p ver_off ver_n
+    pkg_u_push_cstr out ",\"asset\":"
+    pkg_u_push_json_str out p asset_off asset_n
+    pkg_u_push_cstr out "}"
+    return bytes_len out
+  end
+
+  // 4. <mod>/@latest
+  if (pkg_u_ends_lit p off rn "/@latest" 8) != 0
+    mod_n = rn - 8
+    mod_json = bytes_new 256
+    err = bytes_new 128
+    if (pkg_u_emit_module_json p off mod_n mod_json err) == 0
+      return pkg_u_emit_bad_req_bytes out err
+    end
+    pkg_u_push_cstr out "{\"kind\":\"latest\",\"mod\":"
+    pkg_u_push_slice out (bytes_as_ptr mod_json) 0 (bytes_len mod_json)
+    pkg_u_push_cstr out "}"
+    return bytes_len out
+  end
+
+  // 5. <mod>/@v/...
+  v_idx = -1
+  if rn >= 5
+    i = rn - 4
+    while i > 0
+      if p[off + i] == 47 && p[off + i + 1] == 64 && p[off + i + 2] == 118 && p[off + i + 3] == 47
+        v_idx = i
+        break
+      end
+      i = i - 1
+    end
+  end
+  if v_idx > 0
+    mod_json = bytes_new 256
+    err = bytes_new 128
+    if (pkg_u_emit_module_json p off v_idx mod_json err) == 0
+      return pkg_u_emit_bad_req_bytes out err
+    end
+    tail_off = off + v_idx + 4
+    tail_n = rn - v_idx - 4
+    if (pkg_u_eq_lit p tail_off tail_n "list" 4) != 0
+      pkg_u_push_cstr out "{\"kind\":\"list\",\"mod\":"
+      pkg_u_push_slice out (bytes_as_ptr mod_json) 0 (bytes_len mod_json)
+      pkg_u_push_cstr out "}"
+      return bytes_len out
+    end
+
+    ext_code = 0
+    ver_n = 0
+    if (pkg_u_ends_lit p tail_off tail_n ".ultra.json" 11) != 0
+      ext_code = 1; ver_n = tail_n - 11
+    else if (pkg_u_ends_lit p tail_off tail_n ".tar.gz" 7) != 0
+      ext_code = 2; ver_n = tail_n - 7
+    else if (pkg_u_ends_lit p tail_off tail_n ".info" 5) != 0
+      ext_code = 3; ver_n = tail_n - 5
+    else if (pkg_u_ends_lit p tail_off tail_n ".zip" 4) != 0
+      ext_code = 4; ver_n = tail_n - 4
+    end
+    if ext_code == 0 || ver_n <= 0
+      return pkg_u_emit_bad_req out "unsupported /@v/ artifact extension (expected .info, .ultra.json, .tar.gz, .zip, or list)"
+    end
+
+    is_std = pkg_u_eq_lit p off v_idx "std" 3
+    if is_std != 0
+      if (pkg_is_valid_two_part_version p tail_off ver_n) == 0
+        return pkg_u_emit_bad_req out "invalid std version (expected vMAJOR.MINOR)"
+      end
+    else
+      if (pkg_is_valid_package_version p tail_off ver_n) == 0
+        return pkg_u_emit_bad_req out "invalid package version"
+      end
+    end
+
+    pkg_u_push_cstr out "{\"kind\":\"artifact\",\"mod\":"
+    pkg_u_push_slice out (bytes_as_ptr mod_json) 0 (bytes_len mod_json)
+    pkg_u_push_cstr out ",\"version\":"
+    pkg_u_push_json_str out p tail_off ver_n
+    pkg_u_push_cstr out ",\"ext\":"
+    if ext_code == 1
+      pkg_u_push_cstr out "\"ultra.json\""
+    else if ext_code == 2
+      pkg_u_push_cstr out "\"tar.gz\""
+    else if ext_code == 3
+      pkg_u_push_cstr out "\"info\""
+    else
+      pkg_u_push_cstr out "\"zip\""
+    end
+    pkg_u_push_cstr out "}"
+    return bytes_len out
+  end
+
+  pkg_u_push_cstr out "{\"kind\":\"not-found\"}"
+  return bytes_len out

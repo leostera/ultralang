@@ -423,6 +423,22 @@ async function ingestModuleVersion(env, mod, version, fetchImpl = fetch) {
   });
 }
 
+function respondFromL1(request, l1) {
+  const headers = new Headers(l1.headers);
+  headers.set("X-Ultra-Cache", "HIT-L1");
+  const etag = headers.get("ETag");
+  const inm = request.headers.get("If-None-Match");
+  if (l1.status === 200 && etag && inm) {
+    const trimmed = inm.trim();
+    if (trimmed === "*" || trimmed === etag || trimmed === `W/${etag}`) {
+      return new Response(null, { status: 304, headers });
+    }
+  }
+  return request.method === "HEAD"
+    ? new Response(null, { status: l1.status, headers })
+    : new Response(l1.body, { status: l1.status, headers });
+}
+
 async function handleArtifact(request, env, ctx, mod, version, ext, ip, fetchImpl) {
   const denied = await checkDenylist(env, mod, version);
   if (denied !== null) {
@@ -438,17 +454,7 @@ async function handleArtifact(request, env, ctx, mod, version, ext, ip, fetchImp
     if (!rl.allowed) {
       return errorResponse(429, "Rate limit exceeded (cache hits)", { "Retry-After": String(rl.retryAfter) });
     }
-    const headers = new Headers(l1.headers);
-    headers.set("X-Ultra-Cache", "HIT-L1");
-    const etag = headers.get("ETag");
-    const inm = request.headers.get("If-None-Match");
-    if (l1.status === 200 && etag && inm && (inm.trim() === etag || inm.trim() === "*")) {
-      return new Response(null, { status: 304, headers });
-    }
-    if (request.method === "HEAD") {
-      return new Response(null, { status: l1.status, headers });
-    }
-    return new Response(l1.body, { status: l1.status, headers });
+    return respondFromL1(request, l1);
   }
 
   // L2 R2 check
@@ -671,11 +677,7 @@ async function handleBlob(request, env, ctx, sha256, ip) {
     if (!rl.allowed) {
       return errorResponse(429, "Rate limit exceeded (cache hits)", { "Retry-After": String(rl.retryAfter) });
     }
-    const headers = new Headers(l1.headers);
-    headers.set("X-Ultra-Cache", "HIT-L1");
-    return request.method === "HEAD"
-      ? new Response(null, { status: l1.status, headers })
-      : new Response(l1.body, { status: l1.status, headers });
+    return respondFromL1(request, l1);
   }
 
   const rl = await checkRateLimit(env, `hit:${ip}`, HIT_LIMIT_PER_MIN, 60);
@@ -789,11 +791,7 @@ async function handleReleaseMirror(request, env, ctx, version, asset, ip, fetchI
     if (!rl.allowed) {
       return errorResponse(429, "Rate limit exceeded (cache hits)", { "Retry-After": String(rl.retryAfter) });
     }
-    const headers = new Headers(l1.headers);
-    headers.set("X-Ultra-Cache", "HIT-L1");
-    return request.method === "HEAD"
-      ? new Response(null, { status: l1.status, headers })
-      : new Response(l1.body, { status: l1.status, headers });
+    return respondFromL1(request, l1);
   }
 
   const r2Key = `releases/${version}/${asset}`;

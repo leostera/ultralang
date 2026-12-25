@@ -28,8 +28,8 @@ export default ({ mode } = { mode: "production" }) => {
       ],
       env: {
         PKG_CACHE: { type: "r2", name: "ultra-pkg-cache" },
-        DENYLIST: { type: "kv" },
-        RATE_LIMIT: { type: "kv" },
+        DENYLIST: { type: "kv", id: "e193d3b5a9cb4171a96e4f64c9ccaf2b" },
+        RATE_LIMIT: { type: "kv", id: "8d2745829acc4a248df8dfe06517db7a" },
         PROXY_MODE: { type: "text", value: isStaging ? "staging" : "production" },
       },
     },

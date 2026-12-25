@@ -48,7 +48,7 @@ const SRC_DIR = path.join(PROXY_DIR, "src");
 const enc = new TextEncoder();
 
 // --- Locate Miniflare (bundled with wrangler or local node_modules) ---
-async function loadMiniflare() {
+async function tryLoadMiniflare() {
   const candidates = [
     path.join(PROXY_DIR, "node_modules/miniflare/dist/src/index.js"),
   ];
@@ -66,9 +66,138 @@ async function loadMiniflare() {
       return await import(pathToFileURL(c).href);
     }
   }
-  throw new Error(
-    "Miniflare not found. Install wrangler or miniflare to run workerd integration tests."
-  );
+  return null;
+}
+
+// --- Offline in-memory Cloudflare runtime harness (R2 write-once, KV, caches.default) ---
+// Used on offline CI runners where workerd/miniflare is unavailable; runs real JS & Wasm bundles.
+async function createOfflineRuntime({ engine, wasmBytes, mockOriginHandler }) {
+  const r2Store = new Map();
+  const kvDeny = new Map();
+  const kvRate = new Map();
+  const l1Cache = new Map();
+
+  const PKG_CACHE = {
+    async get(key) {
+      const e = r2Store.get(key);
+      if (!e) return null;
+      return {
+        key,
+        httpMetadata: e.httpMetadata,
+        customMetadata: e.customMetadata,
+        async arrayBuffer() {
+          return e.bytes.buffer.slice(e.bytes.byteOffset, e.bytes.byteOffset + e.bytes.byteLength);
+        },
+        async text() {
+          return new TextDecoder().decode(e.bytes);
+        },
+        async json() {
+          return JSON.parse(new TextDecoder().decode(e.bytes));
+        },
+      };
+    },
+    async put(key, value, opts = {}) {
+      if (opts?.onlyIf?.etagDoesNotMatch === "*" && r2Store.has(key)) {
+        return null;
+      }
+      const bytes =
+        value instanceof Uint8Array
+          ? new Uint8Array(value)
+          : typeof value === "string"
+            ? new TextEncoder().encode(value)
+            : new Uint8Array(value);
+      r2Store.set(key, {
+        bytes,
+        httpMetadata: opts.httpMetadata || {},
+        customMetadata: opts.customMetadata || {},
+      });
+      return { key };
+    },
+    async delete(key) {
+      r2Store.delete(key);
+    },
+    async list({ prefix = "", limit = 1000 } = {}) {
+      const objects = [];
+      for (const k of [...r2Store.keys()].sort()) {
+        if (k.startsWith(prefix)) {
+          objects.push({ key: k });
+          if (objects.length >= limit) break;
+        }
+      }
+      return { objects, truncated: false };
+    },
+  };
+
+  const makeKv = (map) => ({
+    async get(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    async put(k, v) {
+      map.set(k, String(v));
+    },
+    async delete(k) {
+      map.delete(k);
+    },
+  });
+
+  const env = { PKG_CACHE, DENYLIST: makeKv(kvDeny), RATE_LIMIT: makeKv(kvRate), PROXY_MODE: "test" };
+
+  // Install globalThis.caches.default shim for the duration of this runtime
+  const prevCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const key = typeof req === "string" ? req : req.url;
+        const entry = l1Cache.get(key);
+        if (!entry) return undefined;
+        return new Response(entry.body ? new Uint8Array(entry.body) : null, {
+          status: entry.status,
+          headers: new Headers(entry.headers),
+        });
+      },
+      async put(req, resp) {
+        const key = typeof req === "string" ? req : req.url;
+        const body = new Uint8Array(await resp.arrayBuffer());
+        l1Cache.set(key, { status: resp.status, headers: [...resp.headers.entries()], body });
+      },
+    },
+  };
+
+  let handleRequest;
+  if (engine === "ultra") {
+    globalThis.__ULTRA_TEST_WASM_MOD__ = new WebAssembly.Module(wasmBytes);
+    const src = fs
+      .readFileSync(path.join(SRC_DIR, "worker_ultra.mjs"), "utf8")
+      .replace('import wasmMod from "./proxy_core.wasm";', "const wasmMod = globalThis.__ULTRA_TEST_WASM_MOD__;");
+    const dataUrl = `data:text/javascript;base64,${Buffer.from(src, "utf8").toString("base64")}`;
+    const mod = await import(dataUrl);
+    handleRequest = mod.handleRequest;
+  } else {
+    const mod = await import(pathToFileURL(path.join(SRC_DIR, "index.mjs")).href + `?t=${Date.now()}`);
+    handleRequest = mod.handleRequest;
+  }
+
+  const fetchImpl = async (url, init) => mockOriginHandler(new Request(url, init));
+
+  return {
+    async dispatchFetch(url, init = {}) {
+      const pending = [];
+      const ctx = { waitUntil: (p) => pending.push(Promise.resolve(p)) };
+      const resp = await handleRequest(new Request(url, init), env, ctx, { fetchImpl });
+      if (pending.length > 0) await Promise.all(pending);
+      return resp;
+    },
+    async getBindings() {
+      return env;
+    },
+    async purgeCache() {
+      l1Cache.clear();
+    },
+    async dispose() {
+      globalThis.caches = prevCaches;
+      delete globalThis.__ULTRA_TEST_WASM_MOD__;
+    },
+  };
 }
 
 // --- Test tarball builders (using Node zlib for independent verification) ---
@@ -146,21 +275,31 @@ async function runTest(name, fn) {
   }
 }
 
-async function main() {
-  const { Miniflare, convertV4MiniflareOptions } = await loadMiniflare();
+async function runEngineSuite({ engine, mfLib, wasmBytes, offlineNode }) {
+  passed = 0;
+  failed = 0;
+  failures.length = 0;
 
-  // Compute Worker bundle size (sum of src/*.mjs)
-  const srcFiles = fs.readdirSync(SRC_DIR).filter((f) => f.endsWith(".mjs")).sort();
   let totalSourceBytes = 0;
+  let bundleSummary = "";
   const workerModules = [];
-  for (const f of srcFiles) {
-    const full = path.join(SRC_DIR, f);
-    const contents = fs.readFileSync(full, "utf8");
-    totalSourceBytes += Buffer.byteLength(contents, "utf8");
-    workerModules.push({ type: "ESModule", path: f, contents });
+
+  if (engine === "ultra") {
+    const shimSrc = fs.readFileSync(path.join(SRC_DIR, "worker_ultra.mjs"), "utf8");
+    const shimBytes = Buffer.byteLength(shimSrc, "utf8");
+    totalSourceBytes = wasmBytes.byteLength + shimBytes;
+    bundleSummary = `proxy_core.wasm=${wasmBytes.byteLength} B + index.mjs=${shimBytes} B (total=${totalSourceBytes} B)`;
+    workerModules.push({ type: "ESModule", path: "index.mjs", contents: shimSrc });
+    workerModules.push({ type: "CompiledWasm", path: "proxy_core.wasm", contents: wasmBytes });
+  } else {
+    const JS_MODULES = ["index.mjs", "encoding.mjs", "ssrf.mjs", "archive.mjs", "origin.mjs"];
+    for (const f of JS_MODULES) {
+      const contents = fs.readFileSync(path.join(SRC_DIR, f), "utf8");
+      totalSourceBytes += Buffer.byteLength(contents, "utf8");
+      workerModules.push({ type: "ESModule", path: f, contents });
+    }
+    bundleSummary = `${totalSourceBytes} B (${JS_MODULES.length} ESM modules)`;
   }
-  // Ensure entrypoint `index.mjs` is first module for Miniflare ESModule entrypoint
-  workerModules.sort((a, b) => (a.path === "index.mjs" ? -1 : b.path === "index.mjs" ? 1 : a.path.localeCompare(b.path)));
 
   // --- Mock origin state ---
   const originHits = new Map();
@@ -373,25 +512,32 @@ async function main() {
     return new Response("Not Found", { status: 404 });
   };
 
-  const tmpPersist = fs.mkdtempSync(path.join(os.tmpdir(), "ultra-pkg-proxy-mf-"));
-  const mfOpts = convertV4MiniflareOptions({
-    modules: workerModules,
-    compatibilityDate: "2026-04-01",
-    cf: false,
-    defaultPersistRoot: tmpPersist,
-    cache: true,
-    cachePersist: false,
-    r2Persist: false,
-    kvPersist: false,
-    r2Buckets: { PKG_CACHE: "ultra-pkg-cache" },
-    kvNamespaces: { DENYLIST: "ultra-pkg-denylist", RATE_LIMIT: "ultra-pkg-rate-limit" },
-    outboundService: mockOriginHandler,
-  });
-  mfOpts.resourceTmpPath = tmpPersist;
-  mfOpts.resourcePersistencePath = tmpPersist;
-  mfOpts.isolatedResourcePersistencePath = tmpPersist;
-
-  const mf = new Miniflare(mfOpts);
+  const useWorkerd = !offlineNode && mfLib !== null;
+  const runtimeLabel = useWorkerd ? "workerd/Miniflare" : "offline-node";
+  const tmpPersist = useWorkerd ? fs.mkdtempSync(path.join(os.tmpdir(), "ultra-pkg-proxy-mf-")) : null;
+  let mf;
+  if (useWorkerd) {
+    const { Miniflare, convertV4MiniflareOptions } = mfLib;
+    const mfOpts = convertV4MiniflareOptions({
+      modules: workerModules,
+      compatibilityDate: "2026-04-01",
+      cf: false,
+      defaultPersistRoot: tmpPersist,
+      cache: true,
+      cachePersist: false,
+      r2Persist: false,
+      kvPersist: false,
+      r2Buckets: { PKG_CACHE: "ultra-pkg-cache" },
+      kvNamespaces: { DENYLIST: "ultra-pkg-denylist", RATE_LIMIT: "ultra-pkg-rate-limit" },
+      outboundService: mockOriginHandler,
+    });
+    mfOpts.resourceTmpPath = tmpPersist;
+    mfOpts.resourcePersistencePath = tmpPersist;
+    mfOpts.isolatedResourcePersistencePath = tmpPersist;
+    mf = new Miniflare(mfOpts);
+  } else {
+    mf = await createOfflineRuntime({ engine, wasmBytes, mockOriginHandler });
+  }
 
   const req = (urlPath, { ip = "198.51.100.1", method = "GET", headers = {} } = {}) =>
     mf.dispatchFetch(`https://ultra.leostera.dev${urlPath}`, {
@@ -399,7 +545,7 @@ async function main() {
       headers: { "CF-Connecting-IP": ip, ...headers },
     });
 
-  console.log("=== UltraLang Package Proxy (sites/ultra-pkg-proxy) — Real workerd/Miniflare Tests ===");
+  console.log(`=== UltraLang Package Proxy (engine=${engine}, runtime=${runtimeLabel}) ===`);
 
   try {
     const bindings = await mf.getBindings();
@@ -823,23 +969,88 @@ async function main() {
 
     console.log("");
     console.log(
-      `SUMMARY: ${passed}/${passed + failed} Miniflare/workerd tests passed | worker_src=${totalSourceBytes} B (${srcFiles.length} ESM modules)`
+      `SUMMARY [${engine}/${runtimeLabel}]: ${passed}/${passed + failed} tests passed | bundle=${bundleSummary}`
     );
     if (latStats) {
       console.log(
-        `LATENCY (workerd): L1 hit p50=${latStats.l1_p50.toFixed(2)}ms p95=${latStats.l1_p95.toFixed(2)}ms | ` +
+        `LATENCY [${engine}/${runtimeLabel}]: L1 hit p50=${latStats.l1_p50.toFixed(2)}ms p95=${latStats.l1_p95.toFixed(2)}ms | ` +
           `L2 R2 hit p50=${latStats.l2_p50.toFixed(2)}ms p95=${latStats.l2_p95.toFixed(2)}ms | ` +
           `L3 cold miss p50=${latStats.l3_p50.toFixed(2)}ms p95=${latStats.l3_p95.toFixed(2)}ms`
       );
     }
+    return { engine, runtime: runtimeLabel, passed, failed, totalSourceBytes, latStats };
   } finally {
     await mf.dispose();
-    fs.rmSync(tmpPersist, { recursive: true, force: true });
+    if (tmpPersist) fs.rmSync(tmpPersist, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  let engineArg = "";
+  let ultracBin = "";
+  let libDir = path.resolve(PROXY_DIR, "../../lib");
+  let requireWorkerd = false;
+  let offlineNode = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--engine" && argv[i + 1]) engineArg = argv[++i];
+    else if (argv[i] === "--ultrac" && argv[i + 1]) ultracBin = argv[++i];
+    else if (argv[i] === "--lib-dir" && argv[i + 1]) libDir = argv[++i];
+    else if (argv[i] === "--require-workerd") requireWorkerd = true;
+    else if (argv[i] === "--offline-node") offlineNode = true;
   }
 
-  if (failed > 0) {
-    process.exit(1);
+  const mfLib = offlineNode ? null : await tryLoadMiniflare();
+  if (requireWorkerd && !mfLib) {
+    throw new Error("--require-workerd set, but Miniflare/workerd was not found.");
   }
+
+  // Locate or build proxy_core.wasm when testing ultra
+  const builtWasmPath = path.join(PROXY_DIR, ".cloudflare/output/v1/workers/default/bundle/proxy_core.wasm");
+  let wasmBytes = null;
+  const wantsUltra = engineArg === "ultra" || engineArg === "both" || (!engineArg && (ultracBin || fs.existsSync(builtWasmPath)));
+  if (wantsUltra) {
+    if (ultracBin) {
+      const tmpWasm = path.join(os.tmpdir(), `ultra_pkg_core_${process.pid}_${Date.now()}.wasm`);
+      try {
+        execFileSync(
+          ultracBin,
+          [
+            "build",
+            "--native",
+            "--target",
+            "wasm",
+            "--strip",
+            "--deny-legacy-ptrs",
+            path.join(SRC_DIR, "ultra/worker_core.ultra"),
+            "--lib-dir",
+            libDir,
+            "-o",
+            tmpWasm,
+          ],
+          { stdio: "inherit" },
+        );
+        wasmBytes = fs.readFileSync(tmpWasm);
+      } finally {
+        fs.rmSync(tmpWasm, { force: true });
+      }
+    } else if (fs.existsSync(builtWasmPath)) {
+      wasmBytes = fs.readFileSync(builtWasmPath);
+    } else {
+      throw new Error("engine=ultra requested, pass --ultrac <path> or run build.mjs first");
+    }
+    assert.equal(WebAssembly.validate(wasmBytes), true, "proxy_core.wasm must pass WebAssembly.validate");
+    assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(wasmBytes)).length, 0, "proxy_core.wasm must have zero imports");
+  }
+
+  const engines = engineArg === "both" ? ["js", "ultra"] : engineArg ? [engineArg] : wantsUltra ? ["js", "ultra"] : ["js"];
+  let totalFailed = 0;
+  for (const eng of engines) {
+    const res = await runEngineSuite({ engine: eng, mfLib, wasmBytes, offlineNode });
+    totalFailed += res.failed;
+  }
+  if (totalFailed > 0) process.exit(1);
 }
 
 main().catch((err) => {
