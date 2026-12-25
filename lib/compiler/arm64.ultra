@@ -86,6 +86,7 @@ struct __NaScratch
   upward_exposed: i64[]
   bb_def_gen: i64[]
   ret_hoist: i64[]
+  ib_busy: i64[]
   // Fixed-size reusable arrays
   pending_arg: i64[]
   pending_arg_bb: i64[]
@@ -137,7 +138,7 @@ fn __na_scratch_ensure (sc:__NaScratch, need_insns, need_slots) -> i64 effects(r
     sc.call_prefix = array i64 nc; sc.loop_delta = array i64 nc; sc.loop_wt = array i64 nc; sc.bb_of_idx = array i64 nc
     sc.dead_sc = array i64 nc; sc.sc_redir = array i64 nc; sc.ib_at_def = array i64 nc; sc.sp_cnt = array i64 nc
     sc.stack_arr_sz = array i64 nc; sc.stack_arr_off = array i64 nc; sc.stack_arr_zlo = array i64 nc; sc.stack_arr_zhi = array i64 nc
-    sc.pc_offs = array i64 nc; sc.tgts = array i64 nc; sc.ret_hoist = array i64 nc
+    sc.pc_offs = array i64 nc; sc.tgts = array i64 nc; sc.ret_hoist = array i64 nc; sc.ib_busy = array i64 nc
   end
   if sc.cap_slots < need_slots
     nc = if sc.cap_slots > 0 then sc.cap_slots else 512 end
@@ -9890,8 +9891,23 @@ fn __na_pick_dead_from_mask (na:__UNative, mask, avoid_mask) -> i64 effects(read
   end
   return -1
 
-fn __na_compute_dead_mask (idx, cand_mask, riv_cnt:i64[], riv_lo:i64[], riv_hi:i64[], is_ib_temp:i64[], reg_of_slot:i64[], first_def_idx:i64[], last_use_idx:i64[], nl, ar, n_ib_cand) -> i64 effects(read)
-  dm = cand_mask
+// Per-instruction mask of registers held by in-block temps, so the dead-mask query below is O(1)
+// in the slot count. Temps sharing a register barely overlap, so filling costs O(regs * insns).
+fn __na_fill_ib_busy (ib_busy:i64[], is_ib_temp:i64[], reg_of_slot:i64[], first_def_idx:i64[], last_use_idx:i64[], ar, nl, n_insns) effects(read,write)
+  for si in ar..nl
+    rr = reg_of_slot[si]
+    if is_ib_temp[si] != 0 && rr > 0 && rr < 18
+      lo = max first_def_idx[si] 0
+      hi = min (last_use_idx[si] + 1) n_insns
+      for k in lo..hi
+        ib_busy[k] = ib_busy[k] | (1 << rr)
+      end
+    end
+  end
+  return 0
+
+fn __na_compute_dead_mask (idx, cand_mask, riv_cnt:i64[], riv_lo:i64[], riv_hi:i64[], ib_busy:i64[]) -> i64 effects(read)
+  dm = cand_mask & (ib_busy[idx] ^ (-1))
   if dm == 0
     return 0
   end
@@ -9903,16 +9919,6 @@ fn __na_compute_dead_mask (idx, cand_mask, riv_cnt:i64[], riv_lo:i64[], riv_hi:i
         if idx >= riv_lo[rb + ki] && idx <= riv_hi[rb + ki]
           dm = dm & ((1 << r) ^ (-1))
           break
-        end
-      end
-    end
-  end
-  if dm != 0 && n_ib_cand > 0
-    for si in ar..nl
-      if is_ib_temp[si] != 0
-        rr = reg_of_slot[si]
-        if rr > 0 && rr < 18 && ((dm >> rr) & 1) != 0 && idx >= first_def_idx[si] && idx <= last_use_idx[si]
-          dm = dm & ((1 << rr) ^ (-1))
         end
       end
     end
@@ -14787,6 +14793,10 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
   end
   na.fwd_dead_mask = 0
   __na_st_clear na
+  ib_busy = sc.ib_busy; mem_set ib_busy 0 ni1_b
+  if n_spill > 0 && n_ib_cand > 0
+    __na_fill_ib_busy ib_busy is_ib_temp reg_of_slot first_def_idx last_use_idx ar nl n_insns
+  end
 
   epilogue_off = 0
   epil_start = 0
@@ -14921,7 +14931,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) effects(read,write,alloc,trap)
         if b >= 0 && b < nl && reg_of_slot[b] < 0 && skip_const[b] == 0; has_sp_here = 1; end
       end
       if has_sp_here != 0
-        dm_here = __na_compute_dead_mask idx fwd_cand_mask riv_cnt riv_lo riv_hi is_ib_temp reg_of_slot first_def_idx last_use_idx nl ar n_ib_cand
+        dm_here = __na_compute_dead_mask idx fwd_cand_mask riv_cnt riv_lo riv_hi ib_busy
         na.fwd_dead_mask = dm_here
         if fuse_ret == 0 && dest_reg == 0 && dm_here != 0 && eff_dst >= 0 && eff_dst < nl && skip_slot[eff_dst] == 0 && fp_reg_of_slot[eff_dst] < 0 && use_cnt[eff_dst] > 0 && last_use_idx[eff_dst] > idx
           if (op >= 3 && op <= 25) || (op >= 48 && op <= 52) || op == 31 || op == 34 || op == 37 || op == 39 || op == 41 || op == 43 || op == 46 || op == 62 || op == 63
