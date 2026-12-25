@@ -98,27 +98,92 @@ function buildSiteMetricsJson(
   anchor: ReleaseMetrics,
   prev: ReleaseMetrics
 ): string {
+  const score = reqNum(cur.bench_index.score, "bench_index.score");
+  const tScore = reqNum(cur.bench_index.time_score, "bench_index.time_score");
+  const mScore = reqNum(cur.bench_index.memory_score, "bench_index.memory_score");
+  const sScore = reqNum(cur.bench_index.source_score, "bench_index.source_score");
+  const passed = reqNum(cur.bench_index.passed, "bench_index.passed");
+  const totalTasks = reqNum(cur.bench_index.total_tasks, "bench_index.total_tasks");
+  const ext = reqNum(cur.bench_index.extern_count, "bench_index.extern_count");
+  const wall = reqNum(cur.bench_index.wall_ms, "bench_index.wall_ms");
+  const compile = reqNum(cur.bench_index.compile_ms, "bench_index.compile_ms");
+  const rss = reqNum(cur.bench_index.rss_geo_kib, "bench_index.rss_geo_kib");
+  const arrRss = reqNum(cur.bench_index.array_max_rss_kib, "bench_index.array_max_rss_kib");
+  const emptyElf = reqNum(cur.bench_index.empty_elf_bytes, "bench_index.empty_elf_bytes");
+  const suiteElf = reqNum(cur.bench_index.suite_elf_bytes, "bench_index.suite_elf_bytes");
+  const suiteTok = reqNum(cur.bench_index.tokens_o200k, "bench_index.tokens_o200k");
+  const tasksDelta = reqNum(cur.token_eval.canonical_tasks_delta_pct, "token_eval.canonical_tasks_delta_pct");
+  const sameDelta = reqNum(cur.token_eval.program_same_files_delta_pct, "token_eval.program_same_files_delta_pct");
+  const ultraBytes = reqNum(cur.self_host.ultra_size_bytes, "self_host.ultra_size_bytes");
+  const uiGoldPass = reqNum(cur.ui.goldens_passed, "ui.goldens_passed");
+  const uiGoldTot = reqNum(cur.ui.goldens_total, "ui.goldens_total");
+  const uiAlloc = reqNum(cur.ui.bench_sw_alloc_bytes_per_frame, "ui.bench_sw_alloc_bytes_per_frame");
+  const uiKit8 = reqNum(cur.ui.bench_sw_kit8_us, "ui.bench_sw_kit8_us");
+  const uiDark = reqNum(cur.ui.bench_sw_gallery_dark_us, "ui.bench_sw_gallery_dark_us");
+  const uiLight = reqNum(cur.ui.bench_sw_gallery_light_us, "ui.bench_sw_gallery_light_us");
+  const rvHello = reqNum(cur.mcu.riscv32_virt_hello_bytes, "mcu.riscv32_virt_hello_bytes");
+  const rvBench = reqNum(cur.mcu.riscv32_virt_bench_bytes, "mcu.riscv32_virt_bench_bytes");
+  const cm4Hello = reqNum(cur.mcu.cortex_m4_mps2_hello_bytes, "mcu.cortex_m4_mps2_hello_bytes");
+  const cm4Bench = reqNum(cur.mcu.cortex_m4_mps2_bench_bytes, "mcu.cortex_m4_mps2_bench_bytes");
+
+  const fmtCell = (d: { delta: number | null; pct: number | null }, unit: string, digits = 0): string => {
+    if (d.delta === null) return "NEW";
+    const num = fmtSigned(d.delta, digits);
+    const val = unit ? `${num} ${unit}` : num;
+    return d.pct === null ? val : `${val} (${fmtPct(d.pct)})`;
+  };
+  const fmtMiBDelta = (curB: number, baseB: number | null): string => {
+    if (baseB === null) return "NEW";
+    const d = deltaObj(curB, baseB);
+    const diffMib = (curB - baseB) / (1024 * 1024);
+    return `${diffMib > 0 ? "+" : ""}${diffMib.toFixed(2)} MiB (${fmtPct(d.pct)})`;
+  };
+
+  const dScorePrev = deltaObj(score, prev.bench_index.score);
+  const dTPrev = deltaObj(tScore, prev.bench_index.time_score);
+  const dMPrev = deltaObj(mScore, prev.bench_index.memory_score);
+  const dSPrev = deltaObj(sScore, prev.bench_index.source_score);
+  const dWallPrev = deltaObj(wall, prev.bench_index.wall_ms);
+  const dCompilePrev = deltaObj(compile, prev.bench_index.compile_ms);
+  const dRssPrev = deltaObj(rss, prev.bench_index.rss_geo_kib);
+  const dArrRssPrev = deltaObj(arrRss, prev.bench_index.array_max_rss_kib);
+  const dEmptyAnchor = deltaObj(emptyElf, anchor.bench_index.empty_elf_bytes);
+  const dEmptyPrev = deltaObj(emptyElf, prev.bench_index.empty_elf_bytes);
+  const dSuiteElfPrev = deltaObj(suiteElf, prev.bench_index.suite_elf_bytes);
+  const dSuiteTokPrev = deltaObj(suiteTok, prev.bench_index.tokens_o200k);
+  const dTestsAnchor = deltaObj(cur.tests.total_passed, anchor.tests.total_passed);
+  const dTestsPrev = deltaObj(cur.tests.total_passed, prev.tests.total_passed);
+  const dSelfMsAnchor = deltaObj(cur.self_host.self_compile_ms, anchor.self_host.self_compile_ms);
+  const dSelfMsPrev = deltaObj(cur.self_host.self_compile_ms, prev.self_host.self_compile_ms);
+  const dSelfRssAnchor = deltaObj(cur.self_host.self_compile_peak_rss_kib, anchor.self_host.self_compile_peak_rss_kib);
+  const dSelfRssPrev = deltaObj(cur.self_host.self_compile_peak_rss_kib, prev.self_host.self_compile_peak_rss_kib);
+  const dWasmSimdPrev = deltaObj(cur.targets_all.wasm_simd_suite_bytes, prev.targets_all.wasm_simd_suite_bytes);
+  const dWasmMvpPrev = deltaObj(cur.targets_all.wasm_mvp_suite_bytes, prev.targets_all.wasm_mvp_suite_bytes);
+  const dWasiPrev = deltaObj(cur.targets_all.wasi_suite_bytes, prev.targets_all.wasi_suite_bytes);
+
   const doc = {
     schema_version: 1,
     version,
     git_commit: cur.git_commit,
     short_commit: cur.git_commit.slice(0, 7),
     host_target: cur.host.target,
+    anchor_tag: anchor.tag,
+    previous_tag: prev.tag,
     bench_index: {
-      score: reqNum(cur.bench_index.score, "bench_index.score"),
-      time_score: reqNum(cur.bench_index.time_score, "bench_index.time_score"),
-      memory_score: reqNum(cur.bench_index.memory_score, "bench_index.memory_score"),
-      source_score: reqNum(cur.bench_index.source_score, "bench_index.source_score"),
-      passed: reqNum(cur.bench_index.passed, "bench_index.passed"),
-      total_tasks: reqNum(cur.bench_index.total_tasks, "bench_index.total_tasks"),
-      extern_count: reqNum(cur.bench_index.extern_count, "bench_index.extern_count"),
-      wall_ms: reqNum(cur.bench_index.wall_ms, "bench_index.wall_ms"),
-      compile_ms: reqNum(cur.bench_index.compile_ms, "bench_index.compile_ms"),
-      rss_geo_kib: reqNum(cur.bench_index.rss_geo_kib, "bench_index.rss_geo_kib"),
-      array_max_rss_kib: reqNum(cur.bench_index.array_max_rss_kib, "bench_index.array_max_rss_kib"),
-      empty_elf_bytes: reqNum(cur.bench_index.empty_elf_bytes, "bench_index.empty_elf_bytes"),
-      suite_elf_bytes: reqNum(cur.bench_index.suite_elf_bytes, "bench_index.suite_elf_bytes"),
-      tokens_o200k: reqNum(cur.bench_index.tokens_o200k, "bench_index.tokens_o200k"),
+      score,
+      time_score: tScore,
+      memory_score: mScore,
+      source_score: sScore,
+      passed,
+      total_tasks: totalTasks,
+      extern_count: ext,
+      wall_ms: wall,
+      compile_ms: compile,
+      rss_geo_kib: rss,
+      array_max_rss_kib: arrRss,
+      empty_elf_bytes: emptyElf,
+      suite_elf_bytes: suiteElf,
+      tokens_o200k: suiteTok,
     },
     token_eval: cur.token_eval,
     tests: cur.tests,
@@ -131,28 +196,105 @@ function buildSiteMetricsJson(
         tag: anchor.tag,
         git_commit: anchor.git_commit,
         host_target: anchor.host.target,
-        empty_elf_bytes: deltaObj(cur.bench_index.empty_elf_bytes, anchor.bench_index.empty_elf_bytes),
-        tests_total_passed: deltaObj(cur.tests.total_passed, anchor.tests.total_passed),
+        empty_elf_bytes: dEmptyAnchor,
+        tests_total_passed: dTestsAnchor,
         tests_lib_passed: deltaObj(cur.tests.lib_passed, anchor.tests.lib_passed),
         program_total_tokens: deltaObj(cur.token_eval.program_total_tokens, anchor.token_eval.program_total_tokens),
-        self_compile_ms: deltaObj(cur.self_host.self_compile_ms, anchor.self_host.self_compile_ms),
-        self_compile_peak_rss_kib: deltaObj(cur.self_host.self_compile_peak_rss_kib, anchor.self_host.self_compile_peak_rss_kib),
+        self_compile_ms: dSelfMsAnchor,
+        self_compile_peak_rss_kib: dSelfRssAnchor,
         ultrac_linux_x86_64_bytes: deltaObj(cur.targets_all.linux_x86_64_bytes, anchor.targets_all.linux_x86_64_bytes),
       },
       previous: {
         tag: prev.tag,
         git_commit: prev.git_commit,
         host_target: prev.host.target,
-        bench_score: deltaObj(cur.bench_index.score, prev.bench_index.score),
-        bench_wall_ms: deltaObj(cur.bench_index.wall_ms, prev.bench_index.wall_ms),
-        bench_compile_ms: deltaObj(cur.bench_index.compile_ms, prev.bench_index.compile_ms),
-        bench_rss_geo_kib: deltaObj(cur.bench_index.rss_geo_kib, prev.bench_index.rss_geo_kib),
-        suite_elf_bytes: deltaObj(cur.bench_index.suite_elf_bytes, prev.bench_index.suite_elf_bytes),
-        bench_tokens_o200k: deltaObj(cur.bench_index.tokens_o200k, prev.bench_index.tokens_o200k),
-        tests_total_passed: deltaObj(cur.tests.total_passed, prev.tests.total_passed),
-        self_compile_ms: deltaObj(cur.self_host.self_compile_ms, prev.self_host.self_compile_ms),
+        bench_score: dScorePrev,
+        bench_wall_ms: dWallPrev,
+        bench_compile_ms: dCompilePrev,
+        bench_rss_geo_kib: dRssPrev,
+        suite_elf_bytes: dSuiteElfPrev,
+        bench_tokens_o200k: dSuiteTokPrev,
+        tests_total_passed: dTestsPrev,
+        self_compile_ms: dSelfMsPrev,
         ultrac_linux_x86_64_bytes: deltaObj(cur.targets_all.linux_x86_64_bytes, prev.targets_all.linux_x86_64_bytes),
       },
+    },
+    display: {
+      score: score.toFixed(2),
+      score_vs_prev: fmtCell(dScorePrev, "", 2),
+      time_score: tScore.toFixed(2),
+      time_score_vs_prev: fmtCell(dTPrev, "", 2),
+      memory_score: mScore.toFixed(2),
+      memory_score_vs_prev: fmtCell(dMPrev, "", 2),
+      source_score: sScore.toFixed(2),
+      source_score_vs_prev: fmtCell(dSPrev, "", 2),
+      exactness: `${passed}/${totalTasks} (ext=${ext})`,
+      wall_ms: `${wall.toFixed(1)} ms`,
+      wall_vs_prev: fmtCell(dWallPrev, "ms", 1),
+      compile_ms: `${compile.toFixed(1)} ms`,
+      compile_vs_prev: fmtCell(dCompilePrev, "ms", 1),
+      rss_geo_kib: `${rss.toFixed(1)} KiB`,
+      rss_vs_prev: fmtCell(dRssPrev, "KiB", 1),
+      array_max_rss_kib: `${arrRss.toFixed(1)} KiB`,
+      array_rss_vs_prev: fmtCell(dArrRssPrev, "KiB", 1),
+      empty_elf: `${emptyElf.toLocaleString("en-US")} B`,
+      empty_elf_anchor: `${anchor.bench_index.empty_elf_bytes.toLocaleString("en-US")} B`,
+      empty_elf_vs_anchor: fmtCell(dEmptyAnchor, "B", 0),
+      empty_elf_vs_prev: fmtCell(dEmptyPrev, "B", 0),
+      suite_elf: `${suiteElf.toLocaleString("en-US")} B`,
+      suite_elf_vs_prev: fmtCell(dSuiteElfPrev, "B", 0),
+      suite_tokens: suiteTok.toLocaleString("en-US"),
+      suite_tokens_vs_prev: fmtCell(dSuiteTokPrev, "", 0),
+      token_tasks_delta: `${tasksDelta > 0 ? "+" : ""}${tasksDelta.toFixed(2)}%`,
+      token_program_delta: `${sameDelta > 0 ? "+" : ""}${sameDelta.toFixed(2)}%`,
+      program_tokens: cur.token_eval.program_total_tokens.toLocaleString("en-US"),
+      program_tokens_anchor: anchor.token_eval.program_total_tokens.toLocaleString("en-US"),
+      lib_tokens: cur.token_eval.lib_total_tokens.toLocaleString("en-US"),
+      tests_total: cur.tests.total_passed.toLocaleString("en-US"),
+      tests_anchor: anchor.tests.total_passed.toLocaleString("en-US"),
+      tests_vs_anchor: fmtCell(dTestsAnchor, "", 0),
+      tests_vs_prev: fmtCell(dTestsPrev, "", 0),
+      tests_breakdown: `${cur.tests.tests_lang_passed} lang · ${cur.tests.lib_passed} lib · ${cur.tests.tests_compiler_passed} compiler`,
+      self_host_status: cur.self_host.s2_eq_s3 ? "PASS (S2 == S3)" : "FAIL",
+      self_compile_ms: `${cur.self_host.self_compile_ms.toFixed(1)} ms`,
+      self_compile_anchor: `${anchor.self_host.self_compile_ms.toFixed(1)} ms`,
+      self_compile_vs_anchor: fmtCell(dSelfMsAnchor, "ms", 1),
+      self_compile_vs_prev: fmtCell(dSelfMsPrev, "ms", 1),
+      self_compile_rss: `${Math.round(cur.self_host.self_compile_peak_rss_kib).toLocaleString("en-US")} KiB`,
+      self_compile_rss_anchor: `${Math.round(anchor.self_host.self_compile_peak_rss_kib).toLocaleString("en-US")} KiB`,
+      self_compile_rss_vs_anchor: fmtCell(dSelfRssAnchor, "KiB", 0),
+      self_compile_rss_vs_prev: fmtCell(dSelfRssPrev, "KiB", 0),
+      ultrac_size: fmtMiB(cur.self_host.ultrac_size_bytes),
+      ultrac_anchor: fmtMiB(anchor.targets_all.linux_x86_64_bytes),
+      ultrac_vs_anchor: fmtMiBDelta(cur.targets_all.linux_x86_64_bytes, anchor.targets_all.linux_x86_64_bytes),
+      ultrac_vs_prev: fmtMiBDelta(cur.targets_all.linux_x86_64_bytes, prev.targets_all.linux_x86_64_bytes),
+      ultra_size: fmtMiB(ultraBytes),
+      ultra_vs_prev: fmtMiBDelta(ultraBytes, prev.self_host.ultra_size_bytes),
+      target_macos_arm64: fmtMiB(cur.targets_all.macos_arm64_bytes),
+      target_macos_x86_64: fmtMiB(cur.targets_all.macos_x86_64_bytes),
+      target_macos_universal: fmtMiB(cur.targets_all.macos_universal_bytes),
+      target_linux_arm64: fmtMiB(cur.targets_all.linux_arm64_bytes),
+      target_linux_x86_64: fmtMiB(cur.targets_all.linux_x86_64_bytes),
+      target_linux_riscv64: fmtMiB(cur.targets_all.linux_riscv64_bytes),
+      target_windows_x86_64: fmtMiB(cur.targets_all.windows_x86_64_bytes),
+      target_windows_arm64: fmtMiB(cur.targets_all.windows_arm64_bytes),
+      target_wasm: fmtMiB(cur.targets_all.wasm_bytes),
+      target_wasi: fmtMiB(cur.targets_all.wasi_bytes),
+      wasm_simd_suite: `${reqNum(cur.targets_all.wasm_simd_suite_bytes, "wasm_simd_suite_bytes").toLocaleString("en-US")} B`,
+      wasm_simd_vs_prev: fmtCell(dWasmSimdPrev, "B", 0),
+      wasm_mvp_suite: `${reqNum(cur.targets_all.wasm_mvp_suite_bytes, "wasm_mvp_suite_bytes").toLocaleString("en-US")} B`,
+      wasm_mvp_vs_prev: fmtCell(dWasmMvpPrev, "B", 0),
+      wasi_suite: `${reqNum(cur.targets_all.wasi_suite_bytes, "wasi_suite_bytes").toLocaleString("en-US")} B`,
+      wasi_vs_prev: fmtCell(dWasiPrev, "B", 0),
+      ui_goldens: `${uiGoldPass}/${uiGoldTot}`,
+      ui_alloc: `${uiAlloc} B/frame`,
+      ui_kit8: `${Math.round(uiKit8)} us`,
+      ui_gallery_dark: `${Math.round(uiDark)} us`,
+      ui_gallery_light: `${Math.round(uiLight)} us`,
+      mcu_rv32_hello: `${rvHello.toLocaleString("en-US")} B`,
+      mcu_rv32_bench: `${rvBench.toLocaleString("en-US")} B`,
+      mcu_cm4_hello: `${cm4Hello.toLocaleString("en-US")} B`,
+      mcu_cm4_bench: `${cm4Bench.toLocaleString("en-US")} B`,
     },
   };
   return JSON.stringify(doc, null, 2) + "\n";

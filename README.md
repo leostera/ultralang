@@ -114,6 +114,21 @@ A single invocation of `ultra build <path> --target all -o <prefix>` emits all t
 
 ## Performance at a glance
 
+<!-- ultra-release-metrics:start -->
+### Latest release snapshot (`v0.89`, `408cecf`, `linux-x86_64`)
+
+| Metric | Value | Delta |
+| --- | ---: | --- |
+| Language-Index Ed.13 score (96/96, `ext=0`) | `74.05` | `+0.94` (+1.3%) vs `v0.88.2` |
+| Language-Index wall / compile / RSS | `30.2 ms` / `9.2 ms` / `62.4 KiB` | wall -20.9%, compile -53.0%, RSS -14.8% vs `v0.88.2` |
+| Empty ELF / Suite ELF (`linux-x86_64`) | `736 B` / `38,984 B` | empty ELF -94.8% vs `v0.83.0` (`14,240 B`) |
+| Pure-Ultra tests (`lib/` + `tests/lang` + `tests/compiler`) | `1,278` | `+920` (+257.0%) vs `v0.83.0`; `+202` vs `v0.88.2` |
+| Token gate (`o200k_base` vs `token-baseline-v0.88.0.json`) | tasks `-1.81%`, program `-1.24%` | Program-facing corpus only |
+| Self-host `S2 == S3` (`ultrac` / `ultra`) | `PASS` (`7.00 MiB` / `7.23 MiB`) | Self-compile `1030.2 ms` · `561,216 KiB` peak RSS |
+| UI toolkit (SW goldens / warm alloc) | `16/16` · `0 B/frame` | Pure UltraLang (zero C/ObjC) |
+| Bare-metal MCU hello ELF (`rv32-virt` / `cm4-mps2`) | `240 B` / `212 B` | Zero-OS ELF32 + `--format bin\|hex\|uf2` |
+<!-- ultra-release-metrics:end -->
+
 Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122 gated cells, 5.9M timed replies + 7.5M soak replies, zero errors, `S2 == S3` fixed-point binaries, and empty `nm -u`) plus the 12-core `lib/actor` scaling suite. Full methodology and interactive charts live at [ultra.leostera.dev/benchmark](https://ultra.leostera.dev/benchmark) (commit [`c84c86e`](https://github.com/leostera/ultralang/commit/c84c86e)).
 
 | Benchmark | Audited result | Context |
@@ -185,7 +200,7 @@ Run `ultra --help` / `ultra spec` (or see [`docs/rfds/RFD0013-native-cli-contrac
 | [`lib/`](lib/) | 14 pure-Ultra standard packages: `std`, `fmt`, `cli`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor`, `net`, `auth`, `storage`, and `trace` |
 | [`examples/`](examples/) | 36 applications — POSIX coreutils (`ultragrep`, `ultrawc`, `ultrashasum`, `ultragzip`, `ultratar`, `ultrajq`, `ultraawk`), databases & tools (`ultradb`, `ultrasql`, `ultragit`, `ultramake`), actor servers (`ultrahttp_actors`, `ultrakv_otp`), live-swappable SDL2 games & DSP apps, and the `ultrac` compiler itself. Browse interactively at [ultra.leostera.dev/examples](https://ultra.leostera.dev/examples) |
 | [`tools/ultraboot/`](tools/ultraboot/) | Sandboxed offline bootstrapper, ten-target packager, installed-only regeneration check, and 3-host native CI scripts |
-| [`tests/`](tests/) | Native language, compiler, and CLI suites (435+ dynamically discovered tests run across `lib/`, `tests/`, and `examples/`) |
+| [`tests/`](tests/) | Native language, compiler, and CLI suites (1,278 dynamically discovered tests run across `lib/`, `tests/`, and `examples/`) |
 | [`evals/`](evals/) | Reproducible LLM coding evaluation suites and `o200k_base` token-efficiency benchmarks |
 | [`docs/rfds/`](docs/rfds/) | Design documents covering architecture, fibers & actors, typed protocols, cross-compilation, tracing, atomics & threads, language ergonomics, and the pure-Ultra bootstrapper |
 | [`sites/ultra.leostera.dev/`](sites/ultra.leostera.dev/) | Source for the interactive documentation site, benchmarks dashboard, and in-browser WASM playground |
