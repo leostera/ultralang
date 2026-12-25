@@ -36,6 +36,8 @@ const _MTL_ATLAS_DIM = 1024
 const _MTL_RING_N    = 6 // 3-frame triple-buffered ring for up to 2 simultaneous windows
 const _MTL_SLOTS_PER = 8 // 0=uniforms,1=clips,2=quads,3=tris,4=images,5=strokes,6=glyphs,7=spatials(12KiB)
 const _MTL_OFF_POOL  = 4
+const _MTL_STORAGE_SHARED  = 0
+const _MTL_STORAGE_PRIVATE = 2
 
 // 48-byte C-ABI `MTLRegion` ({ origin: {x,y,z}, size: {w,h,d} }, passed by ptr on AAPCS64)
 struct C MetalRegion
@@ -48,6 +50,16 @@ struct C MetalRegion
 end
 
 comptime assert size_of(MetalRegion) == 48 && align_of(MetalRegion) == 8
+
+// 32-byte C-ABI `MTLScissorRect` ({ x, y, width, height }, >16B so passed by ptr on AAPCS64)
+struct C MetalScissorRect
+  x: u64
+  y: u64
+  w: u64
+  h: u64
+end
+
+comptime assert size_of(MetalScissorRect) == 32 && align_of(MetalScissorRect) == 8
 
 struct UiMetalPipelines
   pso_quad:   i64
@@ -106,6 +118,7 @@ struct UiMetalRenderer
   sel_set_vbuf_off: i64
   sel_set_fbuf:     i64
   sel_set_ftex:     i64
+  sel_set_scissor:  i64
   sel_draw_prim:    i64
   sel_cmd_buf_unret: i64
   sel_tex2d_desc:   i64
@@ -143,7 +156,11 @@ struct UiMetalRenderer
   ring_fl_h:        i64[]
   ring_fl_sc:       i64[]
   ring_has_fg:      i64[]
-  ring_cmd_kind:    vec   // vec<vec<i64>> (3 slots)
+  ring_fg_x0:       i64[]
+  ring_fg_y0:       i64[]
+  ring_fg_x1:       i64[]
+  ring_fg_y1:       i64[]
+  ring_cmd_kind:    vec   // vec<vec<i64>> (ring slots)
   ring_cmd_off:     vec
   ring_cmd_cnt:     vec
   ring_cmd_tex:     vec
@@ -170,7 +187,7 @@ struct UiMetalRenderer
   last_ml_w:        i64
   last_ml_h:        i64
   last_ml_sc_bits:  i64
-  // 2-pass separable Gaussian blur scratch textures (RGBA8Unorm)
+  // 2-pass separable Gaussian blur scratch textures (private RGBA8Unorm, scissored to frost/glass bbox)
   blur_tex_a:       i64
   blur_tex_b:       i64
   blur_w:           i64
@@ -187,6 +204,7 @@ struct UiMetalRenderer
   icon_map:         map
   icon_key_scratch: bytes
   off_reg:          MetalRegion
+  scissor_rect:     MetalScissorRect
   // Attached CAMetalLayer (optional live window presentation)
   metal_layer:      i64
   // Reusable FFI scratch buffers & zero-alloc radix-pack scratch arrays
@@ -297,7 +315,7 @@ fn __uimtl_build_pipelines (mr:UiMetalRenderer, px_fmt:i64) -> UiMetalPipelines 
   return ps
 end
 
-fn __uimtl_create_tex_rgba (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+fn __uimtl_create_tex_rgba_mode (mr:UiMetalRenderer, w:i64, h:i64, storage_mode:i64) -> i64 effects(read,write,alloc,io)
   mc:MetalCtx = mr.mctx
   ms = mc.fn_msg_send
   pool = ffi_call(mc.fn_pool_push)
@@ -305,11 +323,15 @@ fn __uimtl_create_tex_rgba (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(rea
   tex = 0
   if td != 0
     ffi_call(ms, td, mr.sel_set_usage, _MTL_TEX_USAGE_READ_RT)
-    ffi_call(ms, td, mr.sel_set_storage, 0) // MTLStorageModeShared (unified memory)
+    ffi_call(ms, td, mr.sel_set_storage, storage_mode)
     tex = ffi_call(ms, mc.dev, mr.sel_new_tex, td)
   end
   ffi_call(mc.fn_pool_pop, pool)
   return tex
+end
+
+fn __uimtl_create_tex_rgba (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+  return __uimtl_create_tex_rgba_mode mr w h _MTL_STORAGE_SHARED
 end
 
 // Open the Apple Metal 2D render backend (compiles MSL shaders + builds RGBA8 & BGRA8 pipelines + 512x512 glyph atlas).
@@ -353,6 +375,7 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.icon_map     = map_new
   mr.icon_key_scratch = bytes_new 64
   mr.off_reg      = alloc MetalRegion
+  mr.scissor_rect = alloc MetalScissorRect
   mr.dyn_bufs = vec_new (_MTL_RING_N * _MTL_SLOTS_PER)
   mr.dyn_ptrs = vec_new (_MTL_RING_N * _MTL_SLOTS_PER)
   mr.dyn_caps = vec_new (_MTL_RING_N * _MTL_SLOTS_PER)
@@ -378,6 +401,10 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.ring_fl_h     = array i64 _MTL_RING_N
   mr.ring_fl_sc    = array i64 _MTL_RING_N
   mr.ring_has_fg   = array i64 _MTL_RING_N
+  mr.ring_fg_x0    = array i64 _MTL_RING_N
+  mr.ring_fg_y0    = array i64 _MTL_RING_N
+  mr.ring_fg_x1    = array i64 _MTL_RING_N
+  mr.ring_fg_y1    = array i64 _MTL_RING_N
   mr.ring_cmd_kind = vec_new _MTL_RING_N
   mr.ring_cmd_off  = vec_new _MTL_RING_N
   mr.ring_cmd_cnt  = vec_new _MTL_RING_N
@@ -444,6 +471,7 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.sel_set_vbuf_off = ffi_call(rs, "setVertexBufferOffset:atIndex:")
   mr.sel_set_fbuf     = ffi_call(rs, "setFragmentBuffer:offset:atIndex:")
   mr.sel_set_ftex     = ffi_call(rs, "setFragmentTexture:atIndex:")
+  mr.sel_set_scissor  = ffi_call(rs, "setScissorRect:")
   mr.sel_draw_prim    = ffi_call(rs, "drawPrimitives:vertexStart:vertexCount:instanceCount:")
   mr.sel_cmd_buf_unret = ffi_call(rs, "commandBufferWithUnretainedReferences")
   mr.sel_tex2d_desc   = ffi_call(rs, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
@@ -573,8 +601,8 @@ fn ui_metal_render_close (mr:UiMetalRenderer) -> i64 effects(read,write,alloc,io
       end
     end
     mr.off_tex = 0; mr.off_w = 0; mr.off_h = 0
-    if mr.blur_tex_a != 0; metal_release mc mr.blur_tex_a; mr.blur_tex_a = 0; end
-    if mr.blur_tex_b != 0; metal_release mc mr.blur_tex_b; mr.blur_tex_b = 0; end
+    if mr.blur_tex_a  != 0; metal_release mc mr.blur_tex_a;  mr.blur_tex_a  = 0; end
+    if mr.blur_tex_b  != 0; metal_release mc mr.blur_tex_b;  mr.blur_tex_b  = 0; end
     if mr.atlas_tex  != 0; metal_release mc mr.atlas_tex;  mr.atlas_tex  = 0; end
     if mr.rpd_main   != 0; metal_release mc mr.rpd_main;   mr.rpd_main   = 0; mr.rpd_att0 = 0; end
     if mr.rpd_h      != 0; metal_release mc mr.rpd_h;      mr.rpd_h      = 0; mr.rpd_ah0  = 0; end
@@ -832,16 +860,18 @@ fn __uimtl_ensure_blur_texs (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(re
     return 1
   end
   mc:MetalCtx = mr.mctx
+  ui_metal_wait_idle mr
   if mr.blur_tex_a != 0; metal_release mc mr.blur_tex_a; mr.blur_tex_a = 0; end
   if mr.blur_tex_b != 0; metal_release mc mr.blur_tex_b; mr.blur_tex_b = 0; end
-  mr.blur_tex_a = __uimtl_create_tex_rgba mr w h
-  mr.blur_tex_b = __uimtl_create_tex_rgba mr w h
+  mr.blur_tex_a = __uimtl_create_tex_rgba_mode mr w h _MTL_STORAGE_PRIVATE
+  mr.blur_tex_b = __uimtl_create_tex_rgba_mode mr w h _MTL_STORAGE_PRIVATE
   if mr.blur_tex_a == 0 || mr.blur_tex_b == 0; return 0; end
   mr.blur_w = w; mr.blur_h = h
+  mr.last_rpd_h_tex = 0; mr.last_rpd_v_tex = 0
   return 1
 end
 
-fn __uimtl_emit_range (mr:UiMetalRenderer, enc:i64, pipes:UiMetalPipelines, cmd_kind:vec, cmd_off:vec, cmd_cnt:vec, cmd_tex:vec, cmd_ly:vec, want_ly:i64, q_buf:i64, t_buf:i64, i_buf:i64, s_buf:i64, g_buf:i64) -> i64 effects(read,write,alloc,io)
+fn __uimtl_emit_range (mr:UiMetalRenderer, enc:i64, pipes:UiMetalPipelines, cmd_kind:vec, cmd_off:vec, cmd_cnt:vec, cmd_tex:vec, cmd_ly:vec, want_ly:i64, q_buf:i64, t_buf:i64, i_buf:i64, s_buf:i64, g_buf:i64, cur_blur_b:i64) -> i64 effects(read,write,alloc,io)
   mc:MetalCtx = mr.mctx
   ms = mc.fn_msg_send
   ncmd = vec_len cmd_kind
@@ -881,15 +911,15 @@ fn __uimtl_emit_range (mr:UiMetalRenderer, enc:i64, pipes:UiMetalPipelines, cmd_
       if last_vbuf == g_buf; ffi_call(ms, enc, mr.sel_set_vbuf_off, co, 1); else ffi_call(ms, enc, mr.sel_set_vbuf, g_buf, co, 1); last_vbuf = g_buf; end
       if last_ftex != mr.atlas_tex; ffi_call(ms, enc, mr.sel_set_ftex, mr.atlas_tex, 0); last_ftex = mr.atlas_tex; end
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
-    elif ck == 5 && q_buf != 0 && mr.blur_tex_b != 0 && pipes.pso_frost != 0
+    elif ck == 5 && q_buf != 0 && cur_blur_b != 0 && pipes.pso_frost != 0
       if last_pso != pipes.pso_frost; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_frost); last_pso = pipes.pso_frost; end
       if last_vbuf == q_buf; ffi_call(ms, enc, mr.sel_set_vbuf_off, co, 1); else ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1); last_vbuf = q_buf; end
-      if last_ftex != mr.blur_tex_b; ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0); last_ftex = mr.blur_tex_b; end
+      if last_ftex != cur_blur_b; ffi_call(ms, enc, mr.sel_set_ftex, cur_blur_b, 0); last_ftex = cur_blur_b; end
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
-    elif ck == 6 && q_buf != 0 && mr.blur_tex_b != 0 && pipes.pso_glass != 0
+    elif ck == 6 && q_buf != 0 && cur_blur_b != 0 && pipes.pso_glass != 0
       if last_pso != pipes.pso_glass; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glass); last_pso = pipes.pso_glass; end
       if last_vbuf == q_buf; ffi_call(ms, enc, mr.sel_set_vbuf_off, co, 1); else ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1); last_vbuf = q_buf; end
-      if last_ftex != mr.blur_tex_b; ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0); last_ftex = mr.blur_tex_b; end
+      if last_ftex != cur_blur_b; ffi_call(ms, enc, mr.sel_set_ftex, cur_blur_b, 0); last_ftex = cur_blur_b; end
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
     end
   end
@@ -1021,10 +1051,12 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   cmd_cnt:vec  = rcc_all[ri]; cmd_tex:vec = rct_all[ri]; cmd_ly:vec = rcl_all[ri]
 
   r_fp = mr.ring_fl_ptr; r_rv = mr.ring_fl_rev; r_w = mr.ring_fl_w; r_h = mr.ring_fl_h; r_sc = mr.ring_fl_sc; r_fg = mr.ring_has_fg
+  r_fx0 = mr.ring_fg_x0; r_fy0 = mr.ring_fg_y0; r_fx1 = mr.ring_fg_x1; r_fy1 = mr.ring_fg_y1
   ring_hit = if r_fp[ri] == fl && r_rv[ri] == fl.rev && r_w[ri] == fl.width && r_h[ri] == fl.height && r_sc[ri] == eff_scale_bits && db_v[sbase + 0] != 0 && db_v[sbase + 1] != 0 then 1 else 0 end
 
   u_buf = 0; c_buf = 0; q_buf = 0; t_buf = 0; i_buf = 0; s_buf = 0; g_buf = 0
   has_frost_or_glass = 0
+  fg_min_x = 0x7FFFFFFF; fg_min_y = 0x7FFFFFFF; fg_max_x = -0x7FFFFFFF; fg_max_y = -0x7FFFFFFF
 
   if ring_hit != 0
     u_buf = db_v[sbase + 0]
@@ -1035,6 +1067,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     s_buf = if fl.stroke_count > 0 then db_v[sbase + 5] else 0 end
     g_buf = if fl.glyph_count  > 0 then db_v[sbase + 6] else 0 end
     has_frost_or_glass = r_fg[ri]
+    fg_min_x = r_fx0[ri]; fg_min_y = r_fy0[ri]; fg_max_x = r_fx1[ri]; fg_max_y = r_fy1[ri]
   else
     // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, float scale) -> ring slot 0
     u_buf = __uimtl_ensure_slot mr (sbase + 0) 16
@@ -1121,12 +1154,36 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
                 vec_push cmd_kind 5; vec_push cmd_off qoff; vec_push cmd_cnt 1; vec_push cmd_tex 0; vec_push cmd_ly 1
                 has_frost_or_glass = 1
                 frost_emitted += 1
+                qx_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 0))
+                qy_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 4))
+                qw_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 8))
+                qh_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 12))
+                qx0_p = i64_from_f32 (qx_f * eff_scale)
+                qy0_p = i64_from_f32 (qy_f * eff_scale)
+                qx1_p = i64_from_f32 ((qx_f + qw_f) * eff_scale) + 1
+                qy1_p = i64_from_f32 ((qy_f + qh_f) * eff_scale) + 1
+                if qx0_p < fg_min_x; fg_min_x = qx0_p; end
+                if qy0_p < fg_min_y; fg_min_y = qy0_p; end
+                if qx1_p > fg_max_x; fg_max_x = qx1_p; end
+                if qy1_p > fg_max_y; fg_max_y = qy1_p; end
               end
             elif qk == UI_QUAD_GLASS
               if frost_emitted < UI_MAX_FROST_PER_FRAME
                 vec_push cmd_kind 6; vec_push cmd_off qoff; vec_push cmd_cnt 1; vec_push cmd_tex 0; vec_push cmd_ly 1
                 has_frost_or_glass = 1
                 frost_emitted += 1
+                qx_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 0))
+                qy_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 4))
+                qw_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 8))
+                qh_f = f32_from_bits (ptr_read_u32 q_raw (qoff + 12))
+                qx0_p = i64_from_f32 (qx_f * eff_scale)
+                qy0_p = i64_from_f32 (qy_f * eff_scale)
+                qx1_p = i64_from_f32 ((qx_f + qw_f) * eff_scale) + 1
+                qy1_p = i64_from_f32 ((qy_f + qh_f) * eff_scale) + 1
+                if qx0_p < fg_min_x; fg_min_x = qx0_p; end
+                if qy0_p < fg_min_y; fg_min_y = qy0_p; end
+                if qx1_p > fg_max_x; fg_max_x = qx1_p; end
+                if qy1_p > fg_max_y; fg_max_y = qy1_p; end
               end
             else
               vec_push cmd_kind 0; vec_push cmd_off qoff; vec_push cmd_cnt 1; vec_push cmd_tex 0; vec_push cmd_ly ly
@@ -1154,6 +1211,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
       end
     end
     r_fp[ri] = fl; r_rv[ri] = fl.rev; r_w[ri] = fl.width; r_h[ri] = fl.height; r_sc[ri] = eff_scale_bits; r_fg[ri] = has_frost_or_glass
+    r_fx0[ri] = fg_min_x; r_fy0[ri] = fg_min_y; r_fx1[ri] = fg_max_x; r_fy1[ri] = fg_max_y
   end
 
   // 3. Configure Pass 1 MTLRenderPassDescriptor (reuse retained rpd_main + skip unchanged tex/clear!)
@@ -1200,21 +1258,42 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
 
   if has_frost_or_glass == 0 || (__uimtl_ensure_blur_texs mr phys_w phys_h) == 0
     // Fast single-pass path (zero overhead when no frosted/glass overlay quads are present)
-    __uimtl_emit_range mr enc pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly (-1) q_buf t_buf i_buf s_buf g_buf
+    __uimtl_emit_range mr enc pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly (-1) q_buf t_buf i_buf s_buf g_buf 0
     ffi_call(ms, enc, mc.sel_end_enc)
   else
+    b_tex_a = mr.blur_tex_a
+    b_tex_b = mr.blur_tex_b
+
     // Pass 1: Render base layer (layer == 0) into target_tex
-    __uimtl_emit_range mr enc pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly 0 q_buf t_buf i_buf s_buf g_buf
+    __uimtl_emit_range mr enc pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly 0 q_buf t_buf i_buf s_buf g_buf b_tex_b
     ffi_call(ms, enc, mc.sel_end_enc)
 
-    // Pass 2: Horizontal 9-tap Gaussian blur (target_tex -> blur_tex_a, retained rpd_h + LoadDontCare!)
+    // Compute exact conservative scissor rects for Pass 2 (blur_h) & Pass 3 (blur_v):
+    // frost/glass sample <= 8 logical px outside quad (refract <= 6 + bilinear); blur_v samples <= 30 phys px in Y!
+    // (Skip scissor if SpatialNode transforms are active so shifted overlays always have valid blur backdrop.)
+    use_blur_sc = if fg_min_x < fg_max_x && fg_min_y < fg_max_y && (fl.spatial == 0 || fl.spatial.active_count <= 1) then 1 else 0 end
+    pad_xy = i64_from_f32 (8.0f32 * eff_scale) + 2
+    sv_x0 = fg_min_x - pad_xy; if sv_x0 < 0; sv_x0 = 0; end
+    sv_y0 = fg_min_y - pad_xy; if sv_y0 < 0; sv_y0 = 0; end
+    sv_x1 = fg_max_x + pad_xy; if sv_x1 > phys_w; sv_x1 = phys_w; end
+    sv_y1 = fg_max_y + pad_xy; if sv_y1 > phys_h; sv_y1 = phys_h; end
+    sh_y0 = sv_y0 - 30; if sh_y0 < 0; sh_y0 = 0; end
+    sh_y1 = sv_y1 + 30; if sh_y1 > phys_h; sh_y1 = phys_h; end
+    if sv_x1 <= sv_x0 || sv_y1 <= sv_y0; use_blur_sc = 0; end
+
+    // Pass 2: Horizontal Gaussian blur (target_tex -> b_tex_a, scissored to padded frost/glass bbox!)
     rpd_h = mr.rpd_h
-    if mr.last_rpd_h_tex != mr.blur_tex_a
-      ffi_call(ms, mr.rpd_ah0, mr.sel_set_tex, mr.blur_tex_a)
-      mr.last_rpd_h_tex = mr.blur_tex_a
+    if mr.last_rpd_h_tex != b_tex_a
+      ffi_call(ms, mr.rpd_ah0, mr.sel_set_tex, b_tex_a)
+      mr.last_rpd_h_tex = b_tex_a
     end
     enc_h = ffi_call(ms, cb, mr.sel_render_enc, rpd_h)
     if enc_h != 0
+      if use_blur_sc != 0
+        sr_h:MetalScissorRect = mr.scissor_rect
+        sr_h.x = sv_x0; sr_h.y = sh_y0; sr_h.w = sv_x1 - sv_x0; sr_h.h = sh_y1 - sh_y0
+        ffi_call(ms, enc_h, mr.sel_set_scissor, sr_h)
+      end
       ffi_call(ms, enc_h, mr.sel_set_rps, pipes.pso_blur_h)
       ffi_call(ms, enc_h, mr.sel_set_fbuf, u_buf, 0, 0)
       ffi_call(ms, enc_h, mr.sel_set_ftex, target_tex, 0)
@@ -1222,17 +1301,22 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
       ffi_call(ms, enc_h, mc.sel_end_enc)
     end
 
-    // Pass 3: Vertical 9-tap Gaussian blur (blur_tex_a -> blur_tex_b, retained rpd_v + LoadDontCare!)
+    // Pass 3: Vertical Gaussian blur (b_tex_a -> b_tex_b, scissored to frost/glass bbox!)
     rpd_v = mr.rpd_v
-    if mr.last_rpd_v_tex != mr.blur_tex_b
-      ffi_call(ms, mr.rpd_av0, mr.sel_set_tex, mr.blur_tex_b)
-      mr.last_rpd_v_tex = mr.blur_tex_b
+    if mr.last_rpd_v_tex != b_tex_b
+      ffi_call(ms, mr.rpd_av0, mr.sel_set_tex, b_tex_b)
+      mr.last_rpd_v_tex = b_tex_b
     end
     enc_v = ffi_call(ms, cb, mr.sel_render_enc, rpd_v)
     if enc_v != 0
+      if use_blur_sc != 0
+        sr_v:MetalScissorRect = mr.scissor_rect
+        sr_v.x = sv_x0; sr_v.y = sv_y0; sr_v.w = sv_x1 - sv_x0; sr_v.h = sv_y1 - sv_y0
+        ffi_call(ms, enc_v, mr.sel_set_scissor, sr_v)
+      end
       ffi_call(ms, enc_v, mr.sel_set_rps, pipes.pso_blur_v)
       ffi_call(ms, enc_v, mr.sel_set_fbuf, u_buf, 0, 0)
-      ffi_call(ms, enc_v, mr.sel_set_ftex, mr.blur_tex_a, 0)
+      ffi_call(ms, enc_v, mr.sel_set_ftex, b_tex_a, 0)
       ffi_call(ms, enc_v, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 3, 1)
       ffi_call(ms, enc_v, mc.sel_end_enc)
     end
@@ -1250,7 +1334,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
       ffi_call(ms, enc_o, mr.sel_set_fbuf, c_buf, 0, 2)
       ffi_call(ms, enc_o, mr.sel_set_vbuf, sp_buf, 0, 3)
       ffi_call(ms, enc_o, mr.sel_set_fbuf, sp_buf, 0, 3)
-      __uimtl_emit_range mr enc_o pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly 1 q_buf t_buf i_buf s_buf g_buf
+      __uimtl_emit_range mr enc_o pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly 1 q_buf t_buf i_buf s_buf g_buf b_tex_b
       ffi_call(ms, enc_o, mc.sel_end_enc)
     end
   end
@@ -1322,7 +1406,7 @@ fn __uimtl_acquire_ring_off_tex (mr:UiMetalRenderer, ri:i64, w:i64, h:i64) -> i6
     metal_release mr.mctx rt[ri]
     rt[ri] = 0; rw[ri] = 0; rh[ri] = 0
   end
-  tex = __uimtl_create_tex_rgba mr w h
+  tex = __uimtl_create_tex_rgba_mode mr w h _MTL_STORAGE_PRIVATE
   if tex == 0; return 0; end
   rt[ri] = tex; rw[ri] = w; rh[ri] = h
   return tex
@@ -1335,7 +1419,9 @@ fn ui_metal_render_gpu_only (mr:UiMetalRenderer, fl:UiFrameBuffers) -> i64 effec
   w = ui_metal_phys_dim fl.width fl.scale
   h = ui_metal_phys_dim fl.height fl.scale
   if w <= 0 || h <= 0; return UI_ERR_INVALID_ARG; end
-  tex = __uimtl_acquire_ring_off_tex mr mr.ring_idx w h
+  // Per-ring-slot private render target (all 6 slots for <=1.5M px; 2 slots for >1.5M px to stay in Apple Silicon SLC!)
+  slot_ix = if (w * h) > 1500000 then (mr.ring_idx & 1) else mr.ring_idx end
+  tex = __uimtl_acquire_ring_off_tex mr slot_ix w h
   if tex == 0; return UI_ERR_WINDOW_CREATE; end
   return __uimtl_render_pass mr fl tex mr.pipe_rgba 0 0
 end
