@@ -143,12 +143,21 @@ export async function createWebGPURenderer({ device, format, ex }) {
     return mod;
   };
 
-  const [mQuad, mGlyph, mImage, mGlass, mGlassComp] = await Promise.all([
+  const readShaderOpt = (kind) => {
+    const ptr = Number(ex.ui_web_gpu_shader_ptr(BigInt(kind)));
+    const len = Number(ex.ui_web_gpu_shader_len(BigInt(kind)));
+    if (!ptr || len <= 0) return null;
+    return readSlice(ex.memory, ptr, len);
+  };
+
+  const msdfSrc = readShaderOpt(5);
+  const [mQuad, mGlyph, mImage, mGlass, mGlassComp, mMsdfGlyph] = await Promise.all([
     makeModule('quad',       readShader(0)),
     makeModule('glyph',      readShader(1)),
     makeModule('image',      readShader(2)),
     makeModule('glass',      readShader(3)),
     makeModule('glass_comp', readShader(4)),
+    msdfSrc ? makeModule('msdf_glyph', msdfSrc) : Promise.resolve(null),
   ]);
 
   const pipeQuad = device.createRenderPipeline({
@@ -206,6 +215,15 @@ export async function createWebGPURenderer({ device, format, ex }) {
     fragment: { module: mGlassComp, entryPoint: 'glass_fs', targets: [{ format, blend }] },
     primitive: { topology: 'triangle-list' },
   });
+
+  // Optional MSDF + coverage outline text pipeline (`UI_WGPU_SHADER_MSDF_GLYPH = 5`)
+  const pipeMsdfGlyph = mMsdfGlyph ? device.createRenderPipeline({
+    label: 'ui_webgpu_msdf_glyph',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglTexInst] }),
+    vertex:   { module: mMsdfGlyph, entryPoint: 'glyph_msdf_vs' },
+    fragment: { module: mMsdfGlyph, entryPoint: 'glyph_msdf_fs', targets: [{ format, blend }] },
+    primitive: { topology: 'triangle-list' },
+  }) : null;
 
   // Upload 128x128 R8Unorm glyph atlas ONCE from Wasm linear memory
   const atlasW = Number(ex.ui_web_gpu_atlas_w());
@@ -570,7 +588,8 @@ export async function createWebGPURenderer({ device, format, ex }) {
   }
 
   return {
-    shaderModules: { quad: mQuad, glyph: mGlyph, image: mImage, glass: mGlass, glassComp: mGlassComp },
+    shaderModules: { quad: mQuad, glyph: mGlyph, image: mImage, glass: mGlass, glassComp: mGlassComp, msdfGlyph: mMsdfGlyph },
+    hasMsdfShader: !!pipeMsdfGlyph,
     encodeAndSubmit,
     getStats() { return { skippedUploads }; },
     destroy() {
