@@ -1,0 +1,158 @@
+// Linux Wayland Full Parity Tests: HiDPI (`wl_output` + `wp_fractional_scale_v1`),
+// Clipboard (`wl_data_device`), and Drag-and-Drop (`text/uri-list` -> `UiDropQueue`)
+
+use ui/event
+use ui/caps
+use ui/dnd
+use ui/platform/linux_wayland
+
+struct _WlMockClipState
+  ext_clip: bytes
+  set_cnt:  i64
+  get_cnt:  i64
+end
+
+fn __wlm_clip_set (ctx: i64, p: i64, n: i64) -> i64 effects(read,write,alloc)
+  st:_WlMockClipState = ctx
+  bytes_clear st.ext_clip
+  if p != 0 && n > 0; bytes_push st.ext_clip p n; end
+  st.set_cnt = st.set_cnt + 1
+  return 0
+end
+
+fn __wlm_clip_get (ctx: i64, out: bytes) -> i64 effects(read,write,alloc)
+  st:_WlMockClipState = ctx
+  st.get_cnt = st.get_cnt + 1
+  n = bytes_len st.ext_clip
+  if n > 0; bytes_push out (bytes_ptr st.ext_clip) n; end
+  return n
+end
+
+fn __b_eq (b: bytes, lit: i64, n: i64) -> i64 effects(read)
+  if b == 0 || (bytes_len b) != n; return 0; end
+  return mem_eq (bytes_ptr b) lit n
+end
+
+test ui_wayland_fractional_scale_tables_and_hidpi_caps
+  // 1. Validate static `wp_fractional_scale_v1` protocol table ABI
+  t = ui_wl_build_xdg_tables 0
+  mgr_name = ptr_read_i64 (bytes_ptr t.iface_fscale_mgr) 0
+  assert_eq (mem_eq mgr_name "wp_fractional_scale_manager_v1" 30) 1
+  fs_name = ptr_read_i64 (bytes_ptr t.iface_fscale) 0
+  assert_eq (mem_eq fs_name "wp_fractional_scale_v1" 22) 1
+
+  // 2. Fractional scale conversion (1/120th units) + ceiling buffer_scale
+  assert_eq (i64_from_f64 ((ui_wl_fractional_scale_to_f64 120) * 100.0)) 100
+  assert_eq (i64_from_f64 ((ui_wl_fractional_scale_to_f64 150) * 100.0)) 125
+  assert_eq (i64_from_f64 ((ui_wl_fractional_scale_to_f64 180) * 100.0)) 150
+  assert_eq (i64_from_f64 ((ui_wl_fractional_scale_to_f64 240) * 100.0)) 200
+  assert_eq (ui_wl_buffer_scale_for_f64 1.0) 1
+  assert_eq (ui_wl_buffer_scale_for_f64 1.25) 2
+  assert_eq (ui_wl_buffer_scale_for_f64 1.5) 2
+  assert_eq (ui_wl_buffer_scale_for_f64 2.0) 2
+  assert_eq (ui_wl_buffer_scale_for_f64 2.5) 3
+
+  // 3. Apply wl_output.mode + wl_output.scale -> ui_caps_detect_wayland reflects HiDPI & 120Hz
+  ops = alloc UiWaylandMockOps
+  p = ui_wayland_open_with_ops ops
+  assert (p != 0)
+  // Non-current mode is ignored
+  assert_eq (ui_wl_output_apply_mode p 0 800 600 60000) 0
+  assert_eq p.display_w 1280
+  // Current 4K @ 120Hz mode + 2x scale
+  assert_eq (ui_wl_output_apply_mode p UI_WL_OUTPUT_MODE_CURRENT 3840 2160 120000) 1
+  assert_eq (ui_wl_output_apply_scale p 2) 2
+
+  caps = ui_caps_detect_wayland p
+  assert_eq caps.display.width_px 3840
+  assert_eq caps.display.height_px 2160
+  assert_eq (i64_from_f64 caps.display.refresh_hz) 120
+  assert_eq (i64_from_f64 (caps.scale * 100.0)) 200
+  assert ((caps.flags & UI_CAP_HIDPI) != 0)
+  assert ((caps.flags & UI_CAP_CLIPBOARD) != 0)
+  assert_eq caps.has_clipboard 1
+
+  // Window inherits scale and supports fractional scale override
+  w = ui_wayland_window_create p "HiDPI" 5 640 400 1
+  assert_eq w.buffer_scale 2
+  assert_eq (ui_wayland_window_set_scale w 1.5) UI_WL_OK
+  assert_eq w.buffer_scale 2
+  assert_eq (i64_from_f64 (w.scale * 100.0)) 150
+
+  ui_wayland_window_destroy w
+  ui_wayland_close p
+end
+
+test ui_wayland_clipboard_and_dnd_end_to_end
+  st = alloc _WlMockClipState
+  st.ext_clip = bytes_new 64
+  st.set_cnt  = 0
+  st.get_cnt  = 0
+
+  ops = alloc UiWaylandMockOps
+  ops.ctx         = st
+  ops.fn_clip_set = fn_ref __wlm_clip_set
+  ops.fn_clip_get = fn_ref __wlm_clip_get
+
+  p = ui_wayland_open_with_ops ops
+  assert (p != 0)
+  w = ui_wayland_window_create p "WlClipDnD" 9 500 320 1
+  assert (w != 0)
+
+  // 1. Owned clipboard set -> immediate local cache read
+  assert_eq (ui_wayland_clipboard_set w "Wayland UTF-8 OK" 16) UI_WL_OK
+  assert_eq st.set_cnt 1
+  out = bytes_new 32
+  assert_eq (ui_wayland_clipboard_get w out) 16
+  assert_eq (__b_eq out "Wayland UTF-8 OK" 16) 1
+
+  // 2. External clipboard selection takes ownership -> reads via mock/pipe offer
+  w.clip_owned = 0
+  bytes_clear st.ext_clip
+  bytes_push st.ext_clip "From Compositor" 15
+  assert_eq (ui_wayland_clipboard_get w out) 15
+  assert_eq st.get_cnt 1
+  assert_eq (__b_eq out "From Compositor" 15) 1
+
+  // 3. Wayland wl_data_device DnD enter -> motion -> drop -> UiDropQueue + UI_EVT_FILE_DROP
+  dq = ui_drop_queue_new
+  assert_eq (ui_wayland_dnd_attach w dq) 1
+  assert_eq (ui_wayland_dnd_inject_enter w 40.0 50.0) 1
+  assert_eq dq.hover_active 1
+  assert_eq (ui_wayland_dnd_inject_motion w 140.0 95.0) 1
+  assert_eq (i64_from_f64 dq.hover_x) 140
+  assert_eq (i64_from_f64 dq.hover_y) 95
+
+  // Malicious remote/non-file URI fails closed
+  assert_eq (ui_wayland_dnd_inject_drop_uri_list w 140.0 95.0 "file://evil.host/a\r\n" 20) 0
+  assert_eq (ui_drop_queue_count dq) 0
+
+  // Valid multi-file drop delivers both UiDropEvent and UI_EVT_FILE_DROP
+  uris = "file:///tmp/wl%20one.txt\r\nfile:///home/leo/two.ultra\r\n"
+  assert_eq (ui_wayland_dnd_inject_drop_uri_list w 140.0 95.0 uris (str_len uris)) 2
+  assert_eq dq.hover_active 0
+  assert_eq w.dnd_drops 1
+
+  evq = ui_event_queue_new
+  assert_eq (ui_wayland_poll_events w evq) 1
+  ev = ui_event_queue_pop evq
+  assert_eq ev.kind UI_EVT_FILE_DROP
+
+  assert_eq (ui_drop_queue_count dq) 1
+  dev = ui_drop_queue_pop dq
+  assert_eq (i64_from_f64 dev.x) 140
+  assert_eq (i64_from_f64 dev.y) 95
+  assert_eq (vec_len dev.paths) 2
+  assert_eq (__b_eq dev.paths[0] "/tmp/wl one.txt" 15) 1
+  assert_eq (__b_eq dev.paths[1] "/home/leo/two.ultra" 19) 1
+
+  // Leave clears hover cleanly
+  ui_wayland_dnd_inject_enter w 10.0 10.0
+  assert_eq dq.hover_active 1
+  ui_wayland_dnd_inject_leave w
+  assert_eq dq.hover_active 0
+
+  ui_wayland_dnd_detach w
+  ui_wayland_window_destroy w
+  ui_wayland_close p
+end
