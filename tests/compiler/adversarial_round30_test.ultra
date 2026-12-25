@@ -1,0 +1,196 @@
+use compiler/gpu_embed
+
+fn r30_sum_bytes_if (flag:i64, b) -> i64 effects(read)
+  if flag == 0
+    return 0
+  end
+  s = 0
+  p:ptr? u8 = bytes_as_ptr b
+  for i in 0..(bytes_len b)
+    if p != 0; s += p[i]; end
+  end
+  return s + (bytes_len b)
+end
+
+fn r30_sum_vec_if (flag:i64, v) -> i64 effects(read,trap)
+  if flag == 0
+    return 0
+  end
+  s = 0
+  for i in 0..(vec_len v)
+    s += vec_get v i
+  end
+  return s + (vec_len v)
+end
+
+fn r30_rec_walk (n:i64, b) -> i64 effects(read)
+  if n <= 0
+    return 0
+  end
+  l = bytes_len b
+  if l <= 0
+    return 0
+  end
+  p:ptr? u8 = bytes_as_ptr b
+  v0 = if p != 0 then p[0] else 0 end
+  return v0 + (r30_rec_walk (n - 1) b) + (r30_rec_walk (n - 2) b)
+end
+
+fn r30_ret_u8 (x:i64) -> u8 effects(pure)
+  return x
+end
+
+fn r30_ret_i8 (x:i64) -> i8 effects(pure)
+  return x
+end
+
+fn r30_ret_u16 (x:i64) -> u16 effects(pure)
+  return x
+end
+
+fn r30_take_u8 (x:u8) -> i64 effects(pure)
+  if x > 255; return 999; end
+  return x
+end
+
+fn r30_id (x:i64) -> i64 effects(pure)
+  return x
+end
+
+fn r30_check_div_id (x:i64, d:i64, q:i64, r:i64) -> i64 effects(pure)
+  if q * d + r != x; return 0; end
+  if x >= 0 && r < 0; return 0; end
+  if x < 0 && r > 0; return 0; end
+  return 1
+end
+
+fn r30_put_u32 (b:bytes, off:i64, v:i64) -> i64 effects(read,write)
+  b[off]     = v & 255
+  b[off + 1] = (v >> 8) & 255
+  b[off + 2] = (v >> 16) & 255
+  b[off + 3] = (v >> 24) & 255
+  return 0
+end
+
+fn r30_put_u64 (b:bytes, off:i64, v:i64) -> i64 effects(read,write)
+  r30_put_u32 b off (v & 0xFFFFFFFF)
+  r30_put_u32 b (off + 4) ((v >> 32) & 0xFFFFFFFF)
+  return 0
+end
+
+test r30_hoist_frozen_guarded_untyped_handle
+  // Regression: __ur_hoist_frozen_fn must NOT speculatively dereference untyped handle above `if flag == 0`.
+  assert_eq (r30_sum_bytes_if 0 (-1)) 0
+  assert_eq (r30_sum_bytes_if 0 0x1234) 0
+  assert_eq (r30_sum_vec_if 0 (-1)) 0
+  assert_eq (r30_sum_vec_if 0 0x1234) 0
+
+  b = bytes_new 8
+  bytes_push b "ABC"
+  assert_eq (r30_sum_bytes_if 1 b) (65 + 66 + 67 + 3)
+
+  v = vec_new 8
+  vec_push v 10; vec_push v 20; vec_push v 30
+  assert_eq (r30_sum_vec_if 1 v) (60 + 3)
+end
+
+test r30_split_recursive_guarded_untyped_handle
+  // Regression: __ur_split_recursive_fn must NOT speculatively dereference untyped handle above base case.
+  assert_eq (r30_rec_walk 0 (-1)) 0
+  assert_eq (r30_rec_walk (-5) 0x5678) 0
+
+  b = bytes_new 4
+  bytes_push_u8 b 7
+  // f(1)=7, f(2)=7+7+0=14, f(3)=7+14+7=28
+  assert_eq (r30_rec_walk 3 b) 28
+end
+
+test r30_gpu_embed_find_in_image_overflow_and_nul
+  // 1. Crafted ELF64 with negative signed e_shoff (-0x10000000) must fail closed (-1), never SIGSEGV.
+  elf1 = bytes_new 128
+  for i in 0..128; bytes_push_u8 elf1 0; end
+  elf1[0] = 0x7F; elf1[1] = 'E'; elf1[2] = 'L'; elf1[3] = 'F'
+  r30_put_u64 elf1 40 (-268435456)
+  elf1[58] = 64; elf1[60] = 2; elf1[62] = 1
+  assert_eq (gpu_embed_find_in_image (bytes_as_ptr elf1) (bytes_len elf1)) (-1)
+
+  // 2. Crafted ELF64 with negative str_off (-268435456) must fail closed (-1).
+  elf2 = bytes_new 256
+  for i in 0..256; bytes_push_u8 elf2 0; end
+  elf2[0] = 0x7F; elf2[1] = 'E'; elf2[2] = 'L'; elf2[3] = 'F'
+  r30_put_u64 elf2 40 64
+  elf2[58] = 64; elf2[60] = 2; elf2[62] = 1
+  // sh[1] starts at offset 128; str_off at +24 = 152, str_sz at +32 = 160
+  r30_put_u64 elf2 152 (-268435456)
+  r30_put_u64 elf2 160 64
+  assert_eq (gpu_embed_find_in_image (bytes_as_ptr elf2) (bytes_len elf2)) (-1)
+
+  // 3. Crafted Mach-O with wrapping sec_sz = INT64_MAX must fail closed (-1).
+  mo = bytes_new 256
+  for i in 0..256; bytes_push_u8 mo 0; end
+  r30_put_u32 mo 0 0xfeedfacf
+  r30_put_u32 mo 16 1     // ncmds
+  r30_put_u32 mo 20 152   // sizeofcmds = 72 + 80
+  r30_put_u32 mo 32 0x19  // LC_SEGMENT_64
+  r30_put_u32 mo 36 152   // cmdsize
+  r30_put_u32 mo 96 1     // nsects
+  // section at 104: sectname "__ultra_gpu", segname "__TEXT", size=INT64_MAX at +40, offset=200 at +48
+  mem_copy (ptr_add (bytes_as_ptr mo) 104) "__ultra_gpu" 11
+  mem_copy (ptr_add (bytes_as_ptr mo) 120) "__TEXT" 6
+  r30_put_u64 mo 144 9223372036854775807
+  r30_put_u32 mo 152 200
+  assert_eq (gpu_embed_find_in_image (bytes_as_ptr mo) (bytes_len mo)) (-1)
+
+  // 4. UGPU bundle with non-NUL-terminated name or code must be rejected (0).
+  ug = bytes_new 64
+  for i in 0..64; bytes_push_u8 ug 0; end
+  ug[0] = 'U'; ug[1] = 'G'; ug[2] = 'P'; ug[3] = 'U'
+  r30_put_u32 ug 4 1    // ver
+  r30_put_u32 ug 8 1    // kind
+  r30_put_u32 ug 12 1   // cnt
+  r30_put_u32 ug 16 64  // tot
+  r30_put_u32 ug 24 40  // no
+  r30_put_u32 ug 28 3   // nl
+  r30_put_u32 ug 32 48  // co
+  r30_put_u32 ug 36 4   // cl
+  ug[40] = 'k'; ug[41] = '0'; ug[42] = 'a'; ug[43] = 0
+  ug[48] = 'c'; ug[49] = 'o'; ug[50] = 'd'; ug[51] = 'e'; ug[52] = 0
+  assert_eq (gpu_embed_validate_bundle (bytes_as_ptr ug) 64) 1
+  ug[43] = 'X' // clobber NUL terminator on name
+  assert_eq (gpu_embed_validate_bundle (bytes_as_ptr ug) 64) 0
+  ug[43] = 0; ug[52] = 'Y' // clobber NUL terminator on code
+  assert_eq (gpu_embed_validate_bundle (bytes_as_ptr ug) 64) 0
+end
+
+test r30_divmagic_int64_min_and_2p62_boundaries
+  imax = 9223372036854775807
+  imin = (-9223372036854775807) - 1
+  xs = stack_array i64 9
+  xs[0] = imin; xs[1] = imin + 1; xs[2] = (-4611686018427387905)
+  xs[3] = (-4611686018427387904); xs[4] = (-1); xs[5] = 0
+  xs[6] = 1; xs[7] = imax - 1; xs[8] = imax
+  for i in 0..9
+    x = xs[i]
+    assert_eq (r30_check_div_id x 3 (x / 3) (x % 3)) 1
+    assert_eq (r30_check_div_id x (-3) (x / (-3)) (x % (-3))) 1
+    assert_eq (r30_check_div_id x 7 (x / 7) (x % 7)) 1
+    assert_eq (r30_check_div_id x (-7) (x / (-7)) (x % (-7))) 1
+    assert_eq (r30_check_div_id x 10 (x / 10) (x % 10)) 1
+    assert_eq (r30_check_div_id x 1000000007 (x / 1000000007) (x % 1000000007)) 1
+    assert_eq (r30_check_div_id x 4611686018427387904 (x / 4611686018427387904) (x % 4611686018427387904)) 1
+    assert_eq (r30_check_div_id x 4611686018427387905 (x / 4611686018427387905) (x % 4611686018427387905)) 1
+    assert_eq (r30_check_div_id x (-4611686018427387905) (x / (-4611686018427387905)) (x % (-4611686018427387905))) 1
+    assert_eq (r30_check_div_id x 9223372036854775807 (x / 9223372036854775807) (x % 9223372036854775807)) 1
+    assert_eq (r30_check_div_id x (-9223372036854775807) (x / (-9223372036854775807)) (x % (-9223372036854775807))) 1
+  end
+end
+
+test r30_narrow_int_return_and_call_ind_param
+  assert_eq (r30_ret_u8 1000) 232
+  assert_eq (r30_ret_i8 500) (-12)
+  assert_eq (r30_ret_u16 (-1)) 65535
+  p = fn_ref r30_take_u8
+  v = r30_id 1000
+  assert_eq (r30_take_u8 v) 232
+  assert_eq (call_ind p v) 232
+end
