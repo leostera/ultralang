@@ -481,24 +481,24 @@ export function checkAndLowerDesignA(source: string): {
           // write: v.payload.b[idx] = rhs
           out = out.replace(
             new RegExp(`\\b${v}\\.${ap.path}\\[([^\\]]+)\\]\\s*=\\s*([^\\n;]+)`, "g"),
-            `ptr_write_u8(bytes_ptr(${v}.__raw), ${ap.off} + ($1), $2)`,
+            `(bytes_as_ptr(${v}.__raw))[${ap.off} + ($1)] = $2`,
           );
           // read: v.payload.b[idx]
           out = out.replace(
             new RegExp(`\\b${v}\\.${ap.path}\\[([^\\]]+)\\]`, "g"),
-            `ptr_read_u8(bytes_ptr(${v}.__raw), ${ap.off} + ($1))`,
+            `(bytes_as_ptr(${v}.__raw))[${ap.off} + ($1)]`,
           );
         } else {
           const { read, write } = rwFor(ap.type);
           // write: v.path = rhs (avoid ==)
           out = out.replace(
             new RegExp(`\\b${v}\\.${ap.path}\\s*=(?!=)\\s*([^\\n;]+)`, "g"),
-            `${write}(bytes_ptr(${v}.__raw), ${ap.off}, $1)`,
+            `${write}(bytes_as_ptr(${v}.__raw), ${ap.off}, $1)`,
           );
           // read: v.path
           out = out.replace(
             new RegExp(`\\b${v}\\.${ap.path}\\b`, "g"),
-            `${read}(bytes_ptr(${v}.__raw), ${ap.off})`,
+            `${read}(bytes_as_ptr(${v}.__raw), ${ap.off})`,
           );
         }
       }

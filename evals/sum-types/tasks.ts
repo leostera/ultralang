@@ -28,7 +28,7 @@ export const DESIGN_MICRO_SPECS: Record<Design, string> = {
 - Functions: \`fn name (a: i64, b: bytes) -> i64 effects(read,write,alloc) ... end\`.
   Valid effects: \`pure\`, \`read\`, \`write\`, \`alloc\`, \`io\`, \`trap\`. Always declare \`effects(...)\` on every \`fn\`.
   If a function allocates structs/bytes or calls \`fmt\`, include \`read,write,alloc\`. If it indexes bytes/slices or divides, include \`trap\` if needed.
-- Builtins: \`bytes_new(cap)\`, \`bytes_push(b, s)\`, \`bytes_push_u8(b, c)\`, \`bytes_push_i64(b, n)\`, \`bytes_ptr(b)\`, \`b.len\`, \`b[i]\`, \`fmt "x={n}"\`, \`str_eq(a, b)\`, \`ptr_read_u8/u32/i64(p, off)\`, \`ptr_write_u8/u32/i64(p, off, v)\`.
+- Builtins: \`bytes_new(cap)\`, \`bytes_push(b, s)\`, \`bytes_push_u8(b, c)\`, \`bytes_push_i64(b, n)\`, \`bytes_as_ptr(b)\`, \`b.len\`, \`b[i]\`, \`fmt "x={n}"\`, \`str_eq(a, b)\`, \`ptr_read_u8/u32/i64(p, off)\`, \`ptr_write_u8/u32/i64(p, off, v)\`.
 - \`enum Tag { A, B, C }\` defines scoped tag constants \`Tag.A\`, \`Tag.B\`, \`Tag.C\`.
 - \`struct(union) Payload ( ... )\` or multiline \`struct(union) Payload\\n  f1: T1\\n  f2: T2\\nend\` places ALL fields at byte offset 0 (C-style union, size = max field size).
 - \`struct(union) C RegOverlay (...)\` places all fields at offset 0 with C-ABI widths (\`u8\`, \`u16\`, \`u32\`, \`u64\`, \`i64\`, \`[u8; 8]\`, embedded \`struct C\`).
@@ -48,7 +48,7 @@ export const DESIGN_MICRO_SPECS: Record<Design, string> = {
 - Functions: \`fn name (a: i64, b: bytes) -> i64 effects(read,write,alloc) ... end\`.
   Valid effects: \`pure\`, \`read\`, \`write\`, \`alloc\`, \`io\`, \`trap\`. Always declare \`effects(...)\` on every \`fn\`.
   If a function constructs a payload enum, allocates bytes, or calls \`fmt\`, include \`read,write,alloc\`.
-- Builtins: \`bytes_new(cap)\`, \`bytes_push(b, s)\`, \`bytes_push_u8(b, c)\`, \`bytes_push_i64(b, n)\`, \`bytes_ptr(b)\`, \`b.len\`, \`b[i]\`, \`fmt "x={n}"\`, \`str_eq(a, b)\`, \`ptr_read_u8/u32/i64(p, off)\`, \`ptr_write_u8/u32/i64(p, off, v)\`.
+- Builtins: \`bytes_new(cap)\`, \`bytes_push(b, s)\`, \`bytes_push_u8(b, c)\`, \`bytes_push_i64(b, n)\`, \`bytes_as_ptr(b)\`, \`b.len\`, \`b[i]\`, \`fmt "x={n}"\`, \`str_eq(a, b)\`, \`ptr_read_u8/u32/i64(p, off)\`, \`ptr_write_u8/u32/i64(p, off, v)\`.
 - Payload \`enum\` syntax (multiline or single-line):
     enum Val
       Null
@@ -76,7 +76,7 @@ export const DESIGN_MICRO_SPECS: Record<Design, string> = {
 - Functions: \`fn name (a: i64, b: bytes) -> i64 effects(read,write,alloc) ... end\`.
   Valid effects: \`pure\`, \`read\`, \`write\`, \`alloc\`, \`io\`, \`trap\`. Always declare \`effects(...)\` on every \`fn\`.
   If a function allocates structs/bytes or calls \`fmt\`, include \`read,write,alloc\`.
-- Builtins: \`bytes_new(cap)\`, \`bytes_push(b, s)\`, \`bytes_push_u8(b, c)\`, \`bytes_push_i64(b, n)\`, \`bytes_ptr(b)\`, \`b.len\`, \`b[i]\`, \`fmt "x={n}"\`, \`str_eq(a, b)\`, \`ptr_read_u8/u32/i64(p, off)\`, \`ptr_write_u8/u32/i64(p, off, v)\`.
+- Builtins: \`bytes_new(cap)\`, \`bytes_push(b, s)\`, \`bytes_push_u8(b, c)\`, \`bytes_push_i64(b, n)\`, \`bytes_as_ptr(b)\`, \`b.len\`, \`b[i]\`, \`fmt "x={n}"\`, \`str_eq(a, b)\`, \`ptr_read_u8/u32/i64(p, off)\`, \`ptr_write_u8/u32/i64(p, off, v)\`.
 - Tag-only \`enum\`: \`enum ValTag { Null, Bool, Int, Str, Pair }\`.
 - Flat \`struct\` holding the tag plus side-payload fields for all variants (fields laid out sequentially; no union, no payload enum):
     struct Val
@@ -1703,21 +1703,21 @@ struct Desc (buf: bytes)
 fn make_desc_u64 (kind: i64, flags: i64, raw: i64) -> Desc effects(read,write,alloc)
   b = bytes_new 16
   for _i in 0..16; bytes_push_u8 b 0; end
-  p = bytes_ptr b
-  ptr_write_u32 p 0 kind
-  ptr_write_u32 p 4 flags
-  ptr_write_i64 p 8 raw
+  p = bytes_as_ptr b
+  ptr_cast(u32, p)[0] = kind
+  ptr_cast(u32, p)[1] = flags
+  ptr_cast(i64, p)[1] = raw
   d = alloc Desc
   d.buf = b
   return d
 end
 
 fn desc_lo32 (d: Desc) -> i64 effects(read)
-  return ptr_read_u32 (bytes_ptr d.buf) 8
+  return ptr_cast(u32, bytes_as_ptr d.buf)[2]
 end
 
 fn desc_hi32 (d: Desc) -> i64 effects(read)
-  return ptr_read_u32 (bytes_ptr d.buf) 12
+  return ptr_cast(u32, bytes_as_ptr d.buf)[3]
 end
 
 fn desc_byte (d: Desc, idx: i64) -> i64 effects(read,trap)
@@ -1725,10 +1725,10 @@ fn desc_byte (d: Desc, idx: i64) -> i64 effects(read,trap)
 end
 
 fn desc_set_halves (d: Desc, lo: i64, hi: i64) -> i64 effects(read,write)
-  p = bytes_ptr d.buf
-  ptr_write_u32 p 8 lo
-  ptr_write_u32 p 12 hi
-  return ptr_read_i64 p 8
+  p = bytes_as_ptr d.buf
+  ptr_cast(u32, p)[2] = lo
+  ptr_cast(u32, p)[3] = hi
+  return ptr_cast(i64, p)[1]
 end`,
 
       C: `// Design C cannot overlay fields at offset 0; must fall back to manual byte offsets.
@@ -1737,21 +1737,21 @@ struct Desc (buf: bytes)
 fn make_desc_u64 (kind: i64, flags: i64, raw: i64) -> Desc effects(read,write,alloc)
   b = bytes_new 16
   for _i in 0..16; bytes_push_u8 b 0; end
-  p = bytes_ptr b
-  ptr_write_u32 p 0 kind
-  ptr_write_u32 p 4 flags
-  ptr_write_i64 p 8 raw
+  p = bytes_as_ptr b
+  ptr_cast(u32, p)[0] = kind
+  ptr_cast(u32, p)[1] = flags
+  ptr_cast(i64, p)[1] = raw
   d = alloc Desc
   d.buf = b
   return d
 end
 
 fn desc_lo32 (d: Desc) -> i64 effects(read)
-  return ptr_read_u32 (bytes_ptr d.buf) 8
+  return ptr_cast(u32, bytes_as_ptr d.buf)[2]
 end
 
 fn desc_hi32 (d: Desc) -> i64 effects(read)
-  return ptr_read_u32 (bytes_ptr d.buf) 12
+  return ptr_cast(u32, bytes_as_ptr d.buf)[3]
 end
 
 fn desc_byte (d: Desc, idx: i64) -> i64 effects(read,trap)
@@ -1759,10 +1759,10 @@ fn desc_byte (d: Desc, idx: i64) -> i64 effects(read,trap)
 end
 
 fn desc_set_halves (d: Desc, lo: i64, hi: i64) -> i64 effects(read,write)
-  p = bytes_ptr d.buf
-  ptr_write_u32 p 8 lo
-  ptr_write_u32 p 12 hi
-  return ptr_read_i64 p 8
+  p = bytes_as_ptr d.buf
+  ptr_cast(u32, p)[2] = lo
+  ptr_cast(u32, p)[3] = hi
+  return ptr_cast(i64, p)[1]
 end`,
     },
     layoutBytes: {
