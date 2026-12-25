@@ -1,0 +1,178 @@
+// 100% UltraLang Cloudflare Worker exercising pkg-proxy capabilities (`examples/workers_proxy_caps/main.ultra`):
+//   - Arbitrary binary responses (`cf_resp_bytes`, `cf_resp_alloc`, 1 MiB non-UTF-8 payloads)
+//   - Binary request body echo (`POST /echo`, up to 1 MiB+)
+//   - `HEAD` handling, `If-None-Match` -> 304, custom response headers (`ETag`, `Cache-Control`, `X-Ultra-DirHash`, `Location`)
+//   - Query param parsing (`?since=&limit=`), status helpers (304/410/429/500/302)
+//   - Binary KV `get` (`CF_KV_GET_BYTES`), binary R2 `get`, and `CF_ACT_AI` (`CF_AI_RUN`)
+
+use cf/worker
+use cf/kv
+use cf/r2
+use cf/ai
+
+fn _parse_u64 (p:ptr u8, n:i64) -> i64 effects(read,trap)
+  if n <= 0
+    return 0
+  end
+  v = 0
+  for i in 0..n
+    c = p[i]
+    if c < 48 || c > 57
+      break
+    end
+    v = v * 10 + (c - 48)
+  end
+  return v
+
+fn _fmt_i64_buf (out:ptr u8, v0:i64) -> i64 effects(write,trap)
+  if v0 <= 0
+    out[0] = 48
+    return 1
+  end
+  v = v0
+  d = 1
+  while (v / d) >= 10
+    d = d * 10
+  end
+  k = 0
+  while d > 0
+    out[k] = 48 + ((v / d) % 10)
+    k += 1
+    d = d / 10
+  end
+  return k
+
+fn worker_fetch (path_len:i64) -> i64 effects(read,write,alloc,state,trap)
+  cf_worker_init
+  p = cf_worker_req_ptr
+  n = path_len
+  tmp = ptr_cast(u8, buf_alloc 128)
+
+  if (cf_path_eq p 0 n "/binary" 7) != 0
+    qlen = cf_req_query_get "size" tmp 32
+    sz = if qlen > 0 then _parse_u64 tmp qlen else 1024 end
+    if sz > 16777216
+      sz = 16777216
+    end
+    out = cf_resp_alloc sz
+    for i in 0..sz
+      out[i] = ((i * 131) + 17) & 255
+    end
+    cf_resp_status_set 200
+    cf_resp_content_type "application/octet-stream"
+    cf_resp_header "ETag" "\"bin-v1\""
+    cf_resp_header "Cache-Control" "public, max-age=31536000, immutable"
+    cf_resp_header "X-Ultra-DirHash" "h1:proxycaps"
+    cf_resp_bytes out sz
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/echo" 5) != 0
+    bl = cf_req_body_len
+    bp = cf_req_body_ptr
+    cf_resp_status_set 200
+    cf_resp_content_type "application/octet-stream"
+    cf_resp_header_mem "X-Echo-Method" 13 (cf_req_method_ptr) (cf_req_method_len)
+    nlen = _fmt_i64_buf tmp bl
+    cf_resp_header_mem "X-Echo-Bytes" 12 tmp nlen
+    cf_resp_bytes bp bl
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/etag" 5) != 0
+    inm = cf_req_header_get "If-None-Match" tmp 64
+    if inm > 0 && (cf_path_eq tmp 0 inm "\"v1-etag\"" 9) != 0
+      cf_resp_304 "\"v1-etag\""
+      cf_resp_header "Cache-Control" "public, max-age=60"
+      return CF_ACT_RESPOND
+    end
+    cf_resp_text 200 "fresh-body\n"
+    cf_resp_header "ETag" "\"v1-etag\""
+    cf_resp_header "Cache-Control" "public, max-age=60"
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/query" 6) != 0
+    q1 = ptr_cast(u8, buf_alloc 64)
+    q2 = ptr_cast(u8, buf_alloc 64)
+    l1 = cf_req_query_get "since" q1 64
+    l2 = cf_req_query_get "limit" q2 64
+    cf_http_reset
+    reg_set cf_resp_status 200
+    reg_set cf_resp_ct (CF_CT_JSON)
+    cf_out_cstr "{\"method\":\""
+    cf_out_json_escaped (cf_req_method_ptr) 0 (cf_req_method_len)
+    cf_out_cstr "\",\"since\":\""
+    if l1 > 0; cf_out_json_escaped q1 0 l1; end
+    cf_out_cstr "\",\"limit\":\""
+    if l2 > 0; cf_out_json_escaped q2 0 l2; end
+    cf_out_cstr "\"}\n"
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/gone" 5) != 0
+    cf_resp_410 "module retracted\n"
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/limit" 6) != 0
+    cf_resp_429 "60" "rate limit exceeded\n"
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/boom" 5) != 0
+    cf_resp_500 "upstream failure\n"
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/redir" 6) != 0
+    cf_resp_redirect 302 "https://ultra.leostera.dev/pkg/"
+    return CF_ACT_RESPOND
+  end
+
+  if (cf_path_eq p 0 n "/ai" 3) != 0
+    return cf_ai_run "AI" "@cf/meta/llama-3" "{\"prompt\":\"ping\"}"
+  end
+
+  if (cf_path_starts_with p 0 n "/kv-bin/" 8) != 0
+    return cf_kv_get_bytes_mem "BIN_KV" p 8 (n - 8)
+  end
+
+  if (cf_path_starts_with p 0 n "/r2-bin/" 8) != 0
+    return cf_r2_get_mem "BIN_R2" p 8 (n - 8)
+  end
+
+  return cf_worker_respond_404 p 0 n
+
+fn _put_path (s:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  n = cf_cstr_len s
+  dst = cf_worker_req_ptr
+  for i in 0..n
+    dst[i] = s[i]
+  end
+  return n
+
+fn main () -> i64 effects(read,write,alloc,state,trap)
+  if (worker_fetch (_put_path "/binary")) != (CF_ACT_RESPOND); return 1; end
+  if (cf_resp_is_binary) != 1; return 2; end
+  if (cf_resp_len) != 1024; return 3; end
+  if (worker_fetch (_put_path "/gone")) != (CF_ACT_RESPOND); return 4; end
+  if (cf_resp_status) != 410; return 5; end
+  if (worker_fetch (_put_path "/ai")) != (CF_AI_RUN); return 6; end
+  return 0
+
+test workers_proxy_caps_basic
+  assert_eq (worker_fetch (_put_path "/binary")) (CF_ACT_RESPOND)
+  assert_eq (cf_resp_is_binary) 1
+  assert_eq (cf_resp_len) 1024
+  assert_eq (worker_fetch (_put_path "/gone")) (CF_ACT_RESPOND)
+  assert_eq (cf_resp_status) 410
+  assert_eq (worker_fetch (_put_path "/limit")) (CF_ACT_RESPOND)
+  assert_eq (cf_resp_status) 429
+  assert_eq (worker_fetch (_put_path "/boom")) (CF_ACT_RESPOND)
+  assert_eq (cf_resp_status) 500
+  assert_eq (worker_fetch (_put_path "/redir")) (CF_ACT_RESPOND)
+  assert_eq (cf_resp_status) 302
+  assert_eq (worker_fetch (_put_path "/ai")) (CF_AI_RUN)
+  assert_eq (worker_fetch (_put_path "/kv-bin/a.tgz")) (CF_KV_GET_BYTES)
+  assert_eq (worker_fetch (_put_path "/r2-bin/a.tgz")) (CF_R2_GET)

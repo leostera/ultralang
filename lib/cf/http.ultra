@@ -1,7 +1,15 @@
-// UltraLang Cloudflare Workers HTTP & Linear-Memory Buffer Primitives (`use cf/http`)
-// Zero-WASI, zero-host-import request/response framing over a fixed linear-memory scratch pair.
+// UltraLang Cloudflare Workers HTTP, Binary Body & Request/Response Header Primitives (`use cf/http`)
+// Zero-WASI, zero-host-import framing supporting:
+//   - 4 KiB scratch path/text/JSON buffers (`cf_req_buf`, `cf_resp_buf`)
+//   - Arbitrary-size binary responses up to 64 MiB (`cf_resp_bytes`, `cf_resp_alloc`, `cf_resp_ptr`)
+//   - Arbitrary response headers (`cf_resp_header`, `cf_resp_header_mem`, `cf_resp_content_type`)
+//   - Full request metadata & binary body (`cf_meta_buf`, `cf_req_set_meta`, `cf_req_method_*`,
+//     `cf_req_url_*`, `cf_req_path_*`, `cf_req_query_*`, `cf_req_header_get`, `cf_req_body_*`)
+//   - Status helpers (`cf_resp_304`, `cf_resp_410`, `cf_resp_429`, `cf_resp_500`, `cf_resp_redirect`)
 
 const CF_BUF_CAP = 4096
+const CF_META_CAP = 8192
+const CF_HDRS_CAP = 4096
 const CF_CT_TEXT = 0
 const CF_CT_JSON = 1
 const CF_CT_HTML = 2
@@ -9,15 +17,30 @@ const CF_CT_OCTET = 3
 
 state CfHttpState
 reg cf_req_ptr 0..4294967295 0
-reg cf_resp_ptr 0..4294967295 0
-reg cf_resp_len 0..4096 0
+reg cf_resp_ptr_reg 0..4294967295 0
+reg cf_meta_ptr_reg 0..4294967295 0
+reg cf_hdrs_ptr_reg 0..4294967295 0
+reg cf_resp_len_reg 0..4096 0
+reg cf_resp_body_ptr 0..4294967295 0
+reg cf_resp_body_len 0..67108864 0
+reg cf_resp_is_bin 0..1 0
 reg cf_resp_status 100..599 200
 reg cf_resp_ct 0..3 0
+reg cf_hdrs_len_reg 0..4096 0
+reg cf_meta_len_reg 0..8192 0
+reg cf_req_body_ptr_reg 0..4294967295 0
+reg cf_req_body_len_reg 0..67108864 0
+reg cf_body_slab_ptr 0..4294967295 0
+reg cf_body_slab_cap 0..67108864 0
+reg cf_resp_slab_ptr 0..4294967295 0
+reg cf_resp_slab_cap 0..67108864 0
 
 fn cf_http_ensure_bufs () -> i64 effects(write,alloc,state,trap)
   if (reg_get cf_req_ptr) == 0
     reg_set cf_req_ptr (buf_alloc (CF_BUF_CAP))
-    reg_set cf_resp_ptr (buf_alloc (CF_BUF_CAP))
+    reg_set cf_resp_ptr_reg (buf_alloc (CF_BUF_CAP))
+    reg_set cf_meta_ptr_reg (buf_alloc (CF_META_CAP))
+    reg_set cf_hdrs_ptr_reg (buf_alloc (CF_HDRS_CAP))
   end
   return 0
 
@@ -27,10 +50,57 @@ fn cf_req_buf () -> ptr u8 effects(write,alloc,state,trap)
 
 fn cf_resp_buf () -> ptr u8 effects(write,alloc,state,trap)
   cf_http_ensure_bufs
-  return ptr_cast(u8, reg_get cf_resp_ptr)
+  return ptr_cast(u8, reg_get cf_resp_ptr_reg)
+
+fn cf_meta_buf () -> ptr u8 effects(write,alloc,state,trap)
+  cf_http_ensure_bufs
+  return ptr_cast(u8, reg_get cf_meta_ptr_reg)
+
+fn cf_hdrs_buf () -> ptr u8 effects(write,alloc,state,trap)
+  cf_http_ensure_bufs
+  return ptr_cast(u8, reg_get cf_hdrs_ptr_reg)
+
+fn cf_hdrs_len () -> i64 effects(state)
+  return reg_get cf_hdrs_len_reg
+
+// Reusable request-body linear-memory slab (zero growth across repeated requests <= peak size).
+fn cf_alloc (n:i64) -> ptr u8 effects(write,alloc,state,trap)
+  need = if n <= 0 then 16 else n end
+  if need <= (reg_get cf_body_slab_cap) && (reg_get cf_body_slab_ptr) != 0
+    return ptr_cast(u8, reg_get cf_body_slab_ptr)
+  end
+  p = buf_alloc need
+  reg_set cf_body_slab_ptr p
+  reg_set cf_body_slab_cap need
+  return ptr_cast(u8, p)
+
+// Reusable binary response-body linear-memory slab (zero growth across repeated responses <= peak size).
+fn cf_resp_alloc (n:i64) -> ptr u8 effects(write,alloc,state,trap)
+  need = if n <= 0 then 16 else n end
+  if need <= (reg_get cf_resp_slab_cap) && (reg_get cf_resp_slab_ptr) != 0
+    return ptr_cast(u8, reg_get cf_resp_slab_ptr)
+  end
+  p = buf_alloc need
+  reg_set cf_resp_slab_ptr p
+  reg_set cf_resp_slab_cap need
+  return ptr_cast(u8, p)
+
+fn cf_resp_ptr () -> ptr u8 effects(write,alloc,state,trap)
+  cf_http_ensure_bufs
+  bp = reg_get cf_resp_body_ptr
+  if bp != 0
+    return ptr_cast(u8, bp)
+  end
+  return ptr_cast(u8, reg_get cf_resp_ptr_reg)
 
 fn cf_resp_len () -> i64 effects(state)
-  return reg_get cf_resp_len
+  if (reg_get cf_resp_body_ptr) != 0 || (reg_get cf_resp_is_bin) != 0
+    return reg_get cf_resp_body_len
+  end
+  return reg_get cf_resp_len_reg
+
+fn cf_resp_is_binary () -> i64 effects(state)
+  return reg_get cf_resp_is_bin
 
 fn cf_resp_status () -> i64 effects(state)
   return reg_get cf_resp_status
@@ -40,17 +110,41 @@ fn cf_resp_ct () -> i64 effects(state)
 
 fn cf_http_reset () -> i64 effects(write,alloc,state,trap)
   cf_http_ensure_bufs
-  reg_set cf_resp_len 0
+  reg_set cf_resp_len_reg 0
+  reg_set cf_resp_body_ptr 0
+  reg_set cf_resp_body_len 0
+  reg_set cf_resp_is_bin 0
   reg_set cf_resp_status 200
   reg_set cf_resp_ct (CF_CT_TEXT)
+  reg_set cf_hdrs_len_reg 0
   return 0
 
+// Called by the generated JS shim before `worker_fetch`: records metadata length and optional request body.
+fn cf_req_set_meta (meta_len:i64, body_ptr:ptr? u8, body_len:i64) -> i64 effects(write,alloc,state,trap)
+  cf_http_ensure_bufs
+  ml = if meta_len < 0 then 0 elif meta_len > (CF_META_CAP) then CF_META_CAP else meta_len end
+  bl = if body_len < 0 then 0 elif body_len > 67108864 then 67108864 else body_len end
+  reg_set cf_meta_len_reg ml
+  reg_set cf_req_body_ptr_reg body_ptr
+  reg_set cf_req_body_len_reg bl
+  return 0
+
+fn cf_req_body_ptr () -> ptr? u8 effects(state)
+  bp = reg_get cf_req_body_ptr_reg
+  if bp == 0
+    return 0
+  end
+  return ptr_cast(u8, bp)
+
+fn cf_req_body_len () -> i64 effects(state)
+  return reg_get cf_req_body_len_reg
+
 fn cf_out_byte (b:i64) -> i64 effects(write,state,trap)
-  n = reg_get cf_resp_len
+  n = reg_get cf_resp_len_reg
   if n < (CF_BUF_CAP)
-    out = ptr_cast(u8, reg_get cf_resp_ptr)
+    out = ptr_cast(u8, reg_get cf_resp_ptr_reg)
     out[n] = b
-    reg_set cf_resp_len (n + 1)
+    reg_set cf_resp_len_reg (n + 1)
   end
   return 0
 
@@ -143,6 +237,67 @@ fn cf_path_eq (p:ptr u8, off:i64, n:i64, lit:ptr u8, lit_len:i64) -> i64 effects
   end
   return cf_path_starts_with p off n lit lit_len
 
+// --- Arbitrary response headers (`Name: Value\n`, CRLF-sanitized) ---
+
+fn _cf_hdr_push_byte (b:i64) -> i64 effects(write,state,trap)
+  if b == 10 || b == 13 || b == 0
+    return 0
+  end
+  n = reg_get cf_hdrs_len_reg
+  if n < (CF_HDRS_CAP)
+    hb = ptr_cast(u8, reg_get cf_hdrs_ptr_reg)
+    hb[n] = b
+    reg_set cf_hdrs_len_reg (n + 1)
+  end
+  return 0
+
+fn _cf_hdr_push_nl () -> i64 effects(write,state,trap)
+  n = reg_get cf_hdrs_len_reg
+  if n < (CF_HDRS_CAP)
+    hb = ptr_cast(u8, reg_get cf_hdrs_ptr_reg)
+    hb[n] = 10
+    reg_set cf_hdrs_len_reg (n + 1)
+  end
+  return 0
+
+fn cf_resp_header_mem (np:ptr u8, nl:i64, vp:ptr u8, vl:i64) -> i64 effects(read,write,alloc,state,trap)
+  cf_http_ensure_bufs
+  if nl <= 0
+    return 1
+  end
+  for i in 0..nl
+    _cf_hdr_push_byte (np[i])
+  end
+  _cf_hdr_push_byte 58
+  _cf_hdr_push_byte 32
+  if vl > 0
+    for j in 0..vl
+      _cf_hdr_push_byte (vp[j])
+    end
+  end
+  _cf_hdr_push_nl
+  return 0
+
+fn cf_resp_header (name:ptr u8, val:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  return cf_resp_header_mem name (cf_cstr_len name) val (cf_cstr_len val)
+
+fn cf_resp_content_type (ct:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  return cf_resp_header "Content-Type" ct
+
+fn cf_resp_status_set (status:i64) -> i64 effects(write,state)
+  reg_set cf_resp_status status
+  return 0
+
+// Binary response: zero-copy pointer+length up to 64 MiB (returned as Uint8Array by shim).
+fn cf_resp_bytes (p:ptr? u8, n:i64) -> i64 effects(write,alloc,state,trap)
+  cf_http_ensure_bufs
+  bl = if n < 0 then 0 elif n > 67108864 then 67108864 else n end
+  reg_set cf_resp_body_ptr p
+  reg_set cf_resp_body_len bl
+  reg_set cf_resp_is_bin 1
+  reg_set cf_resp_ct (CF_CT_OCTET)
+  return 0
+
 fn cf_resp_text (status:i64, body:ptr u8) -> i64 effects(read,write,alloc,state,trap)
   cf_http_reset
   reg_set cf_resp_status status
@@ -166,3 +321,197 @@ fn cf_resp_not_found (p:ptr u8, off:i64, n:i64) -> i64 effects(read,write,alloc,
   cf_out_mem p off clip
   cf_out_byte 10
   return 0
+
+fn cf_resp_304 (etag:ptr? u8) -> i64 effects(read,write,alloc,state,trap)
+  cf_http_reset
+  reg_set cf_resp_status 304
+  reg_set cf_resp_is_bin 1
+  reg_set cf_resp_body_len 0
+  if etag != 0 && (cf_cstr_len etag) > 0
+    cf_resp_header "ETag" (ptr_cast(u8, etag))
+  end
+  return 0
+
+fn cf_resp_410 (msg:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  return cf_resp_text 410 msg
+
+fn cf_resp_429 (retry_after:ptr? u8, msg:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  cf_resp_text 429 msg
+  if retry_after != 0 && (cf_cstr_len retry_after) > 0
+    cf_resp_header "Retry-After" (ptr_cast(u8, retry_after))
+  end
+  return 0
+
+fn cf_resp_500 (msg:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  return cf_resp_text 500 msg
+
+fn cf_resp_redirect (status:i64, loc:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  cf_http_reset
+  reg_set cf_resp_status status
+  cf_resp_header "Location" loc
+  return 0
+
+// --- Request metadata parser (`METHOD\nURL\nPATH\nQUERY\nheader: value\n...`) ---
+
+fn _cf_meta_line_start (line_idx:i64) -> i64 effects(read,state,trap)
+  ml = reg_get cf_meta_len_reg
+  if ml <= 0
+    return -1
+  end
+  mp = ptr_cast(u8, reg_get cf_meta_ptr_reg)
+  cur = 0
+  pos = 0
+  while cur < line_idx && pos < ml
+    if mp[pos] == 10
+      cur += 1
+    end
+    pos += 1
+  end
+  if cur != line_idx || pos > ml
+    return -1
+  end
+  return pos
+
+fn _cf_meta_line_len (start:i64) -> i64 effects(read,state,trap)
+  if start < 0
+    return 0
+  end
+  ml = reg_get cf_meta_len_reg
+  mp = ptr_cast(u8, reg_get cf_meta_ptr_reg)
+  i = start
+  while i < ml && mp[i] != 10
+    i += 1
+  end
+  return i - start
+
+fn cf_req_method_ptr () -> ptr u8 effects(read,write,alloc,state,trap)
+  cf_http_ensure_bufs
+  st = _cf_meta_line_start 0
+  if st < 0
+    return cf_meta_buf
+  end
+  return ptr_cast(u8, (reg_get cf_meta_ptr_reg) + st)
+
+fn cf_req_method_len () -> i64 effects(read,state,trap)
+  return _cf_meta_line_len (_cf_meta_line_start 0)
+
+fn cf_req_is_method (m:ptr u8) -> i64 effects(read,write,alloc,state,trap)
+  mlen = cf_req_method_len
+  return cf_path_eq (cf_req_method_ptr) 0 mlen m (cf_cstr_len m)
+
+fn cf_req_is_head () -> i64 effects(read,write,alloc,state,trap)
+  return cf_req_is_method "HEAD"
+
+fn cf_req_url_ptr () -> ptr u8 effects(read,write,alloc,state,trap)
+  cf_http_ensure_bufs
+  st = _cf_meta_line_start 1
+  if st < 0
+    return cf_meta_buf
+  end
+  return ptr_cast(u8, (reg_get cf_meta_ptr_reg) + st)
+
+fn cf_req_url_len () -> i64 effects(read,state,trap)
+  return _cf_meta_line_len (_cf_meta_line_start 1)
+
+fn cf_req_path_ptr () -> ptr u8 effects(read,write,alloc,state,trap)
+  cf_http_ensure_bufs
+  st = _cf_meta_line_start 2
+  if st < 0
+    return cf_req_buf
+  end
+  return ptr_cast(u8, (reg_get cf_meta_ptr_reg) + st)
+
+fn cf_req_path_len () -> i64 effects(read,state,trap)
+  return _cf_meta_line_len (_cf_meta_line_start 2)
+
+fn cf_req_query_ptr () -> ptr u8 effects(read,write,alloc,state,trap)
+  cf_http_ensure_bufs
+  st = _cf_meta_line_start 3
+  if st < 0
+    return cf_meta_buf
+  end
+  return ptr_cast(u8, (reg_get cf_meta_ptr_reg) + st)
+
+fn cf_req_query_len () -> i64 effects(read,state,trap)
+  return _cf_meta_line_len (_cf_meta_line_start 3)
+
+fn cf_req_query_get (key:ptr u8, out_p:ptr u8, cap:i64) -> i64 effects(read,write,alloc,state,trap)
+  ql = cf_req_query_len
+  kl = cf_cstr_len key
+  if ql <= 0 || kl <= 0 || cap <= 0
+    return -1
+  end
+  qp = cf_req_query_ptr
+  pos = 0
+  while pos < ql
+    end_p = pos
+    while end_p < ql && qp[end_p] != 38
+      end_p += 1
+    end
+    eq = -1
+    for j in pos..end_p
+      if qp[j] == 61
+        eq = j
+        break
+      end
+    end
+    if eq >= 0 && (eq - pos) == kl && (cf_path_starts_with qp pos (eq - pos) key kl) != 0
+      vlen = end_p - (eq + 1)
+      clip = if vlen > cap then cap else vlen end
+      for k in 0..clip
+        out_p[k] = qp[eq + 1 + k]
+      end
+      return clip
+    end
+    pos = end_p + 1
+  end
+  return -1
+
+fn _cf_ascii_lower (b:i64) -> i64 effects(pure)
+  return if b >= 65 && b <= 90 then b + 32 else b end
+
+fn cf_req_header_get (name:ptr u8, out_p:ptr u8, cap:i64) -> i64 effects(read,write,state,trap)
+  nl = cf_cstr_len name
+  ml = reg_get cf_meta_len_reg
+  st = _cf_meta_line_start 4
+  if st < 0 || nl <= 0 || cap <= 0
+    return -1
+  end
+  mp = ptr_cast(u8, reg_get cf_meta_ptr_reg)
+  pos = st
+  while pos < ml
+    end_p = pos
+    while end_p < ml && mp[end_p] != 10
+      end_p += 1
+    end
+    col = -1
+    for j in pos..end_p
+      if mp[j] == 58
+        col = j
+        break
+      end
+    end
+    if col >= 0 && (col - pos) == nl
+      matched = 1
+      for k in 0..nl
+        if (_cf_ascii_lower (mp[pos + k])) != (_cf_ascii_lower (name[k]))
+          matched = 0
+          break
+        end
+      end
+      if matched != 0
+        vs = col + 1
+        while vs < end_p && mp[vs] == 32
+          vs += 1
+        end
+        vlen = end_p - vs
+        clip = if vlen > cap then cap else vlen end
+        for m in 0..clip
+          out_p[m] = mp[vs + m]
+        end
+        return clip
+      end
+    end
+    pos = end_p + 1
+  end
+  return -1

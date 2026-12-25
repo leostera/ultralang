@@ -9,6 +9,7 @@ use ./kv
 use ./r2
 use ./d1
 use ./queues
+use ./ai
 use ./bundle
 
 fn _cf_test_put_req (s:ptr u8) -> i64 effects(read,write,alloc,state,trap)
@@ -98,6 +99,86 @@ test cf_bindings_kv_r2_d1_queues_env
   assert_eq (cf_env_last_kind) (CF_BIND_QUEUE)
   assert_eq (_cf_test_resp_eq "JOBS\nsend_json\n{\"job\":1}") 1
 
+  assert_eq (cf_kv_get_bytes "BIN" "blob.tar.gz") (CF_KV_GET_BYTES)
+  assert_eq (_cf_test_resp_eq "BIN\nget_bytes\nblob.tar.gz") 1
+
+  assert_eq (cf_ai_run "AI" "@cf/meta/llama-3" "{\"prompt\":\"hi\"}") (CF_AI_RUN)
+  assert_eq (cf_env_last_kind) (CF_BIND_AI)
+  assert_eq (_cf_test_resp_eq "AI\nrun\n@cf/meta/llama-3\n{\"prompt\":\"hi\"}") 1
+
+test cf_binary_responses_headers_and_request_metadata
+  // Binary response slab reuse + zero-copy cf_resp_bytes
+  cf_http_reset
+  b1 = cf_resp_alloc 4096
+  b2 = cf_resp_alloc 2048
+  assert_eq b1 b2
+  b1[0] = 0
+  b1[1] = 255
+  b1[2] = 139
+  cf_resp_status_set 200
+  cf_resp_content_type "application/gzip"
+  cf_resp_header "ETag" "\"sha256-abc\""
+  cf_resp_header "Cache-Control" "public, max-age=31536000, immutable"
+  cf_resp_header "X-Ultra-DirHash" "h1:test\r\ninjected"
+  cf_resp_bytes b1 3
+  assert_eq (cf_resp_is_binary) 1
+  assert_eq (cf_resp_len) 3
+  assert_eq (cf_resp_ptr) b1
+  hl = cf_hdrs_len
+  hp = cf_hdrs_buf
+  assert ((mem_find hp hl "Content-Type: application/gzip\n" 31) >= 0)
+  assert ((mem_find hp hl "ETag: \"sha256-abc\"\n" 19) >= 0)
+  assert ((mem_find hp hl "X-Ultra-DirHash: h1:testinjected\n" 33) >= 0)
+
+  // Status helpers: 304, 410, 429, 500, 302 redirect
+  cf_resp_304 "\"v1\""
+  assert_eq (cf_resp_status) 304
+  assert_eq (cf_resp_len) 0
+  assert ((mem_find (cf_hdrs_buf) (cf_hdrs_len) "ETag: \"v1\"\n" 11) >= 0)
+
+  cf_resp_410 "gone\n"
+  assert_eq (cf_resp_status) 410
+  cf_resp_429 "60" "slow down\n"
+  assert_eq (cf_resp_status) 429
+  assert ((mem_find (cf_hdrs_buf) (cf_hdrs_len) "Retry-After: 60\n" 16) >= 0)
+  cf_resp_500 "err\n"
+  assert_eq (cf_resp_status) 500
+  cf_resp_redirect 302 "/new"
+  assert_eq (cf_resp_status) 302
+  assert ((mem_find (cf_hdrs_buf) (cf_hdrs_len) "Location: /new\n" 15) >= 0)
+
+  // Request metadata parsing: method, URL, path, query params, case-insensitive headers, body
+  meta:ptr u8 = "HEAD\nhttps://ultra.leostera.dev/pkg/a?since=99&limit=20\n/pkg/a\nsince=99&limit=20\nif-none-match: \"etag-1\"\nx-custom: hello\n"
+  mlen = cf_cstr_len meta
+  mp = cf_meta_buf
+  for i in 0..mlen
+    mp[i] = meta[i]
+  end
+  body = cf_alloc 16
+  body[0] = 65
+  body[1] = 66
+  cf_req_set_meta mlen body 2
+  assert_eq (cf_req_is_head) 1
+  assert_eq (cf_req_is_method "HEAD") 1
+  assert_eq (cf_req_is_method "GET") 0
+  assert_eq (cf_req_body_len) 2
+  assert_eq (cf_req_body_ptr) body
+
+  qbuf = ptr_cast(u8, buf_alloc 64)
+  ql1 = cf_req_query_get "since" qbuf 64
+  assert_eq ql1 2
+  assert_eq (cf_path_eq qbuf 0 ql1 "99" 2) 1
+  ql2 = cf_req_query_get "limit" qbuf 64
+  assert_eq ql2 2
+  assert_eq (cf_path_eq qbuf 0 ql2 "20" 2) 1
+  assert_eq (cf_req_query_get "missing" qbuf 64) (-1)
+
+  hbuf = ptr_cast(u8, buf_alloc 64)
+  hl1 = cf_req_header_get "If-None-Match" hbuf 64
+  assert_eq hl1 8
+  assert_eq (cf_path_eq hbuf 0 hl1 "\"etag-1\"" 8) 1
+  assert_eq (cf_req_header_get "X-Missing" hbuf 64) (-1)
+
 test cf_bundle_renders_spec_v1_with_security_defaults
   spec:CfBundleSpec = cf_bundle_spec_new "0f436d2aabf1f872be90b8dd9d5715e6" "ultra-spike-workers-do" "2026-04-01" "ultra.leostera.dev/_spike/workers-do/*" "leostera.dev" "Counter" "COUNTER" "worker.wasm" ".cloudflare/output"
 
@@ -109,14 +190,15 @@ test cf_bundle_renders_spec_v1_with_security_defaults
   wn = cf_bundle_render_worker_config w spec
   assert (wn > 300)
 
-  s = bytes_new 4096
+  s = bytes_new 8192
   sn = cf_bundle_render_shim s spec
-  assert (sn > 2000)
-  assert (sn < 4096)
-  assert ((mem_find (bytes_as_ptr s) sn "act >= 10 && act <= 13" 22) >= 0)
+  assert (sn > 2500)
+  assert (sn < 8192)
+  assert ((mem_find (bytes_as_ptr s) sn "act >= 10 && act <= 14" 22) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "act >= 20 && act <= 24" 22) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "act >= 30 && act <= 33" 22) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "act === 40 || act === 41" 24) >= 0)
+  assert ((mem_find (bytes_as_ptr s) sn "act === 50" 10) >= 0)
   assert ((mem_find (bytes_as_ptr s) sn "extends DurableObject" 21) >= 0)
   assert ((mem_find (bytes_as_ptr w) wn "\"workersDev\": false" 19) >= 0)
   assert ((mem_find (bytes_as_ptr w) wn "\"previewUrls\": false" 20) >= 0)
@@ -145,16 +227,15 @@ test cf_bundle_non_do_worker_omits_do_class
   assert ((mem_find (bytes_as_ptr w) wn "\"workersDev\": false" 19) >= 0)
   assert ((mem_find (bytes_as_ptr w) wn "\"previewUrls\": false" 20) >= 0)
 
-  s = bytes_new 4096
+  s = bytes_new 8192
   sn = cf_bundle_render_shim s spec
-  assert (sn > 1500)
+  assert (sn > 2500)
   assert ((mem_find (bytes_as_ptr s) sn "DurableObject" 13) < 0)
-  assert ((mem_find (bytes_as_ptr s) sn "Number(x.cf_req_buf())" 22) >= 0)
+  assert ((mem_find (bytes_as_ptr s) sn "const ptr = (v) => Number(v);" 29) >= 0)
 
   // Opt-in ptr_i32 drops BigInt Number() conversion on pointer returns
   cf_bundle_set_ptr_i32 spec 1
-  s32 = bytes_new 4096
+  s32 = bytes_new 8192
   sn32 = cf_bundle_render_shim s32 spec
-  assert ((mem_find (bytes_as_ptr s32) sn32 "x.cf_req_buf() >>> 0" 20) >= 0)
-  assert ((mem_find (bytes_as_ptr s32) sn32 "x.cf_resp_buf() >>> 0" 21) >= 0)
-  assert ((mem_find (bytes_as_ptr s32) sn32 "Number(x.cf_req_buf())" 22) < 0)
+  assert ((mem_find (bytes_as_ptr s32) sn32 "const ptr = (v) => v >>> 0;" 27) >= 0)
+  assert ((mem_find (bytes_as_ptr s32) sn32 "const ptr = (v) => Number(v);" 29) < 0)

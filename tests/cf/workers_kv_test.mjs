@@ -118,10 +118,10 @@ async function runMode(ptrI32) {
     assert.equal(rets.cf_req_buf, expRet, `cf_req_buf return type mismatch (expected 0x${expRet.toString(16)})`);
     assert.equal(rets.cf_resp_buf, expRet, `cf_resp_buf return type mismatch (expected 0x${expRet.toString(16)})`);
     if (ptrI32) {
-      assert.match(jsCode, /x\.cf_req_buf\(\) >>> 0/, "ptr-i32 shim must drop Number() on cf_req_buf");
-      assert.doesNotMatch(jsCode, /Number\(x\.cf_req_buf\(\)\)/, "ptr-i32 shim must not wrap cf_req_buf in Number()");
+      assert.match(jsCode, /const ptr = \(v\) => v >>> 0;/, "ptr-i32 shim must use >>> 0 without Number()");
+      assert.doesNotMatch(jsCode, /const ptr = \(v\) => Number\(v\);/, "ptr-i32 shim must not wrap ptr in Number()");
     } else {
-      assert.match(jsCode, /Number\(x\.cf_req_buf\(\)\)/, "default shim must keep Number() on i64 cf_req_buf");
+      assert.match(jsCode, /const ptr = \(v\) => Number\(v\);/, "default shim must use Number() on i64 pointers");
     }
 
     // Boot Miniflare using the exact `env` emitted into worker.config.json (zero hand-written binding config!)
