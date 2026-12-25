@@ -118,6 +118,8 @@ struct UltraEnv
   fn_param_kind: i64
   fn_tbaa_unsafe: i64
   reclaim_cache: i64
+  deny_legacy_ptrs: i64
+  legacy_ptr_count: i64
 end
 
 struct __UComp
@@ -195,6 +197,10 @@ struct __UComp
   cf_nn_snap: i64
   cf_nn_snap_off: i64
   cf_nn_snap_len: i64
+  deny_legacy_ptrs: i64
+  legacy_ptr_count: i64
+  legacy_ptr_report: i64
+  legacy_ptr_files: i64
   fn_tbaa_local: i64
   tbaa_dirty_slots: i64
   had_err: i64
@@ -452,10 +458,108 @@ fn ultra_new () effects(write,alloc)
   u.fn_param_kind = 0
   u.fn_tbaa_unsafe = 0
   u.reclaim_cache = 0
+  u.deny_legacy_ptrs = 0
+  u.legacy_ptr_count = 0
   u.prev_range_done_fns = 0
   u.verify_opt = 0
   u.fn_frame_bytes = vec_new 32
   return u
+
+fn ultra_set_deny_legacy_ptrs (u:UltraEnv, enabled) effects(write)
+  u.deny_legacy_ptrs = if enabled != 0 then 1 else 0 end
+  return 0
+
+fn ultra_legacy_ptr_count (u:UltraEnv) effects(read)
+  return u.legacy_ptr_count
+
+fn ultra_is_legacy_ptr_bid (bid) -> i64 effects(pure)
+  if bid == 3 || bid == 4 || bid == 5 || bid == 12; return 1; end
+  if (bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || (bid >= 200 && bid <= 203); return 1; end
+  return 0
+
+fn __u_append_legacy_ptr_diag (out:bytes, bid) effects(read,write,alloc)
+  bytes_push out "[deny-legacy-ptrs] legacy builtin `"
+  if bid == 3
+    bytes_push out "bytes_ptr` (prefer `bytes_as_ptr b`)"
+  elif bid == 4
+    bytes_push out "bytes_get` (prefer `b[i]`)"
+  elif bid == 5
+    bytes_push out "bytes_set` (prefer `b[i] = v`)"
+  elif bid == 12
+    bytes_push out "vec_ptr` (prefer `vec_as_ptr v`)"
+  elif bid == 31
+    bytes_push out "ptr_read_u8` (prefer `p[i]` on `ptr u8`)"
+  elif bid == 200
+    bytes_push out "ptr_read_u16` (prefer `p[i]` on `ptr u16`)"
+  elif bid == 32
+    bytes_push out "ptr_read_i32` (prefer `p[i]` on `ptr i32`)"
+  elif bid == 201
+    bytes_push out "ptr_read_u32` (prefer `p[i]` on `ptr u32`)"
+  elif bid == 33
+    bytes_push out "ptr_read_i64` (prefer `p[i]` on `ptr i64`)"
+  elif bid == 34
+    bytes_push out "ptr_write_u8` (prefer `p[i] = v` on `ptr u8`)"
+  elif bid == 202
+    bytes_push out "ptr_write_u16` (prefer `p[i] = v` on `ptr u16`)"
+  elif bid == 35
+    bytes_push out "ptr_write_i32` (prefer `p[i] = v` on `ptr i32`)"
+  elif bid == 203
+    bytes_push out "ptr_write_u32` (prefer `p[i] = v` on `ptr u32`)"
+  elif bid == 36
+    bytes_push out "ptr_write_i64` (prefer `p[i] = v` on `ptr i64`)"
+  elif bid == 38
+    bytes_push out "buf_get_u8` (prefer `p[i]` on `ptr u8`)"
+  elif bid == 39
+    bytes_push out "buf_get_u32` (prefer `p[i]` on `ptr u32`)"
+  elif bid == 40
+    bytes_push out "buf_get_i64` (prefer `p[i]` on `ptr i64`)"
+  elif bid == 41
+    bytes_push out "buf_set_u8` (prefer `p[i] = v` on `ptr u8`)"
+  elif bid == 42
+    bytes_push out "buf_set_i32` (prefer `p[i] = v` on `ptr i32`)"
+  elif bid == 43
+    bytes_push out "buf_set_i64` (prefer `p[i] = v` on `ptr i64`)"
+  else
+    bytes_push out "legacy_ptr` (prefer typed `ptr T`)"
+  end
+  return 0
+
+fn __u_record_legacy_ptr (c:__UComp, bid) effects(read,write,alloc)
+  if c.legacy_ptr_report == 0
+    c.legacy_ptr_report = bytes_new 256
+    c.legacy_ptr_files = map_new
+  end
+  rb:bytes = c.legacy_ptr_report
+  fm = c.legacy_ptr_files
+  has_mod = 0
+  if c.cur_mod > 0
+    mpo:vec = c.mod_path_off
+    mpl:vec = c.mod_path_len
+    mlb:vec = c.mod_line_base
+    mpb:bytes = c.mod_paths
+    if c.cur_mod < (vec_len mpo) && mpl[c.cur_mod] > 0
+      fp = (bytes_ptr mpb) + mpo[c.cur_mod]
+      fl = mpl[c.cur_mod]
+      bytes_push rb fp fl
+      bytes_push_u8 rb ':'
+      oln = c.cur_line - mlb[c.cur_mod]
+      if oln < 1; oln = 1; end
+      bytes_push_i64 rb oln
+      bytes_push rb ": "
+      map_set_i64 fm fp fl 1
+      has_mod = 1
+    end
+  end
+  if has_mod == 0
+    bytes_push rb "line "
+    bytes_push_i64 rb c.cur_line
+    bytes_push rb ": "
+    map_set_i64 fm "<input>" 7 1
+  end
+  __u_append_legacy_ptr_diag rb bid
+  bytes_push_u8 rb 10
+  c.legacy_ptr_count = c.legacy_ptr_count + 1
+  return 0
 
 fn ultra_set_verify_opt (u:UltraEnv, enabled) effects(write)
   u.verify_opt = if enabled != 0 then 1 else 0 end
@@ -7782,6 +7886,9 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
     if fb != 0
       bid = fb & 255
       arity = fb >> 8
+      if c.deny_legacy_ptrs != 0 && (ultra_is_legacy_ptr_bid bid) != 0
+        __u_record_legacy_ptr c bid
+      end
       arg_start = pos + 1
       vec_new_vk = 0
       if bid == 10
@@ -17041,9 +17148,12 @@ fn ultra_effect_report (u:UltraEnv, p, n, out:bytes) effects(read,write,alloc,tr
   return 1
 
 fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
-  return __u_compile_mode src_p src_l err_buf 0 0
+  return __u_compile_mode_ex src_p src_l err_buf 0 0 0
 
 fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,write,alloc,trap)
+  return __u_compile_mode_ex src_p src_l err_buf status_p status_l 0
+
+fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) effects(read,write,alloc,trap)
   fib_src = 0
   fiber_headers = vec_new 8
   next_header = 0
@@ -17281,6 +17391,10 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.cf_nn_snap = vec_new 8
   c.cf_nn_snap_off = vec_new 8
   c.cf_nn_snap_len = vec_new 8
+  c.deny_legacy_ptrs = deny_legacy
+  c.legacy_ptr_count = 0
+  c.legacy_ptr_report = 0
+  c.legacy_ptr_files = 0
   c.fn_tbaa_local = vec_new 32
   c.tbaa_dirty_slots = vec_new 32
   c.had_err = 0
@@ -21495,11 +21609,32 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.epoch = u.epoch + 1
   return 1
 
+fn __u_finish_deny_legacy (u:UltraEnv, c:__UComp) -> i64 effects(read,write,alloc)
+  u.legacy_ptr_count = c.legacy_ptr_count
+  if u.deny_legacy_ptrs != 0 && c.legacy_ptr_count > 0
+    eb:bytes = u.err_buf
+    bytes_clear eb
+    if c.legacy_ptr_report != 0
+      rb:bytes = c.legacy_ptr_report
+      bytes_push eb (bytes_ptr rb) (bytes_len rb)
+    end
+    nf = if c.legacy_ptr_files != 0 then (map_len c.legacy_ptr_files) else 1 end
+    bytes_push eb "deny-legacy-ptrs: "
+    bytes_push_i64 eb c.legacy_ptr_count
+    bytes_push eb " legacy pointer builtin occurrence(s) in "
+    bytes_push_i64 eb nf
+    bytes_push eb " file(s)"
+    return 1
+  end
+  return 0
+
 fn ultra_compile_for_check (u:UltraEnv, src_p, src_l) effects(read,write,alloc,trap)
   bytes_clear u.err_buf
-  c:__UComp = __u_compile_raw src_p src_l u.err_buf
+  u.legacy_ptr_count = 0
+  c:__UComp = __u_compile_mode_ex src_p src_l u.err_buf 0 0 u.deny_legacy_ptrs
   if c.model_only != 0; return -1; end
   if c.had_err != 0; return 0; end
+  if (__u_finish_deny_legacy u c) != 0; return 0; end
   ok = __u_activate u c 0
   if ok != 0
     rs = bytes_new (if src_l > 0 then src_l else 16 end)
@@ -21523,8 +21658,12 @@ fn ultra_compile_observed (u:UltraEnv, src_p, src_l, name, len) effects(read,wri
 
 fn __u_compile_into (u:UltraEnv, src_p, src_l, status_p, status_l) effects(read,write,alloc,trap)
   bytes_clear u.err_buf
-  c:__UComp = __u_compile_mode src_p src_l u.err_buf status_p status_l
+  u.legacy_ptr_count = 0
+  c:__UComp = __u_compile_mode_ex src_p src_l u.err_buf status_p status_l u.deny_legacy_ptrs
   if c.had_err != 0
+    return 0
+  end
+  if (__u_finish_deny_legacy u c) != 0
     return 0
   end
   ok = __u_activate u c 0
