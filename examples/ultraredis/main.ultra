@@ -7,28 +7,21 @@
 
 // Partial-write-safe non-blocking write: fast single-syscall path when the socket buffer
 // accepts all bytes; falls back to blocking write loop on partial write or EAGAIN (-2).
-fn write_nb (cfd, ptr, len) -> i64 effects(read,write,alloc,io,trap)
+fn write_nb (cfd, buf_p, len) -> i64 effects(read,write,alloc,io,trap)
   if len <= 0
     return 0
   end
-  w = io_write cfd ptr len
-  if w == len
-    return w
-  end
-  if w == -1
-    return -1
-  end
-  written = if w > 0 then w else 0 end
-  io_set_nonblock cfd 0
+  written = 0
   while written < len
-    w2 = io_write cfd (ptr + written) (len - written)
-    if w2 <= 0
-      io_set_nonblock cfd 1
+    w = io_write cfd (buf_p + written) (len - written)
+    if w > 0
+      written += w
+    elif w == -2
+      continue
+    else
       return -1
     end
-    written += w2
   end
-  io_set_nonblock cfd 1
   written
 
 fn aof_replay (db:RedisDb) -> i64 effects(read,write,alloc,io,trap)
@@ -216,10 +209,10 @@ fn main () effects(read,write,alloc,io,state,trap)
     end
     exit 1
   end
-  actual_port = tcp_port lfd
-  if actual_port < 0
-    io_close lfd
-    io_write 2 "ultraredis: failed to query bound TCP port\n"
+  actual_port = db.port
+  if (net_set_nonblock lfd) != 0
+    _ = tcp_close lfd
+    io_write 2 "ultraredis: failed to set listener non-blocking\n"
     if db.aof_enabled == 0
       INIT_ERROR
     else
@@ -227,9 +220,11 @@ fn main () effects(read,write,alloc,io,state,trap)
     end
     exit 1
   end
-  if io_set_nonblock lfd 1 < 0
-    io_close lfd
-    io_write 2 "ultraredis: failed to set listener non-blocking\n"
+  pfd = net_poll_new
+  if pfd < 0 || (net_poll_add pfd lfd 1) != 0
+    if pfd >= 0; _ = net_poll_close pfd; end
+    _ = tcp_close lfd
+    io_write 2 "ultraredis: failed to create net_poll reactor\n"
     if db.aof_enabled == 0
       INIT_ERROR
     else
@@ -250,14 +245,15 @@ fn main () effects(read,write,alloc,io,state,trap)
   bytes_push_u8 banner '\n'
   io_write 1 banner
 
-  // Concurrent multi-client io_poll state:
+  // Concurrent multi-client net_poll state:
   //   poll_fds[0]    = listening socket lfd (always index 0)
   //   poll_fds[1..]  = active non-blocking client fds
   //   client_bufs[k] = per-client read bytes handle matching poll_fds[k]
   //   free_bufs      = recycled bytes handles from closed clients (bounded memory)
   poll_fds = vec_new 64
   client_bufs = vec_new 64
-  ready_idx = vec_new 64
+  ready_fds = vec_new 64
+  ready_evs = vec_new 64
   free_bufs = vec_new 64
   vec_push poll_fds lfd
   vec_push client_bufs 0
@@ -269,28 +265,30 @@ fn main () effects(read,write,alloc,io,state,trap)
   resp = bytes_new 65536
 
   while db.max_cmds == 0 || db.total_cmds < db.max_cmds
-    nready = io_poll poll_fds ready_idx 1000
+    vec_clear ready_fds
+    vec_clear ready_evs
+    nready = net_poll_wait pfd ready_fds ready_evs 1000
     if nready < 0
       while vec_len poll_fds > 1
         last = vec_len poll_fds - 1
-        io_close poll_fds[last]
+        _ = net_poll_add pfd poll_fds[last] 0
+        _ = tcp_close poll_fds[last]
         vec_trunc poll_fds last
         vec_trunc client_bufs last
       end
       STOP_ERROR
-      io_close lfd
+      _ = net_poll_close pfd
+      _ = tcp_close lfd
       exit 1
     end
     if nready == 0
       continue
     end
-    // Process ready indices in reverse order so O(1) swap-remove on client close
-    // never invalidates any remaining ready index (all remaining indices are < idx).
-    ri = nready - 1
-    while ri >= 0
-      idx = ready_idx[ri]
-      ri -= 1
-      if idx == 0
+    ri = 0
+    while ri < nready
+      rfd = ready_fds[ri]
+      ri += 1
+      if rfd == lfd
         // Accept all queued connections until tcp_accept returns -2 (EAGAIN)
         while 1
           cfd = tcp_accept lfd
@@ -301,15 +299,15 @@ fn main () effects(read,write,alloc,io,state,trap)
             break
           end
           if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
-            io_close cfd
+            _ = tcp_close cfd
             break
           end
           if vec_len poll_fds - 1 >= max_conns
-            io_close cfd
+            _ = tcp_close cfd
             continue
           end
-          if io_set_nonblock cfd 1 < 0
-            io_close cfd
+          if (net_set_nonblock cfd) != 0 || (net_poll_add pfd cfd 1) != 0
+            _ = tcp_close cfd
             continue
           end
           if vec_len free_bufs > 0
@@ -327,6 +325,16 @@ fn main () effects(read,write,alloc,io,state,trap)
         if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
           break
         end
+        idx = -1
+        for k in 1..(vec_len poll_fds)
+          if poll_fds[k] == rfd
+            idx = k
+            break
+          end
+        end
+        if idx < 0
+          continue
+        end
         // Drain all available non-blocking bytes until EAGAIN (-2), EOF (0), or error (-1)
         cfd = poll_fds[idx]
         cbuf = client_bufs[idx]
@@ -340,9 +348,9 @@ fn main () effects(read,write,alloc,io,state,trap)
           if want > 65536
             want = 65536
           end
-          nr = io_read cfd rbuf want
+          nr = tcp_read cfd cbuf want
           if nr > 0
-            bytes_push cbuf rbuf nr
+            continue
           elif nr == -2
             break
           else
@@ -355,7 +363,8 @@ fn main () effects(read,write,alloc,io,state,trap)
           should_close = process_client_buf cfd cbuf db resp tmp_shift max_cmd_buf
         end
         if should_close != 0 || eof_or_err != 0
-          io_close cfd
+          _ = net_poll_add pfd cfd 0
+          _ = tcp_close cfd
           bytes_clear cbuf
           vec_push free_bufs cbuf
           last = vec_len poll_fds - 1
@@ -376,11 +385,13 @@ fn main () effects(read,write,alloc,io,state,trap)
 
   while vec_len poll_fds > 1
     last = vec_len poll_fds - 1
-    io_close poll_fds[last]
+    _ = net_poll_add pfd poll_fds[last] 0
+    _ = tcp_close poll_fds[last]
     vec_trunc poll_fds last
     vec_trunc client_bufs last
     CONN_CLOSE
   end
 
-  io_close lfd
+  _ = net_poll_close pfd
+  _ = tcp_close lfd
   STOP_CLEAN

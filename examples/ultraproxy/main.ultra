@@ -10,29 +10,49 @@
 //   GET /__proxy_stats -> 200 application/json
 //     {"requests":<n>,"errors":<e>,"backends":<b>,"active_conns":<c>}
 
-fn write_nb (fd, ptr, len) -> i64 effects(read,write,alloc,io,trap)
+fn parse_ipv4_be (hp, hl) -> i64 effects(read)
+  if str_eq hp hl "localhost"
+    return 0x7F000001
+  end
+  ip = 0
+  oct = 0
+  parts = 0
+  for i in 0..hl
+    c = ptr_read_u8 hp i
+    if c == '.'
+      ip = (ip << 8) | (oct & 255)
+      oct = 0
+      parts += 1
+    elif c >= '0' && c <= '9'
+      oct = oct * 10 + (c - '0')
+    else
+      return 0x7F000001
+    end
+  end
+  if parts == 3
+    return (ip << 8) | (oct & 255)
+  end
+  0x7F000001
+
+fn write_nb (fd, buf_p, len) -> i64 effects(read,write,alloc,io,trap)
   if len <= 0
     return 0
   end
-  w = io_write fd ptr len
-  if w == len
-    return w
-  end
-  if w > 0 && w < len
-    io_set_nonblock fd 0
-    w2 = io_write fd (ptr + w) (len - w)
-    io_set_nonblock fd 1
-    if w2 < 0
+  written = 0
+  while written < len
+    w = io_write fd (buf_p + written) (len - written)
+    if w > 0
+      written += w
+    elif w == -2
+      continue
+    else
       return -1
     end
-    return w + w2
   end
-  io_set_nonblock fd 0
-  w2 = io_write fd ptr len
-  io_set_nonblock fd 1
-  w2
+  written
 
 fn poll_add (cfg:ProxyCfg, ct:ConnTable, fd, kind, slot) effects(read,write,alloc,io,trap)
+  _ = net_poll_add cfg.pfd fd 1
   pidx = vec_len cfg.poll_fds
   vec_push cfg.poll_fds fd
   vec_push cfg.fd_kind kind
@@ -48,6 +68,8 @@ fn poll_remove (cfg:ProxyCfg, ct:ConnTable, pidx) effects(read,write,alloc,io,tr
   if pidx < 0 || pidx > last
     return
   end
+  rm_fd = vec_get cfg.poll_fds pidx
+  _ = net_poll_add cfg.pfd rm_fd 0
   rm_kind = vec_get cfg.fd_kind pidx
   rm_slot = vec_get cfg.fd_slot pidx
   if rm_kind == 1
@@ -90,9 +112,9 @@ fn detach_upstream (cfg:ProxyCfg, ct:ConnTable, s, pool_reuse) effects(read,writ
       return
     end
   end
-  io_close ufd
+  _ = tcp_close ufd
 
-fn close_slot (cfg:ProxyCfg, ct:ConnTable, s) effects(read,write,alloc,io,trap)
+fn close_slot (cfg:ProxyCfg, ct:ConnTable, s) effects(read,write,alloc,io,state,trap)
   cfd = vec_get ct.cfd s
   if cfd < 0
     return
@@ -105,7 +127,7 @@ fn close_slot (cfg:ProxyCfg, ct:ConnTable, s) effects(read,write,alloc,io,trap)
   if cpidx >= 0
     poll_remove cfg ct cpidx
   end
-  io_close cfd
+  _ = tcp_close cfd
   vec_set ct.cfd s -1
   vec_set ct.state s 0
   vec_set ct.client_eof s 0
@@ -160,7 +182,7 @@ fn send_error (cfd, resp, code, is_head, keep_alive) -> i64 effects(read,write,a
   end
   write_nb cfd (bytes_ptr resp) (bytes_len resp)
 
-fn serve_stats (cfd, cfg:ProxyCfg, is_head, keep_alive) -> i64 effects(read,write,alloc,io,trap)
+fn serve_stats (cfd, cfg:ProxyCfg, is_head, keep_alive) -> i64 effects(read,write,alloc,io,state,trap)
   body = cfg.tmp_shift
   bytes_clear body
   bytes_push body "{\"requests\":"
@@ -264,12 +286,14 @@ fn dispatch_upstream (cfg:ProxyCfg, ct:ConnTable, s) -> i64 effects(read,write,a
     reused = 0
 
     // 1. Try reusing an idle pooled keep-alive connection for backend b
+    probe_b = bytes_new 8
     while vec_len pool > 0
       cand = vec_pop pool
       // Non-blocking probe: idle healthy socket returns -2 (EAGAIN); EOF/err/stale data -> discard
-      probe = io_read cand cfg.rbuf 1
+      bytes_clear probe_b
+      probe = tcp_read cand probe_b 1
       if probe != -2
-        io_close cand
+        _ = tcp_close cand
         continue
       end
       w = write_nb cand fwd_p fwd_l
@@ -278,7 +302,7 @@ fn dispatch_upstream (cfg:ProxyCfg, ct:ConnTable, s) -> i64 effects(read,write,a
         reused = 1
         break
       end
-      io_close cand
+      _ = tcp_close cand
     end
 
     // 2. Otherwise open a fresh TCP connection to backend b
@@ -286,19 +310,20 @@ fn dispatch_upstream (cfg:ProxyCfg, ct:ConnTable, s) -> i64 effects(read,write,a
       hp = vec_get cfg.be_host_p b
       hl = vec_get cfg.be_host_l b
       bport = vec_get cfg.be_port b
-      ufd = tcp_connect hp hl bport
+      ip_be = parse_ipv4_be hp hl
+      ufd = tcp_connect ip_be bport
       if ufd < 0
         vec_set ct.be_tried s (tried + 1)
         continue
       end
-      if io_set_nonblock ufd 1 < 0
-        io_close ufd
+      if (net_set_nonblock ufd) != 0
+        _ = tcp_close ufd
         vec_set ct.be_tried s (tried + 1)
         continue
       end
       w = write_nb ufd fwd_p fwd_l
       if w != fwd_l
-        io_close ufd
+        _ = tcp_close ufd
         vec_set ct.be_tried s (tried + 1)
         continue
       end
@@ -321,7 +346,7 @@ fn dispatch_upstream (cfg:ProxyCfg, ct:ConnTable, s) -> i64 effects(read,write,a
   end
   0
 
-fn try_dispatch_client (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf) effects(read,write,alloc,io,trap)
+fn try_dispatch_client (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf) effects(read,write,alloc,io,state,trap)
   while vec_get ct.state s == 0
     cfd = vec_get ct.cfd s
     if cfd < 0
@@ -560,7 +585,7 @@ fn try_dispatch_client (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf) effects(read
     end
   end
 
-fn forward_upstream_response (cfg:ProxyCfg, ct:ConnTable, s, body_off, body_len, no_body, keep_alive) -> i64 effects(read,write,alloc,io,trap)
+fn forward_upstream_response (cfg:ProxyCfg, ct:ConnTable, s, body_off, body_len, no_body, keep_alive) -> i64 effects(read,write,alloc,io,state,trap)
   cfd = vec_get ct.cfd s
   ubuf = vec_get ct.ubuf s
   up = bytes_ptr ubuf
@@ -638,7 +663,7 @@ fn forward_upstream_response (cfg:ProxyCfg, ct:ConnTable, s, body_off, body_len,
   end
   write_nb cfd (up + body_off) body_len
 
-fn fail_or_retry_upstream (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, increment_tried) effects(read,write,alloc,io,trap)
+fn fail_or_retry_upstream (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, increment_tried) effects(read,write,alloc,io,state,trap)
   detach_upstream cfg ct s 0
   if increment_tried != 0
     vec_set ct.be_tried s ((vec_get ct.be_tried s) + 1)
@@ -662,7 +687,7 @@ fn fail_or_retry_upstream (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, increment
     try_dispatch_client cfg ct s max_req_buf
   end
 
-fn handle_upstream_readable (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, max_resp_buf) effects(read,write,alloc,io,trap)
+fn handle_upstream_readable (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, max_resp_buf) effects(read,write,alloc,io,state,trap)
   ufd = vec_get ct.ufd s
   if ufd < 0
     return
@@ -681,9 +706,9 @@ fn handle_upstream_readable (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, max_res
     if want > 65536
       want = 65536
     end
-    nr = io_read ufd rbuf want
+    nr = tcp_read ufd ubuf want
     if nr > 0
-      bytes_push ubuf rbuf nr
+      continue
     elif nr == -2
       break
     elif nr == 0
@@ -947,16 +972,17 @@ fn main () effects(read,write,alloc,io,state,trap)
     BIND_ERROR
     exit 1
   end
-  actual_port = tcp_port lfd
-  if actual_port < 0
-    io_close lfd
-    io_write 2 "ultraproxy: failed to query bound TCP port\n"
+  actual_port = cfg.listen_port
+  if (net_set_nonblock lfd) != 0
+    _ = tcp_close lfd
+    io_write 2 "ultraproxy: failed to set listener non-blocking\n"
     BIND_ERROR
     exit 1
   end
-  if io_set_nonblock lfd 1 < 0
-    io_close lfd
-    io_write 2 "ultraproxy: failed to set listener non-blocking\n"
+  cfg.pfd = net_poll_new
+  if cfg.pfd < 0
+    _ = tcp_close lfd
+    io_write 2 "ultraproxy: failed to create net_poll reactor\n"
     BIND_ERROR
     exit 1
   end
@@ -977,7 +1003,8 @@ fn main () effects(read,write,alloc,io,state,trap)
   cfg.tmp_shift = bytes_new 4096
   cfg.resp = bytes_new 8192
 
-  ready_idx = vec_new 128
+  ready_fds = vec_new 128
+  ready_evs = vec_new 128
   ev_kind = vec_new 128
   ev_slot = vec_new 128
   ev_fd = vec_new 128
@@ -1040,27 +1067,30 @@ fn main () effects(read,write,alloc,io,state,trap)
   // Register listening socket at poll index 0 (kind=0)
   poll_add cfg ct lfd 0 0
 
-  // Main concurrent io_poll event loop multiplexing listener, clients, and upstreams
+  // Main concurrent net_poll event loop multiplexing listener, clients, and upstreams
   while cfg.max_reqs == 0 || cfg.total_reqs < cfg.max_reqs || cfg.in_flight > 0
-    nready = io_poll cfg.poll_fds ready_idx 1000
+    vec_clear ready_fds
+    vec_clear ready_evs
+    nready = net_poll_wait cfg.pfd ready_fds ready_evs 1000
     if nready < 0
       // Fatal poll error: close all client & upstream sockets
       si = 0
       while si < max_conns
         u_err = vec_get ct.ufd si
         if u_err >= 0
-          io_close u_err
+          _ = tcp_close u_err
           vec_set ct.ufd si -1
         end
         c_err = vec_get ct.cfd si
         if c_err >= 0
-          io_close c_err
+          _ = tcp_close c_err
           vec_set ct.cfd si -1
         end
         si += 1
       end
       STOP_ERROR
-      io_close lfd
+      _ = net_poll_close cfg.pfd
+      _ = tcp_close lfd
       exit 1
     end
     if nready == 0
@@ -1073,15 +1103,25 @@ fn main () effects(read,write,alloc,io,state,trap)
     vec_trunc ev_fd 0
     ri = 0
     while ri < nready
-      pidx = vec_get ready_idx ri
-      vec_push ev_kind (vec_get cfg.fd_kind pidx)
-      vec_push ev_slot (vec_get cfg.fd_slot pidx)
-      vec_push ev_fd (vec_get cfg.poll_fds pidx)
+      rfd = vec_get ready_fds ri
+      pidx = -1
+      for k in 0..(vec_len cfg.poll_fds)
+        if vec_get cfg.poll_fds k == rfd
+          pidx = k
+          break
+        end
+      end
+      if pidx >= 0
+        vec_push ev_kind (vec_get cfg.fd_kind pidx)
+        vec_push ev_slot (vec_get cfg.fd_slot pidx)
+        vec_push ev_fd rfd
+      end
       ri += 1
     end
 
     ei = 0
-    while ei < nready
+    ev_n = vec_len ev_fd
+    while ei < ev_n
       kind = vec_get ev_kind ei
       slot = vec_get ev_slot ei
       efd = vec_get ev_fd ei
@@ -1098,15 +1138,15 @@ fn main () effects(read,write,alloc,io,state,trap)
             break
           end
           if cfg.max_reqs > 0 && cfg.total_reqs >= cfg.max_reqs
-            io_close cfd
+            _ = tcp_close cfd
             break
           end
           if vec_len ct.free_slots == 0
-            io_close cfd
+            _ = tcp_close cfd
             continue
           end
-          if io_set_nonblock cfd 1 < 0
-            io_close cfd
+          if (net_set_nonblock cfd) != 0
+            _ = tcp_close cfd
             continue
           end
           s = vec_pop ct.free_slots
@@ -1143,9 +1183,9 @@ fn main () effects(read,write,alloc,io,state,trap)
           if want > 65536
             want = 65536
           end
-          nr = io_read efd rbuf want
+          nr = tcp_read efd cbuf want
           if nr > 0
-            bytes_push cbuf rbuf nr
+            continue
           elif nr == -2
             break
           elif nr == 0
@@ -1195,10 +1235,11 @@ fn main () effects(read,write,alloc,io,state,trap)
   while bi < cfg.num_backends
     pool = vec_get cfg.be_pool bi
     while vec_len pool > 0
-      io_close (vec_pop pool)
+      _ = tcp_close (vec_pop pool)
     end
     bi += 1
   end
 
-  io_close lfd
+  _ = net_poll_close cfg.pfd
+  _ = tcp_close lfd
   STOP_CLEAN
