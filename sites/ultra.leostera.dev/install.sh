@@ -280,10 +280,21 @@ install_wrapper() {
   tmp_dst="${INSTALL_DIR}/.${name}.tmp.$$"
   q_bin="$(sh_quote "$real_bin")"
   q_lib="$(sh_quote "$lib_dir")"
-  cat > "$tmp_dst" <<EOF
+  if "$real_bin" --default-lib-dir "$lib_dir" --version >/dev/null 2>&1; then
+    cat > "$tmp_dst" <<EOF
 #!/bin/sh
 exec ${q_bin} --default-lib-dir ${q_lib} "\$@"
 EOF
+  else
+    # Backwards-compatible fallback for <= v0.89 binaries that predate --default-lib-dir.
+    cat > "$tmp_dst" <<EOF
+#!/bin/sh
+if [ -z "\${ULTRA_LIB_PATH:-}" ]; then
+  export ULTRA_LIB_PATH=${q_lib}
+fi
+exec ${q_bin} "\$@"
+EOF
+  fi
   chmod 755 "$tmp_dst"
   mv -f "$tmp_dst" "$dst"
 }

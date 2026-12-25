@@ -405,12 +405,10 @@ fi
 step 6 "Deploy site (wrangler deploy) & verify live https://ultra.leostera.dev/metrics.json"
 
 if [[ "$MODE" == "dry-run" ]]; then
-  show_cmd "XDG_CONFIG_HOME=\"\$HOME/.config\" cloudflare auth whoami --profile personal"
-  show_cmd "(cd sites/ultra.leostera.dev && npx --yes wrangler deploy)"
+  show_cmd "XDG_CONFIG_HOME=\"\$HOME/.config\" bash sites/ultra.leostera.dev/deploy.sh personal"
   show_cmd "curl -fsSL https://ultra.leostera.dev/metrics.json | jq -e '.version == \"$TAG\"'"
 else
-  XDG_CONFIG_HOME="$HOME/.config" cloudflare auth whoami --profile personal >/dev/null
-  (cd "$ROOT/sites/ultra.leostera.dev" && npx --yes wrangler deploy)
+  XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}" bash "$ROOT/sites/ultra.leostera.dev/deploy.sh" personal
   LIVE_JSON="$(curl -fsSL "https://ultra.leostera.dev/metrics.json")"
   LIVE_VER="$(printf '%s' "$LIVE_JSON" | jq -r '.version // ""')"
   LIVE_SCORE="$(printf '%s' "$LIVE_JSON" | jq -r '.bench_index.score // ""')"

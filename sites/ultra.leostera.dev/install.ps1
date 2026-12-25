@@ -222,7 +222,13 @@ try {
       if (-not $UseDefaultDiscovery) {
         $stem = [IO.Path]::GetFileNameWithoutExtension($bin)
         $cmdPath = Join-Path $InstallDir "$stem.cmd"
-        $cmdTxt = "@echo off`r`nsetlocal`r`n`"$realDest`" --default-lib-dir `"$InstalledLib`" %*`r`n"
+        & $realDest --default-lib-dir $InstalledLib --version *>$null
+        if ($LASTEXITCODE -eq 0) {
+          $cmdTxt = "@echo off`r`nsetlocal`r`n`"$realDest`" --default-lib-dir `"$InstalledLib`" %*`r`n"
+        } else {
+          # Backwards-compatible fallback for <= v0.89 binaries that predate --default-lib-dir.
+          $cmdTxt = "@echo off`r`nsetlocal`r`nif `"%ULTRA_LIB_PATH%`"==`"`" set `"ULTRA_LIB_PATH=$InstalledLib`"`r`n`"$realDest`" %*`r`n"
+        }
         [IO.File]::WriteAllText($cmdPath, $cmdTxt)
         # Remove any stale direct .exe in InstallDir so PATHEXT resolves the launcher.
         $staleExe = Join-Path $InstallDir $bin
