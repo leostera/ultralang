@@ -4,8 +4,8 @@
 //
 // Provides two verified extraction formats:
 //   1. `UPUL` Canonical Source Capsule (for zero-`cc` Mach-O/ELF & general binaries):
-//      [4B "UPUL"][4B version=1 LE][8B payload_len LE][32B BLAKE3(payload)]
-//      [payload_len B raw UTF-8 .ultra source]
+//      [4B "UPUL"][4B version=1|2 LE][8B payload_len LE][32B BLAKE3(raw_src)]
+//      [payload_len B raw UTF-8 (v1) or raw DEFLATE stream (v2)]
 //      [4B "LUPU"][8B total_capsule_len LE (= 60 + payload_len)]
 //      Supports O(1) trailer lookup when appended at EOF and linear scan when
 //      embedded inside Mach-O `__TEXT/__const` or ELF `.rodata`.
@@ -16,6 +16,7 @@
 //      packed `.ultra` artifacts).
 
 use crypto/blake3
+use encoding/zlib
 use fmt
 
 // XOR-0x5A masked host 16-byte embed sentinel so the literal never appears in `.rodata`.
@@ -183,10 +184,92 @@ fn pull_append_capsule (bin_ptr, bin_len, src_ptr, src_len, out_bytes:bytes) eff
   end
   return bytes_len out_bytes
 
-// Validates a candidate `UPUL` v1 capsule at `cap_off` inside `bin_ptr[0..bin_len]`,
+// Appends a verified `UPUL` v2 (raw DEFLATE) capsule when `src_len >= 256` and
+// compression strictly shrinks the payload, otherwise falls back to `UPUL` v1.
+// Header digest is always BLAKE3(raw_src) so `pull_capsule_hash_hex` is invariant.
+fn __pull_emit_capsule_best (src_ptr, src_len, out_bytes:bytes) effects(read,write,alloc,trap)
+  if out_bytes == 0 || src_len < 0
+    return 0
+  end
+  if src_len > 0 && src_ptr == 0
+    return 0
+  end
+  if src_len < 256
+    return __pull_emit_capsule src_ptr src_len out_bytes
+  end
+
+  comp = bytes_new (src_len >> 1)
+  if (deflate_compress_level src_ptr src_len 1 comp) == 0 || (bytes_len comp) >= src_len
+    return __pull_emit_capsule src_ptr src_len out_bytes
+  end
+
+  clen = bytes_len comp
+  digest = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 digest 0
+  end
+  dp = bytes_ptr digest
+  blake3_hash src_ptr src_len dp
+
+  total_len = 60 + clen
+  for i in 0..4
+    bytes_push_u8 out_bytes ((const_get PULL_UPUL_MASKED i) ^ 0x5A)
+  end
+  __pull_push_u32_le out_bytes 2
+  __pull_push_u64_le out_bytes clen
+  bytes_push out_bytes dp 32
+  if clen > 0
+    bytes_push out_bytes (bytes_ptr comp) clen
+  end
+  for i in 0..4
+    bytes_push_u8 out_bytes ((const_get PULL_LUPU_MASKED i) ^ 0x5A)
+  end
+  __pull_push_u64_le out_bytes total_len
+  return total_len
+
+// Builds the smallest verified `UPUL` capsule (v2 DEFLATE or v1 raw) in `out_bytes`.
+fn pull_pack_capsule_best (src_ptr, src_len, out_bytes:bytes) effects(read,write,alloc,trap)
+  if out_bytes == 0 || src_len < 0
+    return 0
+  end
+  if src_len > 0 && src_ptr == 0
+    return 0
+  end
+  bytes_clear out_bytes
+  return __pull_emit_capsule_best src_ptr src_len out_bytes
+
+// Copies `bin_ptr[0..bin_len]` into `out_bytes` and appends the smallest verified `UPUL` capsule.
+fn pull_append_capsule_best (bin_ptr, bin_len, src_ptr, src_len, out_bytes:bytes) effects(read,write,alloc,trap)
+  if out_bytes == 0 || bin_len < 0 || src_len < 0
+    return 0
+  end
+  if bin_len > 0 && bin_ptr == 0
+    return 0
+  end
+  if src_len > 0 && src_ptr == 0
+    return 0
+  end
+
+  in_place = if bin_len > 0 && bin_ptr == (bytes_ptr out_bytes) && bin_len == (bytes_len out_bytes) then 1 else 0 end
+  if in_place == 0
+    bytes_clear out_bytes
+    if bin_len > 0
+      bytes_push out_bytes bin_ptr bin_len
+    end
+  end
+
+  cap_len = __pull_emit_capsule_best src_ptr src_len out_bytes
+  if cap_len <= 0
+    return 0
+  end
+  return bytes_len out_bytes
+
+// Validates a candidate `UPUL` v1/v2 capsule at `cap_off` inside `bin_ptr[0..bin_len]`,
 // including full 32-byte `std/blake3` cryptographic digest verification.
+// If `out_opt != 0`, writes the verified decoded source directly into `out_opt` to avoid
+// decompressing twice on v2 capsules.
 // Returns 1 if completely valid, 0 otherwise.
-fn __pull_validate_capsule (bin_ptr, bin_len, cap_off) effects(read,write,alloc)
+fn __pull_validate_capsule_ex (bin_ptr, bin_len, cap_off, out_opt:bytes) effects(read,write,alloc)
   if bin_ptr == 0 || cap_off < 0 || bin_len - cap_off < 60
     return 0
   end
@@ -194,7 +277,7 @@ fn __pull_validate_capsule (bin_ptr, bin_len, cap_off) effects(read,write,alloc)
     return 0
   end
   ver = __pull_read_u32_le bin_ptr (cap_off + 4)
-  if ver != 1
+  if ver != 1 && ver != 2
     return 0
   end
 
@@ -215,24 +298,55 @@ fn __pull_validate_capsule (bin_ptr, bin_len, cap_off) effects(read,write,alloc)
     return 0
   end
 
-  // Verify 32-byte pure-UltraLang BLAKE3 integrity digest over payload.
+  // Verify 32-byte pure-UltraLang BLAKE3 integrity digest over raw source.
   actual = bytes_new 32
   for i in 0..32
     bytes_push_u8 actual 0
   end
   ap = bytes_ptr actual
-  blake3_hash (bin_ptr + cap_off + 48) payload_len ap
+  if ver == 1
+    blake3_hash (bin_ptr + cap_off + 48) payload_len ap
+    if (mem_eq ap (bin_ptr + cap_off + 16) 32) == 0
+      return 0
+    end
+    if out_opt != 0
+      bytes_clear out_opt
+      if payload_len > 0
+        bytes_push out_opt (bin_ptr + cap_off + 48) payload_len
+      end
+    end
+    return 1
+  end
+
+  // ver == 2: raw DEFLATE payload -> decompress and verify BLAKE3(decompressed).
+  if payload_len <= 0
+    return 0
+  end
+  dec = bytes_new (payload_len << 2)
+  if (deflate_decompress (bin_ptr + cap_off + 48) payload_len dec) == 0
+    return 0
+  end
+  blake3_hash (bytes_ptr dec) (bytes_len dec) ap
   if (mem_eq ap (bin_ptr + cap_off + 16) 32) == 0
     return 0
   end
+  if out_opt != 0
+    bytes_clear out_opt
+    if (bytes_len dec) > 0
+      bytes_push out_opt (bytes_ptr dec) (bytes_len dec)
+    end
+  end
   return 1
+
+fn __pull_validate_capsule (bin_ptr, bin_len, cap_off) effects(read,write,alloc)
+  return __pull_validate_capsule_ex bin_ptr bin_len cap_off 0
 
 // Locates a verified `UPUL` capsule inside `bin_ptr[0..bin_len]`:
 //   1. Fast O(1) trailer check at EOF (`LUPU` + u64 total_len).
 //   2. Fallback linear scan for capsules embedded inside Mach-O `__TEXT/__const`
 //      or ELF `.rodata` segments.
 // Returns capsule start byte offset (>= 0) on success, or -1 if missing/corrupt.
-fn __pull_find_capsule (bin_ptr, bin_len) effects(read,write,alloc)
+fn __pull_find_capsule_ex (bin_ptr, bin_len, out_opt:bytes) effects(read,write,alloc)
   if bin_ptr == 0 || bin_len < 60
     return -1
   end
@@ -243,7 +357,7 @@ fn __pull_find_capsule (bin_ptr, bin_len) effects(read,write,alloc)
     total_len = __pull_read_u64_le bin_ptr (tr_off + 4)
     if total_len >= 60 && total_len <= bin_len
       cap_off = bin_len - total_len
-      if (__pull_validate_capsule bin_ptr bin_len cap_off) != 0
+      if (__pull_validate_capsule_ex bin_ptr bin_len cap_off out_opt) != 0
         return cap_off
       end
     end
@@ -262,12 +376,15 @@ fn __pull_find_capsule (bin_ptr, bin_len) effects(read,write,alloc)
     if cand + 60 > bin_len
       return -1
     end
-    if (__pull_validate_capsule bin_ptr bin_len cand) != 0
+    if (__pull_validate_capsule_ex bin_ptr bin_len cand out_opt) != 0
       return cand
     end
     pos = cand + 1
   end
   return -1
+
+fn __pull_find_capsule (bin_ptr, bin_len) effects(read,write,alloc)
+  return __pull_find_capsule_ex bin_ptr bin_len 0
 
 // Finds and BLAKE3-verifies a `UPUL` capsule inside `bin_ptr[0..bin_len]`,
 // writing exact canonical `.ultra` source into `out_src_bytes`.
@@ -277,13 +394,10 @@ fn pull_extract_capsule (bin_ptr, bin_len, out_src_bytes:bytes) effects(read,wri
     return 0
   end
   bytes_clear out_src_bytes
-  cap_off = __pull_find_capsule bin_ptr bin_len
+  cap_off = __pull_find_capsule_ex bin_ptr bin_len out_src_bytes
   if cap_off < 0
+    bytes_clear out_src_bytes
     return 0
-  end
-  payload_len = __pull_read_u64_le bin_ptr (cap_off + 8)
-  if payload_len > 0
-    bytes_push out_src_bytes (bin_ptr + cap_off + 48) payload_len
   end
   return 1
 
@@ -695,4 +809,53 @@ test pull_append_capsule_in_place_and_copy
   sz2 = pull_append_capsule (bytes_ptr bin) (bytes_len bin) (bytes_ptr src) (bytes_len src) bin
   assert_eq sz2 sz
   assert (mem_eq (bytes_ptr bin) (bytes_ptr out) sz)
+end
+
+test pull_v2_deflate_capsule_roundtrip_and_tamper
+  // Small source (<256 B) falls back to v1 uncompressed (zero overhead)
+  small = bytes_new 64
+  bytes_push small "fn main () effects(pure)\n  0\nend\n" 33
+  cap_s = bytes_new 128
+  assert_eq (pull_pack_capsule_best (bytes_ptr small) (bytes_len small) cap_s) (60 + 33)
+  assert_eq (__pull_read_u32_le (bytes_ptr cap_s) 4) 1
+
+  // Compressible source (>=256 B) emits v2 raw DEFLATE capsule with BLAKE3(raw_src)
+  big = bytes_new 4096
+  for i in 0..80
+    bytes_push big "fn step (x:i64) -> i64 effects(pure)\n  x + 1\nend\n" 49
+  end
+  blen = bytes_len big
+  cap = bytes_new 4096
+  clen = pull_pack_capsule_best (bytes_ptr big) blen cap
+  assert clen > 60
+  assert clen < (blen / 4)
+  assert_eq (__pull_read_u32_le (bytes_ptr cap) 4) 2
+
+  rec = bytes_new 4096
+  assert_eq (pull_extract_capsule (bytes_ptr cap) clen rec) 1
+  assert_eq (bytes_len rec) blen
+  assert (mem_eq (bytes_ptr rec) (bytes_ptr big) blen)
+
+  got_hex = bytes_new 64
+  assert_eq (pull_capsule_hash_hex (bytes_ptr cap) clen got_hex) 1
+  exp_hex = blake3_bytes_hex big
+  assert (mem_eq (bytes_ptr got_hex) (bytes_ptr exp_hex) 64)
+
+  // Embedded inside binary with prefix + trailing signature bytes
+  wrapped = bytes_new 4096
+  bytes_push wrapped "ELF_HEADER_BYTES" 16
+  assert (pull_append_capsule_best (bytes_ptr wrapped) 16 (bytes_ptr big) blen wrapped) == (16 + clen)
+  for i in 0..32
+    bytes_push_u8 wrapped 0xCC
+  end
+  assert_eq (pull_extract_capsule (bytes_ptr wrapped) (bytes_len wrapped) rec) 1
+  assert_eq (bytes_len rec) blen
+  assert (mem_eq (bytes_ptr rec) (bytes_ptr big) blen)
+
+  // Flip 1 bit inside v2 compressed stream -> must reject cleanly!
+  cap[50] = cap[50] ^ 1
+  assert_eq (pull_extract_capsule (bytes_ptr cap) clen rec) 0
+  assert_eq (bytes_len rec) 0
+  cap[50] = cap[50] ^ 1
+  assert_eq (pull_extract_capsule (bytes_ptr cap) clen rec) 1
 end

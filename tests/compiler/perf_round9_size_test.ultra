@@ -1,0 +1,213 @@
+// Perf Round 9 regression tests:
+//   - UPUL v2 DEFLATE source capsules + non-loadable static-ELF EOF placement
+//   - Dead runtime helper GC across riscv64, macos-x86_64, win-arm64 & wasi
+//   - .rodata string literal deduplication
+//   - Wasm -Oz peepholes (cmp+eqz inversion, identity arithmetic & nop elision)
+//   - Positive-divisor OP_MOD unsigned fast-path (signed edge-case soundness)
+//   - Sound inductive [0, M] upper-bound proof on non-escaping local i64 arrays
+
+use compiler/ir
+use compiler/x86_64
+use compiler/arm64
+use compiler/macos_x86_64
+use compiler/win_arm64
+use compiler/riscv64
+use compiler/wasm
+use binfmt/x86_64
+use binfmt/elf
+use binfmt/riscv64
+use binfmt/wasm
+use std/pull
+
+fn _p9_mod_pos_edge (x:i64, d:i64) -> i64 effects(trap)
+  // d is guaranteed > 0 via loop/branch; x spans negative, 0, <d, ==d, >d
+  v = 2
+  acc = 0
+  while v <= d
+    acc += (x + v) % v
+    v += 1
+  end
+  acc
+end
+
+fn _p9_josephus (vn:i64) -> i64 effects(trap)
+  vi = 2
+  vv = 0
+  while vi <= vn
+    vv = (vv + 7) % vi
+    vi += 1
+  end
+  vv
+end
+
+fn _p9_partition (vn:i64) -> i64 effects(read,write,alloc)
+  tbl = array i64 257
+  tbl[0] = 1
+  vi = 1
+  while vi <= vn
+    tbl[vi] = 0
+    vi += 1
+  end
+  vi = 1
+  while vi <= vn
+    vj = vi
+    while vj <= vn
+      tbl[vj] = (tbl[vj] + tbl[vj - vi]) % 1000003
+      vj += 1
+    end
+    vi += 1
+  end
+  tbl[vn]
+end
+
+fn _p9_neg_store_array (vn:i64) -> i64 effects(read,write,alloc)
+  // Adversarial: negative store MUST invalidate non-negative inductive bound!
+  tbl = array i64 16
+  tbl[0] = 10
+  tbl[1] = -7
+  s = tbl[0] + tbl[1]
+  // (-7 + -7) % 5 == -4 (NOT +1 / bounded positive!)
+  t = tbl[1] + tbl[1]
+  return (s % 5) * 100 + (t % 5)
+end
+
+fn _p9_mutate_escape (a:i64[]) -> i64 effects(write)
+  a[0] = -13
+  0
+end
+
+fn _p9_escaped_array () -> i64 effects(read,write,alloc)
+  // Adversarial: array escapes into callee which writes a negative value!
+  tbl = array i64 8
+  tbl[0] = 3
+  _ = _p9_mutate_escape tbl
+  t = tbl[0] + tbl[0]
+  return t % 5
+end
+
+test perf_round9_empty_dead_helper_gc_and_elf_floor
+  src = "fn main () -> i64 effects(pure)\n  0\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src 40) 1
+
+  e_x64 = ultra_emit_native_x86_64 u
+  e_a64 = ultra_emit_native_arm64_os u 1
+  e_rv  = ultra_emit_native_riscv64 u
+  e_mx  = ultra_emit_macos_x86_64 u
+  e_wa  = ultra_emit_win_arm64 u
+  e_wm  = ultra_emit_native_wasm u
+  e_wi  = ultra_emit_native_wasi u
+
+  assert_eq (elf_validate_x86_64 (bytes_ptr e_x64) (bytes_len e_x64)) 1
+  assert_eq (elf_validate_arm64 (bytes_ptr e_a64) (bytes_len e_a64)) 1
+  assert_eq (elf_validate_riscv64 (bytes_ptr e_rv) (bytes_len e_rv)) 1
+  assert_eq (wasm_validate_basic (bytes_ptr e_wm) (bytes_len e_wm)) 1
+  assert_eq (wasm_validate_basic (bytes_ptr e_wi) (bytes_len e_wi)) 1
+
+  // Tight empty binary size ceilings across all targets (dead-helper GC proof!)
+  assert (bytes_len e_x64) <= 720
+  assert (bytes_len e_a64) <= 720
+  assert (bytes_len e_rv)  <= 900
+  assert (bytes_len e_mx)  <= 17000
+  assert (bytes_len e_wa)  <= 4096
+  assert (bytes_len e_wm)  <= 256
+  assert (bytes_len e_wi)  <= 400
+
+  // UPUL capsule roundtrips cleanly on static Linux ELFs (EOF outside PT_LOAD!)
+  rec = bytes_new 128
+  assert_eq (pull_extract_capsule (bytes_ptr e_x64) (bytes_len e_x64) rec) 1
+  assert_eq (bytes_len rec) 40
+  assert (mem_eq (bytes_ptr rec) src 40)
+  assert_eq (pull_extract_capsule (bytes_ptr e_rv) (bytes_len e_rv) rec) 1
+  assert_eq (bytes_len rec) 40
+end
+
+test perf_round9_upul_v2_and_rodata_string_dedup
+  // Build a source > 1 KiB with 24 duplicate 64-byte string literals!
+  sb = bytes_new 4096
+  bytes_push sb "fn main () -> i64 effects(read,write,io)\n"
+  for i in 0..24
+    bytes_push sb "  io_write 1 \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+  end
+  bytes_push sb "  0\nend\n"
+  slen = bytes_len sb
+
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr sb) slen) 1
+
+  e_x64 = ultra_emit_native_x86_64 u
+  e_a64 = ultra_emit_native_arm64_os u 1
+  e_wm  = ultra_emit_native_wasm u
+  assert_eq (elf_validate_x86_64 (bytes_ptr e_x64) (bytes_len e_x64)) 1
+  assert_eq (elf_validate_arm64 (bytes_ptr e_a64) (bytes_len e_a64)) 1
+  assert_eq (wasm_validate_basic (bytes_ptr e_wm) (bytes_len e_wm)) 1
+
+  // Without string dedup (24*65=1560 B) + without UPUL v2 (~2050 B), binary would exceed 4200 B.
+  // With both, total ELF is well under 2200 B AND PT_LOAD excludes UPUL!
+  assert (bytes_len e_x64) < 2200
+  assert (bytes_len e_a64) < 2200
+  assert (bytes_len e_wm)  < 1200
+
+  // Verify exact UPUL v2 extraction across ELF & Wasm
+  rec = bytes_new 4096
+  assert_eq (pull_extract_capsule (bytes_ptr e_x64) (bytes_len e_x64) rec) 1
+  assert_eq (bytes_len rec) slen
+  assert (mem_eq (bytes_ptr rec) (bytes_ptr sb) slen)
+  assert_eq (pull_extract_capsule (bytes_ptr e_wm) (bytes_len e_wm) rec) 1
+  assert_eq (bytes_len rec) slen
+  assert (mem_eq (bytes_ptr rec) (bytes_ptr sb) slen)
+end
+
+test perf_round9_wasm_oz_peepholes
+  body = bytes_new 64
+  // local.get 0 ; i64.const 0 ; i64.add ; i64.const 1 ; i64.mul ; nop
+  // local.get 1 ; i64.le_s ; i32.eqz
+  wasm_local_get body 0
+  wasm_i64_const body 0
+  wasm_i64_add body
+  wasm_i64_const body 1
+  wasm_i64_mul body
+  bytes_push_u8 body 0x01
+  wasm_local_get body 1
+  wasm_i64_le_s body
+  wasm_i32_eqz body
+
+  opt = bytes_new 64
+  passes = wasm_peephole body opt
+  assert passes >= 1
+  // Result should be just: local.get 0 (2B) ; local.get 1 (2B) ; i64.gt_s (1B = 0x55) = 5 bytes!
+  assert_eq (bytes_len opt) 5
+  assert_eq opt[0] 0x20
+  assert_eq opt[1] 0
+  assert_eq opt[2] 0x20
+  assert_eq opt[3] 1
+  assert_eq opt[4] 0x55
+end
+
+test perf_round9_pos_mod_fastpath_and_local_array_ub_soundness
+  // Positive-divisor OP_MOD fast-path: exact on josephus + negative dividends!
+  assert_eq (_p9_josephus 1) 0
+  assert_eq (_p9_josephus 10) 8
+  assert_eq (_p9_josephus 1000) 403
+  assert_eq (_p9_josephus 200000) 153462
+
+  // Negative dividend with positive divisor: MUST still take signed idiv/sdiv path!
+  // x=-10, d=5: v=2: (-8)%2=0; v=3: (-7)%3=-1; v=4: (-6)%4=-2; v=5: (-5)%5=0 -> sum = -3
+  assert_eq (_p9_mod_pos_edge (-10) 5) (-3)
+  // x=-2, d=5: v=2: 0%2=0; v=3: 1%3=1; v=4: 2%4=2; v=5: 3%5=3 -> sum = 6
+  assert_eq (_p9_mod_pos_edge (-2) 5) 6
+  // x=0, d=5: v=2..5: 2%2 + 3%3 + 4%4 + 5%5 = 0
+  assert_eq (_p9_mod_pos_edge 0 5) 0
+
+  // Inductive local array UB (DM_MODE_BOUNDED_MOD on partition DP)
+  assert_eq (_p9_partition 0) 1
+  assert_eq (_p9_partition 5) 7
+  assert_eq (_p9_partition 10) 42
+  assert_eq (_p9_partition 250) 986098
+
+  // Adversarial fail-closed: negative store & escaping array MUST keep exact signed semantics!
+  // s=3 -> 3%5=3; t=-14 -> (-14)%5=-4 -> 3*100 + (-4) = 296
+  assert_eq (_p9_neg_store_array 1) 296
+  // t=-26 -> (-26)%5 = -1
+  assert_eq (_p9_escaped_array) (-1)
+end

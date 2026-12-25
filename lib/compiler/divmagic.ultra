@@ -340,14 +340,70 @@ fn divmagic_compute_ub (cv:vec, start_pc:i64, n_insns:i64, ar:i64, nl:i64) -> i6
     end
   end
 
+  // Identify pure non-escaping local i64 arrays (`op == 45, bid == 44, argc == 2`,
+  // single-def, never aliased/passed/returned, accessed only by `OP_ARR_GET/SET/LEN`).
+  // Because `array` zero-initializes all elements, Kleene fixed-point over all stores
+  // proves a sound global upper bound `0 <= A[k] <= arr_ub[A]` for every element read.
+  arr_local = array i64 nl_sz
+  arr_ub = array i64 nl_sz
+  arr_ub_next = array i64 nl_sz
+  has_arr_local = 0
+  for ii in 0..n_insns
+    pc = start_pc + (ii << 2)
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    if op == 45 && a == 44 && b == 2 && dst >= ar && dst < nl && def_cnt[dst] == 1
+      arr_local[dst] = 1
+      has_arr_local = 1
+    end
+  end
+  if has_arr_local != 0
+    for ii in 0..n_insns
+      pc = start_pc + (ii << 2)
+      op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+      if op == 45 && a == 44 && b == 2
+        // Defining allocation: dst is the new array (allowed).
+      elif op == 37
+        // OP_ARR_GET dst, arr, idx: only `a` may be the local array.
+        if dst >= 0 && dst < nl; arr_local[dst] = 0; end
+        if b >= 0 && b < nl; arr_local[b] = 0; end
+        if a >= 0 && a < nl && (dst == a || b == a); arr_local[a] = 0; end
+      elif op == 38
+        // OP_ARR_SET arr, idx, val: only `dst` may be the local array.
+        if a >= 0 && a < nl; arr_local[a] = 0; end
+        if b >= 0 && b < nl; arr_local[b] = 0; end
+        if dst >= 0 && dst < nl && (a == dst || b == dst || b < 0 || b >= nl); arr_local[dst] = 0; end
+      elif op == 43
+        // OP_ARR_LEN dst, arr: only `a` may be the local array.
+        if dst >= 0 && dst < nl; arr_local[dst] = 0; end
+        if a >= 0 && a < nl && dst == a; arr_local[a] = 0; end
+      elif op == 1 || op == 29 || op == 45 || op == 46 || op == 31 || op == 34 || op == 36 || op == 60 || op == 61
+        if dst >= 0 && dst < nl; arr_local[dst] = 0; end
+      elif op == 26
+        // JMP: no slot operands
+      elif op == 27 || op == 30 || op == 33
+        if dst >= 0 && dst < nl; arr_local[dst] = 0; end
+      elif op == 28 || op == 32
+        if a >= 0 && a < nl; arr_local[a] = 0; end
+      elif op == 35
+        if dst >= 0 && dst < nl; arr_local[dst] = 0; end
+        if b >= 0 && b < nl; arr_local[b] = 0; end
+      else
+        if dst >= 0 && dst < nl; arr_local[dst] = 0; end
+        if a >= 0 && a < nl; arr_local[a] = 0; end
+        if b >= 0 && b < nl; arr_local[b] = 0; end
+      end
+    end
+  end
+
   // Initialize lattice: un-narrowed args = Top (-1), locals & narrowed params = 0.
   for s in 0..nl
     ub[s] = if s < ar && param_narrow[s] == 0 then (-1) else 0 end
+    arr_ub[s] = if arr_local[s] != 0 then 0 else (-1) end
   end
 
   // Kleene fixed-point iteration with guaranteed widening to Top (-1).
   widening = 0
-  for iter in 0..16
+  for iter in 0..20
     for s in 0..nl
       if s < ar && param_narrow[s] == 0
         ub_next[s] = -1
@@ -355,6 +411,11 @@ fn divmagic_compute_ub (cv:vec, start_pc:i64, n_insns:i64, ar:i64, nl:i64) -> i6
         ub_next[s] = -1
       else
         ub_next[s] = 0
+      end
+      if arr_local[s] == 0 || (widening != 0 && arr_ub[s] < 0)
+        arr_ub_next[s] = -1
+      else
+        arr_ub_next[s] = 0
       end
     end
     bb = 0
@@ -449,6 +510,10 @@ fn divmagic_compute_ub (cv:vec, start_pc:i64, n_insns:i64, ar:i64, nl:i64) -> i6
           if a >= 0 && a < nl && b >= 0 && b < nl && ub[a] >= 0 && ub[b] >= 0
             res = if ub[a] > ub[b] then ub[a] else ub[b] end
           end
+        elif op == 37
+          if has_arr_local != 0 && a >= 0 && a < nl && arr_local[a] != 0
+            res = arr_ub[a]
+          end
         elif op == 39
           res = 255
         elif op == 45
@@ -459,6 +524,9 @@ fn divmagic_compute_ub (cv:vec, start_pc:i64, n_insns:i64, ar:i64, nl:i64) -> i6
           end
         end
         ub_next[dst] = _dm_join_ub ub_next[dst] res
+      elif op == 38 && has_arr_local != 0 && dst >= 0 && dst < nl && arr_local[dst] != 0
+        sv = if b >= 0 && b < nl then ub[b] else (-1) end
+        arr_ub_next[dst] = _dm_join_ub arr_ub_next[dst] sv
       end
 
       // Track per-BB exact constants
@@ -478,11 +546,20 @@ fn divmagic_compute_ub (cv:vec, start_pc:i64, n_insns:i64, ar:i64, nl:i64) -> i6
       if s < ar && param_narrow[s] == 0; continue; end
       if ub_next[s] != ub[s]
         changed = 1
-        if iter >= 6
+        if iter >= 10
           widening = 1
           ub[s] = -1
         else
           ub[s] = ub_next[s]
+        end
+      end
+      if has_arr_local != 0 && arr_local[s] != 0 && arr_ub_next[s] != arr_ub[s]
+        changed = 1
+        if iter >= 10
+          widening = 1
+          arr_ub[s] = -1
+        else
+          arr_ub[s] = arr_ub_next[s]
         end
       end
     end

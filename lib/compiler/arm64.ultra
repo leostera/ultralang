@@ -207,6 +207,7 @@ struct __UNative
   rt_need: i64
   rt_done: i64
   rt_changed: i64
+  str_dedup: i64
 end
 
 fn __na_rt_take (na:__UNative, rid) effects(read,write)
@@ -574,12 +575,21 @@ fn __na_emit_bl (na:__UNative, target_id) // @effects(read,write,alloc)
   return 0
 
 fn __na_add_rostr (na:__UNative, p, l) // @effects(read,write,alloc)
+  if na.str_dedup != 0 && l >= 0
+    prev = map_get_i64 na.str_dedup p l (-1)
+    if prev >= 0
+      return prev
+    end
+  end
   data:bytes = na.data
   off = bytes_len data
   if l > 0
     bytes_push data p l
   end
   bytes_push_u8 data 0
+  if na.str_dedup != 0 && l >= 0
+    map_set_i64 na.str_dedup p l off
+  end
   return off
 
 fn __na_emit_data_addr (na:__UNative, rd, doff) // @effects(read,write,alloc)
@@ -16728,7 +16738,24 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
           rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           if op == 6; arm64_sdiv code dest_reg ra rb; end
           if op == 7
-            if (bc != 0 && vb != 0) || (has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0)
+            b_pos = if (bc != 0 && vb > 0) || (has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0 && is_nonneg[b] != 0) then 1 else 0 end
+            if b_pos != 0
+              // For 1 <= b <= INT64_MAX: unsigned (u64)a < (u64)b iff 0 <= a < b -> a % b == a!
+              if dest_reg != rb
+                if dest_reg != ra; arm64_mov_reg code dest_reg ra; end
+                arm64_subs code 31 dest_reg rb
+                arm64_b_cond code 3 12
+                arm64_sdiv code 11 dest_reg rb
+                arm64_msub code dest_reg 11 rb dest_reg
+              else
+                arm64_mov_reg code 11 ra
+                arm64_subs code 31 11 rb
+                arm64_b_cond code 3 12
+                arm64_sdiv code 10 11 rb
+                arm64_msub code 11 10 rb 11
+                arm64_mov_reg code dest_reg 11
+              end
+            elif (bc != 0 && vb != 0) || (has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0)
               arm64_sdiv code 11 ra rb
               arm64_msub code dest_reg 11 rb ra
             else
@@ -18390,6 +18417,7 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
 
   na.sha256_k_doff = (-1)
 
+  na.str_dedup = map_new
   sd:bytes = u.str_data
   sdp = bytes_ptr sd
   soff:vec = u.str_off
@@ -18397,13 +18425,20 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   sdoff:vec = na.str_doff
   _lim_sc = u.str_count
   for si in 0.._lim_sc
-    vec_push sdoff (bytes_len data)
     so = soff[si]
     sl = slen[si]
-    if sl > 0
-      bytes_push data (sdp + so) sl
+    prev_off = map_get_i64 na.str_dedup (sdp + so) sl (-1)
+    if prev_off >= 0
+      vec_push sdoff prev_off
+    else
+      cur_off = bytes_len data
+      vec_push sdoff cur_off
+      if sl > 0
+        bytes_push data (sdp + so) sl
+      end
+      bytes_push_u8 data 0
+      map_set_i64 na.str_dedup (sdp + so) sl cur_off
     end
-    bytes_push_u8 data 0
   end
 
   if target_os == 0 && (gpu_embed_count_kernels u) > 0
@@ -18727,12 +18762,12 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
     arm64_patch_adrp_add code ffo[fi] ffr[fi] foffs[fff[fi]] text_base_off
   end
 
-  if is_test == 0 && u.raw_src != 0
+  // For macOS Mach-O, embed compressed UPUL v2 capsule in __const before signing;
+  // for Linux ELF, append UPUL v2 at EOF outside PT_LOAD (smaller PT_LOAD + O(1) pull!).
+  has_upul = if is_test == 0 && u.raw_src != 0 && (bytes_len u.raw_src) > 0 then 1 else 0 end
+  if has_upul != 0 && target_os == 0
     rsrc:bytes = u.raw_src
-    rsl = bytes_len rsrc
-    if rsl > 0
-      pull_append_capsule (bytes_ptr data) (bytes_len data) (bytes_ptr rsrc) rsl data
-    end
+    pull_append_capsule_best (bytes_ptr data) (bytes_len data) (bytes_ptr rsrc) (bytes_len rsrc) data
   end
 
   if target_os == 0 && (na.uses_threads != 0 || na.uses_ffi != 0)
@@ -18828,6 +18863,10 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
       elf_build_arm64_exe_notes code data notes exe
     else
       elf_build_arm64_exe code data exe
+    end
+    if has_upul != 0
+      rsrc_s:bytes = u.raw_src
+      pull_append_capsule_best (bytes_ptr exe) (bytes_len exe) (bytes_ptr rsrc_s) (bytes_len rsrc_s) exe
     end
   end
   return exe

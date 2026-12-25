@@ -42,7 +42,68 @@ struct _URv
   fn_addr_fix_off: i64
   fn_addr_fix_fid: i64
   active_alloc_off: i64
+  rt_need: i64
+  rt_done: i64
+  rt_changed: i64
+  str_dedup: i64
 end
+
+fn _rv_rt_take_any (rv:_URv, lo, hi) effects(read,write)
+  if rv.rt_need == 0; return 1; end
+  rn:i64[] = rv.rt_need
+  rd:i64[] = rv.rt_done
+  need_any = 0
+  for i in lo..(hi + 1)
+    if rn[i] != 0 && rd[i] == 0
+      need_any = 1
+      break
+    end
+  end
+  if need_any == 0; return 0; end
+  for i in lo..(hi + 1)
+    rd[i] = 1
+  end
+  rv.rt_changed = 1
+  return 1
+
+fn _rv_rt_take (rv:_URv, rid) effects(read,write)
+  if rv.rt_need == 0; return 1; end
+  rn:i64[] = rv.rt_need
+  rd:i64[] = rv.rt_done
+  if rn[rid] == 0 || rd[rid] != 0; return 0; end
+  rd[rid] = 1
+  rv.rt_changed = 1
+  return 1
+
+fn _rv_rt_scan_calls (rv:_URv, from_idx) effects(read,write)
+  cf:vec = rv.call_fid
+  nc = vec_len cf
+  rn:i64[] = rv.rt_need
+  rd:i64[] = rv.rt_done
+  for i in from_idx..nc
+    tf = cf[i]
+    if tf < 0
+      rid = 0 - tf
+      if rid > 0 && rid < 113 && rn[rid] == 0
+        rn[rid] = 1
+        if rd[rid] == 0; rv.rt_changed = 1; end
+      end
+    end
+  end
+  return nc
+
+fn _rv_ensure_sha256_k (rv:_URv) // @effects(read,write,alloc)
+  if rv.sha256_k_doff < 0
+    data:bytes = rv.data
+    while ((bytes_len data) & 3) != 0
+      bytes_push_u8 data 0
+    end
+    rv.sha256_k_doff = bytes_len data
+    for ki in 0..64
+      _rv_u32_le data (const_get _RV_SHA256_K ki)
+    end
+  end
+  return rv.sha256_k_doff
 
 fn _rv_load_s11 (code:bytes, rd, off) // @effects(read,write,alloc)
   if off >= 0 && off <= 2040
@@ -141,12 +202,21 @@ fn _rv_emit_call (rv:_URv, target_id) // @effects(read,write,alloc)
   return 0
 
 fn _rv_add_rostr (rv:_URv, p, l) // @effects(read,write,alloc)
+  if rv.str_dedup != 0 && l >= 0
+    prev = map_get_i64 rv.str_dedup p l (-1)
+    if prev >= 0
+      return prev
+    end
+  end
   data:bytes = rv.data
   doff = bytes_len data
   if l > 0
     bytes_push data p l
   end
   bytes_push_u8 data 0
+  if rv.str_dedup != 0 && l >= 0
+    map_set_i64 rv.str_dedup p l doff
+  end
   return doff
 
 fn _rv_emit_data_addr (rv:_URv, rd, doff) // @effects(read,write,alloc)
@@ -3986,7 +4056,7 @@ fn _rv_emit_runtime_os (rv:_URv) // @effects(read,write,alloc)
   rv64_lwu code (RV_S5) (RV_S9) 20         // f
   rv64_lwu code (RV_S6) (RV_S9) 24         // g
   rv64_lwu code (RV_S7) (RV_S9) 28         // h
-  _rv_emit_data_addr rv (RV_S8) rv.sha256_k_doff
+  _rv_emit_data_addr rv (RV_S8) (_rv_ensure_sha256_k rv)
   rv64_addi code (RV_T0) (RV_ZERO) 0
   rv64_addi code (RV_T6) (RV_ZERO) 64
   s256_rnd = bytes_len code
@@ -6595,10 +6665,8 @@ fn _rv_emit_native_ex (u:UltraEnv, is_test) // @effects(read,write,alloc,trap)
     end
   end
 
-  rv.sha256_k_doff = bytes_len data
-  for ki in 0..64
-    _rv_u32_le data (const_get _RV_SHA256_K ki)
-  end
+  rv.sha256_k_doff = (-1)
+  rv.str_dedup = map_new
 
   sd:bytes = u.str_data
   sdp = bytes_ptr sd
@@ -6607,13 +6675,20 @@ fn _rv_emit_native_ex (u:UltraEnv, is_test) // @effects(read,write,alloc,trap)
   sdoff:vec = rv.str_doff
   _lim_sc = u.str_count
   for si in 0.._lim_sc
-    vec_push sdoff (bytes_len data)
     so = soff[si]
     sl = slen[si]
-    if sl > 0
-      bytes_push data (sdp + so) sl
+    prev_off = map_get_i64 rv.str_dedup (sdp + so) sl (-1)
+    if prev_off >= 0
+      vec_push sdoff prev_off
+    else
+      cur_off = bytes_len data
+      vec_push sdoff cur_off
+      if sl > 0
+        bytes_push data (sdp + so) sl
+      end
+      bytes_push_u8 data 0
+      map_set_i64 rv.str_dedup (sdp + so) sl cur_off
     end
-    bytes_push_u8 data 0
   end
 
   // 2. Emit Linux RISC-V 64-bit `_start` at code offset 0 (e_entry = 0x400100):
@@ -6771,22 +6846,88 @@ fn _rv_emit_native_ex (u:UltraEnv, is_test) // @effects(read,write,alloc,trap)
     end
   end
 
-  // 4. Emit pure-RV64IM Linux runtime routines.
-  _rv_emit_runtime_core rv
-  _rv_emit_runtime_map rv
-  _rv_emit_runtime_os rv
-  _rv_emit_runtime_net rv
-
-  // 4b. Emit RFD0018 thread stubs (RISC-V 64: spawn->0, join->-1, cpu_count->1).
-  rto[100] = bytes_len code
-  rv64_addi code (RV_A0) (RV_ZERO) 0
-  rv64_ret code
-  rto[101] = bytes_len code
-  rv64_addi code (RV_A0) (RV_ZERO) (-1)
-  rv64_ret code
-  rto[102] = bytes_len code
-  rv64_addi code (RV_A0) (RV_ZERO) 1
-  rv64_ret code
+  // 4. Emit ONLY reachable pure-RV64IM Linux runtime groups via fixed-point GC.
+  rt_need_a = array i64 113
+  rt_done_a = array i64 113
+  rv.rt_need = rt_need_a
+  rv.rt_done = rt_done_a
+  rt_scan_pos = 0
+  rv.rt_changed = 1
+  while rv.rt_changed != 0
+    rv.rt_changed = 0
+    rt_scan_pos = _rv_rt_scan_calls rv rt_scan_pos
+    // Core group: rids 1..31 and 103..112
+    need_core = 0
+    for ci_r in 1..32
+      if rt_need_a[ci_r] != 0 && rt_done_a[ci_r] == 0; need_core = 1; break; end
+    end
+    if need_core == 0
+      for ci_r in 103..113
+        if rt_need_a[ci_r] != 0 && rt_done_a[ci_r] == 0; need_core = 1; break; end
+      end
+    end
+    if need_core != 0
+      for ci_r in 1..32; rt_done_a[ci_r] = 1; end
+      for ci_r in 103..113; rt_done_a[ci_r] = 1; end
+      rv.rt_changed = 1
+      _rv_emit_runtime_core rv
+    end
+    // Map group: rids 32..45, 63, 67..69
+    need_map = 0
+    for mi_r in 32..46
+      if rt_need_a[mi_r] != 0 && rt_done_a[mi_r] == 0; need_map = 1; break; end
+    end
+    if need_map == 0
+      if (rt_need_a[63] != 0 && rt_done_a[63] == 0) || (rt_need_a[67] != 0 && rt_done_a[67] == 0) || (rt_need_a[68] != 0 && rt_done_a[68] == 0) || (rt_need_a[69] != 0 && rt_done_a[69] == 0)
+        need_map = 1
+      end
+    end
+    if need_map != 0
+      for mi_r in 32..46; rt_done_a[mi_r] = 1; end
+      rt_done_a[63] = 1; rt_done_a[67] = 1; rt_done_a[68] = 1; rt_done_a[69] = 1
+      rv.rt_changed = 1
+      _rv_emit_runtime_map rv
+    end
+    // OS group: rids 46..62, 64..66, 70..73, 91, 92
+    need_os = 0
+    for oi_r in 46..63
+      if rt_need_a[oi_r] != 0 && rt_done_a[oi_r] == 0; need_os = 1; break; end
+    end
+    if need_os == 0
+      if (rt_need_a[64] != 0 && rt_done_a[64] == 0) || (rt_need_a[65] != 0 && rt_done_a[65] == 0) || (rt_need_a[66] != 0 && rt_done_a[66] == 0) || (rt_need_a[70] != 0 && rt_done_a[70] == 0) || (rt_need_a[71] != 0 && rt_done_a[71] == 0) || (rt_need_a[72] != 0 && rt_done_a[72] == 0) || (rt_need_a[73] != 0 && rt_done_a[73] == 0) || (rt_need_a[91] != 0 && rt_done_a[91] == 0) || (rt_need_a[92] != 0 && rt_done_a[92] == 0)
+        need_os = 1
+      end
+    end
+    if need_os != 0
+      for oi_r in 46..63; rt_done_a[oi_r] = 1; end
+      rt_done_a[64] = 1; rt_done_a[65] = 1; rt_done_a[66] = 1
+      rt_done_a[70] = 1; rt_done_a[71] = 1; rt_done_a[72] = 1; rt_done_a[73] = 1
+      rt_done_a[91] = 1; rt_done_a[92] = 1
+      rv.rt_changed = 1
+      _rv_emit_runtime_os rv
+    end
+    // Net group: rids 76..86
+    if (_rv_rt_take_any rv 76 86) != 0
+      _rv_emit_runtime_net rv
+    end
+    // RFD0018 thread stubs: rids 100..102
+    if (_rv_rt_take rv 100) != 0
+      rto[100] = bytes_len code
+      rv64_addi code (RV_A0) (RV_ZERO) 0
+      rv64_ret code
+    end
+    if (_rv_rt_take rv 101) != 0
+      rto[101] = bytes_len code
+      rv64_addi code (RV_A0) (RV_ZERO) (-1)
+      rv64_ret code
+    end
+    if (_rv_rt_take rv 102) != 0
+      rto[102] = bytes_len code
+      rv64_addi code (RV_A0) (RV_ZERO) 1
+      rv64_ret code
+    end
+    rt_scan_pos = _rv_rt_scan_calls rv rt_scan_pos
+  end
 
   // 5. Pad `.text` to 16-byte boundary before `.rodata`.
   while ((bytes_len code) & 15) != 0
@@ -6818,14 +6959,9 @@ fn _rv_emit_native_ex (u:UltraEnv, is_test) // @effects(read,write,alloc,trap)
     rv64_patch_auipc_addi code ffo_v[fi] foffs[fff_v[fi]]
   end
 
-  // 8. Embed deterministic BLAKE3-verified `UPUL` source capsule at end of `.rodata`.
-  if is_test == 0 && u.raw_src != 0
-    rsrc:bytes = u.raw_src
-    rsl = bytes_len rsrc
-    if rsl > 0
-      pull_append_capsule (bytes_ptr data) (bytes_len data) (bytes_ptr rsrc) rsl data
-    end
-  end
+  // 8. Build Linux ELF `.note.stapsdt` USDT notes & emit static Linux RISC-V 64-bit ELF64,
+  //    then append UPUL v2/v1 source capsule at EOF outside PT_LOAD (smaller PT_LOAD + O(1) pull!).
+  has_upul = if is_test == 0 && u.raw_src != 0 && (bytes_len u.raw_src) > 0 then 1 else 0 end
 
   // 9. Build Linux ELF `.note.stapsdt` USDT notes & emit static Linux RISC-V 64-bit ELF64.
   notes = bytes_new 128
@@ -6861,6 +6997,10 @@ fn _rv_emit_native_ex (u:UltraEnv, is_test) // @effects(read,write,alloc,trap)
     elf_build_riscv64_exe_notes code data notes exe
   else
     elf_build_riscv64_exe code data exe
+  end
+  if has_upul != 0
+    rsrc_s:bytes = u.raw_src
+    pull_append_capsule_best (bytes_ptr exe) (bytes_len exe) (bytes_ptr rsrc_s) (bytes_len rsrc_s) exe
   end
   return exe
 

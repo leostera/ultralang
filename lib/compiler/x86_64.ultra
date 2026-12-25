@@ -176,6 +176,7 @@ struct __UX64
   uses_cb: i64
   gpu_bundle_doff: i64
   gpu_bundle_len: i64
+  str_dedup: i64
 end
 
 fn __nx_rt_take (nx:__UX64, rid) effects(read,write)
@@ -349,12 +350,21 @@ fn __nx_emit_iat_call (nx:__UX64, imp_slot) // @effects(read,write,alloc)
   return 0
 
 fn __nx_add_rostr (nx:__UX64, p, l) // @effects(read,write,alloc)
+  if nx.str_dedup != 0 && l >= 0
+    prev = map_get_i64 nx.str_dedup p l (-1)
+    if prev >= 0
+      return prev
+    end
+  end
   data:bytes = nx.data
   off = bytes_len data
   if l > 0
     bytes_push data p l
   end
   bytes_push_u8 data 0
+  if nx.str_dedup != 0 && l >= 0
+    map_set_i64 nx.str_dedup p l off
+  end
   return off
 
 fn __nx_emit_heap_trap (code:bytes) // @effects(read,write,alloc)
@@ -16115,25 +16125,40 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
           if b_is_c != 0 && const_val[b] == -1
             if op == 6; x64_neg_r code X64_RAX; else; __nx_zero_reg code X64_RAX; end
           else
-            jz = -1; jm = -1
-            if !(b_is_c != 0 && const_val[b] != 0)
-              if !(has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0)
-                x64_test_rr code X64_RCX X64_RCX; jz = __nx_jcc_rel8 code X64_CC_E
-              end
-              x64_cmp_ri32 code X64_RCX -1; jm = __nx_jcc_rel8 code X64_CC_E
-            end
-            x64_cqo code; x64_idiv_r code X64_RCX
-            if op == 7; x64_mov_rr code X64_RAX X64_RDX; end
-            if jm >= 0
-              jd = __nx_jmp_rel8 code; __nx_patch_rel8 code jm (bytes_len code)
-              if op == 6
-                x64_neg_r code X64_RAX
-                if jz >= 0; j2 = __nx_jmp_rel8 code; __nx_patch_rel8 code jz (bytes_len code); __nx_zero_reg code X64_RAX; __nx_patch_rel8 code j2 (bytes_len code); end
+            b_pos = if (b_is_c != 0 && const_val[b] > 0) || (has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0 && is_nonneg[b] != 0) then 1 else 0 end
+            if b_pos != 0
+              if op == 7
+                // For 1 <= b <= INT64_MAX: unsigned (u64)a < (u64)b iff 0 <= a < b,
+                // in which case a % b == a with zero division cost.
+                x64_cmp_rr code (X64_RAX) (X64_RCX)
+                jb_done = __nx_jcc_rel8 code (X64_CC_B)
+                x64_cqo code; x64_idiv_r code X64_RCX
+                x64_mov_rr code X64_RAX X64_RDX
+                __nx_patch_rel8 code jb_done (bytes_len code)
               else
-                if jz >= 0; __nx_patch_rel8 code jz (bytes_len code); end
-                __nx_zero_reg code X64_RAX
+                x64_cqo code; x64_idiv_r code X64_RCX
               end
-              __nx_patch_rel8 code jd (bytes_len code)
+            else
+              jz = -1; jm = -1
+              if !(b_is_c != 0 && const_val[b] != 0)
+                if !(has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0)
+                  x64_test_rr code X64_RCX X64_RCX; jz = __nx_jcc_rel8 code X64_CC_E
+                end
+                x64_cmp_ri32 code X64_RCX -1; jm = __nx_jcc_rel8 code X64_CC_E
+              end
+              x64_cqo code; x64_idiv_r code X64_RCX
+              if op == 7; x64_mov_rr code X64_RAX X64_RDX; end
+              if jm >= 0
+                jd = __nx_jmp_rel8 code; __nx_patch_rel8 code jm (bytes_len code)
+                if op == 6
+                  x64_neg_r code X64_RAX
+                  if jz >= 0; j2 = __nx_jmp_rel8 code; __nx_patch_rel8 code jz (bytes_len code); __nx_zero_reg code X64_RAX; __nx_patch_rel8 code j2 (bytes_len code); end
+                else
+                  if jz >= 0; __nx_patch_rel8 code jz (bytes_len code); end
+                  __nx_zero_reg code X64_RAX
+                end
+                __nx_patch_rel8 code jd (bytes_len code)
+              end
             end
           end
         end
@@ -17991,6 +18016,7 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
 
   nx.sha256_k_doff = (-1)
 
+  nx.str_dedup = map_new
   sd:bytes = u.str_data
   sdp = bytes_ptr sd
   soff:vec = u.str_off
@@ -17998,13 +18024,20 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   sdoff:vec = nx.str_doff
   _lim_sc = u.str_count
   for si in 0.._lim_sc
-    vec_push sdoff (bytes_len data)
     so = soff[si]
     sl = slen[si]
-    if sl > 0
-      bytes_push data (sdp + so) sl
+    prev_off = map_get_i64 nx.str_dedup (sdp + so) sl (-1)
+    if prev_off >= 0
+      vec_push sdoff prev_off
+    else
+      cur_off = bytes_len data
+      vec_push sdoff cur_off
+      if sl > 0
+        bytes_push data (sdp + so) sl
+      end
+      bytes_push_u8 data 0
+      map_set_i64 nx.str_dedup (sdp + so) sl cur_off
     end
-    bytes_push_u8 data 0
   end
 
   if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX) && (gpu_embed_count_kernels u) > 0
@@ -18329,8 +18362,10 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     return 0
   end
 
-  while ((bytes_len code) & 15) != 0
-    x64_nop code
+  if nx.is_windows != 0 || nx.uses_ffi != 0 || (bytes_len data) > 0
+    while ((bytes_len code) & 15) != 0
+      x64_nop code
+    end
   end
   code_len = bytes_len code
 
@@ -18357,12 +18392,13 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     x64_patch_rel32 code fad[fi] foffs[faf[fi]]
   end
 
-  if is_test == 0 && u.raw_src != 0
+  // For PE & dynamic ELF, embed compressed UPUL v2 capsule in `.rdata`/`.rodata`;
+  // for static Linux ELF, append UPUL v2 at EOF outside PT_LOAD so the kernel never
+  // faults source-capsule pages into process memory (smaller PT_LOAD + O(1) pull!).
+  has_upul = if is_test == 0 && u.raw_src != 0 && (bytes_len u.raw_src) > 0 then 1 else 0 end
+  if has_upul != 0 && (nx.is_windows != 0 || nx.uses_ffi != 0)
     rsrc:bytes = u.raw_src
-    rsl = bytes_len rsrc
-    if rsl > 0
-      pull_append_capsule (bytes_ptr data) (bytes_len data) (bytes_ptr rsrc) rsl data
-    end
+    pull_append_capsule_best (bytes_ptr data) (bytes_len data) (bytes_ptr rsrc) (bytes_len rsrc) data
   end
 
   dd:vec = nx.data_disp
@@ -18456,6 +18492,10 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     elf_build_x86_64_exe_notes code data notes exe
   else
     elf_build_x86_64_exe code data exe
+  end
+  if has_upul != 0
+    rsrc_s:bytes = u.raw_src
+    pull_append_capsule_best (bytes_ptr exe) (bytes_len exe) (bytes_ptr rsrc_s) (bytes_len rsrc_s) exe
   end
   return exe
 
