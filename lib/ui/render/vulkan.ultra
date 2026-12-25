@@ -376,6 +376,7 @@ struct UiVulkanCtx
   // Bounded presentation wait timeout & timeout diagnostics
   present_timeout_ns:   i64
   present_timeouts:     i64
+  device_wedged:        i64
 end
 
 // Sign-extend a 32-bit VkResult returned in a 64-bit FFI register.
@@ -394,6 +395,47 @@ fn ui_vk_set_present_timeout_ns (c:UiVulkanCtx, timeout_ns:i64) -> i64 effects(r
     c.present_timeout_ns = timeout_ns
   end
   return c.present_timeout_ns
+end
+
+// Bounded device idle wait: drains every in-flight ring fence via bounded `vkWaitForFences`
+// (`_VK_TIMEOUT_FENCE_NS`) before calling `vkDeviceWaitIdle`. If any wait/acquire has already
+// timed out (`c.present_timeouts > 0` or `c.device_wedged != 0`), returns `UI_VK_ERR_TIMEOUT`
+// immediately so teardown/eviction can never deadlock on a wedged or headless Session-0 device.
+fn ui_vk_wait_idle_bounded (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0; return UI_VK_ERR_INVALID_ARG; end
+  if c.present_timeouts > 0 || c.device_wedged != 0
+    c.device_wedged = 1
+    return UI_VK_ERR_TIMEOUT
+  end
+  if c.mock_ops != 0; return UI_VK_OK; end
+  if c.device == 0; return UI_VK_OK; end
+  if c.fn_wait_fences != 0 && c.ring_in_flight != 0 && c.ring_fences != 0 && c.scr != 0
+    f_arr = ptr_add (bytes_as_ptr c.scr) 736
+    for ri in 0.._VK_RING_N
+      if c.ring_in_flight[ri] != 0 && c.ring_fences[ri] != 0
+        __uvk_w64 f_arr 0 c.ring_fences[ri]
+        wrc = ui_vk_result_i32 (ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, _VK_TIMEOUT_FENCE_NS))
+        if wrc == _VK_RES_TIMEOUT
+          c.present_timeouts = c.present_timeouts + 1
+          c.device_wedged = 1
+          return UI_VK_ERR_TIMEOUT
+        end
+        if wrc != _VK_RES_SUCCESS
+          c.device_wedged = 1
+          return UI_VK_ERR_RENDER
+        end
+        c.ring_in_flight[ri] = 0
+      end
+    end
+  end
+  if c.fn_dev_wait_idle != 0
+    drc = ui_vk_result_i32 (ffi_call(c.fn_dev_wait_idle, c.device))
+    if drc != _VK_RES_SUCCESS
+      c.device_wedged = 1
+      return UI_VK_ERR_RENDER
+    end
+  end
+  return UI_VK_OK
 end
 
 // --- Low-level LP64 buffer helpers ---
@@ -931,6 +973,7 @@ fn ui_vk_open_with_ops (ops:UiVulkanMockOps) -> UiVulkanCtx effects(read,write,a
   c.mock_ops          = ops
   c.present_timeout_ns = _VK_TIMEOUT_ACQUIRE_NS
   c.present_timeouts   = 0
+  c.device_wedged      = 0
   c.ext_texs          = vec_new 64
   c.desc_sets         = vec_new 8
   return c
@@ -946,6 +989,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   c.h_vk = h
   c.present_timeout_ns = _VK_TIMEOUT_ACQUIRE_NS
   c.present_timeouts   = 0
+  c.device_wedged      = 0
   c.scr           = __uvk_z 1280
   c.scr_bmark     = array i64 512
   c.scr_blist     = array i64 512
@@ -1503,7 +1547,7 @@ fn ui_vk_close (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
     return 0
   end
   if c.device != 0
-    if c.fn_dev_wait_idle != 0; ffi_call(c.fn_dev_wait_idle, c.device); end
+    _ = ui_vk_wait_idle_bounded c
     if c.pool_rt != 0
       for pi in 0.._VK_OFF_POOL_N
         st:UiVulkanBuffer = c.pool_stg[pi]
@@ -1595,8 +1639,8 @@ fn ui_vk_texture_upload (c:UiVulkanCtx, tex_id:i64, pixels_p:ptr? u8, w:i64, h:i
   if c.mock_ops != 0; return UI_VK_OK; end
   old:UiVulkanTexture = c.ext_texs[tex_id]
   if old != 0
-    if c.fn_dev_wait_idle != 0; ffi_call(c.fn_dev_wait_idle, c.device); end
-    for ri in 0.._VK_RING_N; c.ring_in_flight[ri] = 0; end
+    wrc = ui_vk_wait_idle_bounded c
+    if wrc != UI_VK_OK; return wrc; end
     __uvk_tex_destroy c old
     c.ext_texs[tex_id] = 0
   end
@@ -1611,10 +1655,10 @@ fn ui_vk_atlas_upload (c:UiVulkanCtx, pixels_p:ptr? u8, w:i64, h:i64) -> i64 eff
   if c == 0 || pixels_p == 0 || w <= 0 || h <= 0; return UI_VK_ERR_INVALID_ARG; end
   if c.mock_ops != 0; return UI_VK_OK; end
   if c.atlas_tex != 0
-    if c.fn_dev_wait_idle != 0; ffi_call(c.fn_dev_wait_idle, c.device); end
+    wrc = ui_vk_wait_idle_bounded c
+    if wrc != UI_VK_OK; return wrc; end
     for ri in 0.._VK_RING_N
-      c.ring_in_flight[ri] = 0
-      c.ring_atlas_v[ri]   = 0
+      c.ring_atlas_v[ri] = 0
     end
     __uvk_tex_destroy c c.atlas_tex
     c.atlas_tex = 0
@@ -2186,9 +2230,8 @@ fn __uvk_pool_get (c:UiVulkanCtx, w:i64, h:i64) -> i64 effects(read,write,alloc,
   // Wait for any in-flight GPU work before evicting an existing pool slot
   ps = c.pool_next
   c.pool_next = (ps + 1) & 3
-  if c.pool_fb[ps] != 0 && c.fn_dev_wait_idle != 0
-    ffi_call(c.fn_dev_wait_idle, c.device)
-    for ri in 0.._VK_RING_N; c.ring_in_flight[ri] = 0; end
+  if c.pool_fb[ps] != 0
+    if (ui_vk_wait_idle_bounded c) != UI_VK_OK; return -1; end
   end
   old_st:UiVulkanBuffer = c.pool_stg[ps]
   if old_st != 0
@@ -2658,7 +2701,7 @@ fn ui_vk_swapchain_destroy (c:UiVulkanCtx, sw:UiVulkanSwapchain) -> i64 effects(
     sw.swapchain = 0; sw.surface = 0
     return 0
   end
-  if c.fn_dev_wait_idle != 0; ffi_call(c.fn_dev_wait_idle, c.device); end
+  _ = ui_vk_wait_idle_bounded c
   if sw.pipe_quad != 0;   ffi_call(c.fn_destroy_pipe, c.device, sw.pipe_quad, 0); end
   if sw.pipe_tri != 0;    ffi_call(c.fn_destroy_pipe, c.device, sw.pipe_tri, 0); end
   if sw.pipe_stroke != 0; ffi_call(c.fn_destroy_pipe, c.device, sw.pipe_stroke, 0); end
