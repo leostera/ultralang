@@ -6,6 +6,7 @@ use compiler/arm64
 use compiler/artifact
 use std/alloc
 use std/checker
+use std/checker_prove
 use std/scalar_check
 use cli/argv
 use cli/process
@@ -70,6 +71,9 @@ struct NativeCliCommand
   max_cap:i64
   max_param_domain:i64
   strict_exhaustive:i64
+  prove:i64
+  prove_solver:i64
+  emit_smt2:i64
 end
 
 fn native_cli_loader_error (loader:UltracLoader) effects(read,io,trap)
@@ -119,7 +123,7 @@ end
 
 fn native_cli_subcommand_help (kind) effects(read,io,trap)
   if kind == 1
-    io_write 1 "usage: ultra check <path> [--lib-dir <dir>] [--target <t|c99>] [-q|--summary] [--max-states <N>] [--max-cap <N>] [--max-param-domain <N>] [--strict-exhaustive] [--verify-opt] [--verify-ir] [--verify-regalloc] [--stack-budget <N>] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--deny-legacy-ptrs] [--print-layout [Struct]]\n"
+    io_write 1 "usage: ultra check <path> [--lib-dir <dir>] [--target <t|c99>] [-q|--summary] [--max-states <N>] [--max-cap <N>] [--max-param-domain <N>] [--strict-exhaustive] [--prove [--solver <cmd>]] [--emit-smt2 <file>] [--verify-opt] [--verify-ir] [--verify-regalloc] [--stack-budget <N>] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--deny-legacy-ptrs] [--print-layout [Struct]]\n"
   elif kind == 2
     io_write 1 "usage: ultra build <path> [-o <out>] [--target <t|all|metal|ptx|wgsl>] [--target-profile <prof>] [--wasm-exports <f1,f2>] [--wasm-min-pages <N>] [--wasm-max-pages <N>] [--wasm-ptr-i32] [--print-pipeline] [--print-targets] [--strip|--no-capsule] [--verify-opt] [--verify-ir] [--verify-regalloc] [--stack-budget <N>] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--deny-legacy-ptrs] [--lib-dir <dir>]\n"
   elif kind == 3
@@ -185,6 +189,43 @@ fn native_cli_parse_check () effects(read,write,alloc,io,trap)
       cmd.strict_exhaustive = 1
       i += 1
       continue
+    end
+    if (native_cli_arg_is i "--prove" 7) != 0
+      cmd.prove = 1
+      i += 1
+      continue
+    end
+    if (native_cli_arg_is i "--solver" 8) != 0
+      if i + 1 >= (arg_count) || (arg_len (i + 1)) == 0
+        native_cli_usage_error "--solver requires a value" 25
+      end
+      ps:bytes = cmd.prove_solver
+      bytes_clear ps; bytes_push ps (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2; continue
+    end
+    if (arg_len i) >= 9 && (mem_eq (arg_ptr i) "--solver=" 9) != 0
+      if (arg_len i) == 9
+        native_cli_usage_error "--solver requires a value" 25
+      end
+      ps:bytes = cmd.prove_solver
+      bytes_clear ps; bytes_push ps ((arg_ptr i) + 9) ((arg_len i) - 9)
+      i += 1; continue
+    end
+    if (native_cli_arg_is i "--emit-smt2" 11) != 0
+      if i + 1 >= (arg_count) || (arg_len (i + 1)) == 0
+        native_cli_usage_error "--emit-smt2 requires a file path" 32
+      end
+      es:bytes = cmd.emit_smt2
+      bytes_clear es; bytes_push es (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2; continue
+    end
+    if (arg_len i) >= 12 && (mem_eq (arg_ptr i) "--emit-smt2=" 12) != 0
+      if (arg_len i) == 12
+        native_cli_usage_error "--emit-smt2 requires a file path" 32
+      end
+      es:bytes = cmd.emit_smt2
+      bytes_clear es; bytes_push es ((arg_ptr i) + 12) ((arg_len i) - 12)
+      i += 1; continue
     end
     if (native_cli_arg_is i "--max-states" 12) != 0
       if i + 1 >= (arg_count)
@@ -409,6 +450,9 @@ fn native_cli_parse_check () effects(read,write,alloc,io,trap)
   if (bytes_len source) == 0
     native_cli_operation_error "empty source path" 17
   end
+  if (bytes_len cmd.prove_solver) > 0 && cmd.prove == 0
+    native_cli_usage_error "--solver requires --prove" 25
+  end
   return cmd
 end
 
@@ -445,10 +489,13 @@ fn native_cli_command_new (kind) effects(read,write,alloc,io)
   cmd.pkg_offline = 1
   cmd.pkg_frozen = 0
   cmd.pkg_vendor = 0
-  cmd.max_states = 4096
+  cmd.max_states = 0
   cmd.max_cap = 0
   cmd.max_param_domain = 0
   cmd.strict_exhaustive = 0
+  cmd.prove = 0
+  cmd.prove_solver = bytes_new 16
+  cmd.emit_smt2 = bytes_new 64
   return cmd
 end
 
@@ -1467,6 +1514,41 @@ fn native_cli_main () effects(read,write,alloc,io,net,state,trap)
   project = bytes_new 4096
   if (uc_load_target loader (bytes_as_ptr source) (bytes_len source) project) == 0
     native_cli_loader_error loader
+  end
+  if kind == 1 && (cmd.prove != 0 || (bytes_len cmd.emit_smt2) > 0)
+    merged_p:bytes = loader.merged
+    if (bytes_len cmd.emit_smt2) > 0
+      smt = bytes_new 4096
+      perr = bytes_new 128
+      if (checker_prove_emit_smt2 merged_p smt perr) == 0
+        io_write 2 "ultra-native: prove error: "
+        io_write 2 (bytes_as_ptr perr) (bytes_len perr)
+        io_write 2 "\n"
+        exit 1
+      end
+      es_out:bytes = cmd.emit_smt2
+      if (file_write (bytes_as_ptr es_out) (bytes_len es_out) (bytes_as_ptr smt) (bytes_len smt)) != 0
+        native_cli_operation_error "cannot write --emit-smt2 file" 29
+      end
+      if cmd.prove == 0
+        ebuf = bytes_new 128
+        fmt_into2 ebuf "emitted {} bytes to {b}\n" (bytes_len smt) es_out
+        io_write 1 (bytes_as_ptr ebuf) (bytes_len ebuf)
+        return 0
+      end
+    end
+    solver_p:bytes = cmd.prove_solver
+    if (bytes_len solver_p) == 0
+      bytes_push solver_p "z3"
+    end
+    bfs_budget = if cmd.max_states > 0 then cmd.max_states else 50000 end
+    pres:ProveResult = checker_prove_run merged_p solver_p bfs_budget
+    prep:bytes = checker_prove_format_report pres
+    io_write 1 (bytes_as_ptr prep) (bytes_len prep)
+    if pres.status == PROVE_OK
+      return 0
+    end
+    exit 1
   end
   u:UltraEnv = ultra_new
   if cmd.deny_legacy_ptrs != 0
