@@ -1500,12 +1500,19 @@ fn __uvra_arm64_decode_insn (code:bytes, pos, lim, out:i64[]) -> i64 effects(rea
   else
     rn = (w >> 5) & 31
     rd = w & 31
-    // Detect SP adjustment (e.g. inline early epilogue `add sp, sp, #imm` or post-index `ldp ..., [sp], #imm`).
+    // Detect SP adjustment with exact signed delta (inline early epilogue `add sp, sp, #imm`,
+    // temporary sub-frame `sub sp, sp, #imm` e.g. ffi_call_fp, pre/post-index `stp`/`ldp`).
     if ((w & 0xFF800000) == 0x91000000 || (w & 0xFF800000) == 0xD1000000) && rd == 31 && rn == 31
+      simm = (w >> 10) & 0xFFF
+      if ((w >> 22) & 1) != 0; simm = simm << 12; end
       mkind = 4
-    elif (w & 0xFFC00000) == 0xA8C00000 && rn == 31
-      // LDP post-index [sp], #imm (epilogue restore)
+      moff = if (w & 0xFF800000) == 0x91000000 then simm else (0 - simm) end
+    elif ((w & 0xFFC00000) == 0xA8C00000 || (w & 0xFFC00000) == 0xA9800000) && rn == 31
+      // LDP post-index [sp], #simm7*8 or STP pre-index [sp, #simm7*8]!
+      imm7 = (w >> 15) & 127
+      if imm7 >= 64; imm7 -= 128; end
       mkind = 4
+      moff = imm7 << 3
     elif (w & 0xFFC00000) == 0xF9400000 || (w & 0xFFC00000) == 0xFD400000
       // LDR Xt/Dt, [Xn, #uimm12*8]
       uoff = ((w >> 10) & 0xFFF) << 3
@@ -1735,21 +1742,49 @@ fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, 
     end
   end
 
-  // Reachability BFS from bb 0 (dead/unreachable blocks don't poison intersections).
+  // Reachability BFS + exact inter-block SP-delta tracking from bb 0.
+  // Tracks temporary ARM64 sub-frames (e.g. ffi_call_fp `sub sp, sp, #80` ... `add sp, sp, #80`)
+  // across internal branches and fails closed on unbalanced SP merges.
   reach = array i64 n_bb
   mem_set reach 0 (n_bb << 3)
+  sp_delta_in = array i64 n_bb
+  mem_set sp_delta_in 0 (n_bb << 3)
   bfs_q = array i64 n_bb
   qh = 0; qt = 0
   reach[0] = 1
+  sp_delta_in[0] = 0
   bfs_q[qt] = 0; qt += 1
   while qh < qt
     u_b = bfs_q[qh]; qh += 1
+    d_out = sp_delta_in[u_b]
+    if arch == (TD_ARCH_ARM64)
+      bs_u = bb_start[u_b]
+      be_u = bb_end[u_b]
+      for i_u in bs_u..be_u
+        if ins_mk[i_u] == 4
+          d_out += ins_moff[i_u]
+        end
+      end
+    end
     e = s_head[u_b]
     while e >= 0
       v_b = s_to[e]
       if reach[v_b] == 0
         reach[v_b] = 1
+        sp_delta_in[v_b] = d_out
         bfs_q[qt] = v_b; qt += 1
+      elif arch == (TD_ARCH_ARM64) && sp_delta_in[v_b] != d_out
+        eb:bytes = u.err_buf
+        bytes_clear eb
+        bytes_push eb "verify-regalloc [arm64] fn "
+        __uvra_push_fn_name u fid eb
+        bytes_push eb ": unbalanced SP delta across CFG merge ("
+        bytes_push_i64 eb sp_delta_in[v_b]
+        bytes_push eb " vs "
+        bytes_push_i64 eb d_out
+        bytes_push eb ") at code+"
+        bytes_push_i64 eb (ins_off[bb_start[v_b]] - body_start)
+        return 1
       end
       e = s_nxt[e]
     end
@@ -1758,16 +1793,16 @@ fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, 
   // Pass 3: Illegal frame-offset loads (catches [rbp+0], [rbp+8], [rsp+0], [x29+0], [sp < out_args]).
   for bi in 0..n_bb
     if reach[bi] == 0; continue; end
-    sp_shifted = 0
+    cur_sp = sp_delta_in[bi]
     bs = bb_start[bi]
     be = bb_end[bi]
     for i in bs..be
       mk = ins_mk[i]
       if mk == 4
-        sp_shifted = 1
+        cur_sp += ins_moff[i]
         continue
       end
-      if sp_shifted != 0; continue; end
+      if arch == (TD_ARCH_ARM64) && cur_sp > 0; continue; end
       if mk == 1 || mk == 3
         mo = ins_moff[i]
         if arch == (TD_ARCH_X86_64)
@@ -1795,7 +1830,7 @@ fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, 
             end
           end
         else
-          // ARM64
+          // ARM64: translate [sp + mo] to effective offset relative to entry SP.
           if mo == (-999999)
             eb:bytes = u.err_buf
             bytes_clear eb
@@ -1805,13 +1840,14 @@ fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, 
             bytes_push_i64 eb (ins_off[i] - body_start)
             return 1
           end
-          if mo >= 0 && mo < k_saved_or_out_args
+          eff_mo = mo + cur_sp
+          if eff_mo >= 0 && eff_mo < k_saved_or_out_args
             eb:bytes = u.err_buf
             bytes_clear eb
             bytes_push eb "verify-regalloc [arm64] fn "
             __uvra_push_fn_name u fid eb
             bytes_push eb ": illegal frame load from [sp+"
-            bytes_push_i64 eb mo
+            bytes_push_i64 eb eff_mo
             bytes_push eb "] in outgoing-arg zone (< out_args="
             bytes_push_i64 eb k_saved_or_out_args
             bytes_push eb ") at code+"
@@ -1840,16 +1876,16 @@ fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, 
   // Compute bb_gen[bi] (all spill slots stored inside block bi).
   for bi in 0..n_bb
     if reach[bi] == 0; continue; end
-    sp_shifted = 0
+    cur_sp = sp_delta_in[bi]
     bs = bb_start[bi]
     be = bb_end[bi]
     base = bi * nwords
     for i in bs..be
       mk = ins_mk[i]
-      if mk == 4; sp_shifted = 1; continue; end
-      if sp_shifted != 0; continue; end
+      if mk == 4; cur_sp += ins_moff[i]; continue; end
+      if arch == (TD_ARCH_ARM64) && cur_sp > 0; continue; end
       if mk == 2 || mk == 3
-        mo = ins_moff[i]
+        mo = if arch == (TD_ARCH_ARM64) then (ins_moff[i] + cur_sp) else ins_moff[i] end
         msz = ins_msz[i]
         sp_idx = if arch == (TD_ARCH_ARM64) then (if mo >= k_saved_or_out_args && ((mo - k_saved_or_out_args) & 7) == 0 then ((mo - k_saved_or_out_args) >> 3) else (-1) end) else (if need_fp != 0 then (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - k_saved_or_out_args - 1) else (-1) end) else (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - 1) else (-1) end) end) end
         if sp_idx >= 0 && sp_idx < n_spill
@@ -1941,15 +1977,15 @@ fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, 
     if reach[bi] == 0; continue; end
     base = bi * nwords
     for w in 0..nwords; cur[w] = avail_in[base + w]; end
-    sp_shifted = 0
+    cur_sp = sp_delta_in[bi]
     bs = bb_start[bi]
     be = bb_end[bi]
     for i in bs..be
       mk = ins_mk[i]
-      if mk == 4; sp_shifted = 1; continue; end
-      if sp_shifted != 0; continue; end
+      if mk == 4; cur_sp += ins_moff[i]; continue; end
+      if arch == (TD_ARCH_ARM64) && cur_sp > 0; continue; end
       if mk == 1 || mk == 3
-        mo = ins_moff[i]
+        mo = if arch == (TD_ARCH_ARM64) then (ins_moff[i] + cur_sp) else ins_moff[i] end
         sp_idx = if arch == (TD_ARCH_ARM64) then (if mo >= k_saved_or_out_args && ((mo - k_saved_or_out_args) & 7) == 0 then ((mo - k_saved_or_out_args) >> 3) else (-1) end) else (if need_fp != 0 then (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - k_saved_or_out_args - 1) else (-1) end) else (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - 1) else (-1) end) end) end
         if sp_idx >= 0 && sp_idx < n_spill
           if (cur[sp_idx >> 6] & (1 << (sp_idx & 63))) == 0
@@ -1970,7 +2006,7 @@ fn ultra_verify_frame_defassign (u:UltraEnv, fid, arch, code:bytes, body_start, 
         end
       end
       if mk == 2 || mk == 3
-        mo = ins_moff[i]
+        mo = if arch == (TD_ARCH_ARM64) then (ins_moff[i] + cur_sp) else ins_moff[i] end
         msz = ins_msz[i]
         sp_idx = if arch == (TD_ARCH_ARM64) then (if mo >= k_saved_or_out_args && ((mo - k_saved_or_out_args) & 7) == 0 then ((mo - k_saved_or_out_args) >> 3) else (-1) end) else (if need_fp != 0 then (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - k_saved_or_out_args - 1) else (-1) end) else (if mo < 0 && ((0 - mo) & 7) == 0 then (((0 - mo) >> 3) - 1) else (-1) end) end) end
         if sp_idx >= 0 && sp_idx < n_spill
