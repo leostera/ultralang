@@ -4,9 +4,9 @@
 use compiler/loader
 use compiler/std_pin
 use crypto/sha256
-use net/resolver
+use net/http1
+use net/tls13
 use std/json
-use web/http/chunked
 
 // Exit codes per RFD0039 §3.10:
 const PKG_EXIT_OK        = 0
@@ -169,275 +169,124 @@ fn pkg_parse_url (up, ul) -> PkgUrl effects(read,write,alloc)
   return r
 end
 
-fn _pkg_ci_prefix (p, l, lit_p, lit_l) -> i64 effects(read)
-  if l < lit_l; return 0; end
-  return if (mem_cmp_ci p lit_l lit_p lit_l) == 0 then 1 else 0 end
-end
-
-fn _pkg_trim_ws_slice (p, l, out:bytes) effects(read,write,alloc)
-  bytes_clear out
-  u = ptr_cast(u8, p)
-  s = 0
-  e = l
-  while s < e && (u[s] == ' ' || u[s] == '\t' || u[s] == '\r' || u[s] == '\n')
-    s += 1
+// Obtain current wall-clock Unix epoch seconds for strict X.509 certificate validity checks
+// (macOS/Linux `time(NULL)`, Windows `_time64(NULL)`, fallback 2026-12-25 epoch floor).
+fn _pkg_now_unix () -> i64 effects(read,write,alloc,io)
+  tgt = native_image_target
+  h = 0
+  fp = 0
+  if tgt == 0 || tgt == 1
+    h = dl_open("/usr/lib/libSystem.B.dylib")
+    if h != 0; fp = dl_sym(h, "time"); end
+  elif tgt == 2 || tgt == 3 || tgt == 4
+    h = dl_open("libc.so.6")
+    if h != 0; fp = dl_sym(h, "time"); end
+  elif tgt == 5 || tgt == 6
+    h = dl_open("ucrtbase.dll")
+    if h == 0; h = dl_open("msvcrt.dll"); end
+    if h != 0; fp = dl_sym(h, "_time64"); end
   end
-  while e > s && (u[e - 1] == ' ' || u[e - 1] == '\t' || u[e - 1] == '\r' || u[e - 1] == '\n')
-    e -= 1
-  end
-  if e > s
-    bytes_push out (p + s) (e - s)
-  end
-  return 0
-end
-
-// Single-shot pure-Ultra HTTP/1.1 or file:// GET with bounded redirects (<=5) and 16 MiB cap.
-// Transport seam: HTTPS delegates to pure-Ultra TLS 1.3 once lib/net/tls13 lands on main.
-fn _pkg_parse_ipv4 (hp: ptr u8, hl) -> i64 effects(read)
-  if (str_eq hp hl "localhost") != 0
-    return 0x7F000001
-  end
-  if hl < 7 || hl > 15; return -1; end
-  ip = 0
-  oct = 0
-  digits = 0
-  parts = 0
-  for i in 0..hl
-    c = hp[i]
-    if c == '.'
-      if digits == 0 || oct > 255; return -1; end
-      ip = (ip << 8) | oct
-      oct = 0
-      digits = 0
-      parts += 1
-    elif c >= '0' && c <= '9'
-      oct = oct * 10 + (c - '0')
-      digits += 1
-      if digits > 3 || oct > 255; return -1; end
-    else
-      return -1
+  if fp != 0
+    t = ffi_call(fp, 0)
+    if t > 1700000000
+      return t
     end
   end
-  if parts != 3 || digits == 0 || oct > 255
-    return -1
-  end
-  return (ip << 8) | oct
+  return 1798156800
 end
 
-// Returns 1 if HTTP response received (status in out_status[0], body in out_body), 0 on transport error.
-fn pkg_http_get (url_p, url_l, _ca_p, _ca_l, out_body:bytes, out_status:i64[], out_err:bytes) -> i64 effects(read,write,alloc,io,trap)
+// Returns 1 if HTTP/HTTPS/file response received (status in out_status[0], body in out_body), 0 on transport error.
+// Optionally populates `out_hdr_h1` (X-Ultra-Dirhash) and `out_hdr_sha` (X-Ultra-Sha256) when non-zero.
+// Uses pure-Ultra `lib/net/http1` -> `lib/net/tls13` (TLS 1.3 + WebPKI/--ca-bundle) + `lib/net/win_tcp` (dual-stack IPv4/IPv6 + WinSock2).
+fn pkg_http_get_ex (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], out_hdr_h1:bytes, out_hdr_sha:bytes, out_err:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
   bytes_clear out_body
   bytes_clear out_err
+  if out_hdr_h1 != 0; bytes_clear out_hdr_h1; end
+  if out_hdr_sha != 0; bytes_clear out_hdr_sha; end
   out_status[0] = 0
-  cur_url = bytes_new (url_l + 16)
-  bytes_push cur_url url_p url_l
-  prev_https = 0
 
-  for hop in 0..6
-    u:PkgUrl = pkg_parse_url (bytes_as_ptr cur_url) (bytes_len cur_url)
-    if u.scheme == 0
-      bytes_push out_err "invalid URL: " 13
-      bytes_push out_err (bytes_as_ptr cur_url) (bytes_len cur_url)
-      return 0
-    end
-    if u.scheme == 3
-      raw = file_read (bytes_as_ptr u.path) (bytes_len u.path)
-      if raw == 0
-        out_status[0] = 404
-        return 1
-      end
-      if (bytes_len raw) > PKG_MAX_TGZ_BYTES
-        bytes_push out_err "file exceeds 16 MiB archive limit" 33
-        return 0
-      end
-      bytes_push out_body (bytes_as_ptr raw) (bytes_len raw)
-      out_status[0] = 200
+  u:PkgUrl = pkg_parse_url url_p url_l
+  if u.scheme == 0
+    bytes_push out_err "invalid URL: " 13
+    bytes_push out_err url_p url_l
+    return 0
+  end
+  if u.scheme == 3
+    raw = file_read (bytes_as_ptr u.path) (bytes_len u.path)
+    if raw == 0
+      out_status[0] = 404
       return 1
     end
-    if u.scheme == 1 && prev_https != 0
-      bytes_push out_err "refusing insecure redirect from https:// to http://" 51
+    if (bytes_len raw) > PKG_MAX_TGZ_BYTES
+      bytes_push out_err "file exceeds 16 MiB archive limit" 33
       return 0
     end
-    if u.scheme == 2
-      prev_https = 1
-      // Transport seam for pure-Ultra TLS 1.3 client (`lib/net/tls13.ultra`, T3).
-      bytes_push out_err "HTTPS TLS 1.3 client not yet linked in this build; use --proxy http://127.0.0.1:<port>/pkg, file://<dir>, or --archive <std.tar.gz>" 131
-      return 0
-    end
-
-    // Plain HTTP/1.1 GET over tcp_connect (IPv4 literal, /etc/hosts, or DNS via lib/net/resolver)
-    hp = bytes_as_ptr u.host
-    hl = bytes_len u.host
-    ip_be = _pkg_parse_ipv4 hp hl
-    if ip_be < 0
-      ip_out = array i64 1
-      if (resolve_ipv4 u.host ip_out) == 0
-        ip_be = ip_out[0]
-      else
-        bytes_push out_err "cannot resolve host: " 21
-        bytes_push out_err hp hl
-        return 0
-      end
-    end
-    port = u.port
-    fd = tcp_connect ip_be port
-    if fd < 0
-      bytes_push out_err "cannot connect to " 18
-      bytes_push out_err hp hl
-      bytes_push_u8 out_err ':'
-      bytes_push_i64 out_err port
-      return 0
-    end
-    req = bytes_new 512
-    bytes_push req "GET " 4
-    bytes_push req (bytes_as_ptr u.path) (bytes_len u.path)
-    bytes_push req " HTTP/1.1\r\nHost: " 17
-    bytes_push req hp hl
-    if u.port != 80
-      bytes_push_u8 req ':'
-      bytes_push_i64 req u.port
-    end
-    sver = bytes_new 16
-    ultra_std_version_push sver
-    bytes_push req "\r\nUser-Agent: ultra/" 20
-    bytes_push req (bytes_as_ptr sver) (bytes_len sver)
-    bytes_push req "\r\nAccept: */*\r\nConnection: close\r\n\r\n" 36
-    wrc = io_write fd (bytes_as_ptr req) (bytes_len req)
-    if wrc < 0
-      _ = io_close fd
-      bytes_push out_err "HTTP write failed" 17
-      return 0
-    end
-
-    resp = bytes_new 16384
-    chunk = buf_alloc 16384
-    while 1 == 1
-      n = io_read fd chunk 16384
-      if n == 0
-        break
-      end
-      if n < 0
-        if n == -2
-          continue
-        end
-        _ = io_close fd
-        bytes_push out_err "HTTP read failed" 16
-        return 0
-      end
-      if (bytes_len resp) + n > PKG_MAX_TGZ_BYTES + 65536
-        _ = io_close fd
-        bytes_push out_err "HTTP response exceeds 16 MiB limit" 34
-        return 0
-      end
-      bytes_push resp chunk n
-    end
-    _ = io_close fd
-
-    rp = bytes_as_ptr resp
-    rl = bytes_len resp
-    hdr_end = mem_find rp rl "\r\n\r\n" 4
-    if hdr_end < 0
-      bytes_push out_err "malformed HTTP response (missing header terminator)" 51
-      return 0
-    end
-    // Parse status line: HTTP/1.x NNN ...
-    sp1 = mem_find_u8 rp hdr_end ' '
-    if sp1 < 0 || sp1 + 4 > hdr_end
-      bytes_push out_err "malformed HTTP status line" 26
-      return 0
-    end
-    st_code = 0
-    rpu = ptr_cast(u8, rp)
-    for di in 0..3
-      c = rpu[sp1 + 1 + di]
-      if c < '0' || c > '9'
-        bytes_push out_err "invalid HTTP status code" 24
-        return 0
-      end
-      st_code = st_code * 10 + (c - '0')
-    end
-    out_status[0] = st_code
-
-    // Parse headers
-    is_chunked = 0
-    loc = bytes_new 256
-    ls = 0
-    first_line = 1
-    while ls < hdr_end
-      le = ls
-      while le < hdr_end && rpu[le] != '\n'
-        le += 1
-      end
-      ll = le - ls
-      if ll > 0 && rpu[ls + ll - 1] == '\r'
-        ll -= 1
-      end
-      if first_line == 0 && ll > 0
-        col = mem_find_u8 (rp + ls) ll ':'
-        if col > 0
-          val_b = bytes_new 128
-          _pkg_trim_ws_slice (rp + ls + col + 1) (ll - (col + 1)) val_b
-          if col == 17 && (_pkg_ci_prefix (rp + ls) col "transfer-encoding" 17) != 0
-            if (mem_find (bytes_as_ptr val_b) (bytes_len val_b) "chunked" 7) >= 0
-              is_chunked = 1
-            end
-          elif col == 8 && (_pkg_ci_prefix (rp + ls) col "location" 8) != 0
-            bytes_clear loc
-            bytes_push loc (bytes_as_ptr val_b) (bytes_len val_b)
-          end
-        end
-      end
-      first_line = 0
-      ls = le + 1
-    end
-
-    if (st_code == 301 || st_code == 302 || st_code == 303 || st_code == 307 || st_code == 308) && (bytes_len loc) > 0
-      if hop >= 5
-        bytes_push out_err "too many HTTP redirects" 23
-        return 0
-      end
-      bytes_clear cur_url
-      if (bytes_as_ptr loc)[0] == '/'
-        bytes_push cur_url "http://" 7
-        bytes_push cur_url hp hl
-        if u.port != 80
-          bytes_push_u8 cur_url ':'
-          bytes_push_i64 cur_url u.port
-        end
-        bytes_push cur_url (bytes_as_ptr loc) (bytes_len loc)
-      else
-        bytes_push cur_url (bytes_as_ptr loc) (bytes_len loc)
-      end
-      continue
-    end
-
-    body_off = hdr_end + 4
-    body_len = rl - body_off
-    if is_chunked != 0
-      dec = bytes_new (body_len + 64)
-      drc = http_decode_chunked (rp + body_off) body_len dec
-      if drc < 0
-        bytes_push out_err "invalid chunked HTTP body" 25
-        return 0
-      end
-      if (bytes_len dec) > PKG_MAX_TGZ_BYTES
-        bytes_push out_err "HTTP body exceeds 16 MiB limit" 30
-        return 0
-      end
-      bytes_push out_body (bytes_as_ptr dec) (bytes_len dec)
-    else
-      if body_len > PKG_MAX_TGZ_BYTES
-        bytes_push out_err "HTTP body exceeds 16 MiB limit" 30
-        return 0
-      end
-      if body_len > 0
-        bytes_push out_body (rp + body_off) body_len
-      end
-    end
+    bytes_push out_body (bytes_as_ptr raw) (bytes_len raw)
+    out_status[0] = 200
     return 1
   end
-  bytes_push out_err "redirect loop" 13
-  return 0
+
+  url_b = bytes_new (url_l + 4)
+  bytes_push url_b url_p url_l
+  opts:HttpOpts = http_opts_default
+  opts.max_body_bytes = PKG_MAX_TGZ_BYTES
+  opts.max_redirects = 5
+  opts.allow_cross_host_redirect = 1
+  sver = bytes_new 16
+  ultra_std_version_push sver
+  ua = bytes_new 24
+  bytes_push ua "ultra/" 6
+  if (bytes_len sver) > 1 && (bytes_as_ptr sver)[0] == 'v'
+    bytes_push ua ((bytes_as_ptr sver) + 1) ((bytes_len sver) - 1)
+  else
+    bytes_push ua (bytes_as_ptr sver) (bytes_len sver)
+  end
+  opts.user_agent = ua
+  tcfg:Tls13Config = tls13_config_default
+  tcfg.now_unix = _pkg_now_unix
+  if ca_l > 0
+    cp_b = bytes_new (ca_l + 4)
+    bytes_push cp_b ca_p ca_l
+    tcfg.ca_path = cp_b
+  end
+  opts.tls_cfg = tcfg
+
+  resp:HttpResp = http_resp_new
+  rc = http_get url_b resp opts
+  if rc != HTTP1_OK
+    emsg:bytes = http1_err_msg rc
+    bytes_push out_err (bytes_as_ptr emsg) (bytes_len emsg)
+    if resp.tls_err != TLS13_OK
+      tmsg:bytes = tls13_err_msg resp.tls_err
+      bytes_push out_err " (" 2
+      bytes_push out_err (bytes_as_ptr tmsg) (bytes_len tmsg)
+      bytes_push_u8 out_err ')'
+    end
+    bytes_push out_err ": " 2
+    bytes_push out_err url_p url_l
+    return 0
+  end
+
+  out_status[0] = resp.status
+  if out_hdr_h1 != 0
+    hn = bytes_new 16
+    bytes_push hn "x-ultra-dirhash" 15
+    _ = http_resp_header resp hn out_hdr_h1
+  end
+  if out_hdr_sha != 0
+    sn = bytes_new 16
+    bytes_push sn "x-ultra-sha256" 14
+    _ = http_resp_header resp sn out_hdr_sha
+  end
+  rb:bytes = resp.body
+  if (bytes_len rb) > 0
+    bytes_push out_body (bytes_as_ptr rb) (bytes_len rb)
+  end
+  return 1
+end
+
+fn pkg_http_get (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], out_err:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
+  return pkg_http_get_ex url_p url_l ca_p ca_l out_body out_status 0 0 out_err
 end
 
 // Parse octal field in USTAR header (rejects non-octal bytes).
@@ -536,6 +385,10 @@ fn pkg_unpack_targz_to_dir (tgz:bytes, dst_p, dst_l, out_err:bytes) -> i64 effec
   end
   tp = bytes_as_ptr tar
   tl = bytes_len tar
+  if tl > PKG_MAX_UNPACK_B + 4194304
+    bytes_push out_err "archive exceeds unpacked 64 MiB safety limit" 44
+    return 0
+  end
   tu = ptr_cast(u8, tp)
 
   // Pass 1: validate every entry and check if all regular files share a single wrapper prefix
@@ -620,14 +473,29 @@ fn pkg_unpack_targz_to_dir (tgz:bytes, dst_p, dst_l, out_err:bytes) -> i64 effec
           bytes_push out_err "archive exceeds unpacked safety limits" 38
           return 0
         end
-        sl_pos = mem_find_u8 (bytes_as_ptr name_buf) nl '/'
-        if sl_pos <= 0
-          has_common = 0
-        else
-          if seen_any_file == 0
-            bytes_push common_pref (bytes_as_ptr name_buf) sl_pos
-            seen_any_file = 1
-          elif sl_pos != (bytes_len common_pref) || (mem_eq (bytes_as_ptr name_buf) (bytes_as_ptr common_pref) sl_pos) == 0
+        nbp = bytes_as_ptr name_buf
+        if seen_any_file == 0
+          // Prefer canonical multi-segment `<mod>@<ver>/` wrapper if present, else first `<dir>/`
+          pref_end = -1
+          at_p = mem_find_u8 nbp nl '@'
+          if at_p > 0 && at_p + 1 < nl
+            sl_after = mem_find_u8 (nbp + at_p) (nl - at_p) '/'
+            if sl_after > 1
+              pref_end = at_p + sl_after
+            end
+          end
+          if pref_end <= 0
+            pref_end = mem_find_u8 nbp nl '/'
+          end
+          if pref_end <= 0
+            has_common = 0
+          else
+            bytes_push common_pref nbp pref_end
+          end
+          seen_any_file = 1
+        elif has_common != 0
+          cpl = bytes_len common_pref
+          if nl <= cpl || (mem_eq nbp (bytes_as_ptr common_pref) cpl) == 0 || (ptr_cast(u8, nbp)[cpl]) != '/'
             has_common = 0
           end
         end

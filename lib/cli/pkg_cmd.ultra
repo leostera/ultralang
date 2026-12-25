@@ -3,6 +3,7 @@
 use compiler/loader
 use compiler/std_pin
 use cli/pkg_http
+use net/tls13
 use crypto/sha256
 use std/json
 
@@ -11,6 +12,7 @@ struct PkgCliOpts
   proxy: i64       // bytes (default "https://ultra.leostera.dev/pkg,direct")
   direct: i64      // bytes
   ca_bundle: i64   // bytes
+  auth_file: i64   // bytes (--auth-file <path> for --direct, Phase 1b)
   archive: i64     // bytes (--archive for ultra setup)
   keep_std: i64    // bytes (--keep-std for cache-gc)
   offline: i64
@@ -29,6 +31,7 @@ fn _pkg_opts_new () -> PkgCliOpts effects(read,write,alloc)
   bytes_push o.proxy "https://ultra.leostera.dev/pkg,direct" 37
   o.direct = bytes_new 32
   o.ca_bundle = bytes_new 64
+  o.auth_file = bytes_new 64
   o.archive = bytes_new 64
   o.keep_std = bytes_new 32
   o.offline = 0
@@ -72,32 +75,49 @@ fn _pkg_resolve_cache_dir (o:PkgCliOpts, out:bytes) effects(read,write,alloc,io)
   return 0
 end
 
-// Return first proxy base URL from comma-separated `--proxy` list (strips trailing '/').
-// Returns: 1=URL written to out, 2=direct, 0=off/empty.
-fn _pkg_first_proxy (o:PkgCliOpts, out:bytes) -> i64 effects(read,write,alloc)
+// Extract the `idx`-th (0-based) entry from comma-separated `--proxy` list (strips trailing '/').
+// Returns: 1=URL written to out, 2=direct, 0=off, -1=end of list.
+fn _pkg_proxy_nth (o:PkgCliOpts, idx, out:bytes) -> i64 effects(read,write,alloc)
   bytes_clear out
   if o.offline != 0
-    return 0
+    return if idx == 0 then 0 else -1 end
   end
   pb:bytes = o.proxy
   pp = bytes_as_ptr pb
   pl = bytes_len pb
   if pl <= 0
-    return 0
+    return if idx == 0 then 0 else -1 end
   end
-  comma = mem_find_u8 pp pl ','
-  seg_l = if comma >= 0 then comma else pl end
-  while seg_l > 0 && (pp[seg_l - 1]) == '/'
-    seg_l -= 1
+  cur = 0
+  pos = 0
+  while pos <= pl
+    c = mem_find_u8 (pp + pos) (pl - pos) ','
+    e = if c >= 0 then (pos + c) else pl end
+    if cur == idx
+      s = pos
+      while s < e && ((ptr_cast(u8, pp)[s]) == ' ' || (ptr_cast(u8, pp)[s]) == '\t')
+        s += 1
+      end
+      while e > s && ((ptr_cast(u8, pp)[e - 1]) == ' ' || (ptr_cast(u8, pp)[e - 1]) == '\t' || (ptr_cast(u8, pp)[e - 1]) == '/')
+        e -= 1
+      end
+      seg_l = e - s
+      if seg_l == 0 || (str_eq (pp + s) seg_l "off") != 0
+        return 0
+      end
+      if (str_eq (pp + s) seg_l "direct") != 0
+        return 2
+      end
+      bytes_push out (pp + s) seg_l
+      return 1
+    end
+    if c < 0
+      return -1
+    end
+    pos = e + 1
+    cur += 1
   end
-  if seg_l == 0 || (str_eq pp seg_l "off") != 0
-    return 0
-  end
-  if (str_eq pp seg_l "direct") != 0
-    return 2
-  end
-  bytes_push out pp seg_l
-  return 1
+  return -1
 end
 
 fn _pkg_parse_flags (start_i, o:PkgCliOpts, allow_setup, allow_mod) -> i64 effects(read,write,alloc,io)
@@ -161,6 +181,21 @@ fn _pkg_parse_flags (start_i, o:PkgCliOpts, allow_setup, allow_mod) -> i64 effec
     end
     if al > 12 && (mem_eq ap "--ca-bundle=" 12) != 0
       bytes_clear o.ca_bundle; bytes_push o.ca_bundle (ap + 12) (al - 12)
+      i += 1; continue
+    end
+    if (str_eq ap al "--auth-file") != 0
+      if i + 1 >= ac || (arg_len (i + 1)) == 0; return _pkg_err PKG_EXIT_USAGE "--auth-file requires a path" 27; end
+      bytes_clear o.auth_file; bytes_push o.auth_file (arg_ptr (i + 1)) (arg_len (i + 1))
+      if (path_stat (bytes_as_ptr o.auth_file) (bytes_len o.auth_file)) < 0
+        return _pkg_err2 PKG_EXIT_USAGE "--auth-file does not exist: " 28 (bytes_as_ptr o.auth_file) (bytes_len o.auth_file)
+      end
+      i += 2; continue
+    end
+    if al > 12 && (mem_eq ap "--auth-file=" 12) != 0
+      bytes_clear o.auth_file; bytes_push o.auth_file (ap + 12) (al - 12)
+      if (path_stat (bytes_as_ptr o.auth_file) (bytes_len o.auth_file)) < 0
+        return _pkg_err2 PKG_EXIT_USAGE "--auth-file does not exist: " 28 (bytes_as_ptr o.auth_file) (bytes_len o.auth_file)
+      end
       i += 1; continue
     end
     if allow_setup != 0 && (str_eq ap al "--archive") != 0
@@ -313,7 +348,7 @@ end
 // If `ver` is "latest" or empty, resolves via `<proxy>/<esc>/@latest` (or `/@v/list`).
 // Writes resolved version into `res_ver`, h1 into `res_h1`, sha256 into `res_sha`, source URL into `res_src`.
 // Returns: 0 on success, else RFD0039 exit code (2/3/4/5).
-fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, exp_h1_p, exp_h1_l, exp_sha_p, exp_sha_l, res_ver:bytes, res_h1:bytes, res_sha:bytes, res_src:bytes) -> i64 effects(read,write,alloc,io,trap)
+fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, exp_h1_p, exp_h1_l, exp_sha_p, exp_sha_l, res_ver:bytes, res_h1:bytes, res_sha:bytes, res_src:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
   bytes_clear res_ver
   bytes_clear res_h1
   bytes_clear res_sha
@@ -324,58 +359,67 @@ fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, e
   el = bytes_len esc
 
   proxy_base = bytes_new 128
-  pmode = _pkg_first_proxy o proxy_base
   st_arr = array i64 1
   body = bytes_new 4096
   err_b = bytes_new 128
+  hdr_h1 = bytes_new 64
+  hdr_sha = bytes_new 64
 
-  // Resolve `@latest` or omitted version
+  // Resolve `@latest` or omitted version (walking comma-separated `--proxy` chain)
   if ver_l == 0 || (str_eq ver_p ver_l "latest") != 0
-    if pmode == 0
+    if o.offline != 0
       return _pkg_err2 PKG_EXIT_OFFLINE "offline: cannot resolve @latest for " 36 mod_p mod_l
     end
-    if pmode == 2
-      return _pkg_err PKG_EXIT_OFFLINE "direct host resolution requires HTTPS TLS 1.3 (pass --proxy <url> for local/mock proxy)" 88
-    end
-    lat_url = bytes_new 256
-    bytes_push lat_url (bytes_as_ptr proxy_base) (bytes_len proxy_base)
-    bytes_push_u8 lat_url '/'
-    bytes_push lat_url ep el
-    bytes_push lat_url "/@latest" 8
-    if (pkg_http_get (bytes_as_ptr lat_url) (bytes_len lat_url) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr err_b) == 0
-      return _pkg_err PKG_EXIT_OFFLINE (bytes_as_ptr err_b) (bytes_len err_b)
-    end
-    if st_arr[0] == 200
-      ldoc:JsonDoc = json_parse (bytes_as_ptr body) (bytes_len body)
-      if (json_ok ldoc) != 0
-        vn = json_get ldoc (json_root ldoc) "version" 7
-        if vn >= 0
-          _ = json_as_str ldoc vn res_ver
-        end
+    last_err = bytes_new 256
+    bytes_push last_err "cannot resolve latest version for " 34
+    bytes_push last_err mod_p mod_l
+    for pi in 0..8
+      pm = _pkg_proxy_nth o pi proxy_base
+      if pm < 0 || pm == 0; break; end
+      if pm == 2
+        bytes_clear last_err
+        bytes_push last_err "direct host resolution requires HTTPS TLS 1.3 (pass --proxy <url> for local/mock proxy)" 88
+        continue
       end
-    end
-    if (bytes_len res_ver) == 0
-      // Fallback to `/@v/list` and pick highest version via pkg_ver_cmp
+      lat_url = bytes_new 256
+      bytes_push lat_url (bytes_as_ptr proxy_base) (bytes_len proxy_base)
+      bytes_push_u8 lat_url '/'
+      bytes_push lat_url ep el
+      bytes_push lat_url "/@latest" 8
+      if (pkg_http_get (bytes_as_ptr lat_url) (bytes_len lat_url) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr err_b) != 0 && st_arr[0] == 200
+        ldoc:JsonDoc = json_parse (bytes_as_ptr body) (bytes_len body)
+        if (json_ok ldoc) != 0
+          vn = json_get ldoc (json_root ldoc) "version" 7
+          if vn >= 0; _ = json_as_str ldoc vn res_ver; end
+        end
+      elif (bytes_len err_b) > 0
+        bytes_clear last_err; bytes_push last_err (bytes_as_ptr err_b) (bytes_len err_b)
+      end
+      if (bytes_len res_ver) > 0; break; end
       list_url = bytes_new 256
       bytes_push list_url (bytes_as_ptr proxy_base) (bytes_len proxy_base)
       bytes_push_u8 list_url '/'
       bytes_push list_url ep el
       bytes_push list_url "/@v/list" 8
-      if (pkg_http_get (bytes_as_ptr list_url) (bytes_len list_url) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr err_b) == 0 || st_arr[0] != 200
-        return _pkg_err2 PKG_EXIT_OFFLINE "cannot resolve latest version for " 34 mod_p mod_l
-      end
-      best = bytes_new 32
-      for_lines lp ll in (bytes_as_ptr body) (bytes_len body)
-        if ll <= 0; continue; end
-        if (bytes_len best) == 0 || (pkg_ver_cmp lp ll (bytes_as_ptr best) (bytes_len best)) > 0
-          bytes_clear best
-          bytes_push best lp ll
+      if (pkg_http_get (bytes_as_ptr list_url) (bytes_len list_url) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr err_b) != 0 && st_arr[0] == 200
+        best = bytes_new 32
+        for_lines lp ll in (bytes_as_ptr body) (bytes_len body)
+          if ll <= 0; continue; end
+          if (bytes_len best) == 0 || (pkg_ver_cmp lp ll (bytes_as_ptr best) (bytes_len best)) > 0
+            bytes_clear best
+            bytes_push best lp ll
+          end
         end
+        if (bytes_len best) > 0
+          bytes_push res_ver (bytes_as_ptr best) (bytes_len best)
+          break
+        end
+      elif (bytes_len err_b) > 0
+        bytes_clear last_err; bytes_push last_err (bytes_as_ptr err_b) (bytes_len err_b)
       end
-      if (bytes_len best) == 0
-        return _pkg_err2 PKG_EXIT_RESOLVE "no versions published for " 26 mod_p mod_l
-      end
-      bytes_push res_ver (bytes_as_ptr best) (bytes_len best)
+    end
+    if (bytes_len res_ver) == 0
+      return _pkg_err PKG_EXIT_OFFLINE (bytes_as_ptr last_err) (bytes_len last_err)
     end
   else
     bytes_push res_ver ver_p ver_l
@@ -383,18 +427,6 @@ fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, e
 
   vp = bytes_as_ptr res_ver
   vl = bytes_len res_ver
-
-  // Build canonical source URL
-  if pmode == 1
-    bytes_push res_src (bytes_as_ptr proxy_base) (bytes_len proxy_base)
-  else
-    bytes_push res_src "https://ultra.leostera.dev/pkg" 30
-  end
-  bytes_push_u8 res_src '/'
-  bytes_push res_src ep el
-  bytes_push res_src "/@v/" 4
-  bytes_push res_src vp vl
-  bytes_push res_src ".tar.gz" 7
 
   // Check warm cache first (`index/<esc>/@v/<ver>.h1` -> `src/h1/<hex>`)
   warm_hex = bytes_new 64
@@ -411,7 +443,18 @@ fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, e
           return _pkg_err2 PKG_EXIT_INTEGRITY "cached h1 mismatch for " 23 mod_p mod_l
         end
         bytes_push res_h1 (bytes_as_ptr got_h1) (bytes_len got_h1)
-        // Compute tarball sha256 if cached download exists
+        // Build canonical source URL for lockfile
+        pm0 = _pkg_proxy_nth o 0 proxy_base
+        if pm0 == 1
+          bytes_push res_src (bytes_as_ptr proxy_base) (bytes_len proxy_base)
+        else
+          bytes_push res_src "https://ultra.leostera.dev/pkg" 30
+        end
+        bytes_push_u8 res_src '/'
+        bytes_push res_src ep el
+        bytes_push res_src "/@v/" 4
+        bytes_push res_src vp vl
+        bytes_push res_src ".tar.gz" 7
         dl_p = bytes_new (cache_l + el + vl + 32)
         bytes_push dl_p cache_p cache_l
         bytes_push dl_p "/download/" 10
@@ -431,8 +474,8 @@ fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, e
     end
   end
 
-  // Cache miss -> network required
-  if pmode == 0
+  // Cache miss -> walk comma-separated `--proxy` chain (fallback on 404/410/5xx/transport; NEVER on exit 5 tamper)
+  if o.offline != 0
     msg = bytes_new 256
     bytes_push msg "offline: `" 10
     bytes_push msg mod_p mod_l
@@ -441,65 +484,123 @@ fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, e
     bytes_push msg "` is not in cache" 17
     return _pkg_err PKG_EXIT_OFFLINE (bytes_as_ptr msg) (bytes_len msg)
   end
-  if pmode == 2
-    return _pkg_err PKG_EXIT_OFFLINE "direct host fetch requires HTTPS TLS 1.3 (pass --proxy <url> for local/mock proxy)" 82
+
+  last_err = bytes_new 256
+  bytes_push last_err "offline: `" 10
+  bytes_push last_err mod_p mod_l
+  bytes_push_u8 last_err '@'
+  bytes_push last_err vp vl
+  bytes_push last_err "` is not in cache" 17
+  last_rc = PKG_EXIT_OFFLINE
+
+  for pi in 0..8
+    pm = _pkg_proxy_nth o pi proxy_base
+    if pm < 0 || pm == 0
+      break
+    end
+    if pm == 2
+      bytes_clear last_err
+      bytes_push last_err "direct host fetch requires HTTPS TLS 1.3 (pass --proxy <url> for local/mock proxy)" 82
+      last_rc = PKG_EXIT_OFFLINE
+      continue
+    end
+
+    bytes_clear res_src
+    bytes_push res_src (bytes_as_ptr proxy_base) (bytes_len proxy_base)
+    bytes_push_u8 res_src '/'
+    bytes_push res_src ep el
+    bytes_push res_src "/@v/" 4
+    bytes_push res_src vp vl
+    bytes_push res_src ".tar.gz" 7
+
+    info_h1 = bytes_new 64
+    info_sha = bytes_new 64
+    if exp_h1_l > 0; bytes_push info_h1 exp_h1_p exp_h1_l; end
+    if exp_sha_l > 0; bytes_push info_sha exp_sha_p exp_sha_l; end
+    if (bytes_len info_h1) == 0 || (bytes_len info_sha) == 0
+      info_url = bytes_new 256
+      bytes_push info_url (bytes_as_ptr proxy_base) (bytes_len proxy_base)
+      bytes_push_u8 info_url '/'
+      bytes_push info_url ep el
+      bytes_push info_url "/@v/" 4
+      bytes_push info_url vp vl
+      bytes_push info_url ".info" 5
+      if (pkg_http_get (bytes_as_ptr info_url) (bytes_len info_url) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr err_b) != 0 && st_arr[0] == 200
+        idoc:JsonDoc = json_parse (bytes_as_ptr body) (bytes_len body)
+        if (json_ok idoc) != 0
+          hn = json_get idoc (json_root idoc) "h1" 2
+          if hn >= 0 && (bytes_len info_h1) == 0; _ = json_as_str idoc hn info_h1; end
+          sn = json_get idoc (json_root idoc) "tar_sha256" 10
+          if sn >= 0 && (bytes_len info_sha) == 0; _ = json_as_str idoc sn info_sha; end
+        end
+      end
+    end
+
+    if (pkg_http_get_ex (bytes_as_ptr res_src) (bytes_len res_src) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr hdr_h1 hdr_sha err_b) == 0
+      bytes_clear last_err
+      bytes_push last_err (bytes_as_ptr err_b) (bytes_len err_b)
+      last_rc = PKG_EXIT_OFFLINE
+      continue
+    end
+    if st_arr[0] != 200
+      bytes_clear last_err
+      bytes_push last_err "fetch failed (HTTP " 19
+      bytes_push_i64 last_err st_arr[0]
+      bytes_push last_err ") for " 6
+      bytes_push last_err (bytes_as_ptr res_src) (bytes_len res_src)
+      last_rc = PKG_EXIT_OFFLINE
+      continue
+    end
+    if (bytes_len info_h1) == 0 && (bytes_len hdr_h1) > 0
+      bytes_push info_h1 (bytes_as_ptr hdr_h1) (bytes_len hdr_h1)
+    end
+    if (bytes_len info_sha) == 0 && (bytes_len hdr_sha) > 0
+      bytes_push info_sha (bytes_as_ptr hdr_sha) (bytes_len hdr_sha)
+    end
+
+    inst_hex = bytes_new 64
+    irc = pkg_cache_install_targz cache_p cache_l ep el vp vl body (bytes_as_ptr info_sha) (bytes_len info_sha) (bytes_as_ptr info_h1) (bytes_len info_h1) res_h1 inst_hex res_sha err_b
+    if irc == -5
+      return _pkg_err PKG_EXIT_INTEGRITY (bytes_as_ptr err_b) (bytes_len err_b)
+    end
+    if irc != 1
+      return _pkg_err PKG_EXIT_ERR (bytes_as_ptr err_b) (bytes_len err_b)
+    end
+    return PKG_EXIT_OK
   end
 
-  // Optional `.info` metadata probe for expected h1/tar_sha256 when caller did not already pin one
-  info_h1 = bytes_new 64
-  info_sha = bytes_new 64
-  if exp_h1_l > 0
-    bytes_push info_h1 exp_h1_p exp_h1_l
+  return _pkg_err last_rc (bytes_as_ptr last_err) (bytes_len last_err)
+end
+
+// 3-color DFS cycle detection over resolved dependency edges (`edges` maps `mod -> newline-separated deps`).
+// Returns 1 if cycle detected (error written to stderr), 0 if DAG.
+fn _pkg_dfs_cycle (node_p, node_l, edges:map, color:map) -> i64 effects(read,write,alloc,io)
+  st = map_get_i64 color node_p node_l 0
+  if st == 1
+    _ = _pkg_err2 PKG_EXIT_RESOLVE "dependency cycle detected involving " 36 node_p node_l
+    return 1
   end
-  if exp_sha_l > 0
-    bytes_push info_sha exp_sha_p exp_sha_l
+  if st == 2
+    return 0
   end
-  if (bytes_len info_h1) == 0
-    info_url = bytes_new 256
-    bytes_push info_url (bytes_as_ptr proxy_base) (bytes_len proxy_base)
-    bytes_push_u8 info_url '/'
-    bytes_push info_url ep el
-    bytes_push info_url "/@v/" 4
-    bytes_push info_url vp vl
-    bytes_push info_url ".info" 5
-    if (pkg_http_get (bytes_as_ptr info_url) (bytes_len info_url) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr err_b) != 0 && st_arr[0] == 200
-      idoc:JsonDoc = json_parse (bytes_as_ptr body) (bytes_len body)
-      if (json_ok idoc) != 0
-        hn = json_get idoc (json_root idoc) "h1" 2
-        if hn >= 0; _ = json_as_str idoc hn info_h1; end
-        sn = json_get idoc (json_root idoc) "tar_sha256" 10
-        if sn >= 0 && (bytes_len info_sha) == 0; _ = json_as_str idoc sn info_sha; end
+  map_set_i64 color node_p node_l 1
+  if (map_has edges node_p node_l) != 0
+    dp = map_get_ptr edges node_p node_l
+    dl = map_get_len edges node_p node_l
+    for_lines lp ll in dp dl
+      if ll <= 0; continue; end
+      if (_pkg_dfs_cycle lp ll edges color) != 0
+        return 1
       end
     end
   end
-
-  // Fetch tarball
-  if (pkg_http_get (bytes_as_ptr res_src) (bytes_len res_src) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) body st_arr err_b) == 0
-    return _pkg_err PKG_EXIT_OFFLINE (bytes_as_ptr err_b) (bytes_len err_b)
-  end
-  if st_arr[0] != 200
-    msg = bytes_new 256
-    bytes_push msg "fetch failed (HTTP " 19
-    bytes_push_i64 msg st_arr[0]
-    bytes_push msg ") for " 6
-    bytes_push msg (bytes_as_ptr res_src) (bytes_len res_src)
-    return _pkg_err PKG_EXIT_OFFLINE (bytes_as_ptr msg) (bytes_len msg)
-  end
-
-  inst_hex = bytes_new 64
-  irc = pkg_cache_install_targz cache_p cache_l ep el vp vl body (bytes_as_ptr info_sha) (bytes_len info_sha) (bytes_as_ptr info_h1) (bytes_len info_h1) res_h1 inst_hex res_sha err_b
-  if irc == -5
-    return _pkg_err PKG_EXIT_INTEGRITY (bytes_as_ptr err_b) (bytes_len err_b)
-  end
-  if irc != 1
-    return _pkg_err PKG_EXIT_ERR (bytes_as_ptr err_b) (bytes_len err_b)
-  end
-  return PKG_EXIT_OK
+  map_set_i64 color node_p node_l 2
+  return 0
 end
 
 // Resolve transitive MVS closure starting from `reqs` map, fetching missing modules
 // and populating `lock_h1`, `lock_sha`, `lock_src` (keyed by `<mod>@<ver>`).
-fn _pkg_resolve_mvs_closure (o:PkgCliOpts, cache_p, cache_l, reqs:map, reps:map, lock_h1:map, lock_sha:map, lock_src:map) -> i64 effects(read,write,alloc,io,trap)
+fn _pkg_resolve_mvs_closure (o:PkgCliOpts, cache_p, cache_l, reqs:map, reps:map, lock_h1:map, lock_sha:map, lock_src:map) -> i64 effects(read,write,alloc,io,net,state,trap)
   // Working selected versions map: mod -> max selected ver
   sel = map_new
   rn = map_len reqs
@@ -512,6 +613,8 @@ fn _pkg_resolve_mvs_closure (o:PkgCliOpts, cache_p, cache_l, reqs:map, reps:map,
 
   // Existing locked h1/sha lookup by `<mod>@<ver>`
   done = map_new
+  edges = map_new
+  edge_buf = bytes_new 256
   res_ver = bytes_new 32
   res_h1 = bytes_new 64
   res_sha = bytes_new 64
@@ -571,6 +674,7 @@ fn _pkg_resolve_mvs_closure (o:PkgCliOpts, cache_p, cache_l, reqs:map, reps:map,
           if (json_ok mdoc) != 0
             treq = json_get mdoc (json_root mdoc) "requires" 8
             if treq >= 0 && (json_kind mdoc treq) == (JSON_OBJ)
+              bytes_clear edge_buf
               tcnt = vec_get mdoc.child_count treq
               tcs = vec_get mdoc.child_start treq
               for ti in 0..tcnt
@@ -583,6 +687,8 @@ fn _pkg_resolve_mvs_closure (o:PkgCliOpts, cache_p, cache_l, reqs:map, reps:map,
                   tkp = bytes_as_ptr kbuf
                   tkl = bytes_len kbuf
                   if (map_has reps tkp tkl) != 0; continue; end
+                  bytes_push edge_buf tkp tkl
+                  bytes_push_u8 edge_buf '\n'
                   if (map_has sel tkp tkl) == 0
                     map_set sel tkp tkl (bytes_as_ptr vbuf) (bytes_len vbuf)
                   else
@@ -594,6 +700,9 @@ fn _pkg_resolve_mvs_closure (o:PkgCliOpts, cache_p, cache_l, reqs:map, reps:map,
                   end
                 end
               end
+              if (bytes_len edge_buf) > 0
+                map_set edges mp ml (bytes_as_ptr edge_buf) (bytes_len edge_buf)
+              end
             end
           end
         end
@@ -603,6 +712,16 @@ fn _pkg_resolve_mvs_closure (o:PkgCliOpts, cache_p, cache_l, reqs:map, reps:map,
       break
     end
   end
+
+  // Reject dependency cycles fail-closed (RFD0039 §3.4: exit 3)
+  color = map_new
+  csn = map_len sel
+  for ci in 0..csn
+    if (_pkg_dfs_cycle (map_key_ptr sel ci) (map_key_len sel ci) edges color) != 0
+      return PKG_EXIT_RESOLVE
+    end
+  end
+
   // Prune lock entries not in final selected MVS graph
   final_h1 = map_new
   final_sha = map_new
@@ -638,11 +757,11 @@ end
 // =============================================================================
 // 1. `ultra setup`
 // =============================================================================
-fn native_cli_setup () -> i64 effects(read,write,alloc,io,trap)
+fn native_cli_setup () -> i64 effects(read,write,alloc,io,net,state,trap)
   o:PkgCliOpts = _pkg_opts_new
   prc = _pkg_parse_flags ((uc_cli_arg_base) + 1) o 1 0
   if prc == 99
-    io_write 1 "usage: ultra setup [--cache-dir <dir>] [--proxy <url|direct|off>] [--archive <std.tar.gz>] [--ca-bundle <pem>] [--no-std] [--offline]\n" 134
+    io_write 1 "usage: ultra setup [--cache-dir <dir>] [--proxy <url|direct|off>] [--archive <std.tar.gz>] [--ca-bundle <pem>] [--auth-file <path>] [--no-std] [--offline]\n"
     return 0
   end
   if prc != 0
@@ -715,11 +834,11 @@ end
 // =============================================================================
 // 2. `ultra get <mod>[@<ver|latest>] | std | <script.ultra>`
 // =============================================================================
-fn native_cli_get () -> i64 effects(read,write,alloc,io,trap)
+fn native_cli_get () -> i64 effects(read,write,alloc,io,net,state,trap)
   o:PkgCliOpts = _pkg_opts_new
   prc = _pkg_parse_flags ((uc_cli_arg_base) + 1) o 0 0
   if prc == 99
-    io_write 1 "usage: ultra get <module[@ver|latest] | std | script.ultra> [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob>] [--ca-bundle <pem>] [--offline]\n" 158
+    io_write 1 "usage: ultra get <module[@ver|latest] | std | script.ultra> [--cache-dir <dir>] [--proxy <url|direct|off>] [--direct <glob>] [--ca-bundle <pem>] [--auth-file <path>] [--offline]\n"
     return 0
   end
   if prc != 0
@@ -871,6 +990,23 @@ fn native_cli_get () -> i64 effects(read,write,alloc,io,trap)
     if (pkg_write_lock_file "ultra.lock" 10 lock_h1 lock_sha lock_src) == 0
       return _pkg_err PKG_EXIT_ERR "cannot write ultra.lock" 23
     end
+  else
+    // Manifest-free fetch: still resolve transitive MVS closure + reject cycles fail-closed!
+    map_set reqs mod_p mod_l (bytes_as_ptr rv) (bytes_len rv)
+    lock_h1 = map_new
+    lock_sha = map_new
+    lock_src = map_new
+    lkey = bytes_new (mod_l + (bytes_len rv) + 2)
+    bytes_push lkey mod_p mod_l
+    bytes_push_u8 lkey '@'
+    bytes_push lkey (bytes_as_ptr rv) (bytes_len rv)
+    map_set lock_h1 (bytes_as_ptr lkey) (bytes_len lkey) (bytes_as_ptr rh) (bytes_len rh)
+    map_set lock_sha (bytes_as_ptr lkey) (bytes_len lkey) (bytes_as_ptr rs) (bytes_len rs)
+    map_set lock_src (bytes_as_ptr lkey) (bytes_len lkey) (bytes_as_ptr ru) (bytes_len ru)
+    mrc = _pkg_resolve_mvs_closure o cp cl reqs reps lock_h1 lock_sha lock_src
+    if mrc != 0
+      return mrc
+    end
   end
 
   io_write 1 "ultra get: " 11
@@ -920,7 +1056,7 @@ fn _pkg_mod_init (o:PkgCliOpts) -> i64 effects(read,write,alloc,io)
   return PKG_EXIT_OK
 end
 
-fn _pkg_mod_download (o:PkgCliOpts) -> i64 effects(read,write,alloc,io,trap)
+fn _pkg_mod_download (o:PkgCliOpts) -> i64 effects(read,write,alloc,io,net,state,trap)
   cache = bytes_new 128
   _pkg_resolve_cache_dir o cache
   cp = bytes_as_ptr cache
@@ -1043,7 +1179,7 @@ fn _pkg_scan_used_remotes (dir_p, dir_l, used_specs:vec, depth:i64) effects(read
   return 0
 end
 
-fn _pkg_mod_tidy (o:PkgCliOpts) -> i64 effects(read,write,alloc,io,trap)
+fn _pkg_mod_tidy (o:PkgCliOpts) -> i64 effects(read,write,alloc,io,net,state,trap)
   cache = bytes_new 128
   _pkg_resolve_cache_dir o cache
   cp = bytes_as_ptr cache
@@ -1491,7 +1627,7 @@ fn _pkg_mod_graph (o:PkgCliOpts) -> i64 effects(read,write,alloc,io)
   return PKG_EXIT_OK
 end
 
-fn native_cli_mod () -> i64 effects(read,write,alloc,io,trap)
+fn native_cli_mod () -> i64 effects(read,write,alloc,io,net,state,trap)
   base = uc_cli_arg_base
   if (arg_count) <= base + 1
     _ = _pkg_mod_usage
