@@ -1,0 +1,234 @@
+// Espressif ESP-IDF / esptool binary image wrapper & validator (ESP32-C3 chip_id = 0x0005).
+// Produces `esptool.py write_flash 0x0`-compatible .bin images:
+//   - 24-byte header (8 B esp_image_header_t + 16 B esp_image_extended_header_t)
+//   - 4-byte-aligned segment(s) ({load_addr, data_len, data})
+//   - 16-byte aligned zero padding + 0xEF-seeded XOR checksum byte
+//   - 32-byte raw SHA-256 digest over [0 .. checksum_end) (hash_appended = 1)
+// Pure UltraLang (`ext:0`), reusing `crypto/sha256`.
+
+use crypto/sha256
+use binfmt/flash
+
+fn ESP_IMAGE_MAGIC () -> i64 effects(pure)
+  return 0xE9
+end
+fn ESP_CHIP_ID_ESP32C3 () -> i64 effects(pure)
+  return 5
+end
+fn ESP_SPI_MODE_DIO () -> i64 effects(pure)
+  return 2
+end
+fn ESP_SPI_SIZE_4MB_40MHZ () -> i64 effects(pure)
+  return 0x20
+end
+fn ESP_WP_PIN_DISABLED () -> i64 effects(pure)
+  return 0xEE
+end
+fn ESP_CHECKSUM_SEED () -> i64 effects(pure)
+  return 0xEF
+end
+
+fn _esp_u16_le (p, off) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  return b0 | (b1 << 8)
+end
+
+fn _esp_u32_le (p, off) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn _esp_push_u16_le (b, v) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  return 0
+end
+
+fn _esp_push_u32_le (b, v) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+// Emit an esptool-compatible ESP-IDF image containing one segment `[seg_p .. seg_p + seg_len)`
+// loaded at `load_addr` with entry point `entry_addr`.
+fn esp_image_emit (seg_p, seg_len, load_addr, entry_addr, chip_id, append_sha256, out_bin) -> i64 effects(read,write,alloc)
+  if seg_len <= 0 || seg_len > 16777216
+    return 0
+  end
+  start = bytes_len out_bin
+  // 1. Common header (8 bytes)
+  bytes_push_u8 out_bin (ESP_IMAGE_MAGIC)
+  bytes_push_u8 out_bin 1
+  bytes_push_u8 out_bin (ESP_SPI_MODE_DIO)
+  bytes_push_u8 out_bin (ESP_SPI_SIZE_4MB_40MHZ)
+  _esp_push_u32_le out_bin entry_addr
+  // 2. Extended header (16 bytes -> total 24 bytes)
+  bytes_push_u8 out_bin (ESP_WP_PIN_DISABLED)
+  bytes_push_u8 out_bin 0
+  bytes_push_u8 out_bin 0
+  bytes_push_u8 out_bin 0
+  _esp_push_u16_le out_bin chip_id
+  // min_chip_rev (1), min_chip_rev_full (2), max_chip_rev_full (2), reserved (4) = 9 zero bytes
+  zi = 0
+  while zi < 9
+    bytes_push_u8 out_bin 0
+    zi = zi + 1
+  end
+  ha = 0
+  if append_sha256 != 0
+    ha = 1
+  end
+  bytes_push_u8 out_bin ha
+
+  // 3. Segment header (8 bytes) + 4-byte-aligned segment payload
+  padded_len = (seg_len + 3) & (-4)
+  _esp_push_u32_le out_bin load_addr
+  _esp_push_u32_le out_bin padded_len
+  bytes_push out_bin seg_p seg_len
+  spad = padded_len - seg_len
+  si = 0
+  while si < spad
+    bytes_push_u8 out_bin 0
+    si = si + 1
+  end
+
+  // XOR checksum seeded with 0xEF over segment data bytes (0 pad bytes are XOR identity)
+  chk = ESP_CHECKSUM_SEED
+  ci = 0
+  while ci < seg_len
+    chk = chk ^ (ptr_read_u8 seg_p ci)
+    ci = ci + 1
+  end
+  chk = chk & 255
+
+  // 4. Pad with zeros so (body_len + 1) is a multiple of 16, then append checksum byte
+  body_len = (bytes_len out_bin) - start
+  rem16 = body_len & 15
+  pad_len = 15 - rem16
+  pi = 0
+  while pi < pad_len
+    bytes_push_u8 out_bin 0
+    pi = pi + 1
+  end
+  bytes_push_u8 out_bin chk
+
+  // 5. Optional 32-byte SHA-256 digest over [start .. checksum_end)
+  if ha != 0
+    img_len = (bytes_len out_bin) - start
+    sha = bytes_new 32
+    crypto_sha256_raw ((bytes_ptr out_bin) + start) img_len sha
+    bytes_push out_bin (bytes_ptr sha) 32
+  end
+  return 1
+end
+
+// Wrap a bare-metal ELF32 image into an esptool-compatible ESP-IDF binary image.
+fn esp_image_emit_from_elf32 (elf_buf, chip_id, out_bin) -> i64 effects(read,write,alloc)
+  flat = bytes_new 4096
+  meta = vec_new 4
+  if (elf32_extract_flat elf_buf flat meta) == 0
+    return 0
+  end
+  load_addr = vec_get meta 0
+  entry_addr = vec_get meta 1
+  return esp_image_emit (bytes_ptr flat) (bytes_len flat) load_addr entry_addr chip_id 1 out_bin
+end
+
+// Strict byte-level validator for Espressif ESP-IDF binary images.
+// Checks 24-byte header, segment bounds, 16-byte alignment padding, 0xEF XOR checksum,
+// and trailing 32-byte SHA-256 digest (when hash_appended == 1).
+// Pushes `[entry_addr, chip_id, seg_count, hash_appended, first_load_addr, first_data_len]`
+// into `meta_vec` (if non-zero). Returns 1 if valid, 0 on any violation.
+fn esp_image_validate (img_p, img_len, meta_vec) -> i64 effects(read,write,alloc)
+  if img_len < 48
+    return 0
+  end
+  if (ptr_read_u8 img_p 0) != (ESP_IMAGE_MAGIC)
+    return 0
+  end
+  seg_count = ptr_read_u8 img_p 1
+  if seg_count <= 0 || seg_count > 16
+    return 0
+  end
+  entry_addr = _esp_u32_le img_p 4
+  chip_id = _esp_u16_le img_p 12
+  hash_app = ptr_read_u8 img_p 23
+  if hash_app != 0 && hash_app != 1
+    return 0
+  end
+  pos = 24
+  chk = ESP_CHECKSUM_SEED
+  first_load = 0
+  first_len = 0
+  si = 0
+  while si < seg_count
+    if pos + 8 > img_len
+      return 0
+    end
+    s_addr = _esp_u32_le img_p pos
+    s_len = _esp_u32_le img_p (pos + 4)
+    pos = pos + 8
+    if s_len <= 0 || (s_len & 3) != 0 || pos + s_len > img_len
+      return 0
+    end
+    if si == 0
+      first_load = s_addr
+      first_len = s_len
+    end
+    bi = 0
+    while bi < s_len
+      chk = chk ^ (ptr_read_u8 img_p (pos + bi))
+      bi = bi + 1
+    end
+    pos = pos + s_len
+    si = si + 1
+  end
+  chk = chk & 255
+  // Padding up to 16-byte boundary ending with checksum byte
+  pad_len = 15 - (pos & 15)
+  if pos + pad_len + 1 > img_len
+    return 0
+  end
+  pi = 0
+  while pi < pad_len
+    if (ptr_read_u8 img_p (pos + pi)) != 0
+      return 0
+    end
+    pi = pi + 1
+  end
+  pos = pos + pad_len
+  if (ptr_read_u8 img_p pos) != chk
+    return 0
+  end
+  chk_end = pos + 1
+  if hash_app != 0
+    if chk_end + 32 != img_len
+      return 0
+    end
+    exp_sha = bytes_new 32
+    crypto_sha256_raw img_p chk_end exp_sha
+    if (mem_eq (bytes_ptr exp_sha) (img_p + chk_end) 32) == 0
+      return 0
+    end
+  else
+    if chk_end != img_len
+      return 0
+    end
+  end
+  if meta_vec != 0
+    vec_push meta_vec entry_addr
+    vec_push meta_vec chip_id
+    vec_push meta_vec seg_count
+    vec_push meta_vec hash_app
+    vec_push meta_vec first_load
+    vec_push meta_vec first_len
+  end
+  return 1
+end
