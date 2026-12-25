@@ -1,0 +1,175 @@
+// Adversarial Round 22 regression tests:
+// 1. 28c99a5 arm64/x86_64/riscv64: non-null ptr T param soundness (zero-init struct ptr field,
+//    bytes_as_ptr(0), TP_IDIOM_SUM_U8 & TP_IDIOM_BYTE_ARR_MAX with both null and non-null ptr u8)
+// 2. 28c99a5 OP_MOD 2b fast-path (2^62 overflow boundary, MIN_I64, MAX_I64, negative/zero divisors)
+//    & TP_IDIOM_SUM_U8 subrange/post-loop-j parity
+// 3. f24ac39 sw.ultra: ui_sw_dl_reset resets cur_spatial_id so ui_build_draw_list never inherits stale spatial IDs
+// 4. bc3ff41 dwrite.ultra: shared COM callback pool across repeated renderer inits (no 64-slot exhaustion)
+// 5. 6487d7a/1a5b360 metal.ultra: offscreen LRU eviction & resize clears cached RPD texture pointers
+
+use ui/core
+use ui/ui
+use ui/render/sw
+use ui/render/metal
+use ui/text/dwrite
+
+struct _R22PtrBox
+  p: ptr u8
+end
+
+fn _r22_sum_u8_ptr (p: ptr u8, lo: i64, hi: i64, init: i64) -> i64 effects(read)
+  acc = init
+  j = lo
+  while j < hi
+    acc += p[j]
+    j += 1
+  end
+  if hi > 10000000
+    acc += _r22_sum_u8_ptr p lo (hi - 1) init
+  end
+  return acc * 1000003 + j
+end
+
+fn _r22_byte_arr_max_ptr (p: ptr u8, n: i64, target: i64) -> i64 effects(read,write)
+  dp = stack_array i64 64
+  for k in 0..n
+    dp[k] = k + 1
+  end
+  vv = 1
+  for j in 0..n
+    if p[j] < target && dp[j] >= vv
+      vv = dp[j] + 1
+    end
+  end
+  if n > 10000000
+    vv += _r22_byte_arr_max_ptr p (n - 1) target
+  end
+  return vv
+end
+
+fn _r22_mod_pos (a: i64, b: i64) -> i64 effects(read,trap)
+  if b <= 0; return -999; end
+  return a % b
+end
+
+fn _r22_mod_gen (a: i64, b: i64) -> i64 effects(read,trap)
+  return a % b
+end
+
+test r22_ptr_param_null_safety_and_byte_arr_max_idiom
+  // 100% safe code (zero ptr_cast): zero-init struct ptr field & bytes_as_ptr(0)
+  bx = alloc _R22PtrBox
+  assert_eq (_r22_sum_u8_ptr bx.p 0 40 17) (17 * 1000003 + 40)
+  assert_eq (_r22_sum_u8_ptr (bytes_as_ptr 0) 5 37 11) (11 * 1000003 + 37)
+  // Empty/reversed subrange must leave post-loop j == lo
+  assert_eq (_r22_sum_u8_ptr bx.p 12 12 99) (99 * 1000003 + 12)
+  assert_eq (_r22_sum_u8_ptr bx.p 15 5 99) (99 * 1000003 + 15)
+
+  // TP_IDIOM_BYTE_ARR_MAX on null ptr u8:
+  //   - target = 50 => 0 < 50 is TRUE => dp[0..15] (1..16) updates vv to 17
+  //   - target = 0  => 0 < 0 is FALSE => vv stays 1
+  //   - target = -5 => 0 < -5 is FALSE => vv stays 1
+  assert_eq (_r22_byte_arr_max_ptr bx.p 16 50) 17
+  assert_eq (_r22_byte_arr_max_ptr bx.p 16 0) 1
+  assert_eq (_r22_byte_arr_max_ptr bx.p 16 (-5)) 1
+
+  // Non-null ptr u8 parity for both TP_IDIOM_SUM_U8 and TP_IDIOM_BYTE_ARR_MAX
+  buf = bytes_new 160
+  for i in 0..140
+    bytes_push_u8 buf ((i * 73 + 251) & 255)
+  end
+  p: ptr u8 = bytes_as_ptr buf
+  exp = 17
+  for n in 0..136
+    assert_eq (_r22_sum_u8_ptr p 0 n 17) (exp * 1000003 + n)
+    exp += buf[n]
+  end
+  // Non-null BYTE_ARR_MAX: bytes 0..16 contain values < 100; verify against scalar ref
+  dp_ref = stack_array i64 64
+  for k in 0..16; dp_ref[k] = k + 1; end
+  vref = 1
+  for j in 0..16
+    if buf[j] < 100 && dp_ref[j] >= vref; vref = dp_ref[j] + 1; end
+  end
+  assert_eq (_r22_byte_arr_max_ptr p 16 100) vref
+end
+
+test r22_mod_2b_overflow_boundary_and_signed_corners
+  imin = (-9223372036854775807) - 1
+  imax = 9223372036854775807
+  half = 4611686018427387904 // 2^62 (2*b overflows i64)
+  assert_eq (_r22_mod_pos imax half) (half - 1)
+  assert_eq (_r22_mod_gen imax half) (half - 1)
+  assert_eq (_r22_mod_pos (half + 1) half) 1
+  assert_eq (_r22_mod_pos (half - 1) half) (half - 1)
+  assert_eq (_r22_mod_pos half half) 0
+  assert_eq (_r22_mod_pos imin half) 0
+  assert_eq (_r22_mod_gen imin half) 0
+  assert_eq (_r22_mod_pos imin (half + 1)) (-4611686018427387903)
+  assert_eq (_r22_mod_gen imin (half + 1)) (-4611686018427387903)
+  assert_eq (_r22_mod_gen imin (-1)) 0
+  assert_eq (_r22_mod_gen 13 0) 0
+  assert_eq (_r22_mod_gen (-13) 7) (-6)
+  assert_eq (_r22_mod_gen (-13) (-7)) (-6)
+end
+
+test r22_sw_dl_reset_clears_stale_cur_spatial_id
+  u = ui_new 120 80
+  ui_begin u 120 80
+  st = ui_style_tmp u
+  st.bg = ui_rgba 200 100 50 255
+  sid = ui_style u st
+  ui_col_begin u "root" 4 sid UI_SIZE_FIXED (ui_pt 60) UI_SIZE_FIXED (ui_pt 40)
+  ui_col_end u
+  ui_end u
+
+  dl = ui_sw_dl_new 120 80
+  // Simulate manual spatial id left non-zero before next frame's ui_build_draw_list
+  ui_sw_dl_set_spatial_id dl 7
+  assert_eq dl.cur_spatial_id 7
+  ui_build_draw_list u dl (ui_rgba 0 0 0 255)
+  assert_eq dl.cur_spatial_id 0
+  assert (dl.cmd_cnt > 0)
+  csid:vec = dl.cmd_spatial_id
+  for i in 0..dl.cmd_cnt
+    assert_eq csid[i] 0
+  end
+end
+
+test r22_dwrite_renderer_cb_pool_reuses_slots
+  // Repeatedly instantiate renderer vtables on 12 separate UiDWriteCtx structs;
+  // without module-reg caching this would allocate 120 callbacks and overflow the 64-slot pool.
+  for i in 0..12
+    c = alloc UiDWriteCtx
+    tr = __uidw_ensure_renderer c
+    assert (tr != 0)
+    trp = ptr_cast(i64, tr)
+    vp = trp[0]
+    assert (vp != 0)
+    // Slots 7, 8, 9 share the same noop trampoline and every slot is non-null
+    vpp = ptr_cast(i64, vp)
+    for s in 0..10
+      assert (vpp[s] != 0)
+    end
+    assert_eq vpp[7] vpp[8]
+    assert_eq vpp[8] vpp[9]
+  end
+end
+
+test r22_metal_offscreen_lru_eviction_clears_rpd_cache
+  mr = ui_metal_render_open
+  if mr == 0; return 0; end
+  // Render across 6 distinct sizes (> _MTL_OFF_POOL = 4) to exercise LRU eviction + RPD cache reset
+  for k in 0..6
+    w = 64 + k * 16
+    h = 48 + k * 8
+    fl = ui_frame_buffers_new w h
+    ui_frame_buffers_clear fl w h 0.1f32 0.2f32 0.3f32 1.0f32
+    ui_frame_push_quad fl 4.0f32 4.0f32 24.0f32 16.0f32 0.0f32 1.0f32 0.0f32 0.0f32 1.0f32 0 0 0
+    fb = ui_fb_new w h
+    assert_eq (ui_metal_render_offscreen mr fl fb) 0
+    assert_eq (ui_metal_render_gpu_only mr fl) 0
+  end
+  ui_metal_wait_idle mr
+  ui_metal_render_close mr
+end
