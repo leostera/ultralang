@@ -4,7 +4,7 @@
 //   Group 1 (dead):   unused-use, dup-decl, dead-code, unused-local, unused-param
 //   Group 2 (idioms): null-narrow, stack-array, mmio-ptr, volatile-layout, result-idiom, ptr-idioms, legacy-syntax
 //   Group 3 (format): whitespace, trailing-comma, comment-space
-//   Group 4 (report): report-deprecated, report-targets, report-unused-decls
+//   Group 4 (report): report-deprecated, report-targets, report-unused-decls, report-ptr-sig
 
 use compiler/loader
 
@@ -63,8 +63,11 @@ end
 fn TIDY_IDX_PTR_IDIOMS () -> i64 effects(pure)
   return 17
 end
-fn TIDY_NUM_PASSES () -> i64 effects(pure)
+fn TIDY_IDX_REPORT_PTR_SIG () -> i64 effects(pure)
   return 18
+end
+fn TIDY_NUM_PASSES () -> i64 effects(pure)
+  return 19
 end
 
 fn TIDY_P_UNUSED_USE () -> i64 effects(pure)
@@ -121,6 +124,9 @@ end
 fn TIDY_P_PTR_IDIOMS () -> i64 effects(pure)
   return 131072
 end
+fn TIDY_P_REPORT_PTR_SIG () -> i64 effects(pure)
+  return 262144
+end
 
 fn TIDY_GRP_DEAD () -> i64 effects(pure)
   return 31
@@ -132,10 +138,10 @@ fn TIDY_GRP_FORMAT () -> i64 effects(pure)
   return 14336
 end
 fn TIDY_GRP_REPORT () -> i64 effects(pure)
-  return 114688
+  return 376832
 end
 fn TIDY_ALL_PASSES () -> i64 effects(pure)
-  return 262143
+  return 524287
 end
 
 struct TidyResult
@@ -144,7 +150,7 @@ struct TidyResult
   out_src:      i64 // bytes
   report:       i64 // bytes
   report_count: i64
-  pass_counts:  i64 // vec of 18 i64
+  pass_counts:  i64 // vec of 19 i64
 end
 
 fn tidy_result_new () effects(read,write,alloc)
@@ -4569,6 +4575,497 @@ fn _td_pass_ptr_idioms (src:bytes, out:bytes) -> i64 effects(read,write,alloc)
 end
 
 // ============================================================================
+// GROUP 4 (read-only): report-ptr-sig (params/fields/locals only used via ptr_cast)
+// ============================================================================
+
+fn _td_ptr_push_type_name (out:bytes, code) -> i64 effects(read,write,alloc)
+  match code
+    10 => bytes_push out "u8" 2
+    11 => bytes_push out "i8" 2
+    12 => bytes_push out "u16" 3
+    13 => bytes_push out "i16" 3
+    14 => bytes_push out "u32" 3
+    15 => bytes_push out "i32" 3
+    16 => bytes_push out "i64" 3
+    17 => bytes_push out "u64" 3
+    18 => bytes_push out "f32" 3
+    19 => bytes_push out "f64" 3
+    _  => bytes_push out "void" 4
+  end
+  return 0
+end
+
+// Returns single type code `10..19` if `mask` has exactly 1 bit set in 10..19, else 0.
+fn _td_ptr_single_mask_code (mask) -> i64 effects(pure)
+  found = 0
+  for k in 10..20
+    if (mask & (1 << k)) != 0
+      if found != 0; return 0; end
+      found = k
+    end
+  end
+  return found
+end
+
+// Collects untyped or `: i64` parameter names of fn header `hp[0..hl]` into `param_map` (name -> 1).
+fn _td_psig_collect_untyped_params (hp, hl, param_map) -> i64 effects(read,write,alloc)
+  hce = _td_code_end hp hl
+  lp = 0
+  while lp < hce && (ptr_read_u8 hp lp) != '('; lp += 1; end
+  if lp >= hce; return 0; end
+  rp = _td_ptr_find_match hp hce lp '(' ')'
+  if rp < 0; return 0; end
+  k = lp + 1
+  while k < rp
+    while k < rp && ((_td_is_ws (ptr_read_u8 hp k)) != 0 || (ptr_read_u8 hp k) == ','); k += 1; end
+    if k >= rp; break; end
+    if k + 8 <= rp && (mem_eq (hp + k) "consume" 7) != 0 && (_td_is_ws (ptr_read_u8 hp (k + 7))) != 0
+      k += 8
+      while k < rp && (_td_is_ws (ptr_read_u8 hp k)) != 0; k += 1; end
+    end
+    ns = k
+    while k < rp && (_td_is_ident_ch (ptr_read_u8 hp k)) != 0; k += 1; end
+    nl = k - ns
+    while k < rp && (_td_is_ws (ptr_read_u8 hp k)) != 0; k += 1; end
+    pe = k
+    ang = 0; brk = 0
+    while pe < rp
+      c = ptr_read_u8 hp pe
+      if c == '<'; ang += 1
+      elif c == '>'; if ang > 0; ang -= 1; end
+      elif c == '['; brk += 1
+      elif c == ']'; if brk > 0; brk -= 1; end
+      elif c == ',' && ang == 0 && brk == 0; break
+      end
+      pe += 1
+    end
+    if nl > 0 && (_td_is_type_kw (hp + ns) nl) == 0
+      is_cand = 0
+      if k >= pe
+        is_cand = 1
+      elif (ptr_read_u8 hp k) == ':'
+        ts = k + 1; te = pe
+        while ts < te && (_td_is_ws (ptr_read_u8 hp ts)) != 0; ts += 1; end
+        while te > ts && (_td_is_ws (ptr_read_u8 hp (te - 1))) != 0; te -= 1; end
+        if te - ts == 3 && (mem_eq (hp + ts) "i64" 3) != 0
+          is_cand = 1
+        end
+      end
+      if is_cand != 0
+        map_set_i64 param_map (hp + ns) nl 1
+      end
+    end
+    k = pe + 1
+  end
+  return 0
+end
+
+// Checks if `p[pos..lim]` immediately after an ident is `== 0` or `!= 0` (null check).
+fn _td_psig_is_null_cmp (p, lim, after_pos) -> i64 effects(read)
+  k = after_pos
+  while k < lim && (_td_is_ws (ptr_read_u8 p k)) != 0; k += 1; end
+  if k + 2 >= lim; return 0; end
+  c0 = ptr_read_u8 p k
+  c1 = ptr_read_u8 p (k + 1)
+  if (c0 == '=' || c0 == '!') && c1 == '='
+    k += 2
+    while k < lim && (_td_is_ws (ptr_read_u8 p k)) != 0; k += 1; end
+    if k < lim && (ptr_read_u8 p k) == '0' && (k + 1 >= lim || (_td_is_ident_ch (ptr_read_u8 p (k + 1))) == 0)
+      return 1
+    end
+  end
+  return 0
+end
+
+// Extracts base candidate `ident` or `s.field` from `ptr_cast(T, arg)`.
+// Returns 1 for bare ident (`out[0..1]`), 2 for `s.field` (`out[0..1]`=s, `out[2..3]`=field), 0 otherwise.
+fn _td_psig_extract_cast_base (p, s, e, out:i64[]) -> i64 effects(read,write)
+  while s < e && (_td_is_ws (ptr_read_u8 p s)) != 0; s += 1; end
+  while e > s && (_td_is_ws (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+  if s >= e || (_td_is_ident_start (ptr_read_u8 p s)) == 0; return 0; end
+  k = s
+  while k < e && (_td_is_ident_ch (ptr_read_u8 p k)) != 0; k += 1; end
+  // Check for `s.field`
+  if k < e && (ptr_read_u8 p k) == '.' && k + 1 < e && (_td_is_ident_start (ptr_read_u8 p (k + 1))) != 0
+    f2 = k + 1
+    while f2 < e && (_td_is_ident_ch (ptr_read_u8 p f2)) != 0; f2 += 1; end
+    r = f2
+    while r < e && (_td_is_ws (ptr_read_u8 p r)) != 0; r += 1; end
+    if r == e || (ptr_read_u8 p r) == '+' || (ptr_read_u8 p r) == '-'
+      out[0] = s; out[1] = k; out[2] = k + 1; out[3] = f2
+      return 2
+    end
+    return 0
+  end
+  r = k
+  while r < e && (_td_is_ws (ptr_read_u8 p r)) != 0; r += 1; end
+  if r == e || (ptr_read_u8 p r) == '+' || (ptr_read_u8 p r) == '-'
+    out[0] = s; out[1] = k; out[2] = 0; out[3] = 0
+    return 1
+  end
+  return 0
+end
+
+// Read-only Group 4 pass: reports params, struct fields, and local bindings that are
+// ONLY ever used via `ptr_cast(T, ...)` for a single element type `T`. Never mutates source.
+fn _td_pass_report_ptr_sig (path_p, path_l, src:bytes, r:TidyResult) -> i64 effects(read,write,alloc)
+  ls = vec_new 128; ll = vec_new 128
+  n = _td_split_lines src ls ll
+  p = bytes_ptr src
+
+  // 1. Collect all i64/untyped struct fields across the file: `"Struct.field"` -> line_no (1-based)
+  sfield_line = map_new
+  sfield_mask = map_new
+  sfield_cast = map_new
+  sfield_other = map_new
+  sh = array i64 3
+  key = bytes_new 64
+  i = 0
+  while i < n
+    lp = p + (vec_get ls i)
+    ln = vec_get ll i
+    if (_td_parse_struct_hdr lp ln sh) != 0
+      sn_p = lp + sh[0]; sn_l = sh[1]
+      // Also handle inline single-line `struct S (a, b, c)`
+      lpar = mem_find (lp + sh[0] + sh[1]) (ln - (sh[0] + sh[1])) "(" 1
+      if lpar >= 0
+        op = sh[0] + sh[1] + lpar
+        cp = _td_ptr_find_match lp ln op '(' ')'
+        if cp > op
+          fk = op + 1
+          while fk < cp
+            while fk < cp && ((_td_is_ws (ptr_read_u8 lp fk)) != 0 || (ptr_read_u8 lp fk) == ','); fk += 1; end
+            if fk < cp && (_td_is_ident_start (ptr_read_u8 lp fk)) != 0
+              fs = fk
+              while fk < cp && (_td_is_ident_ch (ptr_read_u8 lp fk)) != 0; fk += 1; end
+              bytes_clear key
+              bytes_push key sn_p sn_l
+              bytes_push_u8 key '.'
+              bytes_push key (lp + fs) (fk - fs)
+              map_set_i64 sfield_line (bytes_ptr key) (bytes_len key) (i + 1)
+            end
+            while fk < cp && (ptr_read_u8 lp fk) != ','; fk += 1; end
+            if fk < cp; fk += 1; end
+          end
+        end
+        i += 1
+        continue
+      end
+      j = i + 1
+      while j < n
+        jp = p + (vec_get ls j)
+        jl = vec_get ll j
+        if jl > 0 && (ptr_read_u8 jp 0) != ' ' && (ptr_read_u8 jp 0) != '\t'; break; end
+        jce = _td_code_end jp jl
+        jts = _td_trim_start jp jce
+        jte = _td_trim_end jp jce
+        if jts < jte
+          sp = jp + jts; sl = jte - jts
+          if (_td_is_ident_start (ptr_read_u8 sp 0)) != 0
+            k = 0
+            while k < sl && (_td_is_ident_ch (ptr_read_u8 sp k)) != 0; k += 1; end
+            fl = k
+            while k < sl && (_td_is_ws (ptr_read_u8 sp k)) != 0; k += 1; end
+            is_i64_f = 0
+            if k >= sl
+              is_i64_f = 1
+            elif (ptr_read_u8 sp k) == ':'
+              ts = k + 1; te = sl
+              while ts < te && (_td_is_ws (ptr_read_u8 sp ts)) != 0; ts += 1; end
+              while te > ts && (_td_is_ws (ptr_read_u8 sp (te - 1))) != 0; te -= 1; end
+              if te - ts == 3 && (mem_eq (sp + ts) "i64" 3) != 0
+                is_i64_f = 1
+              end
+            end
+            if is_i64_f != 0
+              bytes_clear key
+              bytes_push key sn_p sn_l
+              bytes_push_u8 key '.'
+              bytes_push key sp fl
+              map_set_i64 sfield_line (bytes_ptr key) (bytes_len key) (j + 1)
+            end
+          end
+        end
+        j += 1
+      end
+      i = j
+      continue
+    end
+    i += 1
+  end
+
+  // 2. Scan every function/test span for params, locals, and struct field uses
+  f_start = vec_new 64; f_end = vec_new 64; f_kind = vec_new 64
+  nf = _td_ptr_find_fn_spans p ls ll f_start f_end f_kind
+
+  st_s = vec_new 8; st_e = vec_new 8
+  ai = array i64 6
+  pc_i = array i64 4
+  cb_i = array i64 4
+  st_tmp = bytes_new 32
+  msg = bytes_new 128
+  cnt = 0
+
+  for fi in 0..nf
+    s = vec_get f_start fi
+    e = vec_get f_end fi
+    if e <= s + 1; continue; end
+
+    hp = p + (vec_get ls s)
+    hl = vec_get ll s
+    param_map = map_new
+    _td_psig_collect_untyped_params hp hl param_map
+
+    var_ty = map_new
+    var_st = map_new
+    st_names = vec_new 8
+    _td_ptr_parse_fn_param_types hp hl var_ty var_st st_names
+
+    local_line = map_new
+    cast_mask = map_new
+    cast_cnt = map_new
+    other_cnt = map_new
+
+    // Collect untyped / `: i64` locals and struct-typed vars
+    for li in (s + 1)..e
+      lp = p + (vec_get ls li)
+      ln = vec_get ll li
+      ce = _td_code_end lp ln
+      ns = _td_ptr_split_stmts lp ce st_s st_e
+      for si in 0..ns
+        ak = _td_ptr_parse_stmt_assign lp (vec_get st_s si) (vec_get st_e si) ai
+        if ak != 1; continue; end
+        vp = lp + ai[0]; vl = ai[1] - ai[0]
+        if ai[2] > 0 && ai[3] > ai[2]
+          tc = _td_ptr_parse_type_ann lp ai[2] ai[3] st_tmp
+          if tc == 50
+            sid = vec_len st_names
+            nb = bytes_new ((bytes_len st_tmp) + 1)
+            bytes_push nb (bytes_ptr st_tmp) (bytes_len st_tmp)
+            vec_push st_names nb
+            map_set_i64 var_st vp vl (sid + 1)
+          else
+            ts2 = ai[2]; te2 = ai[3]
+            while ts2 < te2 && (_td_is_ws (ptr_read_u8 lp ts2)) != 0; ts2 += 1; end
+            while te2 > ts2 && (_td_is_ws (ptr_read_u8 lp (te2 - 1))) != 0; te2 -= 1; end
+            if te2 - ts2 == 3 && (mem_eq (lp + ts2) "i64" 3) != 0 && (map_has param_map vp vl) == 0 && (map_has local_line vp vl) == 0
+              map_set_i64 local_line vp vl (li + 1)
+            end
+          end
+        else
+          // Check `alloc StructName`
+          rs = ai[4]; re = ai[5]
+          if re - rs > 6 && (mem_eq (lp + rs) "alloc" 5) != 0 && (_td_is_ws (ptr_read_u8 lp (rs + 5))) != 0
+            ak2 = rs + 5
+            while ak2 < re && (_td_is_ws (ptr_read_u8 lp ak2)) != 0; ak2 += 1; end
+            if (_td_ptr_parse_type_ann lp ak2 re st_tmp) == 50
+              sid = vec_len st_names
+              nb = bytes_new ((bytes_len st_tmp) + 1)
+              bytes_push nb (bytes_ptr st_tmp) (bytes_len st_tmp)
+              vec_push st_names nb
+              map_set_i64 var_st vp vl (sid + 1)
+            end
+          elif (map_has param_map vp vl) == 0 && (map_has local_line vp vl) == 0
+            // Skip locals whose RHS is already a typed pointer (`ptr_cast`, `bytes_as_ptr`, `vec_as_ptr`)
+            if (_td_ptr_rhs_ptr_cast_kind lp rs re) == 0 && (mem_eq (lp + rs) "bytes_as_ptr" 12) == 0 && (mem_eq (lp + rs) "vec_as_ptr" 10) == 0
+              map_set_i64 local_line vp vl (li + 1)
+            end
+          end
+        end
+      end
+    end
+
+    // Scan body expressions: classify `ptr_cast(T, x)` vs non-cast uses
+    for li in (s + 1)..e
+      lp = p + (vec_get ls li)
+      ln = vec_get ll li
+      ce = _td_code_end lp ln
+      ns = _td_ptr_split_stmts lp ce st_s st_e
+      for si in 0..ns
+        ss = vec_get st_s si
+        se = vec_get st_e si
+        // Skip declaration LHS identifier on assignment statements
+        scan_s = ss
+        ak = _td_ptr_parse_stmt_assign lp ss se ai
+        if ak == 1
+          scan_s = ai[4]
+        end
+        pos = scan_s
+        in_str = 0; in_chr = 0
+        while pos < se
+          c = ptr_read_u8 lp pos
+          if in_str != 0
+            if c == '\\' && pos + 1 < se; pos += 2; continue; end
+            if c == '"'; in_str = 0; end
+            pos += 1; continue
+          end
+          if in_chr != 0
+            if c == '\\' && pos + 1 < se; pos += 2; continue; end
+            if c == '\''; in_chr = 0; end
+            pos += 1; continue
+          end
+          if c == '"'; in_str = 1; pos += 1; continue; end
+          if c == '\''; in_chr = 1; pos += 1; continue; end
+
+          // Match `ptr_cast(T, ...)`
+          if c == 'p' && pos + 11 <= se && (mem_eq (lp + pos) "ptr_cast(" 9) != 0 && (pos == scan_s || ((_td_is_ident_ch (ptr_read_u8 lp (pos - 1))) == 0 && (ptr_read_u8 lp (pos - 1)) != '.'))
+            if (_td_ptr_parse_ptr_cast lp se pos pc_i) != 0
+              tk = pc_i[0]; as0 = pc_i[1]; ae0 = pc_i[2]; cp_end = pc_i[3]
+              ck = _td_psig_extract_cast_base lp as0 ae0 cb_i
+              if ck == 1
+                bp = lp + cb_i[0]; bl = cb_i[1] - cb_i[0]
+                if (map_has param_map bp bl) != 0 || (map_has local_line bp bl) != 0
+                  map_add_i64 cast_cnt bp bl 1
+                  om = map_get_i64 cast_mask bp bl 0
+                  map_set_i64 cast_mask bp bl (om | (1 << tk))
+                  // Advance past the base ident so it isn't counted as a non-cast use,
+                  // while still scanning any trailing offset expression inside `ptr_cast(T, base + off)`!
+                  pos = cb_i[1]
+                  continue
+                end
+              elif ck == 2
+                sid = map_get_i64 var_st (lp + cb_i[0]) (cb_i[1] - cb_i[0]) 0
+                if sid > 0
+                  snb:bytes = vec_get st_names (sid - 1)
+                  bytes_clear key
+                  bytes_push key (bytes_ptr snb) (bytes_len snb)
+                  bytes_push_u8 key '.'
+                  bytes_push key (lp + cb_i[2]) (cb_i[3] - cb_i[2])
+                  if (map_has sfield_line (bytes_ptr key) (bytes_len key)) != 0
+                    map_add_i64 sfield_cast (bytes_ptr key) (bytes_len key) 1
+                    om = map_get_i64 sfield_mask (bytes_ptr key) (bytes_len key) 0
+                    map_set_i64 sfield_mask (bytes_ptr key) (bytes_len key) (om | (1 << tk))
+                    pos = cb_i[3]
+                    continue
+                  end
+                end
+              end
+            end
+          end
+
+          // Non-cast identifier or `s.field` reference
+          if (_td_is_ident_start c) != 0 && (pos == scan_s || (ptr_read_u8 lp (pos - 1)) != '.')
+            is0 = pos
+            while pos < se && (_td_is_ident_ch (ptr_read_u8 lp pos)) != 0; pos += 1; end
+            il0 = pos - is0
+            // Check `s.field` read (skip field write `s.field = ...`)
+            if pos < se && (ptr_read_u8 lp pos) == '.' && pos + 1 < se && (_td_is_ident_start (ptr_read_u8 lp (pos + 1))) != 0
+              fs0 = pos + 1
+              fe0 = fs0
+              while fe0 < se && (_td_is_ident_ch (ptr_read_u8 lp fe0)) != 0; fe0 += 1; end
+              sid = map_get_i64 var_st (lp + is0) il0 0
+              if sid > 0 && (_td_psig_is_null_cmp lp se fe0) == 0
+                // Check not LHS of field assignment `s.field = ...`
+                wk = fe0
+                while wk < se && (_td_is_ws (ptr_read_u8 lp wk)) != 0; wk += 1; end
+                is_fw = if wk < se && (ptr_read_u8 lp wk) == '=' && (wk + 1 >= se || (ptr_read_u8 lp (wk + 1)) != '=') then 1 else 0 end
+                if is_fw == 0
+                  snb:bytes = vec_get st_names (sid - 1)
+                  bytes_clear key
+                  bytes_push key (bytes_ptr snb) (bytes_len snb)
+                  bytes_push_u8 key '.'
+                  bytes_push key (lp + fs0) (fe0 - fs0)
+                  if (map_has sfield_line (bytes_ptr key) (bytes_len key)) != 0
+                    map_add_i64 sfield_other (bytes_ptr key) (bytes_len key) 1
+                  end
+                end
+              end
+              pos = fe0
+              continue
+            end
+            // Bare ident use (ignore null checks `x == 0` / `x != 0`)
+            if ((map_has param_map (lp + is0) il0) != 0 || (map_has local_line (lp + is0) il0) != 0) && (_td_psig_is_null_cmp lp se pos) == 0
+              map_add_i64 other_cnt (lp + is0) il0 1
+            end
+            continue
+          end
+          pos += 1
+        end
+      end
+    end
+
+    // Emit param findings for this function
+    np_m = map_len param_map
+    for pi in 0..np_m
+      kp = map_key_ptr param_map pi
+      kl = map_key_len param_map pi
+      cc = map_get_i64 cast_cnt kp kl 0
+      oc = map_get_i64 other_cnt kp kl 0
+      if cc > 0 && oc == 0
+        tc = _td_ptr_single_mask_code (map_get_i64 cast_mask kp kl 0)
+        if tc > 0
+          bytes_clear msg
+          bytes_push msg "param `" 7
+          bytes_push msg kp kl
+          bytes_push msg "` only used via `ptr_cast` -> consider `ptr " 44
+          _td_ptr_push_type_name msg tc
+          bytes_push msg "` (" 3
+          bytes_push_i64 msg cc
+          bytes_push msg " cast" 5
+          if cc != 1; bytes_push_u8 msg 's'; end
+          bytes_push_u8 msg ')'
+          cnt += _td_push_finding r path_p path_l (s + 1) "ptr-sig" 7 (bytes_ptr msg) (bytes_len msg)
+        end
+      end
+    end
+
+    // Emit local findings for this function
+    nl_m = map_len local_line
+    for lki in 0..nl_m
+      kp = map_key_ptr local_line lki
+      kl = map_key_len local_line lki
+      dl = map_val_i64 local_line lki
+      cc = map_get_i64 cast_cnt kp kl 0
+      oc = map_get_i64 other_cnt kp kl 0
+      if cc > 0 && oc == 0
+        tc = _td_ptr_single_mask_code (map_get_i64 cast_mask kp kl 0)
+        if tc > 0
+          bytes_clear msg
+          bytes_push msg "local `" 7
+          bytes_push msg kp kl
+          bytes_push msg "` only used via `ptr_cast` -> consider `ptr " 44
+          _td_ptr_push_type_name msg tc
+          bytes_push msg "` (" 3
+          bytes_push_i64 msg cc
+          bytes_push msg " cast" 5
+          if cc != 1; bytes_push_u8 msg 's'; end
+          bytes_push_u8 msg ')'
+          cnt += _td_push_finding r path_p path_l dl "ptr-sig" 7 (bytes_ptr msg) (bytes_len msg)
+        end
+      end
+    end
+  end
+
+  // 3. Emit struct field findings
+  nsf = map_len sfield_line
+  for sfi in 0..nsf
+    kp = map_key_ptr sfield_line sfi
+    kl = map_key_len sfield_line sfi
+    fln = map_val_i64 sfield_line sfi
+    cc = map_get_i64 sfield_cast kp kl 0
+    oc = map_get_i64 sfield_other kp kl 0
+    if cc > 0 && oc == 0
+      tc = _td_ptr_single_mask_code (map_get_i64 sfield_mask kp kl 0)
+      if tc > 0
+        bytes_clear msg
+        bytes_push msg "struct field `" 14
+        bytes_push msg kp kl
+        bytes_push msg "` only used via `ptr_cast` -> consider `ptr " 44
+        _td_ptr_push_type_name msg tc
+        bytes_push msg "` (" 3
+        bytes_push_i64 msg cc
+        bytes_push msg " cast" 5
+        if cc != 1; bytes_push_u8 msg 's'; end
+        bytes_push_u8 msg ')'
+        cnt += _td_push_finding r path_p path_l fln "ptr-sig" 7 (bytes_ptr msg) (bytes_len msg)
+      end
+    end
+  end
+
+  return cnt
+end
+
+// ============================================================================
 // Pipeline Orchestrator: `tidy_source`
 // ============================================================================
 
@@ -4692,6 +5189,10 @@ fn tidy_source (path_p, path_l, lib_dir_p, lib_dir_l, src:bytes, pass_mask, s0_s
   if (pass_mask & (TIDY_P_REPORT_UNUSED_DECLS)) != 0
     c = _td_pass_report_unused_decls path_p path_l cur r
     if c > 0; _td_add_pass_count r (TIDY_IDX_REPORT_UNUSED_DECLS) c; end
+  end
+  if (pass_mask & (TIDY_P_REPORT_PTR_SIG)) != 0
+    c = _td_pass_report_ptr_sig path_p path_l cur r
+    if c > 0; _td_add_pass_count r (TIDY_IDX_REPORT_PTR_SIG) c; end
   end
 
   return r
