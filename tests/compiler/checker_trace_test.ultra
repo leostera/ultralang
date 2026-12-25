@@ -1,0 +1,673 @@
+// Pure-UltraLang Trace Conformance Checker & Zeller `ddmin` Test Suite
+// Tests `lib/std/checker_trace.ultra`:
+//   1. COI-sliced BFS formal model-check of Frontier Powerset BFS core (0 violations)
+//   2. COI-sliced BFS formal model-check of Zeller `ddmin` shrinker core (0 violations)
+//   3. Conformance on a hand-written NDJSON trace with enums, args, ts, init snapshot, witness
+//   4. Non-conformance on reordered / dropped / corrupted events (exact fail_idx & frontier_size)
+//   5. Hidden-step closure (`max_hidden = 0` fails -> `max_hidden = 2` conforms + hidden witness)
+//   6. Partial observation (`reg`, `tbl`, `rel`, `null` wildcard) + `--coverage` gate
+//   7. `max_frontier` fail-closed cap & malformed NDJSON fail-closed parse errors
+//   8. Zeller `ddmin` 1-minimal subsequence shrinking + explicit 1-minimality check + budget cap
+//      + meta self-conformance (ddmin's own live NDJSON trace checked against ddmin's formal model!)
+//   9. End-to-end real UltraLang binary emitting live NDJSON via `println`, captured & verified!
+
+use std/checker
+use std/checker_trace
+use std/json
+use ../cli_harness
+
+fn __make_lock_model (out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  bytes_push out "enum Phase = IDLE | LOCKED | COMMITTED\n"
+  bytes_push out "state LockProto\n"
+  bytes_push out "  phase: Phase = IDLE\n"
+  bytes_push out "  ver: 0..5 = 0\n"
+  bytes_push out "  dirty: 0..1 = 0\n"
+  bytes_push out "inv dirty_only_when_locked dirty == 0 || phase == LOCKED\n"
+  bytes_push out "tx acquire ()\n"
+  bytes_push out "  when phase == IDLE\n"
+  bytes_push out "  phase = LOCKED\n"
+  bytes_push out "tx write (delta:1..2)\n"
+  bytes_push out "  when phase == LOCKED && ver + delta <= 5\n"
+  bytes_push out "  ver = ver + delta\n"
+  bytes_push out "  dirty = 1\n"
+  bytes_push out "tx commit ()\n"
+  bytes_push out "  when phase == LOCKED && dirty == 1\n"
+  bytes_push out "  phase = COMMITTED\n"
+  bytes_push out "  dirty = 0\n"
+  bytes_push out "tx reset ()\n"
+  bytes_push out "  when phase == COMMITTED\n"
+  bytes_push out "  phase = IDLE\n"
+  return 0
+end
+
+fn __make_ddmin_model (out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  bytes_push out "state DdminCore\n"
+  bytes_push out "  best_len: 1..6 = 4\n"
+  bytes_push out "  n: 1..6 = 2\n"
+  bytes_push out "  phase: 0..3 = 0\n"
+  bytes_push out "  idx: 0..6 = 0\n"
+  bytes_push out "  attempts: 0..16 = 0\n"
+  bytes_push out "  verified_singles: 0..6 = 0\n"
+  bytes_push out "inv len_in_bounds best_len >= 1 && best_len <= 6\n"
+  bytes_push out "inv budget_respected attempts <= 16\n"
+  bytes_push out "inv active_partition_valid phase >= 2 || (best_len >= 2 && n >= 2 && n <= best_len && idx >= 0 && idx < n)\n"
+  bytes_push out "inv minimal_guarantees_1_minimality phase != 2 || (best_len == 1 || verified_singles >= best_len)\n"
+  // Shrink succeeded (subset or complement with optional exact failing-prefix truncation)
+  bytes_push out "tx shrink_hit (new_len:1..5)\n"
+  bytes_push out "  when phase <= 1 && attempts < 16 && new_len < best_len\n"
+  bytes_push out "  p0 = phase\n"
+  bytes_push out "  n0 = n\n"
+  bytes_push out "  attempts = attempts + 1\n"
+  bytes_push out "  best_len = new_len\n"
+  bytes_push out "  verified_singles = 0\n"
+  bytes_push out "  idx = 0\n"
+  bytes_push out "  n_comp = sel (n0 > 2) (n0 - 1) 2\n"
+  bytes_push out "  n_cand = sel (p0 == 0) 2 n_comp\n"
+  bytes_push out "  n_next = min n_cand new_len\n"
+  bytes_push out "  n = sel (new_len <= 1) 1 n_next\n"
+  bytes_push out "  phase = sel (new_len <= 1) 2 0\n"
+  // Candidate conformed (miss) -> advance idx / phase / granularity
+  bytes_push out "tx step_miss ()\n"
+  bytes_push out "  when phase <= 1 && attempts < 16\n"
+  bytes_push out "  p0 = phase\n"
+  bytes_push out "  n0 = n\n"
+  bytes_push out "  i0 = idx\n"
+  bytes_push out "  attempts = attempts + 1\n"
+  bytes_push out "  is_single = (p0 == 1 && n0 == best_len) || (p0 == 0 && best_len == 2 && n0 == 2)\n"
+  bytes_push out "  verified_singles = sel (is_single && verified_singles < 6) (verified_singles + 1) verified_singles\n"
+  bytes_push out "  wrap = i0 + 1 >= n0\n"
+  bytes_push out "  idx = sel wrap 0 (i0 + 1)\n"
+  bytes_push out "  m4 = min 4 best_len\n"
+  bytes_push out "  m2 = min (n0 * 2) best_len\n"
+  bytes_push out "  n_sub = sel (n0 == 2 && best_len > 2) m4 n0\n"
+  bytes_push out "  n_cmp = sel (n0 < best_len) m2 n0\n"
+  bytes_push out "  n_w = sel (p0 == 0) n_sub n_cmp\n"
+  bytes_push out "  n = sel wrap n_w n0\n"
+  bytes_push out "  p_sub2 = sel (best_len == 2) 2 0\n"
+  bytes_push out "  p_sub = sel (n0 == 2) p_sub2 1\n"
+  bytes_push out "  p_cmp = sel (n0 >= best_len) 2 0\n"
+  bytes_push out "  p_w = sel (p0 == 0) p_sub p_cmp\n"
+  bytes_push out "  phase = sel wrap p_w p0\n"
+  // Budget exhausted
+  bytes_push out "tx hit_budget ()\n"
+  bytes_push out "  when phase <= 1 && attempts == 16\n"
+  bytes_push out "  phase = 3\n"
+  return 0
+end
+
+// =============================================================================
+// 1. COI-Sliced BFS Formal Model-Check: Frontier Powerset BFS Core
+// =============================================================================
+
+test model_check_frontier_powerset_bfs_core
+  m = bytes_new 2048
+  // phase: 0=READY, 1=HIDDEN_CLOSE, 2=STEP_OBS, 3=CONFORM, 4=NON_CONFORM, 5=CAP_ERR
+  bytes_push m "state FrontierBFS\n"
+  bytes_push m "  phase: 0..5 = 0\n"
+  bytes_push m "  ev_idx: 0..4 = 0\n"
+  bytes_push m "  frontier_sz: 0..6 = 1\n"
+  bytes_push m "  hidden_depth: 0..2 = 0\n"
+  bytes_push m "  next_sz: 0..6 = 0\n"
+  bytes_push m "  fail_idx: 0..4 = 0\n"
+  bytes_push m "inv frontier_bounded frontier_sz <= 6 && next_sz <= 6\n"
+  bytes_push m "inv hidden_bounded hidden_depth <= 2\n"
+  bytes_push m "inv active_frontier_nonempty phase >= 3 || frontier_sz >= 1\n"
+  bytes_push m "inv conform_implies_all_events phase != 3 || (ev_idx == 4 && frontier_sz >= 1)\n"
+  bytes_push m "inv non_conform_sound phase != 4 || (fail_idx == ev_idx && ev_idx < 4 && next_sz == 0 && frontier_sz >= 1)\n"
+  bytes_push m "tx begin_event ()\n"
+  bytes_push m "  when phase == 0 && ev_idx < 4 && frontier_sz >= 1\n"
+  bytes_push m "  hidden_depth = 0\n"
+  bytes_push m "  next_sz = 0\n"
+  bytes_push m "  phase = 1\n"
+  bytes_push m "tx hidden_expand (added:0..2)\n"
+  bytes_push m "  when phase == 1 && hidden_depth < 2 && frontier_sz + added <= 6\n"
+  bytes_push m "  frontier_sz = frontier_sz + added\n"
+  bytes_push m "  hidden_depth = hidden_depth + 1\n"
+  bytes_push m "tx hidden_cap_exceeded (added:1..2)\n"
+  bytes_push m "  when phase == 1 && hidden_depth < 2 && frontier_sz + added > 6\n"
+  bytes_push m "  fail_idx = ev_idx\n"
+  bytes_push m "  phase = 5\n"
+  bytes_push m "tx finish_hidden ()\n"
+  bytes_push m "  when phase == 1\n"
+  bytes_push m "  phase = 2\n"
+  bytes_push m "tx step_observed_ok (out_sz:1..6)\n"
+  bytes_push m "  when phase == 2\n"
+  bytes_push m "  next_sz = out_sz\n"
+  bytes_push m "  frontier_sz = out_sz\n"
+  bytes_push m "  ev_idx = ev_idx + 1\n"
+  bytes_push m "  if ev_idx == 4 then phase = 3 else phase = 0\n"
+  bytes_push m "tx step_observed_empty ()\n"
+  bytes_push m "  when phase == 2\n"
+  bytes_push m "  next_sz = 0\n"
+  bytes_push m "  fail_idx = ev_idx\n"
+  bytes_push m "  phase = 4\n"
+  bytes_push m "tx step_observed_cap ()\n"
+  bytes_push m "  when phase == 2\n"
+  bytes_push m "  fail_idx = ev_idx\n"
+  bytes_push m "  phase = 5\n"
+
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+  rc = checker_run ch 50000
+  assert_eq rc 1
+  assert_eq (checker_ok ch) 1
+  assert_eq (checker_exhaustive ch) 1
+  assert_eq (checker_inv_count ch) 5
+  assert ((checker_states ch) > 20)
+end
+
+// =============================================================================
+// 2. COI-Sliced BFS Formal Model-Check: Zeller `ddmin` Shrinker Core
+// =============================================================================
+
+test model_check_ddmin_core
+  m = bytes_new 2048
+  __make_ddmin_model m
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+  rc = checker_run ch 50000
+  assert_eq rc 1
+  assert_eq (checker_ok ch) 1
+  assert_eq (checker_exhaustive ch) 1
+  assert_eq (checker_inv_count ch) 4
+  assert ((checker_states ch) > 50)
+end
+
+// =============================================================================
+// 3. Test (a): Hand-written NDJSON Trace Conformance + Witness + Enum Decoding
+// =============================================================================
+
+test trace_conform_handwritten_ndjson_with_witness
+  m = bytes_new 1024
+  __make_lock_model m
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+
+  nd = bytes_new 1024
+  bytes_push nd "// valid lock-write-commit-reset cycle\n"
+  bytes_push nd "{\"init\":true,\"state\":{\"phase\":\"IDLE\",\"ver\":0,\"dirty\":0}}\n"
+  bytes_push nd "{\"tx\":\"acquire\",\"ts\":100,\"state\":{\"phase\":\"LOCKED\"}}\n"
+  bytes_push nd "{\"tx\":\"write\",\"args\":[2],\"ts\":110,\"state\":{\"ver\":2,\"dirty\":1}}\n"
+  bytes_push nd "{\"tx\":\"commit\",\"ts\":120,\"state\":{\"phase\":\"COMMITTED\",\"dirty\":0}}\n"
+  bytes_push nd "{\"tx\":\"reset\",\"ts\":130,\"state\":{\"phase\":\"IDLE\",\"ver\":2}}\n"
+
+  opts = trace_opts_new ch
+  opts.require_coverage = 1
+  opts.record_witness = 1
+  res = trace_check_ndjson ch (bytes_as_ptr nd) (bytes_len nd) opts
+  assert_eq res.status (TRACE_CONFORM)
+  assert_eq res.events_checked 5
+  assert_eq res.fail_event_idx (-1)
+  assert_eq res.final_frontier_size 1
+  assert_eq res.tx_covered_count 4
+  assert_eq res.tx_observable_count 4
+  assert_eq res.reg_covered_count 3
+  assert_eq res.reg_total_count 3
+  // Witness has INIT + 4 transitions = 5 steps
+  assert_eq res.wit_len 5
+
+  // Format report, witness, and coverage JSON
+  rep = bytes_new 256
+  trace_format_report ch res rep
+  assert ((bytes_len rep) > 10)
+  wit = bytes_new 512
+  trace_format_witness ch res wit
+  assert ((bytes_len wit) > 20)
+  covj = bytes_new 512
+  trace_format_coverage_json ch res covj
+  jdoc:JsonDoc = json_parse (bytes_as_ptr covj) (bytes_len covj)
+  assert_eq (json_ok jdoc) 1
+  assert_eq (json_as_i64 jdoc (json_get jdoc (json_root jdoc) "tx_covered" 10) (-1)) 4
+end
+
+// =============================================================================
+// 4. Test (b): Reordered & Dropped Events -> Exact Failing Index & Frontier Size
+// =============================================================================
+
+test trace_non_conform_reordered_and_dropped_events
+  m = bytes_new 1024
+  __make_lock_model m
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+
+  // Case 1: Reordered (commit before write -> dirty == 0 fails guard at event #1)
+  nd1 = bytes_new 512
+  bytes_push nd1 "{\"tx\":\"acquire\",\"state\":{\"phase\":\"LOCKED\"}}\n"
+  bytes_push nd1 "{\"tx\":\"commit\",\"state\":{\"phase\":\"COMMITTED\"}}\n"
+  bytes_push nd1 "{\"tx\":\"write\",\"args\":[1]}\n"
+
+  opts = trace_opts_new ch
+  r1 = trace_check_ndjson ch (bytes_as_ptr nd1) (bytes_len nd1) opts
+  assert_eq r1.status (TRACE_NON_CONFORM)
+  assert_eq r1.fail_event_idx 1
+  assert_eq r1.fail_frontier_size 1
+  // Closest-prefix witness captured up to event #0 (INIT + acquire = 2 steps)
+  assert_eq r1.wit_len 2
+
+  // Case 2: Under-specified write widens frontier to 2 states (ver=1, ver=2);
+  // impossible observation ver=4 fails at event #3 with fail_frontier_size == 2!
+  nd2 = bytes_new 512
+  bytes_push nd2 "{\"tx\":\"acquire\"}\n"
+  bytes_push nd2 "{\"tx\":\"write\"}\n"
+  bytes_push nd2 "{\"tx\":\"commit\"}\n"
+  bytes_push nd2 "{\"tx\":\"reset\",\"state\":{\"ver\":4}}\n"
+  r2 = trace_check_ndjson ch (bytes_as_ptr nd2) (bytes_len nd2) opts
+  assert_eq r2.status (TRACE_NON_CONFORM)
+  assert_eq r2.fail_event_idx 3
+  assert_eq r2.fail_frontier_size 2
+  assert_eq r2.peak_frontier_size 2
+end
+
+// =============================================================================
+// 5. Test (c): Hidden-Step Closure (`max_hidden`) + Hidden Witness Steps
+// =============================================================================
+
+test trace_hidden_step_closure_and_witness
+  m = bytes_new 1024
+  bytes_push m "state CacheProto\n"
+  bytes_push m "  stage: 0..3 = 0\n"
+  bytes_push m "  gen: 0..4 = 0\n"
+  bytes_push m "inv stage_valid stage >= 0 && stage <= 3\n"
+  bytes_push m "tx start ()\n"
+  bytes_push m "  when stage == 0\n"
+  bytes_push m "  stage = 1\n"
+  // Internal background tasks not emitted in the observable NDJSON trace:
+  bytes_push m "tx bg_prepare ()\n"
+  bytes_push m "  when stage == 1\n"
+  bytes_push m "  stage = 2\n"
+  bytes_push m "  gen = gen + 1\n"
+  bytes_push m "tx bg_flush ()\n"
+  bytes_push m "  when stage == 2\n"
+  bytes_push m "  stage = 3\n"
+  bytes_push m "  gen = gen + 1\n"
+  bytes_push m "tx serve ()\n"
+  bytes_push m "  when stage == 3\n"
+  bytes_push m "  stage = 0\n"
+
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+
+  // Trace observes only `start` and `serve` (skipping the 2 internal background steps!)
+  nd = bytes_new 256
+  bytes_push nd "{\"tx\":\"start\",\"state\":{\"stage\":1}}\n"
+  bytes_push nd "{\"tx\":\"serve\",\"state\":{\"stage\":0,\"gen\":2}}\n"
+
+  // With max_hidden = 0 -> must fail at event #1
+  opts0 = trace_opts_new ch
+  assert_eq (trace_opts_add_hidden opts0 ch "bg_prepare" 10) 1
+  assert_eq (trace_opts_add_hidden opts0 ch "bg_flush" 8) 1
+  opts0.max_hidden = 0
+  r0 = trace_check_ndjson ch (bytes_as_ptr nd) (bytes_len nd) opts0
+  assert_eq r0.status (TRACE_NON_CONFORM)
+  assert_eq r0.fail_event_idx 1
+
+  // With max_hidden = 1 -> still 1 hidden step short, must fail at event #1
+  opts0.max_hidden = 1
+  r1 = trace_check_ndjson ch (bytes_as_ptr nd) (bytes_len nd) opts0
+  assert_eq r1.status (TRACE_NON_CONFORM)
+  assert_eq r1.fail_event_idx 1
+
+  // With max_hidden = 2 -> conforms! Witness includes INIT + start + [hidden] bg_prepare + [hidden] bg_flush + serve = 5 steps!
+  opts0.max_hidden = 2
+  opts0.require_coverage = 1
+  r2 = trace_check_ndjson ch (bytes_as_ptr nd) (bytes_len nd) opts0
+  assert_eq r2.status (TRACE_CONFORM)
+  assert (r2.hidden_steps_used > 0)
+  assert_eq r2.tx_observable_count 2
+  assert_eq r2.tx_covered_count 2
+  assert_eq r2.wit_len 5
+  // Witness steps 2 and 3 are hidden
+  assert_eq (vec_get r2.wit_hidden 2) 1
+  assert_eq (vec_get r2.wit_hidden 3) 1
+end
+
+// =============================================================================
+// 6. Test (d): Partial Observations (`reg`, `tbl`, `rel`, `null`) + `--coverage` Gate
+// =============================================================================
+
+test trace_partial_tbl_rel_observations_and_coverage_gate
+  m = bytes_new 1024
+  bytes_push m "state RoomProto\n"
+  bytes_push m "reg active 0..4 0\n"
+  bytes_push m "reg seq 0..6 0\n"
+  bytes_push m "tbl users cap 4 (status)\n"
+  bytes_push m "rel members cap 8 arity 2\n"
+  bytes_push m "inv active_nonneg active >= 0\n"
+  bytes_push m "tx connect (uid:1..3)\n"
+  bytes_push m "  has = tbl_has users uid\n"
+  bytes_push m "  nhas = not has\n"
+  bytes_push m "  guard nhas\n"
+  bytes_push m "  tbl_put users uid 1\n"
+  bytes_push m "  active = active + 1\n"
+  bytes_push m "  seq = seq + 1\n"
+  bytes_push m "tx join (uid:1..3, rid:1..2)\n"
+  bytes_push m "  has = tbl_has users uid\n"
+  bytes_push m "  guard has\n"
+  bytes_push m "  rel_add members uid rid\n"
+  bytes_push m "  seq = seq + 1\n"
+  bytes_push m "tx disconnect (uid:1..3)\n"
+  bytes_push m "  has = tbl_has users uid\n"
+  bytes_push m "  guard has\n"
+  bytes_push m "  tbl_del users uid\n"
+  bytes_push m "  rel_del_where members 0 uid\n"
+  bytes_push m "  active = active - 1\n"
+  bytes_push m "  seq = seq + 1\n"
+
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+
+  // Trace with partial reg (including null wildcard!), tbl presence/col/absence, and rel tuple obs,
+  // but omitting `disconnect` and never observing `seq` -> conforms normally, fails `--coverage` gate!
+  nd_partial = bytes_new 512
+  bytes_push nd_partial "{\"tx\":\"connect\",\"args\":[1],\"state\":{\"active\":1,\"seq\":null},\"tbl\":{\"users\":{\"1\":{\"status\":1}}}}\n"
+  bytes_push nd_partial "{\"tx\":\"join\",\"args\":[1,2],\"rel\":{\"members\":[[1,2]]}}\n"
+
+  opts = trace_opts_new ch
+  opts.require_coverage = 0
+  rp = trace_check_ndjson ch (bytes_as_ptr nd_partial) (bytes_len nd_partial) opts
+  assert_eq rp.status (TRACE_CONFORM)
+  assert_eq rp.tx_covered_count 2
+  assert_eq rp.tx_observable_count 3
+  assert_eq rp.reg_covered_count 1
+  assert_eq rp.reg_total_count 2
+
+  // Turn on `--coverage` gate -> must fail with TRACE_COVERAGE_FAIL!
+  opts.require_coverage = 1
+  rcov = trace_check_ndjson ch (bytes_as_ptr nd_partial) (bytes_len nd_partial) opts
+  assert_eq rcov.status (TRACE_COVERAGE_FAIL)
+  assert ((bytes_len rcov.err_buf) > 10)
+
+  // Complete trace adding `disconnect` + observing `seq` + verifying tbl row absence (`null`)!
+  nd_full = bytes_new 512
+  bytes_push nd_full (bytes_as_ptr nd_partial) (bytes_len nd_partial)
+  bytes_push nd_full "{\"tx\":\"disconnect\",\"args\":[1],\"state\":{\"active\":0,\"seq\":3},\"tbl\":{\"users\":{\"1\":null}}}\n"
+  rfull = trace_check_ndjson ch (bytes_as_ptr nd_full) (bytes_len nd_full) opts
+  assert_eq rfull.status (TRACE_CONFORM)
+  assert_eq rfull.tx_covered_count 3
+  assert_eq rfull.reg_covered_count 2
+  // `active` observed 2 distinct values (1 and 0)
+  assert_eq (vec_get rfull.reg_distinct_vals 0) 2
+end
+
+// =============================================================================
+// 7. Fail-Closed Frontier Cap & Malformed NDJSON Parse Errors
+// =============================================================================
+
+test trace_fail_closed_frontier_cap_and_parse_errors
+  m = bytes_new 512
+  bytes_push m "state Wide\n"
+  bytes_push m "  x: 0..9 = 0\n"
+  bytes_push m "inv ok x >= 0\n"
+  bytes_push m "tx setx (v:0..9)\n"
+  bytes_push m "  x = v\n"
+
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+
+  // Under-specified event (no args, no state) generates 10 successor states -> cap at 4 fails closed!
+  nd_wide = bytes_new 64
+  bytes_push nd_wide "{\"tx\":\"setx\"}\n"
+  opts = trace_opts_new ch
+  opts.max_frontier = 4
+  rcap = trace_check_ndjson ch (bytes_as_ptr nd_wide) (bytes_len nd_wide) opts
+  assert_eq rcap.status (TRACE_ERR_FRONTIER_CAP)
+  assert_eq rcap.fail_event_idx 0
+
+  // Unknown tx name -> TRACE_ERR_PARSE
+  nd_bad1 = bytes_new 64
+  bytes_push nd_bad1 "{\"tx\":\"nonexistent\"}\n"
+  rp1 = trace_check_ndjson ch (bytes_as_ptr nd_bad1) (bytes_len nd_bad1) opts
+  assert_eq rp1.status (TRACE_ERR_PARSE)
+
+  // Malformed JSON -> TRACE_ERR_PARSE
+  nd_bad2 = bytes_new 64
+  bytes_push nd_bad2 "{\"tx\":\"setx\"\n"
+  rp2 = trace_check_ndjson ch (bytes_as_ptr nd_bad2) (bytes_len nd_bad2) opts
+  assert_eq rp2.status (TRACE_ERR_PARSE)
+end
+
+// =============================================================================
+// 8. Zeller `ddmin` 1-Minimal Trace Shrinker + Meta Self-Conformance Check!
+// =============================================================================
+
+test trace_ddmin_1_minimal_shrink_and_meta_self_conformance
+  m = bytes_new 1024
+  __make_lock_model m
+  ch:UltraChecker = checker_parse (bytes_as_ptr m) (bytes_len m)
+  assert (ch.status >= 0)
+
+  // Noisy 10-event trace shrinking to 1-minimal (`commit` alone fails from IDLE):
+  nd10 = bytes_new 1024
+  bytes_push nd10 "{\"tx\":\"acquire\"}\n"
+  bytes_push nd10 "{\"tx\":\"write\",\"args\":[1]}\n"
+  bytes_push nd10 "{\"tx\":\"commit\"}\n"
+  bytes_push nd10 "{\"tx\":\"reset\"}\n"
+  bytes_push nd10 "{\"tx\":\"acquire\"}\n"
+  bytes_push nd10 "{\"tx\":\"write\",\"args\":[1]}\n"
+  bytes_push nd10 "{\"tx\":\"commit\"}\n"
+  bytes_push nd10 "{\"tx\":\"reset\"}\n"
+  bytes_push nd10 "{\"tx\":\"acquire\"}\n"
+  bytes_push nd10 "{\"tx\":\"commit\"}\n"
+
+  evs10 = trace_parse_ndjson ch (bytes_as_ptr nd10) (bytes_len nd10)
+  assert_eq evs10.ok 1
+  assert_eq evs10.count 10
+
+  opts = trace_opts_new ch
+  r_pre = trace_check ch evs10 opts
+  assert_eq r_pre.status (TRACE_NON_CONFORM)
+  assert_eq r_pre.fail_event_idx 9
+
+  dr1 = trace_ddmin_shrink ch evs10 opts 64 0
+  assert_eq dr1.phase (DDMIN_PHASE_MINIMAL)
+  assert_eq dr1.best_len 1
+  r_min1 = trace_check_ndjson ch (bytes_as_ptr dr1.min_ndjson) (bytes_len dr1.min_ndjson) opts
+  assert_eq r_min1.status (TRACE_NON_CONFORM)
+
+  // Genuine 3-event 1-minimal bug: [noop, inc, inc, inc] -> [inc, inc, inc]
+  // (Every single deletion leaves <= 2 `inc`s which conforms!)
+  m2 = bytes_new 512
+  bytes_push m2 "state Cap2\n"
+  bytes_push m2 "  x: 0..2 = 0\n"
+  bytes_push m2 "inv ok x <= 2\n"
+  bytes_push m2 "tx noop ()\n"
+  bytes_push m2 "  x = x\n"
+  bytes_push m2 "tx inc ()\n"
+  bytes_push m2 "  when x < 2\n"
+  bytes_push m2 "  x = x + 1\n"
+  ch2:UltraChecker = checker_parse (bytes_as_ptr m2) (bytes_len m2)
+  assert (ch2.status >= 0)
+
+  nd4 = bytes_new 256
+  bytes_push nd4 "{\"tx\":\"noop\"}\n"
+  bytes_push nd4 "{\"tx\":\"inc\"}\n"
+  bytes_push nd4 "{\"tx\":\"inc\"}\n"
+  bytes_push nd4 "{\"tx\":\"inc\"}\n"
+  evs4 = trace_parse_ndjson ch2 (bytes_as_ptr nd4) (bytes_len nd4)
+  opts2 = trace_opts_new ch2
+  dr2 = trace_ddmin_shrink ch2 evs4 opts2 16 1
+  assert_eq dr2.phase (DDMIN_PHASE_MINIMAL)
+  assert_eq dr2.best_len 3
+  assert ((bytes_len dr2.self_trace) > 20)
+
+  // Verify sound non-conformance of minimized trace
+  r_min2 = trace_check_ndjson ch2 (bytes_as_ptr dr2.min_ndjson) (bytes_len dr2.min_ndjson) opts2
+  assert_eq r_min2.status (TRACE_NON_CONFORM)
+
+  // Explicitly verify 1-minimality: deleting ANY single event from `dr2.best_indices` MUST conform!
+  sub_buf = bytes_new 256
+  sp = bytes_as_ptr evs4.raw_src
+  for drop in 0..(dr2.best_len)
+    bytes_clear sub_buf
+    for k in 0..(dr2.best_len)
+      if k == drop; continue; end
+      ei = vec_get dr2.best_indices k
+      bytes_push sub_buf (sp + (vec_get evs4.ev_raw_off ei)) (vec_get evs4.ev_raw_len ei)
+      bytes_push_u8 sub_buf 10
+    end
+    r_sub = trace_check_ndjson ch2 (bytes_as_ptr sub_buf) (bytes_len sub_buf) opts2
+    assert_eq r_sub.status (TRACE_CONFORM)
+  end
+
+  // Budget cap check (max_attempts = 1 -> stops cleanly in DDMIN_PHASE_BUDGET, still non-conform!)
+  dr_bud = trace_ddmin_shrink ch2 evs4 opts2 1 0
+  assert_eq dr_bud.phase (DDMIN_PHASE_BUDGET)
+  assert_eq dr_bud.attempts 1
+  r_bud = trace_check_ndjson ch2 (bytes_as_ptr dr_bud.min_ndjson) (bytes_len dr_bud.min_ndjson) opts2
+  assert_eq r_bud.status (TRACE_NON_CONFORM)
+
+  // META SELF-CONFORMANCE CHECK!!
+  // Check `dr2.self_trace` (emitted live by `trace_ddmin_shrink`) against our formal `DdminCore` model!
+  dm = bytes_new 2048
+  __make_ddmin_model dm
+  ch_dm:UltraChecker = checker_parse (bytes_as_ptr dm) (bytes_len dm)
+  assert (ch_dm.status >= 0)
+  opts_dm = trace_opts_new ch_dm
+  r_meta = trace_check_ndjson ch_dm (bytes_as_ptr dr2.self_trace) (bytes_len dr2.self_trace) opts_dm
+  assert_eq r_meta.status (TRACE_CONFORM)
+  assert (r_meta.events_checked > 3)
+end
+
+// =============================================================================
+// 9. End-to-End Test: Real Compiled UltraLang Binary Emitting Live NDJSON via `println`
+// =============================================================================
+
+test trace_e2e_real_ultra_program_println_tls_handshake
+  // Formal TLS-1.3 handshake + record model
+  tls_model = bytes_new 1024
+  bytes_push tls_model "enum TlsState = INIT | CH_SENT | SH_RECV | HS_KEYS | EST | CLOSED\n"
+  bytes_push tls_model "state Tls13\n"
+  bytes_push tls_model "  st: TlsState = INIT\n"
+  bytes_push tls_model "  records: 0..4 = 0\n"
+  bytes_push tls_model "inv records_after_handshake records == 0 || st == EST || st == CLOSED\n"
+  bytes_push tls_model "tx client_hello ()\n"
+  bytes_push tls_model "  when st == INIT\n"
+  bytes_push tls_model "  st = CH_SENT\n"
+  bytes_push tls_model "tx server_hello ()\n"
+  bytes_push tls_model "  when st == CH_SENT\n"
+  bytes_push tls_model "  st = SH_RECV\n"
+  bytes_push tls_model "tx derive_hs_keys ()\n"
+  bytes_push tls_model "  when st == SH_RECV\n"
+  bytes_push tls_model "  st = HS_KEYS\n"
+  bytes_push tls_model "tx finished ()\n"
+  bytes_push tls_model "  when st == HS_KEYS\n"
+  bytes_push tls_model "  st = EST\n"
+  bytes_push tls_model "tx send_record ()\n"
+  bytes_push tls_model "  when st == EST && records < 4\n"
+  bytes_push tls_model "  records = records + 1\n"
+  bytes_push tls_model "tx close ()\n"
+  bytes_push tls_model "  when st != CLOSED\n"
+  bytes_push tls_model "  st = CLOSED\n"
+
+  // First model-check the TLS-1.3 model itself via COI BFS!
+  ch_tls:UltraChecker = checker_parse (bytes_as_ptr tls_model) (bytes_len tls_model)
+  assert (ch_tls.status >= 0)
+  assert_eq (checker_run ch_tls 10000) 1
+  assert_eq (checker_exhaustive ch_tls) 1
+
+  // Write a real standalone UltraLang TLS state-machine program that prints NDJSON via `println`
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "trace_tls_e2e" 13 wd
+
+  prog = bytes_new 2048
+  bytes_push prog "use fmt\n"
+  bytes_push prog "struct Conn\n"
+  bytes_push prog "  st:i64\n"
+  bytes_push prog "  records:i64\n"
+  bytes_push prog "end\n"
+  bytes_push prog "fn emit (tx_p:ptr u8, tx_l, st, recs, ts) effects(read,write,alloc,io)\n"
+  bytes_push prog "  b = bytes_new 128\n"
+  bytes_push prog "  bytes_push b \"{\\\"tx\\\":\\\"\"\n"
+  bytes_push prog "  bytes_push b tx_p tx_l\n"
+  bytes_push prog "  bytes_push b \"\\\",\\\"ts\\\":\"\n"
+  bytes_push prog "  bytes_push_i64 b ts\n"
+  bytes_push prog "  bytes_push b \",\\\"state\\\":{\\\"st\\\":\"\n"
+  bytes_push prog "  bytes_push_i64 b st\n"
+  bytes_push prog "  bytes_push b \",\\\"records\\\":\"\n"
+  bytes_push prog "  bytes_push_i64 b recs\n"
+  bytes_push prog "  bytes_push b \"}}\"\n"
+  bytes_push prog "  println b\n"
+  bytes_push prog "  return 0\n"
+  bytes_push prog "end\n"
+  bytes_push prog "fn main () -> i64 effects(read,write,alloc,io,trap)\n"
+  bytes_push prog "  c = alloc Conn\n"
+  bytes_push prog "  c.st = 0; c.records = 0\n"
+  bytes_push prog "  bug = if (arg_count) > 0 then 1 else 0 end\n"
+  bytes_push prog "  c.st = 1; emit \"client_hello\" 12 c.st c.records 10\n"
+  bytes_push prog "  c.st = 2; emit \"server_hello\" 12 c.st c.records 20\n"
+  bytes_push prog "  if bug == 0\n"
+  bytes_push prog "    c.st = 3; emit \"derive_hs_keys\" 14 c.st c.records 30\n"
+  bytes_push prog "  end\n"
+  bytes_push prog "  c.st = 4; emit \"finished\" 8 c.st c.records 40\n"
+  bytes_push prog "  c.records += 1; emit \"send_record\" 11 c.st c.records 50\n"
+  bytes_push prog "  c.records += 1; emit \"send_record\" 11 c.st c.records 60\n"
+  bytes_push prog "  c.st = 5; emit \"close\" 5 c.st c.records 70\n"
+  bytes_push prog "  return 0\n"
+  bytes_push prog "end\n"
+
+  sp = bytes_new 192
+  bytes_push sp (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push sp "/tls_demo.ultra"
+  _ = file_write (bytes_as_ptr sp) (bytes_len sp) (bytes_as_ptr prog) (bytes_len prog)
+
+  bp = bytes_new 192
+  bytes_push bp (bytes_as_ptr wd) (bytes_len wd)
+  bytes_push bp "/tls_demo"
+
+  // Compile real UltraLang binary with `--native --verify-opt`
+  bcmd = bytes_new 512
+  th_sh_quote bcmd (bytes_as_ptr uc) (bytes_len uc)
+  bytes_push bcmd " build --native --verify-opt --lib-dir "
+  th_sh_quote bcmd (bytes_as_ptr ld) (bytes_len ld)
+  bytes_push bcmd " -o "
+  th_sh_quote bcmd (bytes_as_ptr bp) (bytes_len bp)
+  bytes_push_u8 bcmd ' '
+  th_sh_quote bcmd (bytes_as_ptr sp) (bytes_len sp)
+  bytes_push bcmd " 2>&1"
+  bout = bytes_new 512
+  brc = th_run_sh bcmd bout
+  assert_eq brc 0
+
+  // Run 1: Clean execution -> capture live stdout NDJSON -> verify CONFORM + 100% coverage!
+  rcmd = bytes_new 256
+  th_sh_quote rcmd (bytes_as_ptr bp) (bytes_len bp)
+  live_nd = bytes_new 1024
+  rrc = th_run_sh rcmd live_nd
+  assert_eq rrc 0
+  assert ((bytes_len live_nd) > 50)
+
+  opts_tls = trace_opts_new ch_tls
+  opts_tls.require_coverage = 1
+  r_ok = trace_check_ndjson ch_tls (bytes_as_ptr live_nd) (bytes_len live_nd) opts_tls
+  assert_eq r_ok.status (TRACE_CONFORM)
+  assert_eq r_ok.events_checked 7
+  assert_eq r_ok.tx_covered_count 6
+  assert_eq r_ok.tx_observable_count 6
+  assert_eq r_ok.reg_covered_count 2
+  assert_eq r_ok.reg_total_count 2
+
+  // Run 2: Buggy execution (`--bug` skips `derive_hs_keys`) -> fails at event #2 (`finished`),
+  // AND shrinks via `ddmin`!
+  brcmd = bytes_new 256
+  th_sh_quote brcmd (bytes_as_ptr bp) (bytes_len bp)
+  bytes_push brcmd " --bug"
+  bug_nd = bytes_new 1024
+  assert_eq (th_run_sh brcmd bug_nd) 0
+
+  opts_tls.require_coverage = 0
+  evs_bug = trace_parse_ndjson ch_tls (bytes_as_ptr bug_nd) (bytes_len bug_nd)
+  assert_eq evs_bug.ok 1
+  r_bug = trace_check ch_tls evs_bug opts_tls
+  assert_eq r_bug.status (TRACE_NON_CONFORM)
+  assert_eq r_bug.fail_event_idx 2
+  assert_eq r_bug.fail_frontier_size 1
+
+  dr_bug = trace_ddmin_shrink ch_tls evs_bug opts_tls 32 0
+  assert_eq dr_bug.phase (DDMIN_PHASE_MINIMAL)
+  assert_eq dr_bug.best_len 1
+  r_bug_min = trace_check_ndjson ch_tls (bytes_as_ptr dr_bug.min_ndjson) (bytes_len dr_bug.min_ndjson) opts_tls
+  assert_eq r_bug_min.status (TRACE_NON_CONFORM)
+end

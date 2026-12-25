@@ -1,0 +1,1613 @@
+// UltraLang Pure Standard Library: std/checker_trace
+// 100% pure UltraLang (`ext:0`, zero C runtime additions, zero legacy pointer ops).
+// Trace Conformance Checking & Delta-Debugging Shrinker for UltraLang's Model Checker:
+//   - Parses NDJSON traces with partial `reg`/`tbl`/`rel` observations, optional `tx`/`action`,
+//     optional `args` (integers or enum variant names), optional `ts`/`timestamp`, and optional
+//     `"init": true` initial-state snapshots.
+//   - Runs Frontier Powerset BFS over the set of model states consistent with each event:
+//       frontier' = { s' | s in hidden*(frontier), tx enabled at s, s' = exec(s, tx), s' |= obs(ev) }
+//     with bounded hidden-action closure (`max_hidden` internal steps between observed events)
+//     and fail-closed frontier cap (`max_frontier`).
+//   - Tracks action coverage (fired vs never-fired observable `tx`s), field/value coverage
+//     (observed `reg`s and distinct observed values), optional `--coverage` gate, and concrete
+//     witness-trace reconstruction (including inferred hidden steps).
+//   - Includes a verified Zeller `ddmin` 1-minimal subsequence shrinker with exact failing-prefix
+//     truncation, attempt budget, and optional self-trace NDJSON emission.
+//
+// Hook API needed from `lib/std/checker.ultra` (read-only today via existing `__chk_*` helpers;
+// promoting these to public `checker_*` wrappers removes internal-symbol coupling):
+//   - `checker_state_init(ch)`              <- `__chk_state_new`
+//   - `checker_state_copy(ch, dst, src)`    <- `__chk_state_copy`
+//   - `checker_state_serialize/deserialize` <- `__chk_state_serialize` / `__chk_state_deserialize`
+//   - `checker_state_pack_key(ch, st, buf)` <- `__chk_state_pack_key`
+//   - `checker_exec_tx(ch, tx, args, ...)`  <- `__chk_exec_tx`
+//   - `checker_eval_inv(ch, inv, st, ...)`  <- `__chk_eval_inv`
+//   - `checker_build_tx_combos(ch, tx, ...)`<- `__chk_build_tx_combos`
+//   - `checker_tbl_has/get`, `checker_rel_cmp`
+
+use ./checker
+use ./json
+
+// =============================================================================
+// 0. Public Constants
+// =============================================================================
+
+const TRACE_ERR_PARSE = -2
+const TRACE_ERR_FRONTIER_CAP = -1
+const TRACE_NON_CONFORM = 0
+const TRACE_CONFORM = 1
+const TRACE_COVERAGE_FAIL = 2
+
+const DDMIN_PHASE_SUBSET = 0
+const DDMIN_PHASE_COMPLEMENT = 1
+const DDMIN_PHASE_MINIMAL = 2
+const DDMIN_PHASE_BUDGET = 3
+
+const TRACE_DEFAULT_MAX_FRONTIER = 4096
+const TRACE_DEFAULT_MAX_ATTEMPTS = 96
+
+// =============================================================================
+// 1. Data Structures
+// =============================================================================
+
+struct TraceEventList
+  ok:i64
+  count:i64
+  err_line:i64
+  err_buf:bytes
+
+  // Raw source copy & per-event raw line slice (for exact NDJSON preservation in ddmin)
+  raw_src:bytes
+  ev_raw_off:vec
+  ev_raw_len:vec
+  ev_line:vec
+
+  // Per-event metadata
+  ev_is_init:vec
+  ev_tx_id:vec
+  ev_has_args:vec
+  ev_arg_start:vec
+  ev_arg_count:vec
+  ev_has_ts:vec
+  ev_ts:vec
+
+  // Partial register observations: (reg_id, expected_val)
+  ev_reg_start:vec
+  ev_reg_count:vec
+  obs_reg_id:vec
+  obs_reg_val:vec
+
+  // Partial table observations: (tbl_id, key, col_or_neg1, val, absent_flag)
+  ev_tbl_start:vec
+  ev_tbl_count:vec
+  obs_tbl_id:vec
+  obs_tbl_key:vec
+  obs_tbl_col:vec
+  obs_tbl_val:vec
+  obs_tbl_absent:vec
+
+  // Partial relation observations: (rel_id, tup_start, tup_len, absent_flag) + flat values
+  ev_rel_start:vec
+  ev_rel_count:vec
+  obs_rel_id:vec
+  obs_rel_tup_start:vec
+  obs_rel_tup_len:vec
+  obs_rel_absent:vec
+  obs_rel_vals:vec
+
+  // Flat tx argument pool
+  arg_pool:vec
+end
+
+struct TraceOptions
+  max_frontier:i64
+  max_hidden:i64
+  check_invs:i64
+  record_witness:i64
+  require_coverage:i64
+  hidden_tx:vec
+end
+
+struct TraceResult
+  status:i64
+  events_checked:i64
+  total_events:i64
+  fail_event_idx:i64
+  fail_frontier_size:i64
+  final_frontier_size:i64
+  peak_frontier_size:i64
+  hidden_steps_used:i64
+  err_buf:bytes
+
+  // Action coverage
+  tx_fired:vec
+  tx_covered_count:i64
+  tx_observable_count:i64
+
+  // Field / value coverage
+  reg_obs_count:vec
+  reg_covered_count:i64
+  reg_total_count:i64
+  reg_distinct_vals:vec
+  reg_val_seen:map
+
+  // Reconstructed witness path (from init through hidden + observed steps)
+  wit_len:i64
+  wit_tx:vec
+  wit_hidden:vec
+  wit_ev_idx:vec
+  wit_arg_start:vec
+  wit_arg_count:vec
+  wit_args:vec
+  wit_state_pool:vec
+  wit_state_off:vec
+end
+
+struct DdminResult
+  phase:i64
+  initial_len:i64
+  best_len:i64
+  attempts:i64
+  verified_singles:i64
+  fail_event_idx:i64
+  fail_frontier_size:i64
+  best_indices:vec
+  min_ndjson:bytes
+  self_trace:bytes
+end
+
+// =============================================================================
+// 2. Internal Model Lookup Helpers (read-only over `UltraChecker`)
+// =============================================================================
+
+fn __tr_find_tx (ch:UltraChecker, name_p:ptr u8, name_l) -> i64 effects(read)
+  if name_l <= 0; return -1; end
+  nt = ch.tx_count
+  nb:bytes = ch.tx_name_buf
+  no:vec = ch.tx_name_off
+  nl:vec = ch.tx_name_len
+  nbp = bytes_as_ptr nb
+  for t in 0..nt
+    tl = vec_get nl t
+    if tl == name_l
+      to = vec_get no t
+      if (mem_eq (nbp + to) name_p name_l) != 0
+        return t
+      end
+    end
+  end
+  return -1
+end
+
+fn __tr_push_tx_name (ch:UltraChecker, tx_idx, out:bytes) effects(read,write,alloc)
+  if tx_idx < 0 || tx_idx >= ch.tx_count
+    bytes_push out "<init>"
+    return 0
+  end
+  nb:bytes = ch.tx_name_buf
+  no:vec = ch.tx_name_off
+  nl:vec = ch.tx_name_len
+  bytes_push out ((bytes_as_ptr nb) + (vec_get no tx_idx)) (vec_get nl tx_idx)
+  return 0
+end
+
+fn __tr_push_reg_name (ch:UltraChecker, rid, out:bytes) effects(read,write,alloc)
+  if rid < 0 || rid >= ch.reg_count
+    bytes_push out "reg#"
+    bytes_push_i64 out rid
+    return 0
+  end
+  nb:bytes = ch.reg_name_buf
+  no:vec = ch.reg_name_off
+  nl:vec = ch.reg_name_len
+  bytes_push out ((bytes_as_ptr nb) + (vec_get no rid)) (vec_get nl rid)
+  return 0
+end
+
+fn __tr_find_reg (ch:UltraChecker, name_p:ptr u8, name_l) -> i64 effects(read)
+  if name_l <= 0; return -1; end
+  return map_get_i64 ch.reg_map name_p name_l (-1)
+end
+
+fn __tr_find_tbl (ch:UltraChecker, name_p:ptr u8, name_l) -> i64 effects(read)
+  if name_l <= 0; return -1; end
+  return map_get_i64 ch.tbl_map name_p name_l (-1)
+end
+
+fn __tr_find_tbl_col (ch:UltraChecker, tid, name_p:ptr u8, name_l) -> i64 effects(read,write,alloc)
+  if tid < 0 || tid >= ch.tbl_count || name_l <= 0; return -1; end
+  kb = bytes_new (name_l + 16)
+  bytes_push_i64 kb tid
+  bytes_push_u8 kb ':'
+  bytes_push kb name_p name_l
+  return map_get_i64 ch.tbl_col_map (bytes_as_ptr kb) (bytes_len kb) (-1)
+end
+
+fn __tr_find_rel (ch:UltraChecker, name_p:ptr u8, name_l) -> i64 effects(read)
+  if name_l <= 0; return -1; end
+  return map_get_i64 ch.rel_map name_p name_l (-1)
+end
+
+// Decodes a JSON scalar node into an i64 model value:
+//   - JSON_NUM  -> integer value
+//   - JSON_BOOL -> 1 / 0
+//   - JSON_STR  -> enum variant lookup via `ch.enum_val_map` (or numeric string fallback)
+// Returns 1 on success (writing `out_val[0]`), 0 on failure.
+fn __tr_decode_val (ch:UltraChecker, doc:JsonDoc, nid, out_val:i64[], tmp:bytes) -> i64 effects(read,write,alloc)
+  k = json_kind doc nid
+  if k == (JSON_NUM)
+    out_val[0] = json_as_i64 doc nid 0
+    return 1
+  elif k == (JSON_BOOL)
+    out_val[0] = json_as_bool doc nid
+    return 1
+  elif k == (JSON_STR)
+    bytes_clear tmp
+    if (json_as_str doc nid tmp) == 0; return 0; end
+    tp = bytes_as_ptr tmp
+    tl = bytes_len tmp
+    if tl <= 0; return 0; end
+    if (map_has ch.enum_val_map tp tl) != 0
+      out_val[0] = map_get_i64 ch.enum_val_map tp tl 0
+      return 1
+    end
+    // Numeric string fallback (e.g. JSON object keys for table row IDs)
+    c0 = tp[0]
+    if (c0 >= '0' && c0 <= '9') || (c0 == '-' && tl > 1)
+      out_val[0] = parse_i64 tp tl
+      return 1
+    end
+    return 0
+  end
+  return 0
+end
+
+// Decodes an object key string at `doc`'s child node `child_nid` into `out_key`.
+fn __tr_decode_obj_key (doc:JsonDoc, child_nid, out_key:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_key
+  koff = vec_get doc.key_off child_nid
+  klen = vec_get doc.key_len child_nid
+  if koff < 0 || klen < 0 || koff + klen > doc.src_len; return 0; end
+  kp = doc.src_ptr + koff
+  has_esc = 0
+  for i in 0..klen
+    if kp[i] == '\\'; has_esc = 1; break; end
+  end
+  if has_esc == 0
+    bytes_push out_key kp klen
+    return 1
+  end
+  return __json_unescape_into kp klen out_key
+end
+
+fn __tr_set_parse_err (evs:TraceEventList, ln, msg_p:ptr u8, msg_l) -> i64 effects(read,write,alloc)
+  evs.ok = 0
+  evs.err_line = ln
+  bytes_clear evs.err_buf
+  bytes_push evs.err_buf "line "
+  bytes_push_i64 evs.err_buf ln
+  bytes_push evs.err_buf ": "
+  bytes_push evs.err_buf msg_p msg_l
+  return 0
+end
+
+// =============================================================================
+// 3. Options & NDJSON Parser
+// =============================================================================
+
+fn trace_opts_new (ch:UltraChecker) -> TraceOptions effects(read,write,alloc)
+  opts = alloc TraceOptions
+  opts.max_frontier = TRACE_DEFAULT_MAX_FRONTIER
+  opts.max_hidden = 0
+  opts.check_invs = 1
+  opts.record_witness = 1
+  opts.require_coverage = 0
+  nt = if ch != 0 && ch.tx_count > 0 then ch.tx_count else 1 end
+  ht = vec_new nt
+  for _i in 0..nt
+    vec_push ht 0
+  end
+  opts.hidden_tx = ht
+  return opts
+end
+
+fn trace_opts_add_hidden (opts:TraceOptions, ch:UltraChecker, name_p:ptr u8, name_l) -> i64 effects(read,write)
+  tid = __tr_find_tx ch name_p name_l
+  if tid < 0 || tid >= (vec_len opts.hidden_tx)
+    return 0
+  end
+  vec_set opts.hidden_tx tid 1
+  return 1
+end
+
+fn __tr_events_new (src_l) -> TraceEventList effects(read,write,alloc)
+  evs = alloc TraceEventList
+  evs.ok = 1
+  evs.count = 0
+  evs.err_line = 0
+  evs.err_buf = bytes_new 128
+  evs.raw_src = bytes_new (if src_l > 64 then src_l else 64 end)
+  evs.ev_raw_off = vec_new 32
+  evs.ev_raw_len = vec_new 32
+  evs.ev_line = vec_new 32
+  evs.ev_is_init = vec_new 32
+  evs.ev_tx_id = vec_new 32
+  evs.ev_has_args = vec_new 32
+  evs.ev_arg_start = vec_new 32
+  evs.ev_arg_count = vec_new 32
+  evs.ev_has_ts = vec_new 32
+  evs.ev_ts = vec_new 32
+  evs.ev_reg_start = vec_new 32
+  evs.ev_reg_count = vec_new 32
+  evs.obs_reg_id = vec_new 64
+  evs.obs_reg_val = vec_new 64
+  evs.ev_tbl_start = vec_new 32
+  evs.ev_tbl_count = vec_new 32
+  evs.obs_tbl_id = vec_new 32
+  evs.obs_tbl_key = vec_new 32
+  evs.obs_tbl_col = vec_new 32
+  evs.obs_tbl_val = vec_new 32
+  evs.obs_tbl_absent = vec_new 32
+  evs.ev_rel_start = vec_new 32
+  evs.ev_rel_count = vec_new 32
+  evs.obs_rel_id = vec_new 32
+  evs.obs_rel_tup_start = vec_new 32
+  evs.obs_rel_tup_len = vec_new 32
+  evs.obs_rel_absent = vec_new 32
+  evs.obs_rel_vals = vec_new 64
+  evs.arg_pool = vec_new 64
+  return evs
+end
+
+fn __tr_parse_reg_obj (ch:UltraChecker, evs:TraceEventList, doc:JsonDoc, obj_nid, ln, key_b:bytes, tmp_b:bytes, val_box:i64[]) -> i64 effects(read,write,alloc)
+  if (json_kind doc obj_nid) != (JSON_OBJ)
+    return __tr_set_parse_err evs ln "state/regs observation must be a JSON object" 44
+  end
+  cnt = vec_get doc.child_count obj_nid
+  cst = vec_get doc.child_start obj_nid
+  for ci in 0..cnt
+    cnid = vec_get doc.children (cst + ci)
+    if (__tr_decode_obj_key doc cnid key_b) == 0
+      return __tr_set_parse_err evs ln "invalid register key in state observation" 41
+    end
+    rid = __tr_find_reg ch (bytes_as_ptr key_b) (bytes_len key_b)
+    if rid < 0
+      err = bytes_new 96
+      bytes_push err "unknown register '"
+      bytes_push err (bytes_as_ptr key_b) (bytes_len key_b)
+      bytes_push err "'"
+      return __tr_set_parse_err evs ln (bytes_as_ptr err) (bytes_len err)
+    end
+    // `null` in a state field means unobserved (wildcard), matching spock semantics.
+    if (json_kind doc cnid) == (JSON_NULL)
+      continue
+    end
+    if (__tr_decode_val ch doc cnid val_box tmp_b) == 0
+      err = bytes_new 96
+      bytes_push err "invalid value for register '"
+      bytes_push err (bytes_as_ptr key_b) (bytes_len key_b)
+      bytes_push err "'"
+      return __tr_set_parse_err evs ln (bytes_as_ptr err) (bytes_len err)
+    end
+    vec_push evs.obs_reg_id rid
+    vec_push evs.obs_reg_val val_box[0]
+  end
+  return 1
+end
+
+fn __tr_parse_tbl_obj (ch:UltraChecker, evs:TraceEventList, doc:JsonDoc, tbls_nid, ln, key_b:bytes, key2_b:bytes, tmp_b:bytes, val_box:i64[]) -> i64 effects(read,write,alloc)
+  if (json_kind doc tbls_nid) != (JSON_OBJ)
+    return __tr_set_parse_err evs ln "tbl observation must be a JSON object" 37
+  end
+  nc = vec_get doc.child_count tbls_nid
+  cs = vec_get doc.child_start tbls_nid
+  for ti in 0..nc
+    tnid = vec_get doc.children (cs + ti)
+    if (__tr_decode_obj_key doc tnid key_b) == 0
+      return __tr_set_parse_err evs ln "invalid table name key" 22
+    end
+    tid = __tr_find_tbl ch (bytes_as_ptr key_b) (bytes_len key_b)
+    if tid < 0
+      return __tr_set_parse_err evs ln "unknown table in tbl observation" 32
+    end
+    if (json_kind doc tnid) != (JSON_OBJ)
+      return __tr_set_parse_err evs ln "table entry map must be a JSON object" 37
+    end
+    rc = vec_get doc.child_count tnid
+    rs = vec_get doc.child_start tnid
+    for ri in 0..rc
+      rnid = vec_get doc.children (rs + ri)
+      if (__tr_decode_obj_key doc rnid key2_b) == 0
+        return __tr_set_parse_err evs ln "invalid table row key" 21
+      end
+      kp = bytes_as_ptr key2_b
+      kl = bytes_len key2_b
+      row_k = if (map_has ch.enum_val_map kp kl) != 0 then (map_get_i64 ch.enum_val_map kp kl 0) else (parse_i64 kp kl) end
+      rk = json_kind doc rnid
+      if rk == (JSON_NULL)
+        // Assert row is absent
+        vec_push evs.obs_tbl_id tid
+        vec_push evs.obs_tbl_key row_k
+        vec_push evs.obs_tbl_col (-1)
+        vec_push evs.obs_tbl_val 0
+        vec_push evs.obs_tbl_absent 1
+      elif rk == (JSON_OBJ)
+        cc = vec_get doc.child_count rnid
+        ccs = vec_get doc.child_start rnid
+        if cc == 0
+          // Assert row is present (any column values)
+          vec_push evs.obs_tbl_id tid
+          vec_push evs.obs_tbl_key row_k
+          vec_push evs.obs_tbl_col (-1)
+          vec_push evs.obs_tbl_val 0
+          vec_push evs.obs_tbl_absent 0
+        else
+          for ci in 0..cc
+            cnid = vec_get doc.children (ccs + ci)
+            if (__tr_decode_obj_key doc cnid tmp_b) == 0
+              return __tr_set_parse_err evs ln "invalid table column key" 24
+            end
+            col_idx = __tr_find_tbl_col ch tid (bytes_as_ptr tmp_b) (bytes_len tmp_b)
+            if col_idx < 0
+              return __tr_set_parse_err evs ln "unknown column in tbl observation" 33
+            end
+            if (__tr_decode_val ch doc cnid val_box key2_b) == 0
+              return __tr_set_parse_err evs ln "invalid value for tbl column" 28
+            end
+            vec_push evs.obs_tbl_id tid
+            vec_push evs.obs_tbl_key row_k
+            vec_push evs.obs_tbl_col col_idx
+            vec_push evs.obs_tbl_val val_box[0]
+            vec_push evs.obs_tbl_absent 0
+          end
+        end
+      else
+        return __tr_set_parse_err evs ln "table row observation must be object or null" 44
+      end
+    end
+  end
+  return 1
+end
+
+fn __tr_parse_rel_obj (ch:UltraChecker, evs:TraceEventList, doc:JsonDoc, rels_nid, ln, key_b:bytes, tmp_b:bytes, val_box:i64[]) -> i64 effects(read,write,alloc)
+  if (json_kind doc rels_nid) != (JSON_OBJ)
+    return __tr_set_parse_err evs ln "rel observation must be a JSON object" 37
+  end
+  nc = vec_get doc.child_count rels_nid
+  cs = vec_get doc.child_start rels_nid
+  for ri in 0..nc
+    rnid = vec_get doc.children (cs + ri)
+    if (__tr_decode_obj_key doc rnid key_b) == 0
+      return __tr_set_parse_err evs ln "invalid relation name key" 25
+    end
+    rid = __tr_find_rel ch (bytes_as_ptr key_b) (bytes_len key_b)
+    if rid < 0
+      return __tr_set_parse_err evs ln "unknown relation in rel observation" 35
+    end
+    ar = vec_get ch.rel_arity rid
+    if (json_kind doc rnid) != (JSON_ARR)
+      return __tr_set_parse_err evs ln "rel tuples must be a JSON array" 31
+    end
+    ntups = json_len doc rnid
+    for ti in 0..ntups
+      tnid = json_at doc rnid ti
+      if (json_kind doc tnid) != (JSON_ARR) || (json_len doc tnid) != ar
+        return __tr_set_parse_err evs ln "rel tuple length does not match relation arity" 46
+      end
+      tst = vec_len evs.obs_rel_vals
+      for ai in 0..ar
+        enid = json_at doc tnid ai
+        if (__tr_decode_val ch doc enid val_box tmp_b) == 0
+          return __tr_set_parse_err evs ln "invalid value in rel tuple" 26
+        end
+        vec_push evs.obs_rel_vals val_box[0]
+      end
+      vec_push evs.obs_rel_id rid
+      vec_push evs.obs_rel_tup_start tst
+      vec_push evs.obs_rel_tup_len ar
+      vec_push evs.obs_rel_absent 0
+    end
+  end
+  return 1
+end
+
+// Parses an NDJSON trace buffer against `ch:UltraChecker`.
+// Empty lines and `//` comment lines are skipped; any malformed JSON or unknown model
+// symbol fails closed with `evs.ok == 0` and `evs.err_buf` naming the exact line.
+fn trace_parse_ndjson (ch:UltraChecker, ndjson_p:ptr u8, ndjson_l) -> TraceEventList effects(read,write,alloc)
+  evs = __tr_events_new ndjson_l
+  if ndjson_l > 0
+    bytes_push evs.raw_src ndjson_p ndjson_l
+  end
+  sp = bytes_as_ptr evs.raw_src
+  sl = bytes_len evs.raw_src
+
+  key_b = bytes_new 64
+  key2_b = bytes_new 64
+  tmp_b = bytes_new 64
+  val_box = array i64 1
+
+  pos = 0
+  ln = 0
+  while pos < sl
+    ln += 1
+    lstart = pos
+    while pos < sl && sp[pos] != 10
+      pos += 1
+    end
+    lend = pos
+    if pos < sl && sp[pos] == 10; pos += 1; end
+    // Trim leading/trailing ASCII whitespace (\r, \t, ' ')
+    ws = lstart
+    while ws < lend && (sp[ws] == 32 || sp[ws] == 9 || sp[ws] == 13); ws += 1; end
+    we = lend
+    while we > ws && (sp[we - 1] == 32 || sp[we - 1] == 9 || sp[we - 1] == 13); we -= 1; end
+    if we <= ws; continue; end
+    if we - ws >= 2 && sp[ws] == '/' && sp[ws + 1] == '/'; continue; end
+
+    doc:JsonDoc = json_parse (sp + ws) (we - ws)
+    if (json_ok doc) == 0
+      __tr_set_parse_err evs ln "invalid JSON object in NDJSON trace" 35
+      return evs
+    end
+    root = json_root doc
+    if (json_kind doc root) != (JSON_OBJ)
+      __tr_set_parse_err evs ln "trace event must be a JSON object" 33
+      return evs
+    end
+
+    // Event fields
+    is_init = 0
+    inid = json_get doc root "init" 4
+    if inid >= 0 && (json_kind doc inid) == (JSON_BOOL)
+      is_init = json_as_bool doc inid
+    end
+
+    tx_id = -1
+    txnid = json_get doc root "tx" 2
+    if txnid < 0; txnid = json_get doc root "action" 6; end
+    if txnid >= 0 && (json_kind doc txnid) != (JSON_NULL)
+      if (json_kind doc txnid) != (JSON_STR)
+        __tr_set_parse_err evs ln "tx/action must be a string" 26
+        return evs
+      end
+      bytes_clear tmp_b
+      if (json_as_str doc txnid tmp_b) == 0
+        __tr_set_parse_err evs ln "invalid tx/action string" 24
+        return evs
+      end
+      if (bytes_len tmp_b) > 0
+        tx_id = __tr_find_tx ch (bytes_as_ptr tmp_b) (bytes_len tmp_b)
+        if tx_id < 0
+          err = bytes_new 96
+          bytes_push err "unknown tx '"
+          bytes_push err (bytes_as_ptr tmp_b) (bytes_len tmp_b)
+          bytes_push err "'"
+          __tr_set_parse_err evs ln (bytes_as_ptr err) (bytes_len err)
+          return evs
+        end
+      end
+    end
+
+    has_args = 0
+    arg_st = vec_len evs.arg_pool
+    arg_cnt = 0
+    anid = json_get doc root "args" 4
+    if anid >= 0 && (json_kind doc anid) != (JSON_NULL)
+      if (json_kind doc anid) != (JSON_ARR)
+        __tr_set_parse_err evs ln "args must be a JSON array" 25
+        return evs
+      end
+      has_args = 1
+      arg_cnt = json_len doc anid
+      for ai in 0..arg_cnt
+        en = json_at doc anid ai
+        if (__tr_decode_val ch doc en val_box tmp_b) == 0
+          __tr_set_parse_err evs ln "invalid value in args array" 27
+          return evs
+        end
+        vec_push evs.arg_pool val_box[0]
+      end
+    end
+
+    has_ts = 0
+    ts_val = 0
+    tsnid = json_get doc root "ts" 2
+    if tsnid < 0; tsnid = json_get doc root "timestamp" 9; end
+    if tsnid >= 0 && (json_kind doc tsnid) == (JSON_NUM)
+      has_ts = 1
+      ts_val = json_as_i64 doc tsnid 0
+    end
+
+    reg_st = vec_len evs.obs_reg_id
+    snid = json_get doc root "state" 5
+    if snid >= 0 && (json_kind doc snid) != (JSON_NULL)
+      if (__tr_parse_reg_obj ch evs doc snid ln key_b tmp_b val_box) == 0; return evs; end
+    end
+    rnid = json_get doc root "regs" 4
+    if rnid >= 0 && (json_kind doc rnid) != (JSON_NULL)
+      if (__tr_parse_reg_obj ch evs doc rnid ln key_b tmp_b val_box) == 0; return evs; end
+    end
+    reg_cnt = (vec_len evs.obs_reg_id) - reg_st
+
+    tbl_st = vec_len evs.obs_tbl_id
+    tbnid = json_get doc root "tbl" 3
+    if tbnid >= 0 && (json_kind doc tbnid) != (JSON_NULL)
+      if (__tr_parse_tbl_obj ch evs doc tbnid ln key_b key2_b tmp_b val_box) == 0; return evs; end
+    end
+    tbl_cnt = (vec_len evs.obs_tbl_id) - tbl_st
+
+    rel_st = vec_len evs.obs_rel_id
+    rlnid = json_get doc root "rel" 3
+    if rlnid >= 0 && (json_kind doc rlnid) != (JSON_NULL)
+      if (__tr_parse_rel_obj ch evs doc rlnid ln key_b tmp_b val_box) == 0; return evs; end
+    end
+    rel_cnt = (vec_len evs.obs_rel_id) - rel_st
+
+    vec_push evs.ev_raw_off ws
+    vec_push evs.ev_raw_len (we - ws)
+    vec_push evs.ev_line ln
+    vec_push evs.ev_is_init is_init
+    vec_push evs.ev_tx_id tx_id
+    vec_push evs.ev_has_args has_args
+    vec_push evs.ev_arg_start arg_st
+    vec_push evs.ev_arg_count arg_cnt
+    vec_push evs.ev_has_ts has_ts
+    vec_push evs.ev_ts ts_val
+    vec_push evs.ev_reg_start reg_st
+    vec_push evs.ev_reg_count reg_cnt
+    vec_push evs.ev_tbl_start tbl_st
+    vec_push evs.ev_tbl_count tbl_cnt
+    vec_push evs.ev_rel_start rel_st
+    vec_push evs.ev_rel_count rel_cnt
+    evs.count += 1
+  end
+  return evs
+end
+
+// =============================================================================
+// 4. Observation Matching & Invariant Verification
+// =============================================================================
+
+fn __tr_state_matches_ev (ch:UltraChecker, st:ChkState, evs:TraceEventList, ev_i, tmp_tup:vec) -> i64 effects(read,write,alloc)
+  // 1. Register partial observations
+  rs = vec_get evs.ev_reg_start ev_i
+  rc = vec_get evs.ev_reg_count ev_i
+  regs:vec = st.regs
+  for i in 0..rc
+    rid = vec_get evs.obs_reg_id (rs + i)
+    want = vec_get evs.obs_reg_val (rs + i)
+    if (vec_get regs rid) != want
+      return 0
+    end
+  end
+
+  // 2. Table partial observations
+  ts = vec_get evs.ev_tbl_start ev_i
+  tc = vec_get evs.ev_tbl_count ev_i
+  for i in 0..tc
+    tid = vec_get evs.obs_tbl_id (ts + i)
+    key = vec_get evs.obs_tbl_key (ts + i)
+    col = vec_get evs.obs_tbl_col (ts + i)
+    want = vec_get evs.obs_tbl_val (ts + i)
+    abs_f = vec_get evs.obs_tbl_absent (ts + i)
+    has_row = __chk_tbl_has ch st tid key
+    if abs_f != 0
+      if has_row != 0; return 0; end
+    else
+      if has_row == 0; return 0; end
+      if col >= 0 && (__chk_tbl_get ch st tid key col) != want
+        return 0
+      end
+    end
+  end
+
+  // 3. Relation partial observations
+  rls = vec_get evs.ev_rel_start ev_i
+  rlc = vec_get evs.ev_rel_count ev_i
+  for i in 0..rlc
+    rid = vec_get evs.obs_rel_id (rls + i)
+    tst = vec_get evs.obs_rel_tup_start (rls + i)
+    tlen = vec_get evs.obs_rel_tup_len (rls + i)
+    abs_f = vec_get evs.obs_rel_absent (rls + i)
+    vec_clear tmp_tup
+    for j in 0..tlen
+      vec_push tmp_tup (vec_get evs.obs_rel_vals (tst + j))
+    end
+    n_rows = vec_get st.rel_len rid
+    rd = vec_get st.rel_data rid
+    found = 0
+    for r in 0..n_rows
+      if (__chk_rel_cmp rd (r * tlen) tlen tmp_tup) == 0
+        found = 1
+        break
+      end
+    end
+    if abs_f != 0
+      if found != 0; return 0; end
+    else
+      if found == 0; return 0; end
+    end
+  end
+
+  return 1
+end
+
+fn __tr_invs_hold (ch:UltraChecker, st:ChkState, slots:vec, tmp_tup:vec) -> i64 effects(read,write,alloc,trap)
+  ni = ch.inv_count
+  for iv in 0..ni
+    if (__chk_eval_inv ch iv st slots tmp_tup) == 0
+      return 0
+    end
+  end
+  return 1
+end
+
+// =============================================================================
+// 5. Frontier Powerset BFS Conformance Checker
+// =============================================================================
+
+fn __tr_result_new (ch:UltraChecker, total_events) -> TraceResult effects(read,write,alloc)
+  res = alloc TraceResult
+  res.status = TRACE_CONFORM
+  res.events_checked = 0
+  res.total_events = total_events
+  res.fail_event_idx = -1
+  res.fail_frontier_size = 0
+  res.final_frontier_size = 0
+  res.peak_frontier_size = 0
+  res.hidden_steps_used = 0
+  res.err_buf = bytes_new 256
+
+  nt = if ch.tx_count > 0 then ch.tx_count else 1 end
+  tf = vec_new nt
+  for _i in 0..nt; vec_push tf 0; end
+  res.tx_fired = tf
+  res.tx_covered_count = 0
+  res.tx_observable_count = 0
+
+  nr = if ch.reg_count > 0 then ch.reg_count else 1 end
+  ro = vec_new nr
+  rd = vec_new nr
+  for _i in 0..nr
+    vec_push ro 0
+    vec_push rd 0
+  end
+  res.reg_obs_count = ro
+  res.reg_covered_count = 0
+  res.reg_total_count = ch.reg_count
+  res.reg_distinct_vals = rd
+  res.reg_val_seen = map_new
+
+  res.wit_len = 0
+  res.wit_tx = vec_new 16
+  res.wit_hidden = vec_new 16
+  res.wit_ev_idx = vec_new 16
+  res.wit_arg_start = vec_new 16
+  res.wit_arg_count = vec_new 16
+  res.wit_args = vec_new 32
+  res.wit_state_pool = vec_new 128
+  res.wit_state_off = vec_new 16
+  return res
+end
+
+fn __tr_reconstruct_witness (ch:UltraChecker, res:TraceResult, leaf_nid, node_state_pool:vec, node_state_off:vec, node_parent:vec, node_tx:vec, node_hidden:vec, node_ev:vec, node_arg_st:vec, node_arg_cnt:vec, node_arg_pool:vec) effects(read,write,alloc)
+  if leaf_nid < 0; return 0; end
+  chain = vec_new 32
+  cur = leaf_nid
+  guard_steps = 0
+  while cur >= 0 && guard_steps < 65536
+    vec_push chain cur
+    cur = vec_get node_parent cur
+    guard_steps += 1
+  end
+  n = vec_len chain
+  st_tmp:ChkState = __chk_state_new ch
+  for k in 0..n
+    nid = vec_get chain (n - 1 - k)
+    vec_push res.wit_tx (vec_get node_tx nid)
+    vec_push res.wit_hidden (vec_get node_hidden nid)
+    vec_push res.wit_ev_idx (vec_get node_ev nid)
+    ast = vec_get node_arg_st nid
+    acnt = vec_get node_arg_cnt nid
+    w_ast = vec_len res.wit_args
+    for j in 0..acnt
+      vec_push res.wit_args (vec_get node_arg_pool (ast + j))
+    end
+    vec_push res.wit_arg_start w_ast
+    vec_push res.wit_arg_count acnt
+    __chk_state_deserialize ch node_state_pool (vec_get node_state_off nid) st_tmp
+    soff = vec_len res.wit_state_pool
+    __chk_state_serialize ch st_tmp res.wit_state_pool
+    vec_push res.wit_state_off soff
+  end
+  res.wit_len = n
+  return 0
+end
+
+fn __tr_record_reg_obs (res:TraceResult, evs:TraceEventList, ev_i, key_b:bytes) effects(read,write,alloc)
+  rs = vec_get evs.ev_reg_start ev_i
+  rc = vec_get evs.ev_reg_count ev_i
+  for i in 0..rc
+    rid = vec_get evs.obs_reg_id (rs + i)
+    val = vec_get evs.obs_reg_val (rs + i)
+    vec_set res.reg_obs_count rid ((vec_get res.reg_obs_count rid) + 1)
+    bytes_clear key_b
+    bytes_push_i64 key_b rid
+    bytes_push_u8 key_b ':'
+    bytes_push_i64 key_b val
+    kp = bytes_as_ptr key_b
+    kl = bytes_len key_b
+    if (map_has res.reg_val_seen kp kl) == 0
+      map_set_i64 res.reg_val_seen kp kl 1
+      vec_set res.reg_distinct_vals rid ((vec_get res.reg_distinct_vals rid) + 1)
+    else
+      map_set_i64 res.reg_val_seen kp kl ((map_get_i64 res.reg_val_seen kp kl 0) + 1)
+    end
+  end
+  return 0
+end
+
+fn __tr_finalize_coverage (ch:UltraChecker, opts:TraceOptions, res:TraceResult) effects(read,write,alloc)
+  nt = ch.tx_count
+  obs_tx = 0
+  cov_tx = 0
+  for t in 0..nt
+    is_hid = if t < (vec_len opts.hidden_tx) && (vec_get opts.hidden_tx t) != 0 then 1 else 0 end
+    if is_hid == 0
+      obs_tx += 1
+      if (vec_get res.tx_fired t) > 0
+        cov_tx += 1
+      end
+    end
+  end
+  res.tx_observable_count = obs_tx
+  res.tx_covered_count = cov_tx
+
+  nr = ch.reg_count
+  cov_reg = 0
+  for r in 0..nr
+    if (vec_get res.reg_obs_count r) > 0
+      cov_reg += 1
+    end
+  end
+  res.reg_covered_count = cov_reg
+  res.reg_total_count = nr
+  return 0
+end
+
+// Checks a parsed `TraceEventList` against `ch:UltraChecker` using Frontier Powerset BFS
+// with bounded hidden-action closure (`opts.max_hidden`), coverage tracking, and optional
+// witness reconstruction and `--coverage` gating.
+fn trace_check (ch:UltraChecker, evs:TraceEventList, opts:TraceOptions) -> TraceResult effects(read,write,alloc,trap)
+  res = __tr_result_new ch evs.count
+  if evs.ok == 0
+    res.status = TRACE_ERR_PARSE
+    res.fail_event_idx = evs.err_line
+    bytes_clear res.err_buf
+    bytes_push res.err_buf (bytes_as_ptr evs.err_buf) (bytes_len evs.err_buf)
+    return res
+  end
+
+  max_f = if opts.max_frontier > 0 then opts.max_frontier else TRACE_DEFAULT_MAX_FRONTIER end
+  max_h = if opts.max_hidden > 0 then opts.max_hidden else 0 end
+  nt = ch.tx_count
+
+  // Precompute all valid parameter tuples per tx (reusing checker's domain enumeration).
+  all_arg_pool = vec_new 64
+  tx_cstart = vec_new (if nt > 0 then nt else 1 end)
+  tx_ccount = vec_new (if nt > 0 then nt else 1 end)
+  dummy_obs = vec_new 4
+  for t in 0..nt
+    vec_push tx_cstart 0
+    vec_push tx_ccount 0
+  end
+  for t in 0..nt
+    __chk_build_tx_combos ch t 0 dummy_obs all_arg_pool tx_cstart tx_ccount
+  end
+
+  // Check if any hidden tx is registered
+  has_hidden = 0
+  if max_h > 0
+    for t in 0..nt
+      if t < (vec_len opts.hidden_tx) && (vec_get opts.hidden_tx t) != 0
+        has_hidden = 1
+        break
+      end
+    end
+  end
+
+  // Append-only witness / frontier node arena
+  node_state_pool = vec_new 512
+  node_state_off = vec_new 64
+  node_parent = vec_new 64
+  node_tx = vec_new 64
+  node_hidden = vec_new 64
+  node_ev = vec_new 64
+  node_arg_st = vec_new 64
+  node_arg_cnt = vec_new 64
+  node_arg_pool = vec_new 64
+
+  // Scratch buffers
+  st_cur:ChkState = __chk_state_new ch
+  st_nxt:ChkState = __chk_state_new ch
+  slots = vec_new 64
+  tmp_tup = vec_new 8
+  key_buf = bytes_new 128
+  obs_key_buf = bytes_new 32
+  step_tx_fired = vec_new (if nt > 0 then nt else 1 end)
+  for _t in 0..nt; vec_push step_tx_fired 0; end
+
+  // Seed initial state node 0
+  init_off = vec_len node_state_pool
+  __chk_state_serialize ch st_cur node_state_pool
+  vec_push node_state_off init_off
+  vec_push node_parent (-1)
+  vec_push node_tx (-1)
+  vec_push node_hidden 0
+  vec_push node_ev (-1)
+  vec_push node_arg_st 0
+  vec_push node_arg_cnt 0
+
+  cur_nodes = vec_new 32
+  vec_push cur_nodes 0
+  res.peak_frontier_size = 1
+
+  // Check invariants on initial state if requested
+  if opts.check_invs != 0 && (__tr_invs_hold ch st_cur slots tmp_tup) == 0
+    res.status = TRACE_NON_CONFORM
+    res.fail_event_idx = 0
+    res.fail_frontier_size = 1
+    bytes_push res.err_buf "initial model state violates invariant"
+    return res
+  end
+
+  for ev_i in 0..(evs.count)
+    ev_is_init = vec_get evs.ev_is_init ev_i
+    ev_tx = vec_get evs.ev_tx_id ev_i
+    ev_has_args = vec_get evs.ev_has_args ev_i
+    ev_arg_st = vec_get evs.ev_arg_start ev_i
+    ev_arg_cnt = vec_get evs.ev_arg_count ev_i
+
+    // Explicit initial-state snapshot (no transition executed; filters init frontier)
+    if ev_i == 0 && ev_is_init != 0 && ev_tx < 0
+      pre_sz = vec_len cur_nodes
+      filt = vec_new 16
+      for ci in 0..pre_sz
+        unid = vec_get cur_nodes ci
+        __chk_state_deserialize ch node_state_pool (vec_get node_state_off unid) st_cur
+        if (__tr_state_matches_ev ch st_cur evs ev_i tmp_tup) != 0
+          vec_push filt unid
+        end
+      end
+      if (vec_len filt) == 0
+        res.status = TRACE_NON_CONFORM
+        res.events_checked = ev_i
+        res.fail_event_idx = ev_i
+        res.fail_frontier_size = pre_sz
+        bytes_push res.err_buf "event #0 (init): initial model state does not match observations"
+        __tr_finalize_coverage ch opts res
+        return res
+      end
+      __tr_record_reg_obs res evs ev_i obs_key_buf
+      cur_nodes = filt
+      res.events_checked = ev_i + 1
+      continue
+    end
+
+    // Step 1: Bounded hidden-action closure (`hidden*` up to `max_hidden` steps)
+    exp_nodes = vec_new (vec_len cur_nodes)
+    exp_seen = map_new
+    layer = vec_new (vec_len cur_nodes)
+    for ci in 0..(vec_len cur_nodes)
+      unid = vec_get cur_nodes ci
+      __chk_state_deserialize ch node_state_pool (vec_get node_state_off unid) st_cur
+      __chk_state_pack_key ch st_cur key_buf
+      kp = bytes_as_ptr key_buf
+      kl = bytes_len key_buf
+      if (map_has exp_seen kp kl) == 0
+        map_set_i64 exp_seen kp kl 1
+        vec_push exp_nodes unid
+        vec_push layer unid
+      end
+    end
+
+    if has_hidden != 0
+      for _hd in 0..max_h
+        if (vec_len layer) == 0; break; end
+        next_layer = vec_new 16
+        for li in 0..(vec_len layer)
+          unid = vec_get layer li
+          __chk_state_deserialize ch node_state_pool (vec_get node_state_off unid) st_cur
+          for t in 0..nt
+            if t >= (vec_len opts.hidden_tx) || (vec_get opts.hidden_tx t) == 0; continue; end
+            pcnt = vec_get ch.tx_param_count t
+            cst = vec_get tx_cstart t
+            ccnt = vec_get tx_ccount t
+            for ci in 0..ccnt
+              aoff = cst + ci * pcnt
+              __chk_state_copy ch st_nxt st_cur
+              rc = __chk_exec_tx ch t all_arg_pool aoff st_nxt slots tmp_tup
+              if rc != 1; continue; end
+              if opts.check_invs != 0 && (__tr_invs_hold ch st_nxt slots tmp_tup) == 0; continue; end
+              __chk_state_pack_key ch st_nxt key_buf
+              kp = bytes_as_ptr key_buf
+              kl = bytes_len key_buf
+              if (map_has exp_seen kp kl) == 0
+                if (vec_len exp_nodes) >= max_f
+                  res.status = TRACE_ERR_FRONTIER_CAP
+                  res.events_checked = ev_i
+                  res.fail_event_idx = ev_i
+                  res.fail_frontier_size = vec_len exp_nodes
+                  bytes_push res.err_buf "frontier exceeded max_frontier during hidden-step closure at event #"
+                  bytes_push_i64 res.err_buf ev_i
+                  __tr_finalize_coverage ch opts res
+                  return res
+                end
+                map_set_i64 exp_seen kp kl 1
+                hnid = vec_len node_state_off
+                hoff = vec_len node_state_pool
+                __chk_state_serialize ch st_nxt node_state_pool
+                vec_push node_state_off hoff
+                vec_push node_parent unid
+                vec_push node_tx t
+                vec_push node_hidden 1
+                vec_push node_ev ev_i
+                nast = vec_len node_arg_pool
+                for j in 0..pcnt
+                  vec_push node_arg_pool (vec_get all_arg_pool (aoff + j))
+                end
+                vec_push node_arg_st nast
+                vec_push node_arg_cnt pcnt
+                vec_push exp_nodes hnid
+                vec_push next_layer hnid
+                res.hidden_steps_used += 1
+              end
+            end
+          end
+        end
+        layer = next_layer
+      end
+    end
+
+    pre_sz = vec_len exp_nodes
+    if pre_sz > res.peak_frontier_size; res.peak_frontier_size = pre_sz; end
+
+    // Step 2: Advance frontier across observed event `ev_i`
+    next_nodes = vec_new 32
+    next_seen = map_new
+    for t in 0..nt; vec_set step_tx_fired t 0; end
+
+    t_lo = if ev_tx >= 0 then ev_tx else 0 end
+    t_hi = if ev_tx >= 0 then (ev_tx + 1) else nt end
+
+    for ei in 0..pre_sz
+      unid = vec_get exp_nodes ei
+      __chk_state_deserialize ch node_state_pool (vec_get node_state_off unid) st_cur
+      for t in t_lo..t_hi
+        if ev_tx < 0 && t < (vec_len opts.hidden_tx) && (vec_get opts.hidden_tx t) != 0
+          continue
+        end
+        pcnt = vec_get ch.tx_param_count t
+        if ev_has_args != 0
+          if ev_arg_cnt != pcnt; continue; end
+          __chk_state_copy ch st_nxt st_cur
+          rc = __chk_exec_tx ch t evs.arg_pool ev_arg_st st_nxt slots tmp_tup
+          if rc != 1; continue; end
+          if opts.check_invs != 0 && (__tr_invs_hold ch st_nxt slots tmp_tup) == 0; continue; end
+          if (__tr_state_matches_ev ch st_nxt evs ev_i tmp_tup) == 0; continue; end
+          vec_set step_tx_fired t 1
+          __chk_state_pack_key ch st_nxt key_buf
+          kp = bytes_as_ptr key_buf
+          kl = bytes_len key_buf
+          if (map_has next_seen kp kl) == 0
+            if (vec_len next_nodes) >= max_f
+              res.status = TRACE_ERR_FRONTIER_CAP
+              res.events_checked = ev_i
+              res.fail_event_idx = ev_i
+              res.fail_frontier_size = pre_sz
+              bytes_push res.err_buf "frontier exceeded max_frontier at event #"
+              bytes_push_i64 res.err_buf ev_i
+              __tr_finalize_coverage ch opts res
+              return res
+            end
+            map_set_i64 next_seen kp kl 1
+            nnid = vec_len node_state_off
+            noff = vec_len node_state_pool
+            __chk_state_serialize ch st_nxt node_state_pool
+            vec_push node_state_off noff
+            vec_push node_parent unid
+            vec_push node_tx t
+            vec_push node_hidden 0
+            vec_push node_ev ev_i
+            nast = vec_len node_arg_pool
+            for j in 0..pcnt
+              vec_push node_arg_pool (vec_get evs.arg_pool (ev_arg_st + j))
+            end
+            vec_push node_arg_st nast
+            vec_push node_arg_cnt pcnt
+            vec_push next_nodes nnid
+          end
+        else
+          cst = vec_get tx_cstart t
+          ccnt = vec_get tx_ccount t
+          for ci in 0..ccnt
+            aoff = cst + ci * pcnt
+            __chk_state_copy ch st_nxt st_cur
+            rc = __chk_exec_tx ch t all_arg_pool aoff st_nxt slots tmp_tup
+            if rc != 1; continue; end
+            if opts.check_invs != 0 && (__tr_invs_hold ch st_nxt slots tmp_tup) == 0; continue; end
+            if (__tr_state_matches_ev ch st_nxt evs ev_i tmp_tup) == 0; continue; end
+            vec_set step_tx_fired t 1
+            __chk_state_pack_key ch st_nxt key_buf
+            kp = bytes_as_ptr key_buf
+            kl = bytes_len key_buf
+            if (map_has next_seen kp kl) == 0
+              if (vec_len next_nodes) >= max_f
+                res.status = TRACE_ERR_FRONTIER_CAP
+                res.events_checked = ev_i
+                res.fail_event_idx = ev_i
+                res.fail_frontier_size = pre_sz
+                bytes_push res.err_buf "frontier exceeded max_frontier at event #"
+                bytes_push_i64 res.err_buf ev_i
+                __tr_finalize_coverage ch opts res
+                return res
+              end
+              map_set_i64 next_seen kp kl 1
+              nnid = vec_len node_state_off
+              noff = vec_len node_state_pool
+              __chk_state_serialize ch st_nxt node_state_pool
+              vec_push node_state_off noff
+              vec_push node_parent unid
+              vec_push node_tx t
+              vec_push node_hidden 0
+              vec_push node_ev ev_i
+              nast = vec_len node_arg_pool
+              for j in 0..pcnt
+                vec_push node_arg_pool (vec_get all_arg_pool (aoff + j))
+              end
+              vec_push node_arg_st nast
+              vec_push node_arg_cnt pcnt
+              vec_push next_nodes nnid
+            end
+          end
+        end
+      end
+    end
+
+    if (vec_len next_nodes) == 0
+      res.status = TRACE_NON_CONFORM
+      res.events_checked = ev_i
+      res.fail_event_idx = ev_i
+      res.fail_frontier_size = pre_sz
+      bytes_push res.err_buf "non-conform at event #"
+      bytes_push_i64 res.err_buf ev_i
+      bytes_push res.err_buf " (line "
+      bytes_push_i64 res.err_buf (vec_get evs.ev_line ev_i)
+      if ev_tx >= 0
+        bytes_push res.err_buf ", tx="
+        __tr_push_tx_name ch ev_tx res.err_buf
+      end
+      bytes_push res.err_buf "): empty next frontier from "
+      bytes_push_i64 res.err_buf pre_sz
+      bytes_push res.err_buf " candidate state(s)"
+      if opts.record_witness != 0 && (vec_len cur_nodes) > 0
+        __tr_reconstruct_witness ch res (vec_get cur_nodes 0) node_state_pool node_state_off node_parent node_tx node_hidden node_ev node_arg_st node_arg_cnt node_arg_pool
+      end
+      __tr_finalize_coverage ch opts res
+      return res
+    end
+
+    for t in 0..nt
+      if (vec_get step_tx_fired t) != 0
+        vec_set res.tx_fired t ((vec_get res.tx_fired t) + 1)
+      end
+    end
+    __tr_record_reg_obs res evs ev_i obs_key_buf
+    cur_nodes = next_nodes
+    res.events_checked = ev_i + 1
+    if (vec_len cur_nodes) > res.peak_frontier_size
+      res.peak_frontier_size = vec_len cur_nodes
+    end
+  end
+
+  res.final_frontier_size = vec_len cur_nodes
+  if opts.record_witness != 0 && (vec_len cur_nodes) > 0
+    __tr_reconstruct_witness ch res (vec_get cur_nodes 0) node_state_pool node_state_off node_parent node_tx node_hidden node_ev node_arg_st node_arg_cnt node_arg_pool
+  end
+  __tr_finalize_coverage ch opts res
+
+  if opts.require_coverage != 0
+    if res.tx_covered_count < res.tx_observable_count || res.reg_covered_count < res.reg_total_count
+      res.status = TRACE_COVERAGE_FAIL
+      bytes_push res.err_buf "coverage gate failed: "
+      if res.tx_covered_count < res.tx_observable_count
+        bytes_push res.err_buf "uncovered txs=["
+        first = 1
+        for t in 0..nt
+          is_hid = if t < (vec_len opts.hidden_tx) && (vec_get opts.hidden_tx t) != 0 then 1 else 0 end
+          if is_hid == 0 && (vec_get res.tx_fired t) == 0
+            if first == 0; bytes_push res.err_buf ","; end
+            __tr_push_tx_name ch t res.err_buf
+            first = 0
+          end
+        end
+        bytes_push res.err_buf "] "
+      end
+      if res.reg_covered_count < res.reg_total_count
+        bytes_push res.err_buf "unobserved regs=["
+        first = 1
+        for r in 0..(ch.reg_count)
+          if (vec_get res.reg_obs_count r) == 0
+            if first == 0; bytes_push res.err_buf ","; end
+            __tr_push_reg_name ch r res.err_buf
+            first = 0
+          end
+        end
+        bytes_push res.err_buf "]"
+      end
+      return res
+    end
+  end
+
+  res.status = TRACE_CONFORM
+  return res
+end
+
+fn trace_check_ndjson (ch:UltraChecker, ndjson_p:ptr u8, ndjson_l, opts:TraceOptions) -> TraceResult effects(read,write,alloc,trap)
+  evs = trace_parse_ndjson ch ndjson_p ndjson_l
+  return trace_check ch evs opts
+end
+
+// =============================================================================
+// 6. Verified Zeller `ddmin` 1-Minimal Subsequence Trace Shrinker
+// =============================================================================
+
+fn __tr_build_subtrace_ndjson (evs:TraceEventList, indices:vec, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  sp = bytes_as_ptr evs.raw_src
+  n = vec_len indices
+  for i in 0..n
+    eidx = vec_get indices i
+    off = vec_get evs.ev_raw_off eidx
+    len = vec_get evs.ev_raw_len eidx
+    bytes_push out (sp + off) len
+    bytes_push_u8 out 10
+  end
+  return 0
+end
+
+fn __tr_ddmin_emit_snap (out:bytes, tx_p:ptr u8, tx_l, best_len, n_part, phase, idx, attempts, verified_singles) effects(read,write,alloc)
+  bytes_push out "{"
+  if tx_l > 0
+    json_write_kv_str out "tx" 2 tx_p tx_l 0
+    bytes_push out ",\"state\":{"
+  else
+    bytes_push out "\"init\":true,\"state\":{"
+  end
+  json_write_kv_i64 out "best_len" 8 best_len 0
+  json_write_kv_i64 out "n" 1 n_part 1
+  json_write_kv_i64 out "phase" 5 phase 1
+  json_write_kv_i64 out "idx" 3 idx 1
+  json_write_kv_i64 out "attempts" 8 attempts 1
+  json_write_kv_i64 out "verified_singles" 16 verified_singles 1
+  bytes_push out "}}\n"
+  return 0
+end
+
+// Zeller's `ddmin` algorithm with:
+//   - subsets Delta_i first, then complements Nabla_i (skipping redundant complements when n == 2)
+//   - exact failing-prefix truncation (`cand[0..fail_event_idx + 1]`)
+//   - attempt budget (`max_attempts`) preserving soundness & monotonicity
+//   - reaching `DDMIN_PHASE_MINIMAL` guarantees 1-minimality (no single-element deletion fails)
+//   - optional `emit_self_trace != 0`: emits NDJSON transitions of ddmin's own state machine
+fn trace_ddmin_shrink (ch:UltraChecker, evs:TraceEventList, opts:TraceOptions, max_attempts, emit_self_trace) -> DdminResult effects(read,write,alloc,trap)
+  dr = alloc DdminResult
+  dr.phase = DDMIN_PHASE_MINIMAL
+  dr.initial_len = evs.count
+  dr.best_len = evs.count
+  dr.attempts = 0
+  dr.verified_singles = 0
+  dr.fail_event_idx = -1
+  dr.fail_frontier_size = 0
+  dr.best_indices = vec_new (if evs.count > 0 then evs.count else 1 end)
+  dr.min_ndjson = bytes_new 256
+  dr.self_trace = bytes_new 256
+
+  if evs.count <= 0
+    return dr
+  end
+
+  cap_att = if max_attempts > 0 then max_attempts else TRACE_DEFAULT_MAX_ATTEMPTS end
+  best = vec_new evs.count
+  for i in 0..(evs.count)
+    vec_push best i
+  end
+
+  // Disable witness + coverage gate during inner shrink oracle queries for speed & purity
+  sopts = trace_opts_new ch
+  sopts.max_frontier = opts.max_frontier
+  sopts.max_hidden = opts.max_hidden
+  sopts.check_invs = opts.check_invs
+  sopts.record_witness = 0
+  sopts.require_coverage = 0
+  for t in 0..(vec_len opts.hidden_tx)
+    vec_set sopts.hidden_tx t (vec_get opts.hidden_tx t)
+  end
+
+  cand_ndjson = bytes_new (if (bytes_len evs.raw_src) > 64 then (bytes_len evs.raw_src) else 64 end)
+
+  // Initial prefix check: truncate immediately to `best[0..fail_idx+1]` if initial fails early
+  __tr_build_subtrace_ndjson evs best cand_ndjson
+  r0 = trace_check_ndjson ch (bytes_as_ptr cand_ndjson) (bytes_len cand_ndjson) sopts
+  if r0.status == (TRACE_NON_CONFORM)
+    dr.fail_event_idx = r0.fail_event_idx
+    dr.fail_frontier_size = r0.fail_frontier_size
+    if r0.fail_event_idx >= 0 && r0.fail_event_idx + 1 < (vec_len best)
+      vec_trunc best (r0.fail_event_idx + 1)
+    end
+  end
+
+  best_len = vec_len best
+  n_part = if best_len >= 2 then 2 else 1 end
+  phase = if best_len <= 1 then (DDMIN_PHASE_MINIMAL) else (DDMIN_PHASE_SUBSET) end
+  idx = 0
+  attempts = 0
+  verified_singles = 0
+
+  if emit_self_trace != 0
+    __tr_ddmin_emit_snap dr.self_trace "" 0 best_len n_part phase idx attempts verified_singles
+  end
+
+  cand = vec_new best_len
+  while phase == (DDMIN_PHASE_SUBSET) || phase == (DDMIN_PHASE_COMPLEMENT)
+    if attempts >= cap_att
+      phase = DDMIN_PHASE_BUDGET
+      if emit_self_trace != 0
+        __tr_ddmin_emit_snap dr.self_trace "hit_budget" 10 best_len n_part phase idx attempts verified_singles
+      end
+      break
+    end
+
+    // Compute chunk [c_lo, c_hi) for partition `idx` of `n_part` over `best_len`
+    base = best_len / n_part
+    rem = best_len % n_part
+    c_lo = idx * base + (if idx < rem then idx else rem end)
+    c_sz = base + (if idx < rem then 1 else 0 end)
+    c_hi = c_lo + c_sz
+
+    vec_clear cand
+    if phase == (DDMIN_PHASE_SUBSET)
+      for k in c_lo..c_hi
+        vec_push cand (vec_get best k)
+      end
+    else
+      for k in 0..c_lo
+        vec_push cand (vec_get best k)
+      end
+      for k in c_hi..best_len
+        vec_push cand (vec_get best k)
+      end
+    end
+
+    attempts += 1
+    __tr_build_subtrace_ndjson evs cand cand_ndjson
+    cr = trace_check_ndjson ch (bytes_as_ptr cand_ndjson) (bytes_len cand_ndjson) sopts
+    if cr.status == (TRACE_NON_CONFORM)
+      // Shrink succeeded! Apply exact failing-prefix truncation.
+      new_len = vec_len cand
+      if cr.fail_event_idx >= 0 && cr.fail_event_idx + 1 < new_len
+        new_len = cr.fail_event_idx + 1
+      end
+      vec_clear best
+      for k in 0..new_len
+        vec_push best (vec_get cand k)
+      end
+      dr.fail_event_idx = cr.fail_event_idx
+      dr.fail_frontier_size = cr.fail_frontier_size
+      best_len = new_len
+      verified_singles = 0
+      idx = 0
+      if best_len <= 1
+        n_part = 1
+        phase = DDMIN_PHASE_MINIMAL
+      elif phase == (DDMIN_PHASE_SUBSET)
+        n_part = 2
+        phase = DDMIN_PHASE_SUBSET
+      else
+        n_part = if n_part > 2 then (n_part - 1) else 2 end
+        if n_part > best_len; n_part = best_len; end
+        phase = DDMIN_PHASE_SUBSET
+      end
+      if emit_self_trace != 0
+        __tr_ddmin_emit_snap dr.self_trace "shrink_hit" 10 best_len n_part phase idx attempts verified_singles
+      end
+    else
+      // Candidate conformed -> advance partition index / phase / granularity
+      if (phase == (DDMIN_PHASE_COMPLEMENT) && n_part == best_len) || (phase == (DDMIN_PHASE_SUBSET) && best_len == 2 && n_part == 2)
+        verified_singles += 1
+      end
+      idx += 1
+      if idx >= n_part
+        idx = 0
+        if phase == (DDMIN_PHASE_SUBSET)
+          if n_part == 2
+            // At n == 2, complements Nabla_0 == Delta_1 and Nabla_1 == Delta_0 are redundant!
+            if best_len == 2
+              phase = DDMIN_PHASE_MINIMAL
+            else
+              n_part = if 4 < best_len then 4 else best_len end
+              phase = DDMIN_PHASE_SUBSET
+            end
+          else
+            phase = DDMIN_PHASE_COMPLEMENT
+          end
+        else
+          if n_part >= best_len
+            phase = DDMIN_PHASE_MINIMAL
+          else
+            nn = n_part * 2
+            n_part = if nn < best_len then nn else best_len end
+            phase = DDMIN_PHASE_SUBSET
+          end
+        end
+      end
+      if emit_self_trace != 0
+        __tr_ddmin_emit_snap dr.self_trace "step_miss" 9 best_len n_part phase idx attempts verified_singles
+      end
+    end
+  end
+
+  dr.phase = phase
+  dr.best_len = best_len
+  dr.attempts = attempts
+  dr.verified_singles = verified_singles
+  dr.best_indices = best
+  __tr_build_subtrace_ndjson evs best dr.min_ndjson
+  return dr
+end
+
+// =============================================================================
+// 7. Report, Witness, Coverage JSON & Live NDJSON Event Emitter Helpers
+// =============================================================================
+
+fn trace_format_report (_ch:UltraChecker, res:TraceResult, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  if res.status == (TRACE_CONFORM)
+    bytes_push out "CONFORM"
+  elif res.status == (TRACE_NON_CONFORM)
+    bytes_push out "NON_CONFORM"
+  elif res.status == (TRACE_COVERAGE_FAIL)
+    bytes_push out "COVERAGE_FAIL"
+  elif res.status == (TRACE_ERR_FRONTIER_CAP)
+    bytes_push out "FRONTIER_CAP"
+  else
+    bytes_push out "PARSE_ERR"
+  end
+  bytes_push out " events="
+  bytes_push_i64 out res.events_checked
+  bytes_push_u8 out '/'
+  bytes_push_i64 out res.total_events
+  if res.fail_event_idx >= 0
+    bytes_push out " fail_idx="
+    bytes_push_i64 out res.fail_event_idx
+    bytes_push out " fail_frontier="
+    bytes_push_i64 out res.fail_frontier_size
+  else
+    bytes_push out " final_frontier="
+    bytes_push_i64 out res.final_frontier_size
+  end
+  bytes_push out " peak_frontier="
+  bytes_push_i64 out res.peak_frontier_size
+  bytes_push out " hidden_steps="
+  bytes_push_i64 out res.hidden_steps_used
+  bytes_push out " tx_cov="
+  bytes_push_i64 out res.tx_covered_count
+  bytes_push_u8 out '/'
+  bytes_push_i64 out res.tx_observable_count
+  bytes_push out " reg_cov="
+  bytes_push_i64 out res.reg_covered_count
+  bytes_push_u8 out '/'
+  bytes_push_i64 out res.reg_total_count
+  if (bytes_len res.err_buf) > 0
+    bytes_push out " | "
+    bytes_push out (bytes_as_ptr res.err_buf) (bytes_len res.err_buf)
+  end
+  return 0
+end
+
+fn trace_format_witness (ch:UltraChecker, res:TraceResult, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  st_tmp:ChkState = __chk_state_new ch
+  for i in 0..(res.wit_len)
+    tx_id = vec_get res.wit_tx i
+    hid = vec_get res.wit_hidden i
+    evi = vec_get res.wit_ev_idx i
+    bytes_push out "step "
+    bytes_push_i64 out i
+    bytes_push out ": "
+    if tx_id < 0
+      bytes_push out "INIT"
+    else
+      if hid != 0; bytes_push out "[hidden] "; end
+      __tr_push_tx_name ch tx_id out
+      ac = vec_get res.wit_arg_count i
+      ast = vec_get res.wit_arg_start i
+      bytes_push_u8 out '('
+      for j in 0..ac
+        if j > 0; bytes_push out ","; end
+        bytes_push_i64 out (vec_get res.wit_args (ast + j))
+      end
+      bytes_push out ") [ev#"
+      bytes_push_i64 out evi
+      bytes_push_u8 out ']'
+    end
+    __chk_state_deserialize ch res.wit_state_pool (vec_get res.wit_state_off i) st_tmp
+    bytes_push out " => {"
+    regs:vec = st_tmp.regs
+    for r in 0..(ch.reg_count)
+      if r > 0; bytes_push out ", "; end
+      __tr_push_reg_name ch r out
+      bytes_push_u8 out '='
+      bytes_push_i64 out (vec_get regs r)
+    end
+    bytes_push out "}\n"
+  end
+  return 0
+end
+
+fn trace_format_coverage_json (ch:UltraChecker, res:TraceResult, out:bytes) effects(read,write,alloc)
+  bytes_clear out
+  bytes_push out "{"
+  json_write_kv_i64 out "status" 6 res.status 0
+  json_write_kv_i64 out "events_checked" 14 res.events_checked 1
+  json_write_kv_i64 out "total_events" 12 res.total_events 1
+  json_write_kv_i64 out "fail_event_idx" 14 res.fail_event_idx 1
+  json_write_kv_i64 out "fail_frontier_size" 18 res.fail_frontier_size 1
+  json_write_kv_i64 out "peak_frontier_size" 18 res.peak_frontier_size 1
+  json_write_kv_i64 out "tx_covered" 10 res.tx_covered_count 1
+  json_write_kv_i64 out "tx_observable" 13 res.tx_observable_count 1
+  json_write_kv_i64 out "reg_covered" 11 res.reg_covered_count 1
+  json_write_kv_i64 out "reg_total" 9 res.reg_total_count 1
+  bytes_push out ",\"tx_fired\":{"
+  tmp = bytes_new 32
+  for t in 0..(ch.tx_count)
+    bytes_clear tmp
+    __tr_push_tx_name ch t tmp
+    json_write_kv_i64 out (bytes_as_ptr tmp) (bytes_len tmp) (vec_get res.tx_fired t) (if t > 0 then 1 else 0 end)
+  end
+  bytes_push out "},\"reg_distinct_vals\":{"
+  for r in 0..(ch.reg_count)
+    bytes_clear tmp
+    __tr_push_reg_name ch r tmp
+    json_write_kv_i64 out (bytes_as_ptr tmp) (bytes_len tmp) (vec_get res.reg_distinct_vals r) (if r > 0 then 1 else 0 end)
+  end
+  bytes_push out "}}"
+  return 0
+end
+
+// Helper for live Ultra programs to emit NDJSON trace lines directly into a `bytes` buffer.
+fn trace_emit_tx_begin (out:bytes, tx_p:ptr u8, tx_l, has_ts, ts_val) effects(read,write,alloc)
+  bytes_push out "{"
+  json_write_kv_str out "tx" 2 tx_p tx_l 0
+  if has_ts != 0
+    json_write_kv_i64 out "ts" 2 ts_val 1
+  end
+  bytes_push out ",\"state\":{"
+  return 0
+end
+
+fn trace_emit_state_i64 (out:bytes, name_p:ptr u8, name_l, val, comma) effects(read,write,alloc)
+  json_write_kv_i64 out name_p name_l val comma
+  return 0
+end
+
+fn trace_emit_state_str (out:bytes, name_p:ptr u8, name_l, val_p:ptr u8, val_l, comma) effects(read,write,alloc)
+  json_write_kv_str out name_p name_l val_p val_l comma
+  return 0
+end
+
+fn trace_emit_tx_end (out:bytes) effects(read,write,alloc)
+  bytes_push out "}}\n"
+  return 0
+end
