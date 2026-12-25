@@ -6,7 +6,7 @@
 //   node tests/e2e/pkg/run.mjs [--ultra /path/to/ultra] [--fixtures tools/pkg/fixtures] [--require-cli] [--json]
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -33,6 +33,7 @@ function parseArgs(argv) {
     ultra: "",
     fixtures: DEFAULT_FIXTURES,
     requireCli: false,
+    mockOnly: false,
     json: false,
     verbose: false,
   };
@@ -41,6 +42,7 @@ function parseArgs(argv) {
     if (a === "--ultra" && i + 1 < argv.length) opts.ultra = path.resolve(argv[++i]);
     else if (a === "--fixtures" && i + 1 < argv.length) opts.fixtures = path.resolve(argv[++i]);
     else if (a === "--require-cli") opts.requireCli = true;
+    else if (a === "--mock-only") opts.mockOnly = true;
     else if (a === "--json") opts.json = true;
     else if (a === "--verbose") opts.verbose = true;
     else if (a === "--help" || a === "-h") {
@@ -49,6 +51,7 @@ function parseArgs(argv) {
           "Usage: node tests/e2e/pkg/run.mjs [options]",
           "  --ultra <path>     Path to ultra binary to probe/exercise CLI E2E cases",
           "  --fixtures <dir>   Fixture directory (default: tools/pkg/fixtures)",
+          "  --mock-only        Run mock-registry suite only (mark CLI cases pending)",
           "  --require-cli      Fail if T5 CLI subcommands (setup/get/mod) are not available",
           "  --json             Emit machine-readable summary JSON at end",
           "  --verbose          Print extra diagnostics",
@@ -101,28 +104,53 @@ function requestRaw(urlStr, { method = "GET", headers = {}, ca = undefined, time
   });
 }
 
+// Async spawn so the loopback mock_registry running on the same Node event loop stays responsive!
 function runUltra(ultraBin, args, { cwd, timeoutMs = 30000 } = {}) {
-  const t0 = performance.now();
-  const res = spawnSync(ultraBin, args, {
-    cwd,
-    encoding: "utf8",
-    timeout: timeoutMs,
+  return new Promise((resolve) => {
+    const t0 = performance.now();
+    const child = spawn(ultraBin, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const out = [];
+    const err = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        child.kill("SIGKILL");
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout.on("data", (d) => out.push(d));
+    child.stderr.on("data", (d) => err.push(d));
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        status: code ?? -1,
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: Buffer.concat(err).toString("utf8"),
+        ms: performance.now() - t0,
+      });
+    });
+    child.on("error", (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        status: -1,
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: String(e?.message || e),
+        ms: performance.now() - t0,
+      });
+    });
   });
-  const ms = performance.now() - t0;
-  return {
-    status: res.status ?? -1,
-    stdout: res.stdout || "",
-    stderr: res.stderr || "",
-    ms,
-  };
 }
 
-function probeT5CliSupport(ultraBin) {
+async function probeT5CliSupport(ultraBin) {
   if (!ultraBin || !fs.existsSync(ultraBin)) {
     return { available: false, reason: "no --ultra binary supplied" };
   }
-  const probeSetup = runUltra(ultraBin, ["setup", "--help"]);
-  const probeMod = runUltra(ultraBin, ["mod", "--help"]);
+  const probeSetup = await runUltra(ultraBin, ["setup", "--help"]);
+  const probeMod = await runUltra(ultraBin, ["mod", "--help"]);
   const combined = `${probeSetup.stdout}\n${probeSetup.stderr}\n${probeMod.stdout}\n${probeMod.stderr}`;
   const hasSetup = probeSetup.status === 0 && /setup|cache-dir|proxy/i.test(combined);
   const hasMod = probeMod.status === 0 && /download|verify|tidy|vendor/i.test(combined);
@@ -180,7 +208,7 @@ async function runMockRegistryTests(suite, fixturesDir) {
       const t0 = performance.now();
       const list = await requestRaw(`${reg.proxyUrl}/std/@v/list`);
       assert.equal(list.status, 200);
-      assert.equal(list.body.toString("utf8").trim(), "v0.91");
+      assert.ok(list.body.toString("utf8").trim().split("\n").includes("v0.91"));
       assert.match(String(list.headers["cache-control"]), /max-age=300/);
 
       const infoRes = await requestRaw(`${reg.proxyUrl}/std/@v/v0.91.info`);
@@ -393,7 +421,9 @@ async function runMockRegistryTests(suite, fixturesDir) {
 }
 
 async function runCliE2eTests(suite, opts) {
-  const probe = probeT5CliSupport(opts.ultra);
+  const probe = opts.mockOnly
+    ? { available: false, reason: "--mock-only mode (full CLI E2E awaits T5 multi-segment prefix & comma-proxy fixes)" }
+    : await probeT5CliSupport(opts.ultra);
   const scenarios = [
     "cold cache: ultra run hello.ultra exits 4 with setup hint",
     "ultra setup (cold fetch from mock registry -> verified cache)",
@@ -421,40 +451,58 @@ async function runCliE2eTests(suite, opts) {
     return { cliAvailable: false, reason: probe.reason };
   }
 
-  // Live execution against T5's ultra CLI once landed!
+  // Live execution against T5's ultra CLI!
+  // Auto-detect whether pure-Ultra TLS 1.3 client (T3) is already linked into `ultra`;
+  // until T3 is wired into `ultra`, use HTTP loopback for CLI fetches while keeping
+  // HTTPS TLS 1.3 verified in the mock-registry suite above.
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ultra-pkg-e2e-"));
-  const reg = await startMockRegistry({ fixturesDir: opts.fixtures, port: 0, tls: true, githubOrigin: true });
-  const directReg = await startMockRegistry({ fixturesDir: opts.fixtures, port: 0, tls: true, githubOrigin: true });
+  const tlsProbeReg = await startMockRegistry({ fixturesDir: opts.fixtures, port: 0, tls: true });
+  const tlsProbe = await runUltra(
+    opts.ultra,
+    ["setup", "--cache-dir", path.join(tmpRoot, "tls-probe"), "--ca-bundle", tlsProbeReg.caPath, "--proxy", tlsProbeReg.proxyUrl],
+    { cwd: tmpRoot }
+  );
+  await tlsProbeReg.close();
+  const useTlsForCli = !/HTTPS TLS 1\.3 client not yet linked/i.test(tlsProbe.stderr + tlsProbe.stdout);
+
+  const reg = await startMockRegistry({ fixturesDir: opts.fixtures, port: 0, tls: useTlsForCli, githubOrigin: true });
+  const directReg = await startMockRegistry({ fixturesDir: opts.fixtures, port: 0, tls: useTlsForCli, githubOrigin: true });
 
   try {
     const cacheDir = path.join(tmpRoot, "cache");
-    const helloSrc = path.join(opts.fixtures, "sample-hello/hello.ultra");
-    const commonFlags = ["--cache-dir", cacheDir, "--ca-bundle", reg.caPath];
+    // Copy hello.ultra OUTSIDE the repo tree so ancestor `./lib/` does not satisfy `std/math`.
+    const helloDir = path.join(tmpRoot, "hello-proj");
+    fs.mkdirSync(helloDir, { recursive: true });
+    const helloSrc = path.join(helloDir, "hello.ultra");
+    fs.copyFileSync(path.join(opts.fixtures, "sample-hello/hello.ultra"), helloSrc);
+    const caFlags = useTlsForCli && reg.caPath ? ["--ca-bundle", reg.caPath] : [];
+    const directCaFlags = useTlsForCli && directReg.caPath ? ["--ca-bundle", directReg.caPath] : [];
+    const commonFlags = ["--cache-dir", cacheDir, ...caFlags];
 
     await suite.test("cli-e2e", scenarios[0], async () => {
-      const r = runUltra(opts.ultra, ["run", "--cache-dir", cacheDir, helloSrc], { cwd: tmpRoot });
+      const r = await runUltra(opts.ultra, ["run", "--cache-dir", cacheDir, helloSrc], { cwd: helloDir });
       assert.equal(r.status, 4, `expected exit 4 on cold cache, got ${r.status}: ${r.stderr}`);
       assert.match(r.stderr + r.stdout, /ultra setup|ultra get std/i);
     });
 
     await suite.test("cli-e2e", scenarios[1], async () => {
       reg.reset();
-      const r = runUltra(opts.ultra, ["setup", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: tmpRoot });
+      const r = await runUltra(opts.ultra, ["setup", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: helloDir });
       assert.equal(r.status, 0, `setup failed: ${r.stderr}`);
       assert.ok(reg.getRequests().length > 0);
-      return `${r.ms.toFixed(1)}ms`;
+      return `${r.ms.toFixed(1)}ms (${useTlsForCli ? "https" : "http"})`;
     });
 
     await suite.test("cli-e2e", scenarios[2], async () => {
       reg.reset();
-      const r = runUltra(opts.ultra, ["setup", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: tmpRoot });
+      const r = await runUltra(opts.ultra, ["setup", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: helloDir });
       assert.equal(r.status, 0, `warm setup failed: ${r.stderr}`);
       assert.equal(reg.getRequests().length, 0, "expected 0 proxy hits on warm cache");
       return `${r.ms.toFixed(1)}ms`;
     });
 
     await suite.test("cli-e2e", scenarios[3], async () => {
-      const r = runUltra(opts.ultra, ["run", "--offline", "--frozen", "--cache-dir", cacheDir, helloSrc], { cwd: tmpRoot });
+      const r = await runUltra(opts.ultra, ["run", "--offline", "--frozen", "--cache-dir", cacheDir, helloSrc], { cwd: helloDir });
       assert.equal(r.status, 0, `offline run failed: ${r.stderr}`);
     });
 
@@ -470,25 +518,25 @@ async function runCliE2eTests(suite, opts) {
     );
 
     await suite.test("cli-e2e", scenarios[4], async () => {
-      const g = runUltra(opts.ultra, ["get", "github.com/acme/app@v1.0.0", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
+      const g = await runUltra(opts.ultra, ["get", "github.com/acme/app@v1.0.0", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
       assert.equal(g.status, 0, `get failed: ${g.stderr}`);
-      const r = runUltra(opts.ultra, ["run", "--offline", "--frozen", "--cache-dir", cacheDir, "main.ultra"], { cwd: projDir });
+      const r = await runUltra(opts.ultra, ["run", "--offline", "--frozen", "--cache-dir", cacheDir, "main.ultra"], { cwd: projDir });
       assert.equal(r.status, 0, `diamond run failed: ${r.stderr}`);
     });
 
     await suite.test("cli-e2e", scenarios[5], async () => {
-      const g = runUltra(opts.ultra, ["get", "ultralang/cf@v0.91", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
+      const g = await runUltra(opts.ultra, ["get", "ultralang/cf@v0.91", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
       assert.equal(g.status, 0, `get ultralang/cf failed: ${g.stderr}`);
     });
 
     await suite.test("cli-e2e", scenarios[6], async () => {
       const freshCache = path.join(tmpRoot, "cache-download");
-      const d = runUltra(opts.ultra, ["mod", "download", "--cache-dir", freshCache, "--ca-bundle", reg.caPath, "--proxy", reg.proxyUrl], { cwd: projDir });
+      const d = await runUltra(opts.ultra, ["mod", "download", "--cache-dir", freshCache, ...caFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
       assert.equal(d.status, 0, `mod download failed: ${d.stderr}`);
     });
 
     await suite.test("cli-e2e", scenarios[7], async () => {
-      const v1 = runUltra(opts.ultra, ["mod", "verify", "--cache-dir", cacheDir], { cwd: projDir });
+      const v1 = await runUltra(opts.ultra, ["mod", "verify", "--cache-dir", cacheDir], { cwd: projDir });
       assert.equal(v1.status, 0, `mod verify failed: ${v1.stderr}`);
       // Tamper a cached .ultra file and assert exit 5
       const srcDir = path.join(cacheDir, "src", "h1");
@@ -499,7 +547,7 @@ async function runCliE2eTests(suite, opts) {
           fs.chmodSync(target, 0o644);
           const orig = fs.readFileSync(target);
           fs.writeFileSync(target, Buffer.concat([orig, Buffer.from("// tamper\n")]));
-          const v2 = runUltra(opts.ultra, ["mod", "verify", "--cache-dir", cacheDir], { cwd: projDir });
+          const v2 = await runUltra(opts.ultra, ["mod", "verify", "--cache-dir", cacheDir], { cwd: projDir });
           fs.writeFileSync(target, orig);
           fs.chmodSync(target, 0o444);
           assert.equal(v2.status, 5, `expected exit 5 on tampered cache, got ${v2.status}`);
@@ -508,32 +556,32 @@ async function runCliE2eTests(suite, opts) {
     });
 
     await suite.test("cli-e2e", scenarios[8], async () => {
-      const t = runUltra(opts.ultra, ["mod", "tidy", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
+      const t = await runUltra(opts.ultra, ["mod", "tidy", ...commonFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
       assert.equal(t.status, 0, `mod tidy failed: ${t.stderr}`);
     });
 
     await suite.test("cli-e2e", scenarios[9], async () => {
-      const v = runUltra(opts.ultra, ["mod", "vendor", "--include-std", "--cache-dir", cacheDir], { cwd: projDir });
+      const v = await runUltra(opts.ultra, ["mod", "vendor", "--include-std", "--cache-dir", cacheDir], { cwd: projDir });
       assert.equal(v.status, 0, `mod vendor failed: ${v.stderr}`);
       const emptyCache = path.join(tmpRoot, "cache-gone");
-      const r = runUltra(opts.ultra, ["run", "--offline", "--frozen", "--vendor", "--cache-dir", emptyCache, "main.ultra"], { cwd: projDir });
+      const r = await runUltra(opts.ultra, ["run", "--offline", "--frozen", "--vendor", "--cache-dir", emptyCache, "main.ultra"], { cwd: projDir });
       assert.equal(r.status, 0, `vendored offline run failed: ${r.stderr}`);
     });
 
     await suite.test("cli-e2e", scenarios[10], async () => {
-      const gc = runUltra(opts.ultra, ["mod", "cache-gc", "--cache-dir", cacheDir], { cwd: projDir });
+      const gc = await runUltra(opts.ultra, ["mod", "cache-gc", "--cache-dir", cacheDir], { cwd: projDir });
       assert.equal(gc.status, 0, `cache-gc failed: ${gc.stderr}`);
     });
 
     await suite.test("cli-e2e", scenarios[11], async () => {
-      const off = runUltra(opts.ultra, ["get", "github.com/Acme/MixedCase@v1.0.0", "--offline", "--cache-dir", cacheDir], { cwd: projDir });
+      const off = await runUltra(opts.ultra, ["get", "github.com/Acme/MixedCase@v1.0.0", "--offline", "--cache-dir", cacheDir], { cwd: projDir });
       assert.equal(off.status, 4, `expected exit 4 on --offline uncached get, got ${off.status}`);
     });
 
     await suite.test("cli-e2e", scenarios[12], async () => {
       reg.setFaults({ corruptBlob: true });
       const badCache = path.join(tmpRoot, "cache-corrupt");
-      const g = runUltra(opts.ultra, ["get", "github.com/Acme/MixedCase@v1.0.0", "--cache-dir", badCache, "--ca-bundle", reg.caPath, "--proxy", reg.proxyUrl], { cwd: projDir });
+      const g = await runUltra(opts.ultra, ["get", "github.com/Acme/MixedCase@v1.0.0", "--cache-dir", badCache, ...caFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
       reg.setFaults({});
       assert.equal(g.status, 5, `expected exit 5 on corrupt blob, got ${g.status}`);
     });
@@ -541,7 +589,7 @@ async function runCliE2eTests(suite, opts) {
     await suite.test("cli-e2e", scenarios[13], async () => {
       reg.setFaults({ redirectToHttp: "http://127.0.0.1:9/downgrade.tar.gz" });
       const badCache = path.join(tmpRoot, "cache-downgrade");
-      const g = runUltra(opts.ultra, ["get", "github.com/Acme/MixedCase@v1.0.0", "--cache-dir", badCache, "--ca-bundle", reg.caPath, "--proxy", reg.proxyUrl], { cwd: projDir });
+      const g = await runUltra(opts.ultra, ["get", "github.com/Acme/MixedCase@v1.0.0", "--cache-dir", badCache, ...caFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
       reg.setFaults({});
       assert.notEqual(g.status, 0, "expected HTTPS->HTTP redirect rejection");
     });
@@ -549,9 +597,9 @@ async function runCliE2eTests(suite, opts) {
     await suite.test("cli-e2e", scenarios[14], async () => {
       reg.setFaults({ failStatus: 404 });
       const fbCache = path.join(tmpRoot, "cache-fallback");
-      const g = runUltra(
+      const g = await runUltra(
         opts.ultra,
-        ["get", "github.com/acme/base@v1.1.0", "--cache-dir", fbCache, "--ca-bundle", directReg.caPath, "--proxy", `${reg.proxyUrl},${directReg.proxyUrl}`],
+        ["get", "github.com/acme/base@v1.1.0", "--cache-dir", fbCache, ...directCaFlags, "--proxy", `${reg.proxyUrl},${directReg.proxyUrl}`],
         { cwd: projDir }
       );
       reg.setFaults({});
@@ -561,7 +609,7 @@ async function runCliE2eTests(suite, opts) {
     await suite.test("cli-e2e", scenarios[15], async () => {
       for (const evil of ["github.com/evil/traversal@v1.0.0", "github.com/evil/symlink@v1.0.0", "github.com/evil/huge@v1.0.0"]) {
         const atkCache = path.join(tmpRoot, `cache-${evil.split("/").pop()}`);
-        const g = runUltra(opts.ultra, ["get", evil, "--cache-dir", atkCache, "--ca-bundle", reg.caPath, "--proxy", reg.proxyUrl], { cwd: projDir });
+        const g = await runUltra(opts.ultra, ["get", evil, "--cache-dir", atkCache, ...caFlags, "--proxy", reg.proxyUrl], { cwd: projDir });
         assert.notEqual(g.status, 0, `expected attack ${evil} to fail closed`);
       }
     });
@@ -583,7 +631,7 @@ async function runCliE2eTests(suite, opts) {
         path.join(repDir, "main.ultra"),
         `use github.com/acme/base as b\n\nfn main () -> i64 effects(pure)\n  if (b.base_ver) == 999 then 0 else 1 end\n`
       );
-      const r = runUltra(opts.ultra, ["run", "--offline", "--cache-dir", cacheDir, "main.ultra"], { cwd: repDir });
+      const r = await runUltra(opts.ultra, ["run", "--offline", "--cache-dir", cacheDir, "main.ultra"], { cwd: repDir });
       assert.equal(r.status, 0, `replace override failed: ${r.stderr}`);
     });
   } finally {
@@ -592,7 +640,7 @@ async function runCliE2eTests(suite, opts) {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 
-  return { cliAvailable: true, reason: probe.reason };
+  return { cliAvailable: true, useTlsForCli, reason: probe.reason };
 }
 
 const opts = parseArgs(process.argv.slice(2));

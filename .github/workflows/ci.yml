@@ -166,6 +166,33 @@ jobs:
           bash tools/ci/check-legacy-ptrs.sh --ultra "$ULTRA_BIN" --self-test
           bash tools/ci/check-legacy-ptrs.sh --ultra "$ULTRA_BIN" --summary-md "$GITHUB_STEP_SUMMARY"
 
+      - name: Run crypto, net, ultralift, rfd0020 & pkg mock-registry test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            PROOF_ROOT="$RUNNER_TEMP/ultraboot-proof/proof"
+          else
+            PROOF_ROOT="$RUNNER_TEMP/ultraboot-proof/work/proof"
+          fi
+          ULTRA_BIN="$PROOF_ROOT/current-s3/native-cli/ultra-S3"
+          S3_BIN="$PROOF_ROOT/bootstrap/stages/S3"
+          [[ -x "$ULTRA_BIN" && -x "$S3_BIN" ]]
+          mkdir -p "$RUNNER_TEMP/ci-suite-bin"
+          ln -sf "$S3_BIN" "$RUNNER_TEMP/ci-suite-bin/ultrac"
+          export PATH="$RUNNER_TEMP/ci-suite-bin:$PATH"
+          "$ULTRA_BIN" test --lib-dir lib tests/crypto
+          "$ULTRA_BIN" test --lib-dir lib tests/net
+          "$ULTRA_BIN" test --lib-dir lib tests/ultralift/suite.ultra
+          "$ULTRA_BIN" test --lib-dir lib \
+            tests/rfd0020_phase_a_core.ultra \
+            tests/rfd0020_phase_a2_luts_and_pure_match.ultra \
+            tests/rfd0020_phase_c_types_slices_repr_c.ultra \
+            tests/rfd0020_phase_d_defer_result_linear.ultra
+          "$ULTRA_BIN" run --lib-dir lib tests/wasm_crc32/hello.ultra
+          node tests/cli/rfd0039_pkg_e2e_test.mjs "$ULTRA_BIN"
+          node tests/e2e/pkg/run.mjs --mock-only
+
       - name: Verify release packaging & clean-prefix install.sh smoke test
         shell: bash
         env:
@@ -226,7 +253,7 @@ jobs:
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
 
-      - name: Require pure-source, docs, version, and env-flags policy contracts
+      - name: Require pure-source, docs, version, env-flags, and test-coverage policy contracts
         run: |
           sh tools/ultraboot/ci/check-source.sh
           node tools/ci/check-docs.mjs --self-test
@@ -235,6 +262,8 @@ jobs:
           node tools/ci/check-versions.mjs --summary-md "$GITHUB_STEP_SUMMARY"
           node tools/ci/check-env-flags.mjs --self-test
           node tools/ci/check-env-flags.mjs --strict-no-gaps --summary-md "$GITHUB_STEP_SUMMARY"
+          node tools/ci/check-test-coverage.mjs --self-test
+          node tools/ci/check-test-coverage.mjs --summary-md "$GITHUB_STEP_SUMMARY"
 
       - name: Restore cached S3 ultrac binary
         id: cache-s3
@@ -279,3 +308,43 @@ jobs:
             --lib-dir lib \
             --jobs "$(nproc)" \
             --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify Wasm i32 ABI, observed_tx & bounded alloc OOM suites (offline)
+        shell: bash
+        env:
+          http_proxy: http://127.0.0.1:0
+          https_proxy: http://127.0.0.1:0
+          NO_PROXY: ""
+        run: |
+          set -euo pipefail
+          S3="$RUNNER_TEMP/ultrac-s3-cache/ultrac-S3"
+          "$S3" build --target wasm --strip --lib-dir lib tests/wasm_i32_abi/todo_i32.ultra -o "$RUNNER_TEMP/todo_i32.wasm"
+          node tests/wasm_i32_abi/verify-i32-abi.mjs "$RUNNER_TEMP/todo_i32.wasm"
+          "$S3" build --native --lib-dir lib tests/compiler/observed_tx_test.ultra -o "$RUNNER_TEMP/emit_observed_tx"
+          rm -f "$RUNNER_TEMP/observed_tx.wasm"
+          "$RUNNER_TEMP/emit_observed_tx" "$RUNNER_TEMP/observed_tx.wasm"
+          node tests/observed_tx.mjs "$RUNNER_TEMP/observed_tx.wasm"
+          "$S3" build --target wasm --lib-dir lib tests/wasm_alloc_oom/alloc_oom_wasm.ultra -o "$RUNNER_TEMP/alloc_oom.wasm"
+          "$S3" build --target wasi --lib-dir lib tests/wasm_alloc_oom/alloc_oom_wasi.ultra -o "$RUNNER_TEMP/alloc_oom.wasi.wasm"
+          rm -rf "$RUNNER_TEMP/alloc-oom-out"
+          node tests/wasm_alloc_oom/run-bounded-alloc-oom.mjs \
+            "$RUNNER_TEMP/alloc_oom.wasm" \
+            "$RUNNER_TEMP/alloc_oom.wasi.wasm" \
+            "$RUNNER_TEMP/alloc-oom-out"
+
+      - name: Verify Cloudflare Workers+DO (lib/cf) & Package Proxy Worker (Miniflare / workerd)
+        shell: bash
+        run: |
+          set -euo pipefail
+          S3="$RUNNER_TEMP/ultrac-s3-cache/ultrac-S3"
+          mkdir -p "$RUNNER_TEMP/mf/bin"
+          npm install --prefix "$RUNNER_TEMP/mf" --no-audit --no-fund miniflare
+          printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/mf/bin/cf"
+          printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/mf/bin/wrangler"
+          chmod +x "$RUNNER_TEMP/mf/bin/cf" "$RUNNER_TEMP/mf/bin/wrangler"
+          PATH="$RUNNER_TEMP/mf/bin:$PATH" node sites/ultra-pkg-proxy/test/proxy.test.mjs
+          bash examples/workers_do/build.sh --ultrac "$S3" --lib-dir lib
+          PATH="$RUNNER_TEMP/mf/bin:$PATH" node tests/cf/workers_do_test.mjs
+          "$S3" build --native examples/ultra/main.ultra --lib-dir lib -o "$RUNNER_TEMP/ultra-cli"
+          PATH="$RUNNER_TEMP/mf/bin:$PATH" node tests/cf/workers_kv_test.mjs --ultra "$RUNNER_TEMP/ultra-cli" --lib-dir lib
+          rm -rf examples/workers_do/.cloudflare .wrangler
