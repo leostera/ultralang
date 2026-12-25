@@ -21,6 +21,7 @@ const UI_WEB_PTR_DOWN = 1
 const UI_WEB_PTR_UP   = 2
 
 const UI_WEB_A11Y_SCRATCH_CAP = 256
+const UI_WEB_IO_SCRATCH_CAP   = 4096
 
 struct UiWebHost
   scene:            UiScene
@@ -56,6 +57,24 @@ struct UiWebHost
   gpu:              UiWebGpuState
   // External file/text drop queue (fed by browser drop / dragover handlers)
   drop_q:           UiDropQueue
+  // Browser cursor, system prefs (prefers-color-scheme / prefers-reduced-motion), clipboard, and IME
+  cursor_kind:      i64
+  sys_theme_mode:   i64
+  reduce_motion:    i64
+  io_scratch:       bytes
+  clip_in:          bytes
+  clip_in_ready:    i64
+  clip_out:         bytes
+  clip_out_dirty:   i64
+  ime_active:       i64
+  ime_preedit:      bytes
+  ime_cursor:       i64
+  ime_commit_buf:   bytes
+  ime_has_commit:   i64
+  ime_rect_x:       i64
+  ime_rect_y:       i64
+  ime_rect_w:       i64
+  ime_rect_h:       i64
 end
 
 fn ui_web_host_new (w: i64, h: i64) -> UiWebHost effects(read,write,alloc)
@@ -95,6 +114,26 @@ fn ui_web_host_new (w: i64, h: i64) -> UiWebHost effects(read,write,alloc)
   host.a11y_diff      = ui_sem_update_new
   host.gpu            = 0
   host.drop_q         = ui_drop_queue_new
+  host.cursor_kind    = 0
+  host.sys_theme_mode = 0
+  host.reduce_motion  = 0
+  host.io_scratch     = bytes_new UI_WEB_IO_SCRATCH_CAP
+  for i in 0..UI_WEB_IO_SCRATCH_CAP
+    bytes_push_u8 host.io_scratch 0
+  end
+  host.clip_in        = bytes_new 256
+  host.clip_in_ready  = 0
+  host.clip_out       = bytes_new 256
+  host.clip_out_dirty = 0
+  host.ime_active     = 0
+  host.ime_preedit    = bytes_new 128
+  host.ime_cursor     = 0
+  host.ime_commit_buf = bytes_new 128
+  host.ime_has_commit = 0
+  host.ime_rect_x     = 0
+  host.ime_rect_y     = 0
+  host.ime_rect_w     = 0
+  host.ime_rect_h     = 0
   return host
 end
 
@@ -796,6 +835,165 @@ end
 fn ui_web_host_pop_drop (h: UiWebHost) -> UiDropEvent effects(read,write)
   if h == 0 || h.drop_q == 0; return 0; end
   return ui_drop_queue_pop h.drop_q
+end
+
+// ---- Web Cursor, System Prefs, Clipboard & IME Bridges (Zero-Import Wasm) ----
+
+fn ui_web_host_set_cursor (h: UiWebHost, kind: i64) -> i64 effects(read,write)
+  if h == 0; return 0; end
+  k = if kind < 0 || kind > 8 then 0 else kind end
+  h.cursor_kind = k
+  return k
+end
+
+fn ui_web_host_cursor (h: UiWebHost) -> i64 effects(read)
+  return if h == 0 then 0 else h.cursor_kind end
+end
+
+// `dark_mode`: 1 = prefers-color-scheme: dark (UI_THEME_DARK = 0), 0 = light (UI_THEME_LIGHT = 1).
+fn ui_web_host_set_system_prefs (h: UiWebHost, dark_mode: i64, reduce_motion: i64) -> i64 effects(read,write)
+  if h == 0; return 0; end
+  nt = if dark_mode != 0 then 0 else 1 end
+  nr = if reduce_motion != 0 then 1 else 0 end
+  if h.sys_theme_mode != nt || h.reduce_motion != nr
+    h.sys_theme_mode = nt
+    h.reduce_motion  = nr
+    h.dirty = 1
+  end
+  return 1
+end
+
+fn ui_web_host_system_theme_mode (h: UiWebHost) -> i64 effects(read)
+  return if h == 0 then 0 else h.sys_theme_mode end
+end
+
+fn ui_web_host_reduce_motion (h: UiWebHost) -> i64 effects(read)
+  return if h == 0 then 0 else h.reduce_motion end
+end
+
+fn ui_web_host_io_scratch_ptr (h: UiWebHost) -> ptr? u8 effects(read)
+  if h == 0 || h.io_scratch == 0; return 0; end
+  return bytes_as_ptr h.io_scratch
+end
+
+fn ui_web_host_io_scratch_cap () -> i64 effects(pure)
+  return UI_WEB_IO_SCRATCH_CAP
+end
+
+fn ui_web_host_clipboard_paste (h: UiWebHost, ptr_v: ptr? u8, len_v: i64) -> i64 effects(read,write,alloc)
+  if h == 0 || ptr_v == 0 || len_v <= 0; return 0; end
+  n = if len_v > UI_WEB_IO_SCRATCH_CAP then UI_WEB_IO_SCRATCH_CAP else len_v end
+  bytes_clear h.clip_in
+  bytes_push h.clip_in ptr_v n
+  h.clip_in_ready = 1
+  h.dirty = 1
+  return n
+end
+
+fn ui_web_host_apply_paste_to_field (h: UiWebHost, fld: UiTextField) -> i64 effects(read,write,alloc)
+  if h == 0 || fld == 0 || h.clip_in_ready == 0; return 0; end
+  n = bytes_len h.clip_in
+  h.clip_in_ready = 0
+  if n > 0
+    _ = ui_field_insert fld (bytes_as_ptr h.clip_in) n
+    h.dirty = 1
+  end
+  return n
+end
+
+fn ui_web_host_clipboard_set (h: UiWebHost, ptr_v: ptr? u8, len_v: i64) -> i64 effects(read,write,alloc)
+  if h == 0 || ptr_v == 0 || len_v < 0; return 0; end
+  n = if len_v > UI_WEB_IO_SCRATCH_CAP then UI_WEB_IO_SCRATCH_CAP else len_v end
+  bytes_clear h.clip_out
+  if n > 0; bytes_push h.clip_out ptr_v n; end
+  h.clip_out_dirty = 1
+  return n
+end
+
+fn ui_web_host_clipboard_copy_ptr (h: UiWebHost) -> ptr? u8 effects(read)
+  if h == 0 || h.clip_out_dirty == 0 || h.clip_out == 0; return 0; end
+  return bytes_as_ptr h.clip_out
+end
+
+fn ui_web_host_clipboard_copy_len (h: UiWebHost) -> i64 effects(read)
+  if h == 0 || h.clip_out_dirty == 0 || h.clip_out == 0; return 0; end
+  return bytes_len h.clip_out
+end
+
+fn ui_web_host_clipboard_copy_clear (h: UiWebHost) -> i64 effects(read,write)
+  if h == 0; return 0; end
+  h.clip_out_dirty = 0
+  return 1
+end
+
+fn ui_web_host_ime_preedit (h: UiWebHost, ptr_v: ptr? u8, len_v: i64, cursor: i64) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  bytes_clear h.ime_preedit
+  n = if ptr_v != 0 && len_v > 0 then (if len_v > UI_WEB_IO_SCRATCH_CAP then UI_WEB_IO_SCRATCH_CAP else len_v end) else 0 end
+  if n > 0; bytes_push h.ime_preedit ptr_v n; end
+  h.ime_active = if n > 0 then 1 else 0 end
+  h.ime_cursor = if cursor < 0 then 0 elif cursor > n then n else cursor end
+  h.dirty = 1
+  return n
+end
+
+fn ui_web_host_ime_commit (h: UiWebHost, ptr_v: ptr? u8, len_v: i64) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  bytes_clear h.ime_preedit
+  h.ime_active = 0
+  h.ime_cursor = 0
+  bytes_clear h.ime_commit_buf
+  n = if ptr_v != 0 && len_v > 0 then (if len_v > UI_WEB_IO_SCRATCH_CAP then UI_WEB_IO_SCRATCH_CAP else len_v end) else 0 end
+  if n > 0
+    bytes_push h.ime_commit_buf ptr_v n
+    h.ime_has_commit = 1
+  end
+  h.dirty = 1
+  return n
+end
+
+fn ui_web_host_ime_cancel (h: UiWebHost) -> i64 effects(read,write)
+  if h == 0; return 0; end
+  bytes_clear h.ime_preedit
+  h.ime_active = 0
+  h.ime_cursor = 0
+  h.dirty = 1
+  return 1
+end
+
+fn ui_web_host_ime_set_rect (h: UiWebHost, x: i64, y: i64, w: i64, ht: i64) -> i64 effects(read,write)
+  if h == 0; return 0; end
+  h.ime_rect_x = x; h.ime_rect_y = y; h.ime_rect_w = w; h.ime_rect_h = ht
+  return 1
+end
+
+fn ui_web_host_ime_rect (h: UiWebHost, comp: i64) -> i64 effects(read)
+  if h == 0; return 0; end
+  if comp == 0; return h.ime_rect_x; end
+  if comp == 1; return h.ime_rect_y; end
+  if comp == 2; return h.ime_rect_w; end
+  if comp == 3; return h.ime_rect_h; end
+  return 0
+end
+
+fn ui_web_host_apply_ime_to_field (h: UiWebHost, fld: UiTextField) -> i64 effects(read,write,alloc)
+  if h == 0 || fld == 0; return 0; end
+  applied = 0
+  if h.ime_active != 0
+    _ = ui_field_ime_set_preedit fld (bytes_as_ptr h.ime_preedit) (bytes_len h.ime_preedit) h.ime_cursor
+    applied = 1
+  else
+    _ = ui_field_ime_cancel fld
+  end
+  if h.ime_has_commit != 0
+    cn = bytes_len h.ime_commit_buf
+    h.ime_has_commit = 0
+    if cn > 0
+      _ = ui_field_ime_commit fld (bytes_as_ptr h.ime_commit_buf) cn
+      applied = 2
+    end
+  end
+  return applied
 end
 
 // ---- Headless Unit Tests ----

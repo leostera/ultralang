@@ -637,8 +637,6 @@ async function createWebGPUPresenter(canvas, ex, initW, initH, dpr, scaleFp) {
   const bh0 = Math.max(1, Math.round(initH * dpr));
   canvas.width = bw0;
   canvas.height = bh0;
-  const format = navigator.gpu.getPreferredCanvasFormat();
-  const renderer = await createWebGPURenderer({ device, format, ex });
   const ctx = canvas.getContext('webgpu');
   if (!ctx) { device.destroy(); return null; }
   ctx.configure({ device, format, alphaMode: 'opaque' });
@@ -1032,14 +1030,64 @@ export async function mountUltraUi({
       }
       presents++;
       a11y.sync();
+      syncBrowserCursorAndClipboard();
       updateStatus();
       return true;
     }
     return false;
   }
 
+  const CSS_CURSORS = [
+    'default', 'pointer', 'text', 'grab', 'grabbing',
+    'ew-resize', 'ns-resize', 'not-allowed', 'wait',
+  ];
+  let lastCursorKind = -1;
+
+  function writeIoScratch(str) {
+    if (typeof ex.ui_web_io_scratch_ptr !== 'function') return [0, 0];
+    const cap = typeof ex.ui_web_io_scratch_cap === 'function' ? Number(ex.ui_web_io_scratch_cap()) : 4096;
+    const enc = textEncoder.encode(str || '');
+    const n = Math.min(enc.length, cap);
+    const sp = Number(ex.ui_web_io_scratch_ptr());
+    if (sp > 0 && n > 0) new Uint8Array(ex.memory.buffer, sp, n).set(enc.subarray(0, n));
+    return [sp, n];
+  }
+
+  function syncBrowserCursorAndClipboard() {
+    if (typeof ex.ui_web_cursor === 'function') {
+      const ck = Number(ex.ui_web_cursor());
+      if (ck !== lastCursorKind) {
+        lastCursorKind = ck;
+        canvas.style.cursor = CSS_CURSORS[ck] || 'default';
+      }
+    }
+    if (typeof ex.ui_web_clipboard_copy_len === 'function' && typeof ex.ui_web_clipboard_copy_ptr === 'function') {
+      const clen = Number(ex.ui_web_clipboard_copy_len());
+      if (clen > 0) {
+        const cptr = Number(ex.ui_web_clipboard_copy_ptr());
+        const txt = textDecoder.decode(new Uint8Array(ex.memory.buffer, cptr, clen));
+        if (typeof ex.ui_web_clipboard_copy_clear === 'function') ex.ui_web_clipboard_copy_clear();
+        navigator.clipboard?.writeText?.(txt).catch(() => {});
+      }
+    }
+  }
+
+  // Sync browser `prefers-color-scheme` and `prefers-reduced-motion` on init and live changes
+  if (typeof window.matchMedia === 'function' && typeof ex.ui_web_set_system_prefs === 'function') {
+    const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
+    const mqRed  = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const pushPrefs = () => {
+      ex.ui_web_set_system_prefs(mqDark.matches ? 1n : 0n, mqRed.matches ? 1n : 0n);
+      stepFrame(performance.now());
+    };
+    pushPrefs();
+    mqDark.addEventListener?.('change', pushPrefs);
+    mqRed.addEventListener?.('change', pushPrefs);
+  }
+
   a11y = createA11yBridge(ex, canvas, a11yRoot, () => stepFrame(performance.now()));
   a11y.sync(true);
+  syncBrowserCursorAndClipboard();
   updateStatus();
 
   const canvasCoords = (e) => {
@@ -1082,6 +1130,68 @@ export async function mountUltraUi({
   canvas.addEventListener('keyup', (e) => {
     const code = keyToCode(e);
     if (code) ex.ui_web_key(BigInt(code), 0n, BigInt(readMods(e)));
+  });
+
+  // Browser Clipboard paste/copy bridge
+  window.addEventListener('paste', (e) => {
+    if (typeof ex.ui_web_clipboard_paste !== 'function') return;
+    const txt = e.clipboardData?.getData('text/plain') || '';
+    if (!txt) return;
+    const [sp, n] = writeIoScratch(txt);
+    if (sp > 0 && n > 0) {
+      ex.ui_web_clipboard_paste(BigInt(sp), BigInt(n));
+      stepFrame(performance.now());
+    }
+  });
+
+  // Browser IME CompositionEvent bridge (`compositionstart` / `compositionupdate` / `compositionend`)
+  const imeTarget = a11yRoot || canvas;
+  imeTarget.addEventListener('compositionupdate', (e) => {
+    if (typeof ex.ui_web_ime_preedit !== 'function') return;
+    const txt = e.data || '';
+    const [sp, n] = writeIoScratch(txt);
+    ex.ui_web_ime_preedit(BigInt(sp), BigInt(n), BigInt(n));
+    stepFrame(performance.now());
+  });
+  imeTarget.addEventListener('compositionend', (e) => {
+    if (typeof ex.ui_web_ime_commit !== 'function') return;
+    const txt = e.data || '';
+    const [sp, n] = writeIoScratch(txt);
+    ex.ui_web_ime_commit(BigInt(sp), BigInt(n));
+    stepFrame(performance.now());
+  });
+
+  // Browser Drag & Drop bridge (`dragover` / `dragleave` / `drop`)
+  canvas.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (typeof ex.ui_web_drop_hover !== 'function') return;
+    const [x, y] = canvasCoords(e);
+    ex.ui_web_drop_hover(1n, BigInt(x), BigInt(y), 1n);
+    stepFrame(performance.now());
+  });
+  canvas.addEventListener('dragleave', (e) => {
+    if (typeof ex.ui_web_drop_hover !== 'function') return;
+    const [x, y] = canvasCoords(e);
+    ex.ui_web_drop_hover(0n, BigInt(x), BigInt(y), 0n);
+    stepFrame(performance.now());
+  });
+  canvas.addEventListener('drop', (e) => {
+    e.preventDefault();
+    if (typeof ex.ui_web_drop_uri_list !== 'function') return;
+    const [x, y] = canvasCoords(e);
+    let uriList = e.dataTransfer?.getData('text/uri-list') || '';
+    if (!uriList && e.dataTransfer?.files?.length) {
+      const lines = [];
+      for (const f of e.dataTransfer.files) lines.push('file:///' + encodeURIComponent(f.name));
+      uriList = lines.join('\r\n');
+    }
+    if (uriList) {
+      const [sp, n] = writeIoScratch(uriList);
+      if (sp > 0 && n > 0) {
+        ex.ui_web_drop_uri_list(BigInt(x), BigInt(y), 1n, BigInt(sp), BigInt(n));
+        stepFrame(performance.now());
+      }
+    }
   });
 
   if (params.get('autosize') === '1' && typeof ResizeObserver !== 'undefined') {
