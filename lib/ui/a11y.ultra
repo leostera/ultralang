@@ -282,3 +282,134 @@ fn ui_macos_a11y_announce (win:UiMacWindow, msg_p:i64, msg_l:i64, assertive:i64)
   ffi_call(p.fn_pool_pop, pool)
   return UI_OK
 end
+
+fn __mac_a11y_cstr_len (p: i64) -> i64 effects(read)
+  if p == 0; return 0; end
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+fn __mac_a11y_push_id (out: bytes, v: i64) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  bytes_push out "ul_" 3
+  x = if v < 0 then (0 - v) else v end
+  if x == 0; bytes_push_u8 out 48; return bytes_len out; end
+  st = bytes_len out
+  while x > 0
+    q = x / 10
+    bytes_push_u8 out (48 + (x - q * 10))
+    x = q
+  end
+  bp = bytes_ptr out
+  lo = st; hi = (bytes_len out) - 1
+  while lo < hi
+    a = ptr_read_u8 bp lo; b = ptr_read_u8 bp hi
+    ptr_write_u8 bp lo b; ptr_write_u8 bp hi a
+    lo += 1; hi -= 1
+  end
+  return bytes_len out
+end
+
+// Populate live AppKit `NSAccessibilityElement` children on `win.content_view` from `UiSemTree`
+// so macOS `AXUIElement` clients & VoiceOver enumerate every widget's role, label, value,
+// enabled/focused state, identifier, and screen-coordinate frame.
+fn ui_macos_a11y_sync_tree (win:UiMacWindow, t:UiSemTree) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.content_view == 0 || win.plat == 0 || t == 0
+    return 0
+  end
+  p:UiMacPlatform = win.plat
+  if p.fn_msg_send == 0 || p.fn_reg_sel == 0 || p.fn_get_class == 0; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+
+  cls_ax   = ffi_call(p.fn_get_class, "NSAccessibilityElement")
+  cls_arr  = ffi_call(p.fn_get_class, "NSMutableArray")
+  cls_num  = ffi_call(p.fn_get_class, "NSNumber")
+  sel_alloc = ffi_call(p.fn_reg_sel, "alloc")
+  sel_init  = ffi_call(p.fn_reg_sel, "init")
+  sel_rel   = ffi_call(p.fn_reg_sel, "release")
+  sel_arr   = ffi_call(p.fn_reg_sel, "array")
+  sel_add   = ffi_call(p.fn_reg_sel, "addObject:")
+  sel_num   = ffi_call(p.fn_reg_sel, "numberWithInteger:")
+  sel_role  = ffi_call(p.fn_reg_sel, "setAccessibilityRole:")
+  sel_lbl   = ffi_call(p.fn_reg_sel, "setAccessibilityLabel:")
+  sel_ttl   = ffi_call(p.fn_reg_sel, "setAccessibilityTitle:")
+  sel_id    = ffi_call(p.fn_reg_sel, "setAccessibilityIdentifier:")
+  sel_par   = ffi_call(p.fn_reg_sel, "setAccessibilityParent:")
+  sel_en    = ffi_call(p.fn_reg_sel, "setAccessibilityEnabled:")
+  sel_foc   = ffi_call(p.fn_reg_sel, "setAccessibilityFocused:")
+  sel_val   = ffi_call(p.fn_reg_sel, "setAccessibilityValue:")
+  sel_frm   = ffi_call(p.fn_reg_sel, "setAccessibilityFrame:")
+  sel_elem  = ffi_call(p.fn_reg_sel, "setAccessibilityElement:")
+  sel_chld  = ffi_call(p.fn_reg_sel, "setAccessibilityChildren:")
+  sel_conv  = ffi_call(p.fn_reg_sel, "convertRectToScreen:")
+
+  added = 0
+  if cls_ax != 0 && cls_arr != 0 && sel_arr != 0 && sel_add != 0
+    arr = ffi_call(p.fn_msg_send, cls_arr, sel_arr)
+    id_buf = bytes_new 32
+    ia = p.iargs; fa = p.fargs; fo = p.fout
+    win_h = f64_from_i64 win.height
+    str_base = bytes_ptr t.strings
+    for i in 0..(t.count)
+      nid = t.ids[i]
+      if nid == t.root_id; continue; end
+      el = ffi_call(p.fn_msg_send, (ffi_call(p.fn_msg_send, cls_ax, sel_alloc)), sel_init)
+      if el == 0; continue; end
+
+      rl = t.roles[i]
+      fl = t.flags[i]
+      rname = ui_a11y_role_to_ax rl
+      ns_role = ui_macos_nsstring p rname (__mac_a11y_cstr_len rname)
+      ffi_call(p.fn_msg_send, el, sel_par, win.content_view)
+      if ns_role != 0; ffi_call(p.fn_msg_send, el, sel_role, ns_role); end
+
+      ll = t.label_lens[i]
+      if ll > 0
+        ns_l = ui_macos_nsstring p (str_base + t.label_offs[i]) ll
+        if ns_l != 0
+          ffi_call(p.fn_msg_send, el, sel_lbl, ns_l)
+          ffi_call(p.fn_msg_send, el, sel_ttl, ns_l)
+        end
+      end
+
+      __mac_a11y_push_id id_buf nid
+      ns_id = ui_macos_nsstring p (bytes_ptr id_buf) (bytes_len id_buf)
+      if ns_id != 0; ffi_call(p.fn_msg_send, el, sel_id, ns_id); end
+
+      ffi_call(p.fn_msg_send, el, sel_en, (if (fl & UI_A11Y_DISABLED) == 0 then 1 else 0 end))
+      ffi_call(p.fn_msg_send, el, sel_foc, (if (fl & UI_A11Y_FOCUSED) != 0 || nid == t.focus_id then 1 else 0 end))
+
+      if (rl == UI_ROLE_CHECKBOX || rl == UI_ROLE_SWITCH || rl == UI_ROLE_RADIO) && cls_num != 0 && sel_num != 0
+        chk = if (fl & UI_A11Y_CHECKED) != 0 then 1 else 0 end
+        ns_v = ffi_call(p.fn_msg_send, cls_num, sel_num, chk)
+        if ns_v != 0; ffi_call(p.fn_msg_send, el, sel_val, ns_v); end
+      end
+
+      // Convert top-left logical bounds to Cocoa screen-space NSRect
+      nx = f64_from_f32 (f32_from_bits t.xs[i])
+      ny = f64_from_f32 (f32_from_bits t.ys[i])
+      nw = f64_from_f32 (f32_from_bits t.ws[i])
+      nh = f64_from_f32 (f32_from_bits t.hs[i])
+      local_y = win_h - ny - nh
+      ia[0] = win.ns_window; ia[1] = sel_conv
+      fa[0] = f64_bits nx; fa[1] = f64_bits local_y; fa[2] = f64_bits nw; fa[3] = f64_bits nh
+      ffi_call_fp(p.fn_msg_send, ia, 2, fa, 4, fo)
+      ia[0] = el; ia[1] = sel_frm
+      fa[0] = fo[0]; fa[1] = fo[1]; fa[2] = fo[2]; fa[3] = fo[3]
+      ffi_call_fp(p.fn_msg_send, ia, 2, fa, 4, 0)
+
+      ffi_call(p.fn_msg_send, arr, sel_add, el)
+      ffi_call(p.fn_msg_send, el, sel_rel)
+      added += 1
+    end
+
+    ns_grp = ui_macos_nsstring p "AXGroup" 7
+    ffi_call(p.fn_msg_send, win.content_view, sel_elem, 1)
+    if ns_grp != 0; ffi_call(p.fn_msg_send, win.content_view, sel_role, ns_grp); end
+    ffi_call(p.fn_msg_send, win.content_view, sel_chld, arr)
+  end
+
+  ffi_call(p.fn_pool_pop, pool)
+  return added
+end
