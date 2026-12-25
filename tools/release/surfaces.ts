@@ -362,7 +362,7 @@ function patchReadme(
 
   const markerRe = /<!-- ultra-release-metrics:start -->[\s\S]*?<!-- ultra-release-metrics:end -->/;
   if (markerRe.test(out)) {
-    out = out.replace(markerRe, block);
+    out = out.replace(markerRe, () => block);
   } else {
     const anchorHeading = "## Performance at a glance\n";
     const ix = out.indexOf(anchorHeading);
