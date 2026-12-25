@@ -33,8 +33,8 @@ Orchestrates an entire major.minor release cut (e.g. v0.89) in 8 fail-closed ste
   5. Release        Dispatch `release.yml` with inline notes, wait for all jobs green, verify 46
                     assets (32 base + 14 native OS installers) + SHA256SUMS.txt, tag `<tag>` + push tag, publish GitHub release
                     (`--latest`), verify 46 assets live & previous release no longer Latest.
-  6. Site deploy    Refresh personal Cloudflare auth + `wrangler deploy`, verify live
-                    `https://ultra.leostera.dev/metrics.json` version & Edition 13 score.
+  6. Site deploy    Deploy via `cf deploy . --profile personal` (sites/ultra.leostera.dev/deploy.sh),
+                    verify live `https://ultra.leostera.dev/metrics.json` version & Edition 13 score.
   7. GH metadata    Print `gh repo edit` description/homepage preview (only applied with
                     `--apply-metadata`).
   8. Summary        Print final verification summary (SHA, tag, assets, live site, mode).
@@ -402,7 +402,7 @@ fi
 # ==============================================================================
 # Step 6: Deploy site & verify live /metrics.json
 # ==============================================================================
-step 6 "Deploy site (wrangler deploy) & verify live https://ultra.leostera.dev/metrics.json"
+step 6 "Deploy site (cf deploy --profile personal) & verify live https://ultra.leostera.dev/metrics.json"
 
 if [[ "$MODE" == "dry-run" ]]; then
   show_cmd "XDG_CONFIG_HOME=\"\$HOME/.config\" bash sites/ultra.leostera.dev/deploy.sh personal"
