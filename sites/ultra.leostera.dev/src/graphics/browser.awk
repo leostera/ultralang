@@ -12,20 +12,21 @@ function emit(line, op) {
   printf "%*s%s\n", 2*depth, "", line
   if (op ~ /^(if|for|while|else|elif)$/ && line !~ /; *end$/) depth++
 }
-function table(name, cap, cols, args, i, base) {
+function table(name, cap, cols, args, i, base, stride) {
   size[name]=cap
-  width[name]=(cols+1)*8
+  stride=cols+1
+  width[name]=stride*8
   base="web_" name
   init=init "\n  reg_set " base " (buf_alloc " (cap*width[name]) ")"
   print "reg " base " 0..2147483647 0"
-  helpers=helpers "\nfn has_" name " (k) effects(read,state)\n  if k < 0 || k >= " cap "; return 0; end\n  return ptr_read_i64 (reg_get " base ") (k * " width[name] ")"
-  helpers=helpers "\nfn get_" name " (k, col) effects(read,state)\n  if (has_" name " k) == 0; return 0; end\n  return ptr_read_i64 (reg_get " base ") ((k * " width[name] ") + (col + 1) * 8)"
-  helpers=helpers "\nfn del_" name " (k) effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  ptr_write_i64 (reg_get " base ") (k * " width[name] ") 0\n  return 1"
+  helpers=helpers "\nfn has_" name " (k) effects(read,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = ptr_cast(i64, reg_get " base ")\n  return p[k * " stride "]"
+  helpers=helpers "\nfn get_" name " (k, col) effects(read,state)\n  if (has_" name " k) == 0; return 0; end\n  p = ptr_cast(i64, reg_get " base ")\n  return p[k * " stride " + col + 1]"
+  helpers=helpers "\nfn del_" name " (k) effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = ptr_cast(i64, reg_get " base ")\n  p[k * " stride "] = 0\n  return 1"
   helpers=helpers "\nfn count_" name " () effects(read,state)\n  total = 0\n  for k 0 " cap "\n    total += (has_" name " k)\n  end\n  return total"
   args="k"
   for (i=0;i<cols;i++) args=args ", v" i
-  helpers=helpers "\nfn put_" name " (" args ") effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = (reg_get " base ") + k * " width[name] "\n  ptr_write_i64 p 0 1"
-  for (i=0;i<cols;i++) helpers=helpers "\n  ptr_write_i64 p " (8*(i+1)) " v" i
+  helpers=helpers "\nfn put_" name " (" args ") effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = ptr_cast(i64, (reg_get " base ") + k * " width[name] ")\n  p[0] = 1"
+  for (i=0;i<cols;i++) helpers=helpers "\n  p[" (i+1) "] = v" i
   helpers=helpers "\n  return 1\n"
 }
 /^tbl / {

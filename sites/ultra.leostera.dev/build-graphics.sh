@@ -12,13 +12,26 @@ mkdir -p "$output"
 build_example() {
   local slug=$1 w=$2 h=$3 init=$4 run=$5
   shift 5
-  local sources=() i after="" input=""
+  local sources=() i after="" input="" use_live=1
   if [[ "$slug" == snake ]]; then input="web_turn_apply keys"; fi
   if [[ "$slug" == doomlike ]]; then input="web_preview_keys keys (animated*(reg_get web_remaining))"; fi
   if [[ "$slug" == synth_seq ]]; then after=web_playhead; fi
-  for i; do sources+=("$repo/examples/$slug/$i.ultra"); done
+  for i; do
+    if [[ ! -f "$repo/examples/$slug/$i.ultra" ]] || grep -q '^use ui/' "$repo/examples/$slug/$i.ultra"; then
+      use_live=0
+    fi
+    sources+=("$repo/examples/$slug/$i.ultra")
+  done
+  local preserved="${GRAPHICS_SOURCE_DIR:-examples}/$slug/browser.ultra"
   {
-    awk -v slug="$slug" -f src/graphics/browser.awk "${sources[@]}"
+    if [[ "$use_live" -eq 1 ]]; then
+      awk -v slug="$slug" -f src/graphics/browser.awk "${sources[@]}"
+    elif [[ -f "$preserved" ]]; then
+      awk '/^reg web_color /{exit} {print}' "$preserved"
+    else
+      echo "Missing source for $slug" >&2
+      exit 1
+    fi
     cat <<EOF
 reg web_color 0..4294967295 0
 reg web_frames 0..2147483647 0
@@ -37,7 +50,7 @@ fn web_start () effects(read,write,alloc,state,trap)
   art_init
   return buf_alloc 1280
 fn web_frame (ren, raw, animated) effects(read,write,alloc,state,trap)
-  keys = raw + 512
+  keys = ptr_cast(u8, raw + 512)
   mem_copy keys raw 288
   web_filter keys
   $input
@@ -52,7 +65,7 @@ fn web_frame (ren, raw, animated) effects(read,write,alloc,state,trap)
   return samples
 fn web_present (src, dst, reduced) effects(read,write,alloc,state,trap)
   reg_set fx_reduced reduced
-  art_draw src dst
+  art_draw (ptr_cast(u32, src)) (ptr_cast(u32, dst))
   return dst
 EOF
   } | sed 's/[[:blank:]]*$//' > "$work/$slug.ultra"
@@ -65,7 +78,6 @@ EOF
   cp "$work/$slug.wasm" "$output/$slug.wasm"
 }
 build_example snake 640 480 init_snake 'frame ren keys rect' schema logic render main
-build_example tetris 480 640 '' 'frame ren keys rect' schema logic render main
 build_example asteroids 640 480 init_asteroids 'frame ren keys rect' schema physics render main
 build_example galaga 640 480 '' 'frame ren keys rect' schema gameplay render audio main
 build_example life_studio 640 528 init_life 'frame ren keys rect mxy' schema sim ui main

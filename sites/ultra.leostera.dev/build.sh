@@ -68,7 +68,7 @@ for slug in \
   ultragrep ultrashasum ultrawc ultragzip ultratar ultrajq ultraawk ultrafind ultrased ultrasort ultradiff ultracsv \
   ultradb ultrasql ultragit ultramake \
   ultrahttp_actors ultrakv_otp \
-  ultraray ultramodel ashfall galaga doomlike asteroids tetris snake synth_seq life_studio; do
+  ultraray ultramodel ashfall galaga doomlike asteroids snake synth_seq life_studio; do
   mkdir -p "$SITE_DIR/examples/$slug"
 done
 # The public copy and the downloadable example use the same Ultra sources.
@@ -151,7 +151,7 @@ for runtime in bun node; do
       const fs = require("node:fs");
       const directory = process.argv[1] + "/../examples";
       const examples = fs.readdirSync(directory, {withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>"examples/"+d.name+".wasm");
-      if (examples.length !== 31) throw Error("Expected a module per example page");
+      if (examples.length !== 30) throw Error("Expected a module per example page");
       // Keep the browser boundary auditable. Standalone examples need no
       // host functions. CLI modules can only ask for the WASI calls we serve.
       const wasi = new Set([

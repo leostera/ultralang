@@ -15,13 +15,6 @@ const exercise = {
     assert.equal(w.web_direction(),3n)
     assert(w.web_head_x()<x && w.web_head_y()<y)
   },
-  tetris(w, tick) {
-    const old = w.web_piece_kind()
-    const drop = w.web_gesture(0n,32n,0n,0n)
-    assert.equal(drop,256n+44n)
-    assert(tick(Number(drop & 255n))>0n)
-    assert.notEqual(w.web_piece_kind(),old)
-  },
   asteroids(w, tick) {
     const before = w.web_heading()
     tick(79)
