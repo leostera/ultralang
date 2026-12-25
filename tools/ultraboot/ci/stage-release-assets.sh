@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assemble & verify the GitHub Release assets from ultraboot proof dirs
-# (32 base assets, or 43 assets when --installers-dir supplies the 11 native OS installers).
+# (32 base assets, or 46 assets when --installers-dir supplies the 14 native OS installers).
 # Never tags or publishes; safe for release dry-runs locally and in release.yml.
 
 set -eu
@@ -134,15 +134,15 @@ EXPECTED_COUNT=32
 VERIFY_EXTRA=""
 if [ -n "$INSTALLERS_DIR" ]; then
   [ -d "$INSTALLERS_DIR" ] || { printf 'error: --installers-dir not found: %s\n' "$INSTALLERS_DIR" >&2; exit 1; }
-  NATIVE_INSTALLERS="ultralang-linux-x86_64.deb ultralang-linux-x86_64.rpm ultralang-linux-x86_64.AppImage ultralang-linux-arm64.deb ultralang-linux-arm64.rpm ultralang-linux-arm64.AppImage ultralang-macos-universal.dmg ultralang-macos-universal.pkg ultralang-windows-x86_64.msi ultralang-windows-x86_64.msix ultralang-windows-x86_64.zip"
+  NATIVE_INSTALLERS="ultralang-linux-x86_64.deb ultralang-linux-x86_64.rpm ultralang-linux-x86_64.AppImage ultralang-linux-arm64.deb ultralang-linux-arm64.rpm ultralang-linux-arm64.AppImage ultralang-macos-universal.dmg ultralang-macos-universal.pkg ultralang-windows-x86_64.msi ultralang-windows-x86_64.msix ultralang-windows-x86_64.zip ultralang-windows-arm64.msi ultralang-windows-arm64.msix ultralang-windows-arm64.zip"
   for inst in $NATIVE_INSTALLERS; do
     src="${INSTALLERS_DIR}/${inst}"
     [ -s "$src" ] || { printf 'error: missing or empty native installer %s\n' "$src" >&2; exit 1; }
     cp "$src" "${OUT_DIR}/${inst}"
   done
-  EXPECTED_COUNT=43
+  EXPECTED_COUNT=46
   VERIFY_EXTRA="--with-installers"
-  printf 'stage: 11/11 native OS installers staged from %s\n' "$INSTALLERS_DIR"
+  printf 'stage: 14/14 native OS installers staged from %s\n' "$INSTALLERS_DIR"
 fi
 
 (
