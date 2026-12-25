@@ -647,26 +647,29 @@ function runSelfTest() {
     tasks: [{ name: "edit", uses_array: true, rss_kib: rss }],
   });
 
+  const baseTok = baseline.summary.tokens_sum.o200k_base;
+  const baseSuiteElf = baseline.binaries.suite["linux-x86_64"].bytes;
+
   // 1. Linux CI (--ci --check) uses linux_min_rubric_score & linux RSS budgets
-  const linuxCiOk = evaluateGates(mkReport({ platform: "linux", score: 75.47, rss: 48, suiteElf: 22739, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: true }, "linux");
+  const linuxCiOk = evaluateGates(mkReport({ platform: "linux", score: 75.76, rss: 48, suiteElf: baseSuiteElf, tokens: baseTok }), baseline, scoreBaseline, null, { check: true, ci: true }, "linux");
   assertOk(linuxCiOk.passed && linuxCiOk.advisories.length === 0, "linux CI pass with 0 advisories");
   assertEq(linuxCiOk.budgets.min_rubric_score, b.linux_min_rubric_score, "linux CI uses linux_min_rubric_score");
   assertEq(linuxCiOk.budgets.array_task_rss_kib, b.linux_array_task_rss_kib, "linux CI uses linux_array_task_rss_kib");
 
   // 2. Quiet Linux local fails below linux_min_rubric_score
-  const linuxLow = evaluateGates(mkReport({ platform: "linux", score: 70.0, rss: 48, suiteElf: 22739, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: false }, "linux");
+  const linuxLow = evaluateGates(mkReport({ platform: "linux", score: 70.0, rss: 48, suiteElf: baseSuiteElf, tokens: baseTok }), baseline, scoreBaseline, null, { check: true, ci: false }, "linux");
   assertOk(!linuxLow.passed && linuxLow.failures.some((f) => f.includes("below linux floor")), "quiet linux fails below linux floor");
 
   // 3. Quiet local macOS passes with darwin_min_rubric_score and fails below it
-  const darwinOk = evaluateGates(mkReport({ platform: "darwin", score: 53.99, rss: 1424, suiteElf: 22784, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: false }, "darwin");
+  const darwinOk = evaluateGates(mkReport({ platform: "darwin", score: 53.99, rss: 1424, suiteElf: baseSuiteElf, tokens: baseTok }), baseline, scoreBaseline, null, { check: true, ci: false }, "darwin");
   assertOk(darwinOk.passed && darwinOk.advisories.length === 0, "quiet darwin pass with 0 advisories");
   assertEq(darwinOk.budgets.min_rubric_score, b.darwin_min_rubric_score, "darwin uses darwin_min_rubric_score");
   assertEq(darwinOk.budgets.array_task_rss_kib, b.darwin_array_task_rss_kib, "darwin uses darwin_array_task_rss_kib");
-  const darwinLow = evaluateGates(mkReport({ platform: "darwin", score: 48.0, rss: 1424, suiteElf: 22784, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: false }, "darwin");
+  const darwinLow = evaluateGates(mkReport({ platform: "darwin", score: 48.0, rss: 1424, suiteElf: baseSuiteElf, tokens: baseTok }), baseline, scoreBaseline, null, { check: true, ci: false }, "darwin");
   assertOk(!darwinLow.passed && darwinLow.failures.some((f) => f.includes("below darwin floor")), "quiet darwin fails below darwin floor");
 
   // 4. Hard gates fail on token/ELF/RSS overrun
-  const hardFail = evaluateGates(mkReport({ platform: "linux", score: 75.47, rss: 160, suiteElf: 25000, tokens: 7777 }), baseline, scoreBaseline, null, { check: true, ci: true }, "linux");
+  const hardFail = evaluateGates(mkReport({ platform: "linux", score: 75.76, rss: 160, suiteElf: b.suite_linux_elf_bytes + 1024, tokens: baseTok + 1 }), baseline, scoreBaseline, null, { check: true, ci: true }, "linux");
   assertOk(!hardFail.passed && hardFail.failures.length === 4, "hard gates catch RSS/geomean/ELF/tokens");
 
   // 5. computeUpdatedBudgets preserves cross-host floors
