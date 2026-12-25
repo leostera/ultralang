@@ -1,0 +1,228 @@
+// Adversarial Correctness Sweep — Round 33 Regression & Stress Tests
+//
+// 1. lib/compiler/ir.ultra (__u_expand_slice_checked / __u_expand_map_key):
+//    Reject non-bytes typed variables (str, ptr, vec, i64, etc.) in slice-expanding
+//    builtin forms and string-keyed map lookups instead of emitting bytes_ptr/bytes_len
+//    on a non-bytes value (type confusion -> 7.5 EB read / hang / SIGSEGV).
+// 2. Standing stress coverage:
+//    - lib/ui/text/field.ultra + lib/ui/text/rewrap.ultra UTF-8 & malformed UTF-8 torture
+//    - Narrow ints, jump tables, divmagic, compact Vec<i8/u16/i32>, partial stack-array zeroing
+//    - lib/ui/platform/web.ultra (4ce5ad0) text-input, hover-cursor, and drop-summary edge cases
+
+use compiler/ir
+use ui/text/field
+use ui/text/rewrap
+use ui/platform/web
+use ui/core
+use ui/sem
+
+fn _r33_compile_expect_err (src: ptr u8, src_l: i64, needle: ptr u8, needle_l: i64) -> i64 effects(read,write,alloc,trap)
+  u:UltraEnv = ultra_new
+  ok = ultra_compile u src src_l
+  if ok != 0; return 0; end
+  ep = ultra_err_ptr u
+  el = ultra_err_len u
+  if (mem_find ep el needle needle_l) < 0; return 0; end
+  return 1
+end
+
+fn _r33_compile_expect_ok (src: ptr u8, src_l: i64) -> i64 effects(read,write,alloc,trap)
+  u:UltraEnv = ultra_new
+  return ultra_compile u src src_l
+end
+
+test r33_slice_builtin_rejects_non_bytes_typed_vars
+  needle = "slice argument expects bytes, slice, or string literal"
+  nl = str_len needle
+
+  // 2-arg bytes_push with str variable (previously read *(i64*)(s+8) as bytes len)
+  s1 = "fn main () -> i64 effects(read,write,alloc,trap)\n  s = \"/tmp/some_long_path_123456789\"\n  b = bytes_new 16\n  bytes_push b s\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s1 (str_len s1) needle nl) 1
+
+  // 2-arg bytes_push with vec variable
+  s2 = "fn main () -> i64 effects(read,write,alloc,trap)\n  v = vec_new 8\n  b = bytes_new 16\n  bytes_push b v\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s2 (str_len s2) needle nl) 1
+
+  // 2-arg bytes_push with integer literal, narrow int, and typed ptr u8
+  s3 = "fn main () -> i64 effects(read,write,alloc,trap)\n  b = bytes_new 16\n  bytes_push b 42\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s3 (str_len s3) needle nl) 1
+
+  s3b = "fn main () -> i64 effects(read,write,alloc,trap)\n  x: i32 = 42\n  b = bytes_new 16\n  bytes_push b x\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s3b (str_len s3b) needle nl) 1
+
+  s3c = "fn main () -> i64 effects(read,write,alloc,trap)\n  b = bytes_new 16\n  p: ptr u8 = bytes_as_ptr b\n  bytes_push b p\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s3c (str_len s3c) needle nl) 1
+
+  // 2-arg io_write with str variable
+  s4 = "fn main () -> i64 effects(read,io)\n  s = \"hello_world_123456\"\n  io_write 1 s\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s4 (str_len s4) needle nl) 1
+
+  // 1-arg file_read with str variable
+  s5 = "fn main () -> i64 effects(read,write,alloc,io)\n  p = \"/tmp/no_such_file_12345\"\n  _ = file_read p\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s5 (str_len s5) needle nl) 1
+
+  // 2-arg mem_eq with str variable
+  s6 = "fn main () -> i64 effects(read)\n  a = \"abcdef0123456789\"\n  b = \"abcdef0123456789\"\n  return mem_eq a b\nend\n"
+  assert_eq (_r33_compile_expect_err s6 (str_len s6) needle nl) 1
+
+  // String-keyed map with str variable key (map_set_i64 / map_get_i64 / m[k])
+  s7 = "fn main () -> i64 effects(read,write,alloc)\n  m = map_new 16\n  k = \"hello_world_123456\"\n  map_set_i64 m k 7\n  return 0\nend\n"
+  assert_eq (_r33_compile_expect_err s7 (str_len s7) needle nl) 1
+
+  s8 = "fn main () -> i64 effects(read,write,alloc)\n  m = map_new 16\n  k = \"hello_world_123456\"\n  return m[k]\nend\n"
+  assert_eq (_r33_compile_expect_err s8 (str_len s8) needle nl) 1
+
+  // Valid forms MUST still compile cleanly
+  ok1 = "fn helper (dst:bytes, src) -> i64 effects(read,write,alloc)\n  bytes_push dst src\n  return bytes_len dst\nend\nfn main () -> i64 effects(read,write,alloc)\n  a = bytes_new 16\n  b = bytes_new 16\n  s = \"abc\"\n  bytes_push a \"hi\"\n  bytes_push a b\n  bytes_push a s (str_len s)\n  bytes_push a a[0..2]\n  m = map_new 8\n  map_set_i64 m \"k\" 1\n  map_set_i64 m a 2\n  im: Map<i64, i64> = map_new 8\n  im[42] = 9\n  return (helper a b) + im[42]\nend\n"
+  assert_eq (_r33_compile_expect_ok ok1 (str_len ok1)) 1
+end
+
+test r33_ui_text_field_and_rewrap_utf8_torture
+  // 1. Multi-byte UTF-8 (1B, 2B, 3B, 4B) cursor movement & deletion never splits codepoints
+  f = ui_field_new
+  ui_field_insert f "aéb日🦀c" 12
+  assert_eq (bytes_len f.text) 12
+  for k in 0..8
+    ui_field_move_left f 0 0
+    pos = f.caret
+    if pos > 0 && pos < (bytes_len f.text)
+      b = (bytes_as_ptr f.text)[pos] & 255
+      assert ((b & 0xC0) != 0x80)
+    end
+  end
+  assert_eq f.caret 0
+  for k in 0..8
+    ui_field_move_right f 0 0
+    pos = f.caret
+    if pos > 0 && pos < (bytes_len f.text)
+      b = (bytes_as_ptr f.text)[pos] & 255
+      assert ((b & 0xC0) != 0x80)
+    end
+  end
+  assert_eq f.caret 12
+  for k in 0..8
+    ui_field_backspace f 0
+  end
+  assert_eq (bytes_len f.text) 0
+
+  // 2. Malformed UTF-8 (lone continuation, truncated 4-byte, 0xFF) terminates cleanly
+  f2 = ui_field_new
+  bad = bytes_new 16
+  bytes_push_u8 bad 0x80
+  bytes_push_u8 bad 0xBF
+  bytes_push_u8 bad 0xF0
+  bytes_push_u8 bad 0x9F
+  bytes_push_u8 bad 0x41
+  bytes_push_u8 bad 0xFF
+  ui_field_insert f2 (bytes_as_ptr bad) (bytes_len bad)
+  ui_field_move_left f2 2 0
+  steps = 0
+  while f2.caret < (bytes_len f2.text) && steps < 32
+    ui_field_move_right f2 0 0
+    steps += 1
+  end
+  assert (steps < 32 && f2.caret == (bytes_len f2.text))
+  steps = 0
+  while (bytes_len f2.text) > 0 && steps < 32
+    ui_field_backspace f2 0
+    steps += 1
+  end
+  assert (steps < 32 && (bytes_len f2.text) == 0)
+
+  // 3. IME preedit OOB cursor_off clamping + commit + negative/null safety
+  f3 = ui_field_new
+  ui_field_insert f3 "ab" 2
+  ui_field_move_left f3 0 0
+  ui_field_ime_set_preedit f3 "日本語" 9 -5
+  ui_field_ime_set_preedit f3 "日本語" 9 999
+  comp = bytes_new 32
+  _ = ui_field_composed_text f3 comp
+  assert_eq (bytes_len comp) 11
+  ui_field_ime_commit f3 "漢" 3
+  assert_eq (bytes_len f3.text) 5
+  assert_eq (mem_eq (bytes_as_ptr f3.text) "a漢b" 5) 1
+  ui_field_insert f3 0 -10
+  ui_field_paste f3 0 -5
+  assert_eq (bytes_len f3.text) 5
+
+  // 4. Rewrap edge widths & malformed UTF-8
+  rc = ui_rewrap_cache_new 0
+  sp = ui_font_spec_default
+  wo = ui_wrap_out_new 16
+  _ = ui_rewrap_into rc sp 0 "" 0 0 0 0 wo
+  _ = ui_rewrap_into rc sp 0 "hello world" 11 0 -100 -5 wo
+  _ = ui_rewrap_into rc sp 0 "aéb日🦀c def" 16 0 1 10 wo
+  _ = ui_rewrap_into rc sp 0 (bytes_as_ptr bad) (bytes_len bad) 0 65536 4 wo
+end
+
+test r33_web_host_hover_cursor_and_drop_edge_cases
+  // Null safety on 4ce5ad0 helpers
+  assert_eq (ui_web_host_apply_text_input 0 0) 0
+  assert_eq (ui_web_host_sync_hover_cursor 0) 0
+  out = bytes_new 32
+  assert_eq (ui_web_host_consume_drop_summary 0 out) 0
+
+  h = ui_web_host_new 320 240
+  // Disabled button MUST NOT produce pointer cursor (kind == 0)
+  sem:UiSemLog = ui_sem_begin_frame h.scene.ui
+  _ = ui_sem_emit h.scene.ui 1 UI_SEM_ROLE_BUTTON UI_SEM_FLAG_DISABLED 0 0 0 0
+  sem.x_fp[0] = ui_pt 10; sem.y_fp[0] = ui_pt 10; sem.w_fp[0] = ui_pt 80; sem.h_fp[0] = ui_pt 30
+  h.ptr_x = 20
+  h.ptr_y = 20
+  assert_eq (ui_web_host_sync_hover_cursor h) 0
+
+  // Enabled text field produces ibeam (kind == 2)
+  _ = ui_sem_emit h.scene.ui 2 UI_SEM_ROLE_TEXT_FIELD 0 0 0 0 0
+  sem.x_fp[1] = ui_pt 100; sem.y_fp[1] = ui_pt 10; sem.w_fp[1] = ui_pt 80; sem.h_fp[1] = ui_pt 30
+  h.ptr_x = 120
+  h.ptr_y = 20
+  assert_eq (ui_web_host_sync_hover_cursor h) 2
+
+  // Enabled button produces pointer (kind == 1)
+  _ = ui_sem_emit h.scene.ui 3 UI_SEM_ROLE_BUTTON 0 0 0 0 0
+  sem.x_fp[2] = ui_pt 200; sem.y_fp[2] = ui_pt 10; sem.w_fp[2] = ui_pt 80; sem.h_fp[2] = ui_pt 30
+  h.ptr_x = 220
+  h.ptr_y = 20
+  assert_eq (ui_web_host_sync_hover_cursor h) 1
+
+  // Drop summary with empty queue returns 0
+  assert_eq (ui_web_host_consume_drop_summary h out) 0
+end
+
+fn _r33_jt (k: i64) -> i64 effects(pure)
+  match k
+    0 => return 101
+    1 => return -202
+    2 => return 303
+    3 => return -404
+    4 => return 505
+    5 => return -606
+    6 => return 707
+    7 => return -808
+    _ => return (k * 7) ^ 0x5A5A
+  end
+end
+
+test r33_cross_backend_oracle_stress
+  v8: Vec<i8> = vec_new 4
+  vu16: Vec<u16> = vec_new 4
+  vi32: Vec<i32> = vec_new 4
+  for i in 0..32
+    vec_push v8 ((i * 19) - 100)
+    vec_push vu16 (60000 + i * 311)
+    vec_push vi32 ((i * 100000007) - 2000000000)
+  end
+  acc = 0
+  for i in 0..32
+    acc = (acc * 31) ^ (v8[i] + vu16[i] + vi32[i] + (_r33_jt (i - 2)))
+  end
+  // Partial stack-array zeroing must preserve untouched elements as 0
+  arr = stack_array i64 16
+  for i in 0..16
+    if (i & 3) != 0; arr[i] = i * 7; end
+  end
+  s = 0
+  for i in 0..16; s += arr[i]; end
+  assert_eq s 672
+  assert (acc != 0)
+end
