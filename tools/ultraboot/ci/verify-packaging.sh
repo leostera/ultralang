@@ -1,19 +1,21 @@
 #!/bin/sh
-# Fast post-bootstrap release-packaging & installer regression check.
+# Fast post-bootstrap compiler-only release-packaging & installer regression check (RFD0039 §3.7).
 # Verifies:
 #   1. All 10 target tarballs match SHA256SUMS / SHA256SUMS.txt.
-#   2. Every tarball contains bin/ultrac (+ bin/ultra, .exe on Windows),
-#      share/ultralang/lib/std/lib.ultra, share/ultralang/lib/ui/ui.ultra,
-#      and share/ultralang/manifest.json.
-#   3. install.sh installs the host archive into a clean temp prefix and
-#      both `ultrac` and `ultra` compile & run stdlib-importing code and
-#      `ultrac test --native` from /tmp in `env -i` with zero --lib-dir.
+#   2. Every tarball is compiler-only: contains bin/ultrac (+ bin/ultra, .exe on Windows)
+#      and share/ultralang/manifest.json, with ZERO share/ultralang/lib/ entries.
+#   3. Native OS installers (when --with-installers) match SHA256SUMS.txt and contain
+#      ZERO share/ultralang/lib/ entries.
+#   4. install.sh installs the single native binaries directly (no wrappers, no
+#      ULTRA_LIB_PATH, no --default-lib-dir), passes clean env -i smoke tests, and
+#      supports --no-std / --offline / --std-archive / --cache-dir / --proxy / --version.
 
 set -eu
 
 PROOF_DIR=""
 INSTALLER=""
 HOST=""
+STD_ARCHIVE=""
 WITH_INSTALLERS=0
 
 while [ "$#" -gt 0 ]; do
@@ -30,12 +32,16 @@ while [ "$#" -gt 0 ]; do
       HOST="$2"
       shift 2
       ;;
+    --std-archive)
+      STD_ARCHIVE="$2"
+      shift 2
+      ;;
     --with-installers)
       WITH_INSTALLERS=1
       shift 1
       ;;
     *)
-      printf 'usage: %s --proof-dir <dir> --installer <install.sh> [--host <target>] [--with-installers]\n' "$0" >&2
+      printf 'usage: %s --proof-dir <dir> --installer <install.sh> [--host <target>] [--std-archive <std.tar.gz>] [--with-installers]\n' "$0" >&2
       exit 2
       ;;
   esac
@@ -148,8 +154,6 @@ for target in $TARGETS; do
   for req in \
     "$ultrac_entry" \
     "$ultra_entry" \
-    "ultralang-${target}/share/ultralang/lib/std/lib.ultra" \
-    "ultralang-${target}/share/ultralang/lib/ui/ui.ultra" \
     "ultralang-${target}/share/ultralang/manifest.json"
   do
     case "
@@ -159,12 +163,35 @@ ${listing}
 ${req}
 "*) ;;
       *)
-        printf 'error: %s missing required entry %s\n' "$pkg" "$req" >&2
+        printf 'error: %s missing required compiler-only entry %s\n' "$pkg" "$req" >&2
         exit 1
         ;;
     esac
   done
+  case "$listing" in
+    *share/ultralang/lib*)
+      printf 'error: %s must be compiler-only (forbidden share/ultralang/lib entry found)\n' "$pkg" >&2
+      exit 1
+      ;;
+  esac
 done
+
+# Auto-detect staged std package mirror if present in proof dir
+if [ -z "$STD_ARCHIVE" ]; then
+  for cand in "${PROOF_DIR}"/ultralang-std-*.tar.gz; do
+    if [ -f "$cand" ]; then
+      STD_ARCHIVE="$cand"
+      break
+    fi
+  done
+fi
+if [ -n "$STD_ARCHIVE" ]; then
+  std_base="$(basename "$STD_ARCHIVE")"
+  if grep -F "$std_base" "$SUMS_FILE" >/dev/null 2>&1; then
+    verify_sum "$STD_ARCHIVE" "$std_base" "$std_base"
+  fi
+fi
+
 if [ "$WITH_INSTALLERS" -eq 1 ]; then
   NATIVE_INSTALLERS="ultralang-linux-x86_64.deb ultralang-linux-x86_64.rpm ultralang-linux-x86_64.AppImage ultralang-linux-arm64.deb ultralang-linux-arm64.rpm ultralang-linux-arm64.AppImage ultralang-macos-universal.dmg ultralang-macos-universal.pkg ultralang-windows-x86_64.msi ultralang-windows-x86_64.msix ultralang-windows-x86_64.zip ultralang-windows-arm64.msi ultralang-windows-arm64.msix ultralang-windows-arm64.zip"
   for inst in $NATIVE_INSTALLERS; do
@@ -173,28 +200,40 @@ if [ "$WITH_INSTALLERS" -eq 1 ]; then
   if command -v dpkg-deb >/dev/null 2>&1; then
     for deb_inst in ultralang-linux-x86_64.deb ultralang-linux-arm64.deb; do
       deb_list="$(dpkg-deb -c "${PROOF_DIR}/${deb_inst}")"
-      for req in "./usr/bin/ultra" "./usr/bin/ultrac" "./usr/share/ultralang/lib/std/lib.ultra"; do
+      for req in "./usr/bin/ultra" "./usr/bin/ultrac"; do
         case "$deb_list" in
           *"$req"*) ;;
-          *) printf 'error: %s missing required full-toolchain entry %s\n' "$deb_inst" "$req" >&2; exit 1 ;;
+          *) printf 'error: %s missing required compiler-only entry %s\n' "$deb_inst" "$req" >&2; exit 1 ;;
         esac
       done
+      case "$deb_list" in
+        *share/ultralang/lib*)
+          printf 'error: %s must be compiler-only (forbidden share/ultralang/lib entry found)\n' "$deb_inst" >&2
+          exit 1
+          ;;
+      esac
     done
   fi
   if command -v unzip >/dev/null 2>&1; then
     for zip_inst in ultralang-windows-x86_64.zip ultralang-windows-arm64.zip; do
       zip_list="$(unzip -Z1 "${PROOF_DIR}/${zip_inst}")"
-      for req in "bin/ultra.exe" "bin/ultrac.exe" "share/ultralang/lib/std/lib.ultra" "ultra.cmd"; do
+      for req in "bin/ultra.exe" "bin/ultrac.exe"; do
         case "$zip_list" in
           *"$req"*) ;;
-          *) printf 'error: %s missing required full-toolchain entry %s\n' "$zip_inst" "$req" >&2; exit 1 ;;
+          *) printf 'error: %s missing required compiler-only entry %s\n' "$zip_inst" "$req" >&2; exit 1 ;;
         esac
       done
+      case "$zip_list" in
+        *share/ultralang/lib*)
+          printf 'error: %s must be compiler-only (forbidden share/ultralang/lib entry found)\n' "$zip_inst" >&2
+          exit 1
+          ;;
+      esac
     done
   fi
-  printf 'packaging: 46/46 release assets verified (32 base + 14 full-toolchain native OS installers)\n'
+  printf 'packaging: 46+ compiler-only release assets verified (32 base + 14 native OS installers, zero bundled stdlib)\n'
 else
-  printf 'packaging: 32/32 release assets verified (10 tarballs + 10 ultrac-* + 10 ultra-* + SHA256SUMS + manifest.json)\n'
+  printf 'packaging: 32/32 compiler-only release assets verified (10 tarballs + 10 ultrac-* + 10 ultra-* + SHA256SUMS + manifest.json, zero bundled stdlib)\n'
 fi
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ultralang-pkg-verify.XXXXXX")"
@@ -202,12 +241,12 @@ trap 'rm -rf "$TMP_WORK"' EXIT INT TERM
 
 HOST_ARCHIVE="${PACKAGES_DIR}/ultralang-${HOST}.tar.gz"
 PREFIX_BIN="${TMP_WORK}/prefix/bin"
-PREFIX_LIB="${TMP_WORK}/prefix/share/ultralang/lib"
 
 sh "$INSTALLER" \
   --archive "$HOST_ARCHIVE" \
   --sha256sums "$SUMS_FILE" \
-  --prefix "${TMP_WORK}/prefix" > "${TMP_WORK}/install.log" 2>&1 || {
+  --prefix "${TMP_WORK}/prefix" \
+  --no-std > "${TMP_WORK}/install.log" 2>&1 || {
     cat "${TMP_WORK}/install.log" >&2
     exit 1
   }
@@ -217,22 +256,49 @@ grep -F "Installed: ultra ultrac" "${TMP_WORK}/install.log" >/dev/null || {
   cat "${TMP_WORK}/install.log" >&2
   exit 1
 }
-grep -F "Stdlib:" "${TMP_WORK}/install.log" >/dev/null || {
-  printf 'error: install.sh did not install stdlib\n' >&2
-  cat "${TMP_WORK}/install.log" >&2
-  exit 1
-}
-if grep -F "ULTRA_LIB_PATH" "${PREFIX_BIN}/ultra" "${PREFIX_BIN}/ultrac" >/dev/null 2>&1; then
-  printf 'error: installed launchers must not depend on ULTRA_LIB_PATH env vars\n' >&2
+if [ -d "${TMP_WORK}/prefix/share/ultralang/lib" ]; then
+  printf 'error: compiler-only install.sh must not create share/ultralang/lib\n' >&2
   exit 1
 fi
+# Installed binaries must be real native executables, never shell wrappers with ULTRA_LIB_PATH or --default-lib-dir.
+for b in "${PREFIX_BIN}/ultra" "${PREFIX_BIN}/ultrac"; do
+  head -c 2 "$b" | grep -F '#!' >/dev/null 2>&1 && {
+    printf 'error: %s is a shell wrapper; compiler-only releases must install native binaries directly\n' "$b" >&2
+    exit 1
+  }
+done
 
-SMOKE_SRC="${TMP_WORK}/smoke.ultra"
-cat > "$SMOKE_SRC" <<'EOF'
+# Prepare stdlib source for stdlib smoke test (preferring --std-archive mirror, falling back to repo ./lib).
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/../../.." && pwd -P)"
+STD_LIB_DIR=""
+if [ -n "$STD_ARCHIVE" ]; then
+  mkdir -p "${TMP_WORK}/std_unpacked"
+  tar -xzf "$STD_ARCHIVE" -C "${TMP_WORK}/std_unpacked"
+  STD_LIB_DIR="$(find "${TMP_WORK}/std_unpacked" -maxdepth 2 -type d -name 'std@*' | head -n 1 || true)"
+  [ -n "$STD_LIB_DIR" ] && [ -f "${STD_LIB_DIR}/std/math.ultra" ] || {
+    printf 'error: std archive %s missing std@<ver>/std/math.ultra\n' "$STD_ARCHIVE" >&2
+    exit 1
+  }
+elif [ -d "${REPO_ROOT}/lib/std" ]; then
+  STD_LIB_DIR="${REPO_ROOT}/lib"
+fi
+
+PURE_SRC="${TMP_WORK}/pure_smoke.ultra"
+cat > "$PURE_SRC" <<'EOF'
+fn main () -> i64 effects(read,io)
+  io_write 1 "PURE_OK:42\n" 11
+  return 0
+end
+EOF
+
+STD_SRC="${TMP_WORK}/std_smoke.ultra"
+cat > "$STD_SRC" <<'EOF'
 use std/math
 
-fn main () effects(io)
-  println (clamp_i64 42 0 100)
+fn main () -> i64 effects(read,io)
+  v = clamp_i64 42 0 100
+  if v == 42; io_write 1 "STD_OK:42\n" 10; else; io_write 1 "BAD\n" 4; end
   return 0
 end
 EOF
@@ -245,53 +311,72 @@ EOF
     ultra --version | grep -Eq "^ultra v[0-9]+\.[0-9]+(\.[0-9]+)?$"
     ultra --help | grep -F "usage: ultra" >/dev/null
 
-    ultrac build --native "'"$SMOKE_SRC"'" -o "'"$TMP_WORK"'/smoke_ultrac"
-    out_uc="$("'"$TMP_WORK"'/smoke_ultrac")"
-    [ "$out_uc" = "42" ] || { printf "unexpected ultrac smoke output: %s\n" "$out_uc" >&2; exit 1; }
+    # Zero-stdlib native build & run (works completely standalone with zero --lib-dir)
+    ultrac build --native "'"$PURE_SRC"'" -o "'"$TMP_WORK"'/pure_ultrac"
+    out_pc="$("'"$TMP_WORK"'/pure_ultrac")"
+    [ "$out_pc" = "PURE_OK:42" ] || { printf "unexpected pure ultrac output: %s\n" "$out_pc" >&2; exit 1; }
 
-    ultra build "'"$SMOKE_SRC"'" -o "'"$TMP_WORK"'/smoke_ultra"
-    out_u="$("'"$TMP_WORK"'/smoke_ultra")"
-    [ "$out_u" = "42" ] || { printf "unexpected ultra smoke output: %s\n" "$out_u" >&2; exit 1; }
+    ultra build "'"$PURE_SRC"'" -o "'"$TMP_WORK"'/pure_ultra"
+    out_pu="$("'"$TMP_WORK"'/pure_ultra")"
+    [ "$out_pu" = "PURE_OK:42" ] || { printf "unexpected pure ultra output: %s\n" "$out_pu" >&2; exit 1; }
 
-    ultrac test --native "'"$PREFIX_LIB"'/std/math.ultra" >/dev/null
+    # Stdlib smoke: use `ultra setup --archive` when supported, else explicit --lib-dir from unpacked std package / workspace ./lib
+    if [ -n "'"$STD_ARCHIVE"'" ] && ultra setup --help >/dev/null 2>&1; then
+      ultra setup --archive "'"$STD_ARCHIVE"'" --cache-dir "'"$TMP_WORK"'/pkg-cache"
+      ultra build --cache-dir "'"$TMP_WORK"'/pkg-cache" --offline "'"$STD_SRC"'" -o "'"$TMP_WORK"'/std_ultra"
+      out_su="$("'"$TMP_WORK"'/std_ultra")"
+      [ "$out_su" = "STD_OK:42" ] || { printf "unexpected cached-std ultra output: %s\n" "$out_su" >&2; exit 1; }
+    elif [ -n "'"$STD_LIB_DIR"'" ]; then
+      ultrac build --native --lib-dir "'"$STD_LIB_DIR"'" "'"$STD_SRC"'" -o "'"$TMP_WORK"'/std_ultrac"
+      out_sc="$("'"$TMP_WORK"'/std_ultrac")"
+      [ "$out_sc" = "STD_OK:42" ] || { printf "unexpected std ultrac output: %s\n" "$out_sc" >&2; exit 1; }
+
+      ultra build --lib-dir "'"$STD_LIB_DIR"'" "'"$STD_SRC"'" -o "'"$TMP_WORK"'/std_ultra"
+      out_su="$("'"$TMP_WORK"'/std_ultra")"
+      [ "$out_su" = "STD_OK:42" ] || { printf "unexpected std ultra output: %s\n" "$out_su" >&2; exit 1; }
+
+      ultrac test --native --lib-dir "'"$STD_LIB_DIR"'" "'"$STD_LIB_DIR"'/std/math.ultra" >/dev/null
+    fi
   '
 )
 
-# Verify install.sh CLI flag handling (--version, --prefix, --install-dir, --share-dir, --lib-dir, --libc, --repo, --archive, --sha256sums, fail-closed errors)
+# Verify install.sh CLI flag handling (compiler-only + RFD0039 setup flags + fail-closed errors)
 HELP_OUT="$(sh "$INSTALLER" --help)"
-for flag in --version --prefix --install-dir --share-dir --lib-dir --libc --repo --archive --sha256sums; do
+for flag in --version --prefix --install-dir --libc --repo --archive --sha256sums --no-std --offline --std-archive --cache-dir --proxy; do
   printf '%s\n' "$HELP_OUT" | grep -F -- "$flag" >/dev/null || {
     printf 'error: install.sh --help missing %s\n' "$flag" >&2
     exit 1
   }
 done
-for bad_args in "--version" "--prefix" "--lib-dir" "--unknown-flag" "--version v0.89.bad" "--libc invalid"; do
+for bad_args in "--version" "--prefix" "--unknown-flag" "--version v0.89.bad" "--libc invalid" "--offline" "--std-archive"; do
   # shellcheck disable=SC2086
   if sh "$INSTALLER" $bad_args >/dev/null 2>&1; then
     printf 'error: install.sh failed to reject invalid args: %s\n' "$bad_args" >&2
     exit 1
   fi
 done
-CUSTOM_LIB="${TMP_WORK}/custom_stdlib"
+# Verify --offline + --archive + --install-dir= + --version= + upgrade-over-existing
 sh "$INSTALLER" \
   --archive="$HOST_ARCHIVE" \
   --sha256sums="$SUMS_FILE" \
   --install-dir="${TMP_WORK}/prefix2/bin" \
-  --lib-dir="$CUSTOM_LIB" \
-  --version v0.89 > "${TMP_WORK}/install_ver.log" 2>&1 || {
-    cat "${TMP_WORK}/install_ver.log" >&2
+  --offline \
+  --version v0.89 > "${TMP_WORK}/install_off.log" 2>&1 || {
+    cat "${TMP_WORK}/install_off.log" >&2
     exit 1
   }
-[ -f "${CUSTOM_LIB}/std/math.ultra" ] || {
-  printf 'error: install.sh --lib-dir did not install stdlib to %s\n' "$CUSTOM_LIB" >&2
+[ -x "${TMP_WORK}/prefix2/bin/ultra" ] || {
+  printf 'error: install.sh --offline --install-dir did not install ultra\n' >&2
   exit 1
 }
+# Re-install (upgrade) over existing prefix cleanly
 sh "$INSTALLER" \
   --archive "$HOST_ARCHIVE" \
   --sha256sums "$SUMS_FILE" \
-  --prefix "${TMP_WORK}/prefix3" \
-  --version=0.89 > "${TMP_WORK}/install_ver_eq.log" 2>&1 || {
-    cat "${TMP_WORK}/install_ver_eq.log" >&2
+  --prefix "${TMP_WORK}/prefix2" \
+  --no-std \
+  --version=0.89 > "${TMP_WORK}/install_upg.log" 2>&1 || {
+    cat "${TMP_WORK}/install_upg.log" >&2
     exit 1
   }
 # Verify --version / --version= / --repo / silent ULTRA_VERSION back-compat + flag precedence
@@ -316,13 +401,22 @@ BASE_ENV="$(ULTRA_VERSION=v0.89 sh "${TMP_WORK}/install_probe.sh")"
   printf 'error: ULTRA_VERSION=v0.89 back-compat resolved unexpected URL: %s\n' "$BASE_ENV" >&2
   exit 1
 }
-# Verify install.ps1 exposes PowerShell parameter flags with CmdletBinding fail-closed parsing
+# Ensure install.sh has zero ULTRA_LIB_PATH or --default-lib-dir references
+if grep -E 'ULTRA_LIB_PATH|--default-lib-dir' "$INSTALLER" >/dev/null 2>&1; then
+  printf 'error: install.sh must not reference ULTRA_LIB_PATH or --default-lib-dir\n' >&2
+  exit 1
+fi
+# Verify install.ps1 exposes PowerShell parameter flags with CmdletBinding fail-closed parsing & zero wrappers
 PS1_INSTALLER="$(dirname "$INSTALLER")/install.ps1"
-for tok in '[CmdletBinding()]' '[string]$Version' '[string]$Prefix' '[string]$InstallDir' '[string]$ShareDir' '[string]$LibDir' '[string]$Repo' '[string]$Archive' '[switch]$NoModifyPath'; do
+for tok in '[CmdletBinding()]' '[string]$Version' '[string]$Prefix' '[string]$InstallDir' '[string]$Repo' '[string]$Archive' '[switch]$NoStd' '[switch]$Offline' '[string]$StdArchive' '[string]$CacheDir' '[string]$Proxy' '[switch]$NoModifyPath'; do
   grep -F -- "$tok" "$PS1_INSTALLER" >/dev/null || {
     printf 'error: install.ps1 missing required parameter token: %s\n' "$tok" >&2
     exit 1
   }
 done
+if grep -E 'ULTRA_LIB_PATH|--default-lib-dir' "$PS1_INSTALLER" >/dev/null 2>&1; then
+  printf 'error: install.ps1 must not reference ULTRA_LIB_PATH or --default-lib-dir\n' >&2
+  exit 1
+fi
 
-printf 'packaging: clean-prefix install.sh smoke test PASS (%s: ultrac + ultra + stdlib auto-discovery + --version)\n' "$HOST"
+printf 'packaging: clean-prefix compiler-only install.sh smoke test PASS (%s: direct binaries, zero wrappers, clean env -i, --no-std/--offline/--version)\n' "$HOST"

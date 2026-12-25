@@ -1,6 +1,7 @@
 #!/bin/sh
-# Assemble & verify the GitHub Release assets from ultraboot proof dirs
-# (32 base assets, or 46 assets when --installers-dir supplies the 14 native OS installers).
+# Assemble & verify the compiler-only GitHub Release assets from ultraboot proof dirs
+# (32 base assets, 46 with --installers-dir for the 14 native OS installers, plus
+# air-gapped std / ultralang/cf package mirrors when --packages-dir is supplied).
 # Never tags or publishes; safe for release dry-runs locally and in release.yml.
 
 set -eu
@@ -10,6 +11,7 @@ MAC_DIR=""
 LIN_ARM_DIR=""
 LIN_X64_DIR=""
 INSTALLERS_DIR=""
+PACKAGES_DIR_SRC=""
 INSTALLER=""
 NOTES_FILE=""
 RELEASE_VERSION=""
@@ -21,11 +23,12 @@ while [ "$#" -gt 0 ]; do
     --linux-arm64) LIN_ARM_DIR="$2"; shift 2 ;;
     --linux-x86_64) LIN_X64_DIR="$2"; shift 2 ;;
     --installers-dir) INSTALLERS_DIR="$2"; shift 2 ;;
+    --packages-dir) PACKAGES_DIR_SRC="$2"; shift 2 ;;
     --installer) INSTALLER="$2"; shift 2 ;;
     --notes-file) NOTES_FILE="$2"; shift 2 ;;
     --version) RELEASE_VERSION="$2"; shift 2 ;;
     *)
-      printf 'usage: %s --out <dir> --macos-arm64 <proof> [--linux-arm64 <proof>] [--linux-x86_64 <proof>] [--installers-dir <dir>] [--installer <install.sh>] [--notes-file <md>] [--version <vM.N>]\n' "$0" >&2
+      printf 'usage: %s --out <dir> --macos-arm64 <proof> [--linux-arm64 <proof>] [--linux-x86_64 <proof>] [--installers-dir <dir>] [--packages-dir <dir>] [--installer <install.sh>] [--notes-file <md>] [--version <vM.N>]\n' "$0" >&2
       exit 2
       ;;
   esac
@@ -140,9 +143,28 @@ if [ -n "$INSTALLERS_DIR" ]; then
     [ -s "$src" ] || { printf 'error: missing or empty native installer %s\n' "$src" >&2; exit 1; }
     cp "$src" "${OUT_DIR}/${inst}"
   done
-  EXPECTED_COUNT=46
+  EXPECTED_COUNT=$((EXPECTED_COUNT + 14))
   VERIFY_EXTRA="--with-installers"
-  printf 'stage: 14/14 native OS installers staged from %s\n' "$INSTALLERS_DIR"
+  printf 'stage: 14/14 compiler-only native OS installers staged from %s\n' "$INSTALLERS_DIR"
+fi
+
+PKG_MIRROR_COUNT=0
+STD_ARCHIVE_STAGED=""
+if [ -n "$PACKAGES_DIR_SRC" ]; then
+  [ -d "$PACKAGES_DIR_SRC" ] || { printf 'error: --packages-dir not found: %s\n' "$PACKAGES_DIR_SRC" >&2; exit 1; }
+  for pfile in "$PACKAGES_DIR_SRC"/ultralang-std-*.tar.gz "$PACKAGES_DIR_SRC"/ultralang-std-*.ultra.json "$PACKAGES_DIR_SRC"/ultralang-cf-*.tar.gz "$PACKAGES_DIR_SRC"/ultralang-cf-*.ultra.json; do
+    [ -f "$pfile" ] || continue
+    [ -s "$pfile" ] || { printf 'error: empty package mirror asset %s\n' "$pfile" >&2; exit 1; }
+    base="$(basename "$pfile")"
+    cp "$pfile" "${OUT_DIR}/${base}"
+    PKG_MIRROR_COUNT=$((PKG_MIRROR_COUNT + 1))
+    case "$base" in
+      ultralang-std-*.tar.gz) STD_ARCHIVE_STAGED="${OUT_DIR}/${base}" ;;
+    esac
+  done
+  [ -n "$STD_ARCHIVE_STAGED" ] || { printf 'error: --packages-dir missing ultralang-std-*.tar.gz\n' >&2; exit 1; }
+  EXPECTED_COUNT=$((EXPECTED_COUNT + PKG_MIRROR_COUNT))
+  printf 'stage: %s air-gapped package mirror asset(s) staged from %s\n' "$PKG_MIRROR_COUNT" "$PACKAGES_DIR_SRC"
 fi
 
 (
@@ -158,10 +180,15 @@ if [ "$COUNT" -ne "$EXPECTED_COUNT" ]; then
   printf 'error: expected exactly %s staged release assets, got %s\n' "$EXPECTED_COUNT" "$COUNT" >&2
   exit 1
 fi
-printf 'stage: %s/%s release assets staged & checksummed in %s\n' "$COUNT" "$EXPECTED_COUNT" "$OUT_DIR"
+printf 'stage: %s/%s compiler-only release assets staged & checksummed in %s\n' "$COUNT" "$EXPECTED_COUNT" "$OUT_DIR"
 
 if [ -n "$INSTALLER" ]; then
   SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
-  # shellcheck disable=SC2086
-  sh "${SCRIPT_DIR}/verify-packaging.sh" --proof-dir "$OUT_DIR" --installer "$INSTALLER" $VERIFY_EXTRA
+  if [ -n "$STD_ARCHIVE_STAGED" ]; then
+    # shellcheck disable=SC2086
+    sh "${SCRIPT_DIR}/verify-packaging.sh" --proof-dir "$OUT_DIR" --installer "$INSTALLER" --std-archive "$STD_ARCHIVE_STAGED" $VERIFY_EXTRA
+  else
+    # shellcheck disable=SC2086
+    sh "${SCRIPT_DIR}/verify-packaging.sh" --proof-dir "$OUT_DIR" --installer "$INSTALLER" $VERIFY_EXTRA
+  fi
 fi

@@ -145,10 +145,10 @@ Every job uploads setup/boundary ledgers, authentication evidence, wrapper
 control logs even on early failure, all raw logs, bootstrap stages/targets/
 capsules/bundle, installed proofs, pure corpus inventory, cross-tool outputs and
 `current-s3/native-cli/{report.json,calls.jsonl,ultra-S2,ultra-S3}`.
-The latter are real separately built native CLI binaries. Deterministic release
-capsules ship both `bin/ultrac` and the separately built `bin/ultra` (`.exe` on
-Windows) alongside `share/ultralang/lib/`, and `tools/ultraboot/ci/verify-packaging.sh`
-validates all 10 tarball checksums/contents plus a clean-prefix `install.sh`
-smoke test in CI. No CLI alias is invented. Source bootstrap instructions use
-the retained CLI directly. No tag, public release or website deployment occurs
-in these workflows.
+The latter are real separately built native CLI binaries. Deterministic
+compiler-only release capsules ship `bin/ultra` and `bin/ultrac` (`.exe` on
+Windows) plus `share/ultralang/manifest.json` (zero bundled `share/ultralang/lib/`),
+and `tools/ultraboot/ci/verify-packaging.sh` validates all 10 tarball checksums
+and contents plus a clean-prefix `install.sh` smoke test in CI. No CLI alias is
+invented. Source bootstrap instructions use the retained CLI directly. No tag,
+public release or website deployment occurs in these workflows.

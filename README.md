@@ -152,14 +152,14 @@ Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122
 ### Quick install (prebuilt releases)
 
 ```sh
-# macOS & Linux — installs `ultra`, `ultrac`, and the standard library (`share/ultralang/lib`)
+# macOS & Linux — installs the compiler-only `ultra` binary and runs `ultra setup` for the pinned `std` package
 curl -fsSL https://ultra.leostera.dev/install.sh | sh
 
 # Windows (x86_64 / arm64) PowerShell
 irm https://ultra.leostera.dev/install.ps1 | iex
 ```
 
-Both installers verify `SHA256SUMS.txt` and install the standard library alongside the binaries so `ultra` and `ultrac` work outside a repository checkout with no `--lib-dir` flag (`ULTRA_LIB_PATH` uses `:` or `;` on POSIX and `;` on Windows, preserving drive colons like `C:\...`).
+Both installers verify `SHA256SUMS.txt` and bootstrap the hash-pinned `std` package into the user package cache (`~/.cache/ultra/pkg` on Linux/macOS, `%LOCALAPPDATA%\ultra\cache\pkg` on Windows; skip with `--no-std` / `-NoStd` or `--offline`). Inside a repository checkout, workspace `./lib/` resolves automatically with zero network access (override with `--lib-dir`).
 
 ### Bootstrapping from source
 

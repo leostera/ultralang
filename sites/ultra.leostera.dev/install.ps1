@@ -1,27 +1,34 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  UltraLang installer for Windows (x86_64 / arm64) — installs `ultra.exe`, `ultrac.exe`, and stdlib.
+  UltraLang installer for Windows (x86_64 / arm64) — installs the compiler-only `ultra.exe`
+  binary and runs `ultra setup` to fetch the hash-pinned `std` package (RFD0039 §3.7).
 .EXAMPLE
   irm https://ultra.leostera.dev/install.ps1 | iex
 .EXAMPLE
   & ([scriptblock]::Create((irm https://ultra.leostera.dev/install.ps1))) -Version v0.89
 .EXAMPLE
-  .\install.ps1 -Version v0.89 -Prefix "$HOME\.local"
+  .\install.ps1 -Version v0.89 -Prefix "$HOME\.local" -NoStd
 .PARAMETER Version
   Release tag, e.g. v0.89 or 0.89 (default: latest).
 .PARAMETER Prefix
-  Install prefix (<Prefix>\bin and <Prefix>\share\ultralang).
+  Install prefix (<Prefix>\bin).
 .PARAMETER InstallDir
   Destination bin directory (default: $HOME\.local\bin).
-.PARAMETER ShareDir
-  Destination share directory (default: <prefix>\share\ultralang).
-.PARAMETER LibDir
-  Destination stdlib directory (default: <ShareDir>\lib).
 .PARAMETER Repo
   GitHub repository (default: leostera/ultralang).
 .PARAMETER Archive
   Install from a local .tar.gz or .zip archive instead of downloading.
+.PARAMETER NoStd
+  Skip running `ultra setup` to fetch the pinned std package.
+.PARAMETER Offline
+  Do not access network (skips `ultra setup` unless -StdArchive is provided).
+.PARAMETER StdArchive
+  Local std package .tar.gz passed to `ultra setup --archive`.
+.PARAMETER CacheDir
+  Package cache directory passed to `ultra setup --cache-dir`.
+.PARAMETER Proxy
+  Package proxy URL passed to `ultra setup --proxy`.
 .PARAMETER NoModifyPath
   Skip adding InstallDir to User PATH.
 #>
@@ -30,10 +37,13 @@ param(
   [string]$Version = "",
   [string]$Prefix = "",
   [string]$InstallDir = "",
-  [string]$ShareDir = "",
-  [string]$LibDir = "",
   [string]$Repo = "",
   [string]$Archive = "",
+  [switch]$NoStd,
+  [switch]$Offline,
+  [string]$StdArchive = "",
+  [string]$CacheDir = "",
+  [string]$Proxy = "",
   [switch]$NoModifyPath
 )
 
@@ -54,17 +64,6 @@ $InstallDir = if ($PSBoundParameters.ContainsKey("InstallDir") -and $InstallDir)
   $env:ULTRA_INSTALL_DIR
 } else {
   Join-Path $HOME ".local\bin"
-}
-$ShareDir = if ($PSBoundParameters.ContainsKey("ShareDir") -and $ShareDir) {
-  $ShareDir
-} elseif ($HasPrefix) {
-  Join-Path ($Prefix.TrimEnd('\', '/')) "share\ultralang"
-} elseif ($env:ULTRA_SHARE_DIR) {
-  $env:ULTRA_SHARE_DIR
-} elseif ($InstallDir.TrimEnd('\', '/') -like "*\bin" -or $InstallDir.TrimEnd('\', '/') -like "*/bin") {
-  Join-Path (Split-Path -Parent $InstallDir.TrimEnd('\', '/')) "share\ultralang"
-} else {
-  Join-Path $InstallDir "share\ultralang"
 }
 $LocalArchive = if ($PSBoundParameters.ContainsKey("Archive") -and $Archive) { $Archive } else { $env:ULTRA_ARCHIVE }
 $SkipModifyPath = $NoModifyPath.IsPresent -or ($env:ULTRA_NO_MODIFY_PATH -eq "1")
@@ -141,7 +140,7 @@ $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ultralang-install-" + [
 try {
   New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 
-  Write-Info "UltraLang installer"
+  Write-Info "UltraLang installer (compiler-only release)"
   Write-Info "  platform:    windows/$Arch"
   if ($LocalArchive) {
     if (-not (Test-Path $LocalArchive)) { Fail "Local archive not found: $LocalArchive" }
@@ -150,6 +149,9 @@ try {
     Write-Info "  archive:     $ArchivePath"
     Write-Info "  destination: $InstallDir"
   } else {
+    if ($Offline.IsPresent) {
+      Fail "-Offline requires -Archive <path> (cannot download from GitHub Releases)."
+    }
     Write-Info "  release:     $BaseUrl"
     Write-Info "  destination: $InstallDir"
 
@@ -191,50 +193,17 @@ try {
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-  $InstalledLib = $null
-  $foundLib = Get-ChildItem -Path $ExtractDir -Recurse -Directory | Where-Object {
-    $_.FullName -match '[/\\]share[/\\]ultralang[/\\]lib$'
-  } | Select-Object -First 1
-  if ($null -ne $foundLib) {
-    $LibDest = if ($PSBoundParameters.ContainsKey("LibDir") -and $LibDir) {
-      $parent = Split-Path -Parent $LibDir
-      if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-      $LibDir
-    } else {
-      New-Item -ItemType Directory -Path $ShareDir -Force | Out-Null
-      Join-Path $ShareDir "lib"
-    }
-    if (Test-Path $LibDest) { Remove-Item -Path $LibDest -Recurse -Force }
-    Copy-Item -Path $foundLib.FullName -Destination $LibDest -Recurse -Force
-    $InstalledLib = $LibDest
-  }
-
   $Installed = @()
-  $DefaultLib = Join-Path $HOME ".local\share\ultralang\lib"
-  $UseDefaultDiscovery = (-not $InstalledLib) -or ($InstalledLib.TrimEnd('\', '/').Equals($DefaultLib.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase))
-  $RealBinDir = if ($UseDefaultDiscovery) { $InstallDir } else { Join-Path $ShareDir "bin" }
-  New-Item -ItemType Directory -Path $RealBinDir -Force | Out-Null
   foreach ($bin in @("ultra.exe", "ultrac.exe")) {
     $found = Get-ChildItem -Path $ExtractDir -Recurse -File -Filter $bin | Select-Object -First 1
     if ($null -ne $found) {
-      $realDest = Join-Path $RealBinDir $bin
-      Copy-Item -Path $found.FullName -Destination $realDest -Force
-      if (-not $UseDefaultDiscovery) {
-        $stem = [IO.Path]::GetFileNameWithoutExtension($bin)
-        $cmdPath = Join-Path $InstallDir "$stem.cmd"
-        & $realDest --default-lib-dir $InstalledLib --version *>$null
-        if ($LASTEXITCODE -eq 0) {
-          $cmdTxt = "@echo off`r`nsetlocal`r`n`"$realDest`" --default-lib-dir `"$InstalledLib`" %*`r`n"
-        } else {
-          # Backwards-compatible fallback for <= v0.89 binaries that predate --default-lib-dir.
-          $cmdTxt = "@echo off`r`nsetlocal`r`nif `"%ULTRA_LIB_PATH%`"==`"`" set `"ULTRA_LIB_PATH=$InstalledLib`"`r`n`"$realDest`" %*`r`n"
-        }
-        [IO.File]::WriteAllText($cmdPath, $cmdTxt)
-        # Remove any stale direct .exe in InstallDir so PATHEXT resolves the launcher.
-        $staleExe = Join-Path $InstallDir $bin
-        if ((Test-Path $staleExe) -and (-not $staleExe.Equals($realDest, [System.StringComparison]::OrdinalIgnoreCase))) {
-          Remove-Item -Path $staleExe -Force
-        }
+      $dest = Join-Path $InstallDir $bin
+      Copy-Item -Path $found.FullName -Destination $dest -Force
+      # Clean up any legacy .cmd wrapper from <= v0.89 installs on upgrade.
+      $stem = [IO.Path]::GetFileNameWithoutExtension($bin)
+      $legacyCmd = Join-Path $InstallDir "$stem.cmd"
+      if (Test-Path $legacyCmd) {
+        Remove-Item -Path $legacyCmd -Force
       }
       $Installed += $bin
     }
@@ -246,8 +215,35 @@ try {
 
   Write-Info ""
   Write-Info ("Installed: " + ($Installed -join ", ") + " -> $InstallDir")
-  if ($InstalledLib) {
-    Write-Info "Stdlib:    $InstalledLib (auto-discovered from installed prefix; override with --lib-dir)"
+
+  $hasUltra = $Installed -contains "ultra.exe"
+  $hasUltrac = $Installed -contains "ultrac.exe"
+
+  if ($hasUltra) {
+    $ultraExe = Join-Path $InstallDir "ultra.exe"
+    if ($NoStd.IsPresent) {
+      Write-Info "Stdlib:    skipped (-NoStd); run 'ultra setup' later to fetch the pinned std package."
+    } elseif ($Offline.IsPresent -and (-not $StdArchive)) {
+      Write-Info "Stdlib:    skipped (-Offline); run 'ultra setup' (or 'ultra setup --archive <std.tar.gz>') later."
+    } else {
+      if ($StdArchive -and (-not (Test-Path $StdArchive))) {
+        Fail "-StdArchive not found: $StdArchive"
+      }
+      & $ultraExe setup --help *>$null
+      if ($LASTEXITCODE -eq 0) {
+        $setupArgs = @("setup")
+        if ($StdArchive) { $setupArgs += @("--archive", $StdArchive) }
+        if ($CacheDir) { $setupArgs += @("--cache-dir", $CacheDir) }
+        if ($Proxy) { $setupArgs += @("--proxy", $Proxy) }
+        if ($Offline.IsPresent) { $setupArgs += "--offline" }
+        Write-Info "Bootstrapping pinned std package via 'ultra setup'..."
+        & $ultraExe @setupArgs
+        if ($LASTEXITCODE -ne 0) { Fail "'ultra setup' failed (exit $LASTEXITCODE); re-run 'ultra setup' or pass -NoStd." }
+        Write-Info "Stdlib:    pinned std package ready in package cache"
+      } else {
+        Write-Info "Stdlib:    note: installed ultra does not support 'ultra setup' yet; use workspace ./lib or --lib-dir <dir>."
+      }
+    }
   }
 
   if (-not $SkipModifyPath) {
@@ -273,8 +269,6 @@ try {
     }
   }
 
-  $hasUltra = $Installed -contains "ultra.exe"
-  $hasUltrac = $Installed -contains "ultrac.exe"
   $readyCmd = if ($hasUltra -and $hasUltrac) { "'ultra --help' or 'ultrac --help'" }
     elseif ($hasUltra) { "'ultra --help'" }
     else { "'ultrac --help'" }

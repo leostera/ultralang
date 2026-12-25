@@ -62,6 +62,7 @@ const STANDARD_OS_ENV = new Set([
   "USER",
   "WAYLAND_DISPLAY",
   "WINDIR",
+  "XDG_CACHE_HOME",
   "XDG_CONFIG_HOME",
   "XDG_SESSION_TYPE",
   "http_proxy",
@@ -118,13 +119,6 @@ export const ALLOWLIST = [
   },
   {
     file: "sites/ultra.leostera.dev/install.sh",
-    name: "ULTRA_SHARE_DIR",
-    status: "ok",
-    flag: "--share-dir <dir> / --lib-dir <dir> / --prefix <dir>",
-    note: "Silent back-compat env fallback for --share-dir / --lib-dir / --prefix",
-  },
-  {
-    file: "sites/ultra.leostera.dev/install.sh",
     name: "ULTRA_ARCHIVE",
     status: "ok",
     flag: "--archive <path>",
@@ -143,13 +137,6 @@ export const ALLOWLIST = [
     status: "ok",
     flag: "--libc <glibc|musl>",
     note: "Silent back-compat env fallback for --libc",
-  },
-  {
-    file: "sites/ultra.leostera.dev/install.sh",
-    name: "ULTRA_LIB_PATH",
-    status: "ok",
-    flag: "--default-lib-dir <dir> / --lib-dir <dir>",
-    note: "Back-compat wrapper fallback for <= v0.89 binaries that predate --default-lib-dir",
   },
 
   // --- sites/ultra.leostera.dev/install.ps1 (Windows PowerShell installer) ---
@@ -173,13 +160,6 @@ export const ALLOWLIST = [
     status: "ok",
     flag: "-InstallDir <dir> / -Prefix <dir>",
     note: "Silent back-compat env fallback for -InstallDir / -Prefix",
-  },
-  {
-    file: "sites/ultra.leostera.dev/install.ps1",
-    name: "ULTRA_SHARE_DIR",
-    status: "ok",
-    flag: "-ShareDir <dir> / -LibDir <dir> / -Prefix <dir>",
-    note: "Silent back-compat env fallback for -ShareDir / -LibDir / -Prefix",
   },
   {
     file: "sites/ultra.leostera.dev/install.ps1",

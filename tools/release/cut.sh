@@ -30,9 +30,11 @@ Orchestrates an entire major.minor release cut (e.g. v0.89) in 8 fail-closed ste
                     manual, ultrac, spec.txt, ultraboot manifest, stage script).
   4. Site build     Run `sites/ultra.leostera.dev/build.sh`, assert zero stale numbers,
                     commit + ff-push release prep to origin/main if updated, wait for 6/6 CI.
-  5. Release        Dispatch `release.yml` with inline notes, wait for all jobs green, verify 46
-                    assets (32 base + 14 native OS installers) + SHA256SUMS.txt, tag `<tag>` + push tag, publish GitHub release
-                    (`--latest`), verify 46 assets live & previous release no longer Latest.
+  5. Release        Build `std` (+ `ultralang/cf`) packages & print `h1:`/`sha256:` pins,
+                    dispatch `release.yml` with inline notes, wait for all jobs green, verify
+                    compiler-only release assets (32 base + 14 native OS installers + std/cf mirrors)
+                    + SHA256SUMS.txt, tag `<tag>` + push tag, publish GitHub release (`--latest`),
+                    and upload `/pkg/*` to R2 (gated on `sites/ultra-pkg-proxy/`).
   6. Site deploy    Deploy via `cf deploy . --profile personal` (sites/ultra.leostera.dev/deploy.sh),
                     verify live `https://ultra.leostera.dev/metrics.json` version & Edition 13 score.
   7. GH metadata    Print `gh repo edit` description/homepage preview (only applied with
@@ -346,18 +348,26 @@ else
 fi
 
 # ==============================================================================
-# Step 5: Tag, dispatch release.yml, verify 46 assets & publish GitHub Release
+# Step 5: Build std/cf packages, tag, dispatch release.yml, verify & publish
 # ==============================================================================
-step 5 "Tag ${TAG}, dispatch release.yml (inline notes + dual metrics tables + native installers), publish & verify 46 assets"
+step 5 "Build std/cf packages, tag ${TAG}, dispatch release.yml (compiler-only + mirrors), publish & verify"
+
+PKGS_DIR="$WORK_TMP/pkgs"
+node "$ROOT/tools/release/build-pkgs.mjs" \
+  --version "$TAG" \
+  --commit "$RELEASE_SHA" \
+  --out "$PKGS_DIR"
 
 if [[ "$MODE" == "dry-run" ]]; then
+  sh "$ROOT/tools/release/upload-pkgs.sh" --pkg-dir "$PKGS_DIR" --root "$ROOT" --profile personal --dry-run
   show_cmd "gh workflow run release.yml --repo $REPO -f candidate_sha=$RELEASE_SHA -f release_tag=$TAG -f dry_run=true -f \"release_notes=<inline notes>\""
   show_cmd "gh run watch <run_id> --repo $REPO --exit-status"
   show_cmd "gh run download <run_id> --repo $REPO -n release-assets-${RELEASE_SHA} -D \$TMP/assets && gh run download <run_id> --repo $REPO -n release-notes-${RELEASE_SHA} -D \$TMP/notes"
-  show_cmd "(cd \$TMP/assets && shasum -a 256 -c SHA256SUMS.txt)  # assert 46 files (32 base + 14 native installers), manifest release_version==$TAG"
+  show_cmd "(cd \$TMP/assets && shasum -a 256 -c SHA256SUMS.txt)  # assert compiler-only assets (32 base + 14 native installers + std/cf mirrors), manifest release_version==$TAG"
   show_cmd "git tag -a $TAG $RELEASE_SHA -m \"UltraLang $TAG\" && git push origin refs/tags/$TAG"
   show_cmd "gh release create $TAG \$TMP/assets/* --repo $REPO --title \"UltraLang $TAG\" --notes-file \$TMP/notes/release-notes.md --latest"
-  show_cmd "Verify: gh release view $TAG reports 46 assets & isLatest=true; v0.88.2 isLatest=false"
+  show_cmd "sh tools/release/upload-pkgs.sh --pkg-dir \$TMP/pkgs --profile personal --apply  # gated on sites/ultra-pkg-proxy/"
+  show_cmd "Verify: gh release view $TAG reports exact staged asset count & isLatest=true; v0.88.2 isLatest=false"
 else
   gh workflow run release.yml --repo "$REPO" \
     -f candidate_sha="$RELEASE_SHA" \
@@ -377,7 +387,9 @@ else
   gh run download "$RUN_ID" --repo "$REPO" -n "release-notes-${RELEASE_SHA}" -D "$NOTES_DL_DIR"
 
   ASSET_COUNT="$(find "$ASSETS_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-  [[ "$ASSET_COUNT" -eq 46 ]] || fail "expected 46 staged release assets, found $ASSET_COUNT"
+  SUM_LINES="$(wc -l < "$ASSETS_DIR/SHA256SUMS.txt" | tr -d ' ')"
+  EXPECTED_ASSETS=$((SUM_LINES + 1))
+  [[ "$ASSET_COUNT" -ge 48 && "$ASSET_COUNT" -eq "$EXPECTED_ASSETS" ]] || fail "expected >=48 staged release assets matching SHA256SUMS.txt ($EXPECTED_ASSETS), found $ASSET_COUNT"
   (cd "$ASSETS_DIR" && (command -v sha256sum >/dev/null && sha256sum -c SHA256SUMS.txt || shasum -a 256 -c SHA256SUMS.txt))
   MAN_VER="$(jq -r '.release_version // ""' "$ASSETS_DIR/manifest.json")"
   [[ "$MAN_VER" == "$TAG" ]] || fail "manifest.json release_version='$MAN_VER' != expected '$TAG'"
@@ -390,13 +402,15 @@ else
     --notes-file "$NOTES_DL_DIR/release-notes.md" \
     --latest
 
+  sh "$ROOT/tools/release/upload-pkgs.sh" --pkg-dir "$PKGS_DIR" --root "$ROOT" --profile personal --apply
+
   PUB_COUNT="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets | length')"
-  [[ "$PUB_COUNT" -eq 46 ]] || fail "published release $TAG has $PUB_COUNT assets (expected 46)"
+  [[ "$PUB_COUNT" -eq "$ASSET_COUNT" ]] || fail "published release $TAG has $PUB_COUNT assets (expected $ASSET_COUNT)"
   NEW_LATEST="$(gh release view "$TAG" --repo "$REPO" --json isLatest --jq '.isLatest')"
   [[ "$NEW_LATEST" == "true" ]] || fail "published release $TAG isLatest=$NEW_LATEST (expected true)"
   OLD_LATEST="$(gh release view v0.88.2 --repo "$REPO" --json isLatest --jq '.isLatest')"
   [[ "$OLD_LATEST" == "false" ]] || fail "v0.88.2 is still marked Latest!"
-  printf '  OK   published %s (46 assets: 32 base + 14 native installers, isLatest=true, v0.88.2 isLatest=false)\n' "$TAG"
+  printf '  OK   published %s (%s compiler-only assets + std/cf mirrors, isLatest=true, v0.88.2 isLatest=false)\n' "$TAG" "$PUB_COUNT"
 fi
 
 # ==============================================================================
@@ -449,5 +463,5 @@ printf '  metadata_applied: %s\n' "$([[ "$MODE" == "apply" && "$APPLY_METADATA" 
 if [[ "$MODE" == "dry-run" ]]; then
   printf '  status:           DRY-RUN PASS (zero git/GitHub/Cloudflare mutations performed)\n'
 else
-  printf '  status:           RELEASE %s PUBLISHED & VERIFIED (46/46 assets + live site)\n' "$TAG"
+  printf '  status:           RELEASE %s PUBLISHED & VERIFIED (compiler-only assets + std/cf mirrors + live site)\n' "$TAG"
 fi

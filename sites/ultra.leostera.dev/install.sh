@@ -1,20 +1,25 @@
 #!/bin/sh
-# UltraLang installer — installs `ultra` and `ultrac` from GitHub Releases.
+# UltraLang installer — installs the compiler-only `ultra` binary from GitHub Releases
+# and runs `ultra setup` to fetch the hash-pinned `std` package (RFD0039 §3.7).
 # Usage:
 #   curl -fsSL https://ultra.leostera.dev/install.sh | sh
 #   curl -fsSL https://ultra.leostera.dev/install.sh | sh -s -- --version v0.89
 #   curl -fsSL https://ultra.leostera.dev/install.sh | sh -s -- --version v0.89 --prefix "$HOME/.local"
+#   curl -fsSL https://ultra.leostera.dev/install.sh | sh -s -- --no-std
 #
 # Flags (preferred; legacy ULTRA_* env vars remain supported as silent back-compat):
 #   --version <tag>       Release tag to install, e.g. v0.89 (default: latest)
-#   --prefix <dir>        Install prefix (<dir>/bin and <dir>/share/ultralang)
+#   --prefix <dir>        Install prefix (<dir>/bin)
 #   --install-dir <dir>   Destination bin directory (default: $HOME/.local/bin)
-#   --share-dir <dir>     Destination share directory (default: <prefix>/share/ultralang)
-#   --lib-dir <dir>       Destination stdlib directory (default: <share-dir>/lib)
 #   --libc <glibc|musl>   Override Linux libc detection
 #   --repo <owner/name>   GitHub repository (default: leostera/ultralang)
 #   --archive <path>      Install from a local .tar.gz archive
 #   --sha256sums <path>   Local SHA256SUMS file to verify --archive against
+#   --no-std              Skip running `ultra setup` to fetch the pinned std package
+#   --offline             Offline install (skips `ultra setup` unless --std-archive is set)
+#   --std-archive <path>  Local std package .tar.gz passed to `ultra setup --archive`
+#   --cache-dir <dir>     Package cache directory passed to `ultra setup --cache-dir`
+#   --proxy <url>         Package proxy URL passed to `ultra setup --proxy`
 
 set -eu
 
@@ -23,12 +28,14 @@ VERSION="${ULTRA_VERSION:-latest}"
 PREFIX=""
 INSTALL_DIR="${ULTRA_INSTALL_DIR:-${HOME}/.local/bin}"
 INSTALL_DIR_FLAG=0
-SHARE_DIR="${ULTRA_SHARE_DIR:-}"
-SHARE_DIR_FLAG=0
-LIB_DIR=""
 LIBC_OVERRIDE="${ULTRA_LIBC:-}"
 LOCAL_ARCHIVE="${ULTRA_ARCHIVE:-}"
 LOCAL_SUMS="${ULTRA_SHA256SUMS:-}"
+NO_STD=0
+OFFLINE=0
+STD_ARCHIVE=""
+CACHE_DIR=""
+PROXY_URL=""
 
 say() {
   printf '%s\n' "$*"
@@ -175,7 +182,6 @@ pick_archive_from_sums() {
   arch="$3"
   libc="$4"
 
-  # Build prioritized candidate glob patterns.
   if [ "$os" = "darwin" ]; then
     if [ "$arch" = "arm64" ]; then
       triple_arch="aarch64"
@@ -208,7 +214,6 @@ pick_archive_from_sums() {
 
   for pattern in "$@"; do
     while IFS= read -r line; do
-      # Strip CR and skip blank lines/comments.
       line="$(printf '%s' "$line" | tr -d '\r')"
       [ -z "$line" ] && continue
       fname="$(printf '%s\n' "$line" | awk '{print $2}' | sed 's/^\*//')"
@@ -228,37 +233,15 @@ pick_archive_from_sums() {
 expected_checksum() {
   sums_file="$1"
   target_file="$2"
-  while IFS= read -r line; do
-    line="$(printf '%s' "$line" | tr -d '\r')"
-    [ -z "$line" ] && continue
-    hash="$(printf '%s\n' "$line" | awk '{print $1}')"
-    fname="$(printf '%s\n' "$line" | awk '{print $2}' | sed 's/^\*//')"
-    if [ "$fname" = "$target_file" ]; then
-      printf '%s' "$hash"
-      return 0
-    fi
-  done < "$sums_file"
-  return 1
-}
-
-sh_quote() {
-  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-
-resolve_share_dir() {
-  if [ -n "$SHARE_DIR" ]; then
-    printf '%s' "$SHARE_DIR"
-    return 0
-  fi
-  clean_install="${INSTALL_DIR%/}"
-  case "$clean_install" in
-    */bin)
-      printf '%s/share/ultralang' "${clean_install%/bin}"
-      ;;
-    *)
-      printf '%s/share/ultralang' "$clean_install"
-      ;;
-  esac
+  awk -v t="$target_file" '
+    {
+      gsub(/\r/, "")
+      if (NF < 2) next
+      f = $2
+      sub(/^\*/, "", f)
+      if (f == t) { print $1; exit }
+    }
+  ' "$sums_file"
 }
 
 install_binary_to() {
@@ -272,46 +255,22 @@ install_binary_to() {
   mv -f "$tmp_dst" "$dst"
 }
 
-install_wrapper() {
-  real_bin="$1"
-  lib_dir="$2"
-  name="$3"
-  dst="${INSTALL_DIR}/${name}"
-  tmp_dst="${INSTALL_DIR}/.${name}.tmp.$$"
-  q_bin="$(sh_quote "$real_bin")"
-  q_lib="$(sh_quote "$lib_dir")"
-  if "$real_bin" --default-lib-dir "$lib_dir" --version >/dev/null 2>&1; then
-    cat > "$tmp_dst" <<EOF
-#!/bin/sh
-exec ${q_bin} --default-lib-dir ${q_lib} "\$@"
-EOF
-  else
-    # Backwards-compatible fallback for <= v0.89 binaries that predate --default-lib-dir.
-    cat > "$tmp_dst" <<EOF
-#!/bin/sh
-if [ -z "\${ULTRA_LIB_PATH:-}" ]; then
-  export ULTRA_LIB_PATH=${q_lib}
-fi
-exec ${q_bin} "\$@"
-EOF
-  fi
-  chmod 755 "$tmp_dst"
-  mv -f "$tmp_dst" "$dst"
-}
-
 usage() {
   say "Usage: install.sh [options]"
   say ""
   say "Options:"
   say "  --version <tag>       Release tag to install, e.g. v0.89 or 0.89 (default: latest)"
-  say "  --prefix <dir>        Install prefix (<dir>/bin and <dir>/share/ultralang)"
+  say "  --prefix <dir>        Install prefix (<dir>/bin)"
   say "  --install-dir <dir>   Destination bin directory (default: \$HOME/.local/bin)"
-  say "  --share-dir <dir>     Destination share directory (default: <prefix>/share/ultralang)"
-  say "  --lib-dir <dir>       Destination stdlib directory (default: <share-dir>/lib)"
   say "  --libc <glibc|musl>   Override Linux libc detection"
   say "  --repo <owner/name>   GitHub repository (default: leostera/ultralang)"
   say "  --archive <path>      Install from a local .tar.gz archive"
   say "  --sha256sums <path>   Local SHA256SUMS file to verify --archive against"
+  say "  --no-std              Skip running \`ultra setup\` to fetch the pinned std package"
+  say "  --offline             Do not access network (skips \`ultra setup\` unless --std-archive)"
+  say "  --std-archive <path>  Local std package .tar.gz passed to \`ultra setup --archive\`"
+  say "  --cache-dir <dir>     Package cache directory passed to \`ultra setup --cache-dir\`"
+  say "  --proxy <url>         Package proxy URL passed to \`ultra setup --proxy\`"
   say "  -h, --help            Show this help message"
 }
 
@@ -354,32 +313,6 @@ parse_args() {
         [ -n "$val" ] || err "empty value for --install-dir"
         INSTALL_DIR="$val"
         INSTALL_DIR_FLAG=1
-        shift
-        ;;
-      --share-dir)
-        [ "$#" -ge 2 ] || err "missing value for --share-dir"
-        [ -n "$2" ] || err "empty value for --share-dir"
-        SHARE_DIR="$2"
-        SHARE_DIR_FLAG=1
-        shift 2
-        ;;
-      --share-dir=*)
-        val="${1#--share-dir=}"
-        [ -n "$val" ] || err "empty value for --share-dir"
-        SHARE_DIR="$val"
-        SHARE_DIR_FLAG=1
-        shift
-        ;;
-      --lib-dir)
-        [ "$#" -ge 2 ] || err "missing value for --lib-dir"
-        [ -n "$2" ] || err "empty value for --lib-dir"
-        LIB_DIR="$2"
-        shift 2
-        ;;
-      --lib-dir=*)
-        val="${1#--lib-dir=}"
-        [ -n "$val" ] || err "empty value for --lib-dir"
-        LIB_DIR="$val"
         shift
         ;;
       --libc)
@@ -430,6 +363,50 @@ parse_args() {
         LOCAL_SUMS="$val"
         shift
         ;;
+      --no-std)
+        NO_STD=1
+        shift
+        ;;
+      --offline)
+        OFFLINE=1
+        shift
+        ;;
+      --std-archive)
+        [ "$#" -ge 2 ] || err "missing value for --std-archive"
+        [ -n "$2" ] || err "empty value for --std-archive"
+        STD_ARCHIVE="$2"
+        shift 2
+        ;;
+      --std-archive=*)
+        val="${1#--std-archive=}"
+        [ -n "$val" ] || err "empty value for --std-archive"
+        STD_ARCHIVE="$val"
+        shift
+        ;;
+      --cache-dir)
+        [ "$#" -ge 2 ] || err "missing value for --cache-dir"
+        [ -n "$2" ] || err "empty value for --cache-dir"
+        CACHE_DIR="$2"
+        shift 2
+        ;;
+      --cache-dir=*)
+        val="${1#--cache-dir=}"
+        [ -n "$val" ] || err "empty value for --cache-dir"
+        CACHE_DIR="$val"
+        shift
+        ;;
+      --proxy)
+        [ "$#" -ge 2 ] || err "missing value for --proxy"
+        [ -n "$2" ] || err "empty value for --proxy"
+        PROXY_URL="$2"
+        shift 2
+        ;;
+      --proxy=*)
+        val="${1#--proxy=}"
+        [ -n "$val" ] || err "empty value for --proxy"
+        PROXY_URL="$val"
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -444,13 +421,8 @@ parse_args() {
     esac
   done
 
-  if [ -n "$PREFIX" ]; then
-    if [ "$INSTALL_DIR_FLAG" -eq 0 ]; then
-      INSTALL_DIR="${PREFIX}/bin"
-    fi
-    if [ "$SHARE_DIR_FLAG" -eq 0 ]; then
-      SHARE_DIR="${PREFIX}/share/ultralang"
-    fi
+  if [ -n "$PREFIX" ] && [ "$INSTALL_DIR_FLAG" -eq 0 ]; then
+    INSTALL_DIR="${PREFIX}/bin"
   fi
 
   if [ -n "$LIBC_OVERRIDE" ]; then
@@ -466,6 +438,43 @@ parse_args() {
       *) validate_version_tag "v${VERSION}" ;;
     esac
   fi
+}
+
+run_std_setup() {
+  ultra_bin="$1"
+  if [ "$NO_STD" -eq 1 ]; then
+    say "Stdlib:   skipped (--no-std); run 'ultra setup' later to fetch the pinned std package."
+    return 0
+  fi
+  if [ "$OFFLINE" -eq 1 ] && [ -z "$STD_ARCHIVE" ]; then
+    say "Stdlib:   skipped (--offline); run 'ultra setup' (or 'ultra setup --archive <std.tar.gz>') later."
+    return 0
+  fi
+  if [ -n "$STD_ARCHIVE" ] && [ ! -f "$STD_ARCHIVE" ]; then
+    err "--std-archive not found: ${STD_ARCHIVE}"
+  fi
+  if ! "$ultra_bin" setup --help >/dev/null 2>&1; then
+    say "Stdlib:   note: installed ultra does not support 'ultra setup' yet; use workspace ./lib or --lib-dir <dir>."
+    return 0
+  fi
+
+  set -- setup
+  if [ -n "$STD_ARCHIVE" ]; then
+    set -- "$@" --archive "$STD_ARCHIVE"
+  fi
+  if [ -n "$CACHE_DIR" ]; then
+    set -- "$@" --cache-dir "$CACHE_DIR"
+  fi
+  if [ -n "$PROXY_URL" ]; then
+    set -- "$@" --proxy "$PROXY_URL"
+  fi
+  if [ "$OFFLINE" -eq 1 ]; then
+    set -- "$@" --offline
+  fi
+
+  say "Bootstrapping pinned std package via 'ultra setup'..."
+  "$ultra_bin" "$@" || err "'ultra setup' failed (re-run 'ultra setup' or pass --no-std)"
+  say "Stdlib:   pinned std package ready in package cache"
 }
 
 main() {
@@ -492,7 +501,7 @@ main() {
   TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ultralang-install.XXXXXX")"
   trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
 
-  say "UltraLang installer"
+  say "UltraLang installer (compiler-only release)"
   say "  platform:    ${PLATFORM_DESC}"
   if [ -n "$LOCAL_ARCHIVE" ]; then
     [ -f "$LOCAL_ARCHIVE" ] || err "local archive not found: ${LOCAL_ARCHIVE}"
@@ -516,6 +525,9 @@ main() {
       say "Verified SHA-256: ${ACTUAL_HASH}"
     fi
   else
+    if [ "$OFFLINE" -eq 1 ]; then
+      err "--offline requires --archive <path> (cannot download from GitHub Releases)"
+    fi
     BASE_URL="$(release_base_url)"
     SUMS_PATH="${TMPDIR_WORK}/SHA256SUMS.txt"
     say "  release:     ${BASE_URL}"
@@ -557,30 +569,6 @@ main() {
 
   mkdir -p "$INSTALL_DIR"
   INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
-  SHARE_DIR="$(resolve_share_dir)"
-
-  FOUND_LIB="$(find "$EXTRACT_DIR" -type d -path "*/share/ultralang/lib" | head -n 1 || true)"
-  INSTALLED_LIB=""
-  if [ -n "$FOUND_LIB" ] && [ -d "$FOUND_LIB" ]; then
-    mkdir -p "$SHARE_DIR"
-    SHARE_DIR="$(cd "$SHARE_DIR" && pwd)"
-    if [ -n "$LIB_DIR" ]; then
-      LIB_DEST_PARENT="$(dirname "$LIB_DIR")"
-      mkdir -p "$LIB_DEST_PARENT"
-      LIB_DEST_PARENT="$(cd "$LIB_DEST_PARENT" && pwd)"
-      LIB_DEST_NAME="$(basename "$LIB_DIR")"
-      LIB_DEST="${LIB_DEST_PARENT}/${LIB_DEST_NAME}"
-      TMP_LIB="${LIB_DEST_PARENT}/.${LIB_DEST_NAME}.tmp.$$"
-    else
-      LIB_DEST="${SHARE_DIR}/lib"
-      TMP_LIB="${SHARE_DIR}/.lib.tmp.$$"
-    fi
-    rm -rf "$TMP_LIB"
-    cp -R "$FOUND_LIB" "$TMP_LIB"
-    rm -rf "$LIB_DEST"
-    mv "$TMP_LIB" "$LIB_DEST"
-    INSTALLED_LIB="$LIB_DEST"
-  fi
 
   INSTALLED=""
   HAS_ULTRA=0
@@ -591,13 +579,7 @@ main() {
       found="$(find "$EXTRACT_DIR" -type f -name "$bin" | head -n 1 || true)"
     fi
     if [ -n "$found" ] && [ -f "$found" ]; then
-      if [ -n "$INSTALLED_LIB" ]; then
-        mkdir -p "${SHARE_DIR}/bin"
-        install_binary_to "$found" "${SHARE_DIR}/bin" "$bin"
-        install_wrapper "${SHARE_DIR}/bin/${bin}" "$INSTALLED_LIB" "$bin"
-      else
-        install_binary_to "$found" "$INSTALL_DIR" "$bin"
-      fi
+      install_binary_to "$found" "$INSTALL_DIR" "$bin"
       INSTALLED="${INSTALLED} ${bin}"
       if [ "$bin" = "ultra" ]; then HAS_ULTRA=1; fi
       if [ "$bin" = "ultrac" ]; then HAS_ULTRAC=1; fi
@@ -610,9 +592,6 @@ main() {
 
   say ""
   say "Installed:${INSTALLED} -> ${INSTALL_DIR}"
-  if [ -n "$INSTALLED_LIB" ]; then
-    say "Stdlib:   ${INSTALLED_LIB}"
-  fi
 
   for bin in $INSTALLED; do
     if [ -x "${INSTALL_DIR}/${bin}" ]; then
@@ -622,6 +601,10 @@ main() {
       fi
     fi
   done
+
+  if [ "$HAS_ULTRA" -eq 1 ]; then
+    run_std_setup "${INSTALL_DIR}/ultra"
+  fi
 
   if [ "$HAS_ULTRA" -eq 1 ] && [ "$HAS_ULTRAC" -eq 1 ]; then
     READY_CMD="'ultra --help' or 'ultrac --help'"

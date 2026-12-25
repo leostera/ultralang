@@ -392,12 +392,13 @@ function replaceExactCount(content: string, re: RegExp, replacement: string, exp
 
 function patchUltrabootRelease(content: string, version: string): string {
   const re =
-    /ub_append m \(ub_text ",\\"tool\\":\\"ultraboot\\",\\"release_version\\":\\"v\d+\.\d+(?:\.\d+)?\\",\\"candidate_only\\":true,\\"seed_release\\":\\"v0\.83\.0\\",\\"seed_sha256\\":"\s+(\d+)\)/g;
-  const matches = content.match(re);
-  if (!matches || matches.length !== 1) {
-    fail(`tools/ultraboot/release.ultra: expected 1 release_version ub_text literal, found ${matches?.length ?? 0}`);
+    /ub_append m \(ub_text ",\\"tool\\":\\"ultraboot\\",\\"release_version\\":\\"v\d+\.\d+(?:\.\d+)?\\",\\"candidate_only\\":true,\\"seed_release\\":\\"(v\d+\.\d+(?:\.\d+)?)\\",\\"seed_sha256\\":"\s+(\d+)\)/g;
+  const matches = [...content.matchAll(re)];
+  if (matches.length !== 1) {
+    fail(`tools/ultraboot/release.ultra: expected 1 release_version ub_text literal, found ${matches.length}`);
   }
-  const rawInner = `,"tool":"ultraboot","release_version":"${version}","candidate_only":true,"seed_release":"v0.83.0","seed_sha256":`;
+  const seedRel = matches[0][1];
+  const rawInner = `,"tool":"ultraboot","release_version":"${version}","candidate_only":true,"seed_release":"${seedRel}","seed_sha256":`;
   const byteLen = Buffer.byteLength(rawInner, "utf8");
   const escaped = rawInner.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   return content.replace(re, `ub_append m (ub_text "${escaped}" ${byteLen})`);
@@ -466,7 +467,7 @@ function planSurfaces(
   const installShBefore = readReq("sites/ultra.leostera.dev/install.sh");
   let installShAfter = replaceExactCount(
     installShBefore,
-    /(#   ULTRA_VERSION\s+Release tag to install, e\.g\. )v\d+\.\d+(?:\.\d+)?( \(default: latest\))/g,
+    /(#   --version <tag>\s+Release tag to install, e\.g\. )v\d+\.\d+(?:\.\d+)?( \(default: latest\))/g,
     `$1${version}$2`,
     1,
     "install.sh header comment"
@@ -491,7 +492,7 @@ function planSurfaces(
   const installPs1Before = readReq("sites/ultra.leostera.dev/install.ps1");
   let installPs1After = replaceExactCount(
     installPs1Before,
-    /(ULTRA_VERSION\s+Release tag, e\.g\. )v\d+\.\d+(?:\.\d+)?( \(default: latest\))/g,
+    /(Release tag, e\.g\. )v\d+\.\d+(?:\.\d+)?( or \d+\.\d+ \(default: latest\)\.)/g,
     `$1${version}$2`,
     1,
     "install.ps1 header comment"

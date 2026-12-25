@@ -99,11 +99,12 @@ to the confined finalizer. Only successful finalization publishes success.
 | `build.{sb,json}`, `installed.{sb,json}` | Host-specific canonical policies |
 | `network.bpf`, `linux-kernel-status.txt` | Linux filter and actual kernel-state evidence |
 
-Every capsule contains `bin/ultrac` (`bin/ultrac.exe` for Windows) and
-`share/ultralang/{lib,examples/ultrac,bootstrap/seed.json,manifest.json,source-inventory.json}`.
-The **build host's** capsule also contains its native `bin/ultraboot`. Other-host
-cross-tool outputs are separate artifacts, not universally installed capsules.
-There is **no `bin/ultra` alias**. Compiler invocations use explicit `--lib-dir`.
+Every release capsule is compiler-only (RFD0039 §3.7): it contains `bin/ultra`
+and `bin/ultrac` (`.exe` for Windows) plus `share/ultralang/manifest.json`, with
+zero bundled `share/ultralang/lib/`. The **build host's** capsule also contains
+its native `bin/ultraboot` for the confined installed-only self-regeneration
+proof. The standard library is published separately as a hash-pinned `std`
+package (`ultralang-std-<vMAJOR.MINOR>.tar.gz`) fetched via `ultra setup`.
 Primary CI separately builds the real native CLI from `examples/ultra/` with
 both actual S2 and S3 producers, compares its images, runs live routes and the
 complete native CLI corpus, and retains `current-s3/native-cli/ultra-S3`.
