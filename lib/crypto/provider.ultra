@@ -21,6 +21,8 @@ use ./x25519
 use ./aes_gcm
 use ./chacha20poly1305
 use ./random
+use ./rsa
+use ./ecdsa
 
 const TLS13_AES_128_GCM_SHA256       = 0x1301
 const TLS13_AES_256_GCM_SHA384       = 0x1302
@@ -35,6 +37,21 @@ const TLS13_TRANSCRIPT_WORDS         = 27
 
 const TLS13_AEAD_NONCE_LEN           = 12
 const TLS13_AEAD_TAG_LEN             = 16
+
+// RFC 8446 §4.2.3 SignatureScheme IDs (wired to T2 verify-only `rsa.ultra` & `ecdsa.ultra`)
+const TLS13_SIG_ECDSA_SECP256R1_SHA256 = 0x0403
+const TLS13_SIG_ECDSA_SECP384R1_SHA384 = 0x0503
+const TLS13_SIG_RSA_PSS_RSAE_SHA256    = 0x0804
+const TLS13_SIG_RSA_PSS_RSAE_SHA384    = 0x0805
+const TLS13_SIG_RSA_PSS_RSAE_SHA512    = 0x0806
+const TLS13_SIG_ED25519                = 0x0807
+
+fn tls13_sig_scheme_supported (scheme: i64) -> i64 effects(pure)
+  if scheme == TLS13_SIG_ECDSA_SECP256R1_SHA256 || scheme == TLS13_SIG_ECDSA_SECP384R1_SHA384 || scheme == TLS13_SIG_RSA_PSS_RSAE_SHA256 || scheme == TLS13_SIG_RSA_PSS_RSAE_SHA384 || scheme == TLS13_SIG_RSA_PSS_RSAE_SHA512 || scheme == TLS13_SIG_ED25519
+    return 1
+  end
+  return 0
+end
 
 fn tls13_cipher_supported (suite: i64) -> i64 effects(pure)
   if suite == TLS13_AES_128_GCM_SHA256 || suite == TLS13_AES_256_GCM_SHA384 || suite == TLS13_CHACHA20_POLY1305_SHA256
@@ -388,6 +405,47 @@ fn tls13_update_traffic_secret_suite (suite: i64, next_secret_out: ptr u8, cur_s
     return if (tls13_update_traffic_secret next_secret_out cur_secret) == 0 then 32 else -1 end
   elif hid == TLS13_HASH_SHA384
     return if (tls13_update_traffic_secret_sha384 next_secret_out cur_secret) == 0 then 48 else -1 end
+  end
+  return -1
+end
+
+// ---- RFC 8446 §4.4.3 CertificateVerify Input & SignatureScheme Verification Glue ----
+
+// Build the RFC 8446 §4.4.3 CertificateVerify signed message into `out` (needs >= 98 + hash_len bytes):
+//   64 * 0x20 || ("TLS 1.3, server CertificateVerify\0" | "TLS 1.3, client CertificateVerify\0") || transcript_hash
+// Returns total length (130 for SHA-256, 146 for SHA-384), or -1 on invalid `hash_len`.
+fn tls13_build_cert_verify_input (out: ptr u8, transcript_hash: ptr u8, hash_len: i64, is_server: i64) -> i64 effects(read,write)
+  if hash_len != 32 && hash_len != 48; return -1; end
+  for i in 0..64; out[i] = 32; end
+  ctx_s = if is_server != 0 then "TLS 1.3, server CertificateVerify" else "TLS 1.3, client CertificateVerify" end
+  mem_copy (ptr_add out 64) ctx_s 33
+  out[97] = 0
+  mem_copy (ptr_add out 98) transcript_hash hash_len
+  return 98 + hash_len
+end
+
+// Verify ECDSA (0x0403 P-256/SHA-256, 0x0503 P-384/SHA-384) or Ed25519 (0x0807) signature.
+// Returns 0 if valid, -1 if invalid or unsupported scheme.
+fn tls13_verify_ec_sig (scheme: i64, pub_p: ptr? u8, pub_len: i64, msg: ptr? u8, msg_len: i64, sig_p: ptr? u8, sig_len: i64) -> i32 effects(read,write,alloc,state)
+  if scheme == TLS13_SIG_ECDSA_SECP256R1_SHA256
+    return if (ecdsa_p256_verify_der pub_p pub_len msg msg_len sig_p sig_len) == 1 then 0 else -1 end
+  elif scheme == TLS13_SIG_ECDSA_SECP384R1_SHA384
+    return if (ecdsa_p384_verify_der pub_p pub_len msg msg_len sig_p sig_len) == 1 then 0 else -1 end
+  elif scheme == TLS13_SIG_ED25519
+    return if (ed25519_verify pub_p pub_len msg msg_len sig_p sig_len) == 1 then 0 else -1 end
+  end
+  return -1
+end
+
+// Verify RSA-PSS-RSAE (0x0804 SHA-256, 0x0805 SHA-384, 0x0806 SHA-512) with RFC 8446 salt_len == hash_len.
+// Returns 0 if valid, -1 if invalid or unsupported scheme.
+fn tls13_verify_rsa_pss_sig (scheme: i64, n_be: ptr? u8, n_len: i64, e_be: ptr? u8, e_len: i64, msg: ptr? u8, msg_len: i64, sig_p: ptr? u8, sig_len: i64) -> i32 effects(read,write,alloc)
+  if scheme == TLS13_SIG_RSA_PSS_RSAE_SHA256
+    return if (rsa_verify_pss RSA_HASH_SHA256 32 n_be n_len e_be e_len msg msg_len sig_p sig_len) == 1 then 0 else -1 end
+  elif scheme == TLS13_SIG_RSA_PSS_RSAE_SHA384
+    return if (rsa_verify_pss RSA_HASH_SHA384 48 n_be n_len e_be e_len msg msg_len sig_p sig_len) == 1 then 0 else -1 end
+  elif scheme == TLS13_SIG_RSA_PSS_RSAE_SHA512
+    return if (rsa_verify_pss RSA_HASH_SHA512 64 n_be n_len e_be e_len msg msg_len sig_p sig_len) == 1 then 0 else -1 end
   end
   return -1
 end
