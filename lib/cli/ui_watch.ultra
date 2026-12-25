@@ -461,9 +461,19 @@ fn ui_watch_apply_uliv (state_path: bytes, checker: UltraChecker, source: bytes,
     bytes_push err_out "cannot encode ULIV checkpoint"
     return -1
   end
-  wr = file_write sp_p sp_l (bytes_ptr encoded) (bytes_len encoded)
+  tmp = bytes_new (sp_l + 32)
+  bytes_push tmp sp_p sp_l
+  bytes_push tmp ".tmp."
+  bytes_push_i64 tmp (clock_ns)
+  wr = file_write (bytes_ptr tmp) (bytes_len tmp) (bytes_ptr encoded) (bytes_len encoded)
   if wr != 0
+    _ = path_remove (bytes_ptr tmp) (bytes_len tmp)
     bytes_push err_out "cannot write ULIV checkpoint"
+    return -1
+  end
+  if (path_rename (bytes_ptr tmp) (bytes_len tmp) sp_p sp_l) != 0
+    _ = path_remove (bytes_ptr tmp) (bytes_len tmp)
+    bytes_push err_out "cannot commit ULIV checkpoint"
     return -1
   end
   return host.epoch
@@ -580,7 +590,7 @@ fn _ui_watch_read_int_file (path: bytes, def: i64) -> i64 effects(read,write,all
   if raw == 0; return def; end
   p = bytes_ptr raw
   n = bytes_len raw
-  v = 0; any = 0; neg = 0
+  v = 0; any = 0; neg = 0; has_nl = 0
   for i in 0..n
     c = ptr_read_u8 p i
     if any == 0 && c == '-'
@@ -588,11 +598,14 @@ fn _ui_watch_read_int_file (path: bytes, def: i64) -> i64 effects(read,write,all
     elif c >= '0' && c <= '9'
       v = v * 10 + (c - '0')
       any = 1
+    elif any != 0 && (c == '\n' || c == '\r')
+      has_nl = 1
+      break
     elif any != 0
       break
     end
   end
-  if any == 0; return def; end
+  if any == 0 || has_nl == 0; return def; end
   return if neg != 0 then (0 - v) else v end
 end
 
@@ -613,10 +626,10 @@ fn _ui_watch_sleep_ms (ms: i64) -> i64 effects(read,write,alloc,io)
   return 0
 end
 
-fn _ui_watch_child_exited (ch: UiWatchChild) -> i64 effects(read,alloc,io)
+fn _ui_watch_child_exited (ch: UiWatchChild) -> i64 effects(read,write,alloc,io)
   if ch == 0; return 1; end
   rp:bytes = ch.rc_path
-  if (path_stat (bytes_ptr rp) (bytes_len rp)) >= 0; return 1; end
+  if (_ui_watch_read_int_file rp (-999999)) != -999999; return 1; end
   return 0
 end
 
@@ -626,7 +639,14 @@ fn _ui_watch_stop_child (ch: UiWatchChild) -> i64 effects(read,write,alloc,io)
   rp:bytes = ch.rc_path
   if (_ui_watch_child_exited ch) == 0
     pid = if ch.pid > 1 then ch.pid else (_ui_watch_read_int_file pp (-1)) end
-    if pid > 1
+    // If child startup is still racing PID/RC publication, wait until one appears.
+    pwait = 0
+    while pid <= 1 && (_ui_watch_child_exited ch) == 0 && pwait < 1000
+      _ = _ui_watch_sleep_ms 5
+      pid = _ui_watch_read_int_file pp (-1)
+      pwait += 1
+    end
+    if pid > 1 && (_ui_watch_child_exited ch) == 0
       kcmd = bytes_new 64
       bytes_push kcmd "kill -TERM "
       bytes_push_i64 kcmd pid
@@ -645,7 +665,7 @@ fn _ui_watch_stop_child (ch: UiWatchChild) -> i64 effects(read,write,alloc,io)
         bytes_push kcmd " 2>/dev/null || true"
         _ = proc_exec (bytes_ptr kcmd) (bytes_len kcmd) 0
         waited = 0
-        while waited < 30 && (_ui_watch_child_exited ch) == 0
+        while waited < 50 && (_ui_watch_child_exited ch) == 0
           _ = _ui_watch_sleep_ms 10
           waited += 1
         end
@@ -689,9 +709,9 @@ fn _ui_watch_spawn_child (bin_path: bytes, state_path: bytes, parent: bytes, seq
   if rc_spawn != 0
     return 0
   end
-  // Wait briefly for child PID or immediate exit RC file.
+  // Wait for child PID or complete exit RC file (up to 5s on cold runners).
   waited = 0
-  while waited < 50
+  while waited < 1000
     pid = _ui_watch_read_int_file pp (-1)
     if pid > 1
       ch.pid = pid
