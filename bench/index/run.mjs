@@ -16,9 +16,21 @@
  *     gates are hard on a quiet local host when codegen changed, and advisory on
  *     shared CI runners or busy hosts.
  *
+ * Baseline JSON schema (`bench/index/baseline.json` & `score-baseline.json`):
+ *   `budgets`:
+ *     - `linux_array_task_rss_kib`, `darwin_array_task_rss_kib`, `array_task_rss_kib`
+ *     - `linux_geomean_rss_kib`, `darwin_geomean_rss_kib`, `geomean_rss_kib`
+ *     - `empty_linux_elf_bytes`, `suite_linux_elf_bytes`
+ *     - `max_time_regress_pct`, `max_compile_regress_pct`
+ *     - `linux_min_rubric_score`, `darwin_min_rubric_score`, `min_rubric_score`
+ *   `score-baseline.json` also preserves per-host records under `hosts["<platform>/<arch>"]`
+ *   (`git`, `cpu`, `loadavg_max_1m`, `total_wall_ms`, `host_compile_ms`,
+ *   `array_tasks_max_rss_kib`, `rubric_index_score`).
+ *
  * Usage:
  *   node bench/index/run.mjs --ultrac /path/to/ultrac [--runs 5] [--check] [--ci]
  *   node bench/index/run.mjs --ultrac /path/to/ultrac --runs 5 --with-tests --update-baseline
+ *   node bench/index/run.mjs --self-test
  */
 
 import fs from "node:fs";
@@ -69,6 +81,7 @@ function parseArgs(argv) {
     maxTimeRegressPct: 10,
     maxCompileRegressPct: 10,
     keepScratch: false,
+    selfTest: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -89,6 +102,7 @@ function parseArgs(argv) {
     else if (a === "--skip-c") opts.skipC = true;
     else if (a === "--allow-token-delta" && i + 1 < argv.length) opts.allowTokenDelta = argv[++i];
     else if (a === "--keep-scratch") opts.keepScratch = true;
+    else if (a === "--self-test") opts.selfTest = true;
     else if (a === "--max-array-rss-kib" && i + 1 < argv.length) opts.maxArrayRssKib = Number(argv[++i]);
     else if (a === "--max-geomean-rss-kib" && i + 1 < argv.length) opts.maxGeomeanRssKib = Number(argv[++i]);
     else if (a === "--max-empty-elf-bytes" && i + 1 < argv.length) opts.maxEmptyElfBytes = Number(argv[++i]);
@@ -100,7 +114,7 @@ function parseArgs(argv) {
         "Usage: node bench/index/run.mjs --ultrac <path> [--runs N] [--warmup W] [--compile-runs C]\n" +
           "       [--check] [--ci | --local] [--strict-timing] [--quiet-load L]\n" +
           "       [--update-baseline] [--no-write] [--out-dir dir] [--summary-md file]\n" +
-          "       [--with-tests] [--skip-c] [--allow-token-delta 'reason']\n" +
+          "       [--with-tests] [--skip-c] [--allow-token-delta 'reason'] [--self-test]\n" +
           "Env: ULTRA_ULTRAC / ULTRAC_BIN / CI"
       );
       process.exit(0);
@@ -300,22 +314,76 @@ function fmtDelta(cur, base, suffix = "") {
   return `${sign}${d.toFixed(2)}${suffix}`;
 }
 
-function evaluateGates(report, baseline, scoreBaseline, comparison, opts) {
+function selectHostBudgets(b, platform = process.platform, ci = false) {
+  const isLinux = platform === "linux";
+  // Per-host RSS budgets always follow the executing OS; rubric floor uses
+  // `linux_min_rubric_score` on Linux (including Linux CI) and `darwin_min_rubric_score`
+  // on local macOS (`--ci` on Linux also resolves to `linux_min_rubric_score`).
+  const minRubricScore =
+    (isLinux ? b.linux_min_rubric_score : b.darwin_min_rubric_score) ??
+    (ci ? b.linux_min_rubric_score : null) ??
+    b.min_rubric_score ??
+    null;
+  return {
+    array_task_rss_kib: (isLinux ? b.linux_array_task_rss_kib : b.darwin_array_task_rss_kib) ?? b.array_task_rss_kib,
+    geomean_rss_kib: (isLinux ? b.linux_geomean_rss_kib : b.darwin_geomean_rss_kib) ?? b.geomean_rss_kib ?? null,
+    min_rubric_score: minRubricScore,
+  };
+}
+
+function computeUpdatedBudgets(report, existingBudgets, existingHosts, opts, platform = process.platform) {
+  const isLinux = platform === "linux";
+  const hostArrBudget =
+    opts.maxArrayRssKib ?? Math.ceil((report.summary.array_tasks_max_rss_kib + 64) / 32) * 32;
+  const hostGeoRssBudget =
+    opts.maxGeomeanRssKib ?? Math.ceil((report.summary.geomean_rss_kib + 64) / 32) * 32;
+  const darwinArrBudget = isLinux ? (existingBudgets.darwin_array_task_rss_kib ?? 1504) : hostArrBudget;
+  const linuxArrBudget = isLinux ? hostArrBudget : (existingBudgets.linux_array_task_rss_kib ?? 1504);
+  const darwinGeoRssBudget = isLinux ? (existingBudgets.darwin_geomean_rss_kib ?? 1504) : hostGeoRssBudget;
+  const linuxGeoRssBudget = isLinux ? hostGeoRssBudget : (existingBudgets.linux_geomean_rss_kib ?? 1472);
+  const emptyElfBudget =
+    opts.maxEmptyElfBytes ??
+    Math.max(2048, Math.ceil((report.binaries.empty["linux-x86_64"].bytes * 1.05) / 1024) * 1024);
+  const suiteElfBudget =
+    opts.maxSuiteElfBytes ??
+    Math.ceil((report.binaries.suite["linux-x86_64"].bytes * 1.03) / 1024) * 1024;
+  const hostMinRubric = report.rubric ? Number((report.rubric.overall.index_score - 3.0).toFixed(2)) : 45.0;
+  const fallbackDarwinRubric = existingHosts?.["darwin/arm64"]?.rubric_index_score
+    ? Number((existingHosts["darwin/arm64"].rubric_index_score - 3.0).toFixed(2))
+    : 49.78;
+  const fallbackLinuxRubric = existingHosts?.["linux/x64"]?.rubric_index_score
+    ? Number((existingHosts["linux/x64"].rubric_index_score - 3.0).toFixed(2))
+    : 70.0;
+  const linuxMinRubric = isLinux ? hostMinRubric : (existingBudgets.linux_min_rubric_score ?? fallbackLinuxRubric);
+  const darwinMinRubric = isLinux ? (existingBudgets.darwin_min_rubric_score ?? fallbackDarwinRubric) : hostMinRubric;
+  return {
+    array_task_rss_kib: isLinux ? linuxArrBudget : darwinArrBudget,
+    darwin_array_task_rss_kib: darwinArrBudget,
+    linux_array_task_rss_kib: linuxArrBudget,
+    geomean_rss_kib: isLinux ? linuxGeoRssBudget : darwinGeoRssBudget,
+    darwin_geomean_rss_kib: darwinGeoRssBudget,
+    linux_geomean_rss_kib: linuxGeoRssBudget,
+    empty_linux_elf_bytes: emptyElfBudget,
+    suite_linux_elf_bytes: suiteElfBudget,
+    max_time_regress_pct: opts.maxTimeRegressPct,
+    max_compile_regress_pct: opts.maxCompileRegressPct,
+    min_rubric_score: hostMinRubric,
+    linux_min_rubric_score: linuxMinRubric,
+    darwin_min_rubric_score: darwinMinRubric,
+  };
+}
+
+function evaluateGates(report, baseline, scoreBaseline, comparison, opts, platform = process.platform) {
   if (!opts.check) return null;
   if (!baseline) throw new Error("--check requires bench/index/baseline.json");
 
   const failures = [];
   const advisories = [];
   const b = scoreBaseline?.budgets || baseline.budgets || {};
-  const arrBudget =
-    opts.maxArrayRssKib ??
-    (process.platform === "linux" ? b.linux_array_task_rss_kib : b.darwin_array_task_rss_kib) ??
-    b.array_task_rss_kib;
-  const geoRssBudget =
-    opts.maxGeomeanRssKib ??
-    (process.platform === "linux" ? b.linux_geomean_rss_kib : b.darwin_geomean_rss_kib) ??
-    b.geomean_rss_kib ??
-    null;
+  const hostB = selectHostBudgets(b, platform, Boolean(opts.ci));
+  const arrBudget = opts.maxArrayRssKib ?? hostB.array_task_rss_kib;
+  const geoRssBudget = opts.maxGeomeanRssKib ?? hostB.geomean_rss_kib;
+  const minRubricFloor = hostB.min_rubric_score;
   const emptyElfBudget = opts.maxEmptyElfBytes ?? b.empty_linux_elf_bytes;
   const suiteElfBudget = opts.maxSuiteElfBytes ?? b.suite_linux_elf_bytes ?? null;
   const timePct = opts.maxTimeRegressPct ?? b.max_time_regress_pct ?? 10;
@@ -391,9 +459,9 @@ function evaluateGates(report, baseline, scoreBaseline, comparison, opts) {
     else advisories.push(`${msg} [${timingReason}]`);
   };
 
-  if (report.rubric && b.min_rubric_score && report.rubric.overall.index_score < b.min_rubric_score) {
+  if (report.rubric && minRubricFloor && report.rubric.overall.index_score < minRubricFloor) {
     emitTiming(
-      `Edition 13 rubric score below floor: ${fmt(report.rubric.overall.index_score, 2)} < ${fmt(b.min_rubric_score, 2)}`,
+      `Edition 13 rubric score below ${platform} floor: ${fmt(report.rubric.overall.index_score, 2)} < ${fmt(minRubricFloor, 2)}`,
       Boolean(comparison?.suite_binary_identical)
     );
   }
@@ -434,6 +502,7 @@ function evaluateGates(report, baseline, scoreBaseline, comparison, opts) {
       geomean_rss_kib: geoRssBudget,
       empty_linux_elf_bytes: emptyElfBudget,
       suite_linux_elf_bytes: suiteElfBudget,
+      min_rubric_score: minRubricFloor,
     },
   };
 }
@@ -551,8 +620,77 @@ function renderMarkdown(report, comparison, gateResult) {
   return lines.join("\n");
 }
 
+function runSelfTest() {
+  const assertEq = (got, exp, msg) => {
+    if (got !== exp) throw new Error(`self-test failed (${msg}): expected ${JSON.stringify(exp)}, got ${JSON.stringify(got)}`);
+  };
+  const assertOk = (cond, msg) => {
+    if (!cond) throw new Error(`self-test failed: ${msg}`);
+  };
+  const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, "utf8"));
+  const scoreBaseline = JSON.parse(fs.readFileSync(SCORE_BASELINE_PATH, "utf8"));
+  const b = scoreBaseline.budgets;
+  assertEq(b.linux_min_rubric_score, baseline.budgets.linux_min_rubric_score, "linux_min_rubric_score sync");
+  assertEq(b.darwin_min_rubric_score, baseline.budgets.darwin_min_rubric_score, "darwin_min_rubric_score sync");
+  assertOk(Number.isFinite(b.linux_min_rubric_score) && b.linux_min_rubric_score > 70, "linux floor > 70");
+  assertOk(Number.isFinite(b.darwin_min_rubric_score) && b.darwin_min_rubric_score > 45 && b.darwin_min_rubric_score < 55, "darwin floor in [45,55]");
+  assertOk(Boolean(scoreBaseline.hosts?.["linux/x64"]), "linux/x64 host entry");
+  assertOk(Boolean(scoreBaseline.hosts?.["darwin/arm64"]), "darwin/arm64 host entry");
+
+  const mkReport = ({ platform, score, rss, suiteElf, tokens, quiet = true }) => ({
+    host: { platform, arch: platform === "linux" ? "x64" : "arm64", cpu: "test", quiet, max_load_1m: quiet ? 0.5 : 9.0, quiet_threshold_1m: 2.0 },
+    tokenizer: { exact: true },
+    safety: { ultrac_check_ok: true, verify_opt_ok: true, raw_ptr_ops: 0, extern_decls: 0 },
+    rubric: { overall: { index_score: score, time_score: 60, memory_score: 60, source_score: 59.87 } },
+    summary: { passed: 96, total_tasks: 96, total_wall_ms: 26.4, host_compile_ms: 8.4, geomean_rss_kib: rss, array_tasks_max_rss_kib: rss, tokens_sum: { o200k_base: tokens } },
+    binaries: { empty: { "linux-x86_64": { bytes: 724 } }, suite: { "linux-x86_64": { bytes: suiteElf } } },
+    tasks: [{ name: "edit", uses_array: true, rss_kib: rss }],
+  });
+
+  // 1. Linux CI (--ci --check) uses linux_min_rubric_score & linux RSS budgets
+  const linuxCiOk = evaluateGates(mkReport({ platform: "linux", score: 75.47, rss: 48, suiteElf: 22739, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: true }, "linux");
+  assertOk(linuxCiOk.passed && linuxCiOk.advisories.length === 0, "linux CI pass with 0 advisories");
+  assertEq(linuxCiOk.budgets.min_rubric_score, b.linux_min_rubric_score, "linux CI uses linux_min_rubric_score");
+  assertEq(linuxCiOk.budgets.array_task_rss_kib, b.linux_array_task_rss_kib, "linux CI uses linux_array_task_rss_kib");
+
+  // 2. Quiet Linux local fails below linux_min_rubric_score
+  const linuxLow = evaluateGates(mkReport({ platform: "linux", score: 70.0, rss: 48, suiteElf: 22739, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: false }, "linux");
+  assertOk(!linuxLow.passed && linuxLow.failures.some((f) => f.includes("below linux floor")), "quiet linux fails below linux floor");
+
+  // 3. Quiet local macOS passes with darwin_min_rubric_score and fails below it
+  const darwinOk = evaluateGates(mkReport({ platform: "darwin", score: 53.99, rss: 1424, suiteElf: 22784, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: false }, "darwin");
+  assertOk(darwinOk.passed && darwinOk.advisories.length === 0, "quiet darwin pass with 0 advisories");
+  assertEq(darwinOk.budgets.min_rubric_score, b.darwin_min_rubric_score, "darwin uses darwin_min_rubric_score");
+  assertEq(darwinOk.budgets.array_task_rss_kib, b.darwin_array_task_rss_kib, "darwin uses darwin_array_task_rss_kib");
+  const darwinLow = evaluateGates(mkReport({ platform: "darwin", score: 48.0, rss: 1424, suiteElf: 22784, tokens: 7776 }), baseline, scoreBaseline, null, { check: true, ci: false }, "darwin");
+  assertOk(!darwinLow.passed && darwinLow.failures.some((f) => f.includes("below darwin floor")), "quiet darwin fails below darwin floor");
+
+  // 4. Hard gates fail on token/ELF/RSS overrun
+  const hardFail = evaluateGates(mkReport({ platform: "linux", score: 75.47, rss: 160, suiteElf: 25000, tokens: 7777 }), baseline, scoreBaseline, null, { check: true, ci: true }, "linux");
+  assertOk(!hardFail.passed && hardFail.failures.length === 4, "hard gates catch RSS/geomean/ELF/tokens");
+
+  // 5. computeUpdatedBudgets preserves cross-host floors
+  const updLinux = computeUpdatedBudgets(mkReport({ platform: "linux", score: 75.47, rss: 48, suiteElf: 22739, tokens: 7776 }), b, scoreBaseline.hosts, { maxTimeRegressPct: 10, maxCompileRegressPct: 10 }, "linux");
+  assertEq(updLinux.linux_min_rubric_score, 72.47, "upd linux floor");
+  assertEq(updLinux.darwin_min_rubric_score, b.darwin_min_rubric_score, "upd linux preserves darwin floor");
+  assertEq(updLinux.darwin_array_task_rss_kib, 1504, "upd linux preserves darwin RSS");
+  const updDarwin = computeUpdatedBudgets(mkReport({ platform: "darwin", score: 54.0, rss: 1424, suiteElf: 22739, tokens: 7776 }), b, scoreBaseline.hosts, { maxTimeRegressPct: 10, maxCompileRegressPct: 10 }, "darwin");
+  assertEq(updDarwin.darwin_min_rubric_score, 51.0, "upd darwin floor");
+  assertEq(updDarwin.linux_min_rubric_score, b.linux_min_rubric_score, "upd darwin preserves linux floor");
+  assertEq(updDarwin.linux_array_task_rss_kib, b.linux_array_task_rss_kib, "upd darwin preserves linux RSS");
+
+  console.log(
+    `bench/index/run.mjs --self-test PASSED (linux_min_rubric=${b.linux_min_rubric_score}, darwin_min_rubric=${b.darwin_min_rubric_score}, ` +
+      `linux_rss=${b.linux_array_task_rss_kib}KiB, darwin_rss=${b.darwin_array_task_rss_kib}KiB, suite_elf=${b.suite_linux_elf_bytes}B, tokens=${baseline.summary.tokens_sum.o200k_base})`
+  );
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.selfTest) {
+    runSelfTest();
+    return;
+  }
   const ultrac = resolveUltrac(opts.ultrac);
   const libDir = path.join(REPO, "lib");
   const git = gitInfo();
@@ -809,36 +947,13 @@ async function main() {
 
     // 10. Update baseline.json & score-baseline.json if requested
     if (opts.updateBaseline) {
-      const darwinArrBudget =
-        opts.maxArrayRssKib ?? Math.ceil((report.summary.array_tasks_max_rss_kib + 64) / 32) * 32;
-      const linuxArrBudget = process.platform === "linux" ? darwinArrBudget : 1504;
-      const darwinGeoRssBudget =
-        opts.maxGeomeanRssKib ?? Math.ceil((report.summary.geomean_rss_kib + 64) / 32) * 32;
-      const linuxGeoRssBudget = process.platform === "linux" ? darwinGeoRssBudget : 1472;
-      const emptyElfBudget =
-        opts.maxEmptyElfBytes ?? Math.max(2048, Math.ceil((report.binaries.empty["linux-x86_64"].bytes * 1.05) / 1024) * 1024);
-      const suiteElfBudget =
-        opts.maxSuiteElfBytes ?? Math.ceil((report.binaries.suite["linux-x86_64"].bytes * 1.03) / 1024) * 1024;
-      const existingHosts = fs.existsSync(SCORE_BASELINE_PATH)
-        ? JSON.parse(fs.readFileSync(SCORE_BASELINE_PATH, "utf8")).hosts || {}
+      const existingScore = fs.existsSync(SCORE_BASELINE_PATH)
+        ? JSON.parse(fs.readFileSync(SCORE_BASELINE_PATH, "utf8"))
         : {};
+      const existingHosts = existingScore.hosts || {};
+      const existingBudgets = existingScore.budgets || {};
       const hostKey = `${report.host.platform}/${report.host.arch}`;
-      const minRubricScore = report.rubric
-        ? Number((report.rubric.overall.index_score - 3.0).toFixed(2))
-        : 45.0;
-      const budgets = {
-        array_task_rss_kib: process.platform === "linux" ? linuxArrBudget : darwinArrBudget,
-        darwin_array_task_rss_kib: darwinArrBudget,
-        linux_array_task_rss_kib: linuxArrBudget,
-        geomean_rss_kib: process.platform === "linux" ? linuxGeoRssBudget : darwinGeoRssBudget,
-        darwin_geomean_rss_kib: darwinGeoRssBudget,
-        linux_geomean_rss_kib: linuxGeoRssBudget,
-        empty_linux_elf_bytes: emptyElfBudget,
-        suite_linux_elf_bytes: suiteElfBudget,
-        max_time_regress_pct: opts.maxTimeRegressPct,
-        max_compile_regress_pct: opts.maxCompileRegressPct,
-        min_rubric_score: minRubricScore,
-      };
+      const budgets = computeUpdatedBudgets(report, existingBudgets, existingHosts, opts, process.platform);
       const baselineObj = { ...report, budgets };
       fs.writeFileSync(BASELINE_PATH, JSON.stringify(baselineObj, null, 2) + "\n");
 
