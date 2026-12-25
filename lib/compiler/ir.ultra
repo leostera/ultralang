@@ -21550,7 +21550,213 @@ fn ultra_opt_simplify_stats (src_p, src_l, stats:i64[]) effects(read,write,alloc
   __u_opt_simplify_core u stats c.effect_bounds
   return 1
 
-fn __u_opt_dce (u:UltraEnv, is_test) effects(read,write,alloc)
+fn __u_dce_insn_writes_slot (op) effects(pure)
+  if op == 1 || op == 2 || (op >= 3 && op <= 25) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || (op >= 48 && op <= 53) || op == 55 || op == 56 || op == 57 || (op >= 60 && op <= 94)
+    return 1
+  end
+  return 0
+
+fn __u_dce_eval_bin (op, av, bv) effects(pure)
+  if op == 3; return av + bv; end
+  if op == 4; return av - bv; end
+  if op == 5; return av * bv; end
+  if op == 8; return if av == bv then 1 else 0 end; end
+  if op == 9; return if av != bv then 1 else 0 end; end
+  if op == 10; return if av < bv then 1 else 0 end; end
+  if op == 11; return if av <= bv then 1 else 0 end; end
+  if op == 12; return if av > bv then 1 else 0 end; end
+  if op == 13; return if av >= bv then 1 else 0 end; end
+  if op == 14; return av & bv; end
+  if op == 15; return av | bv; end
+  if op == 16; return av ^ bv; end
+  if op == 17; return av << bv; end
+  if op == 18; return av >> bv; end
+  if op == 19; return if av != 0 && bv != 0 then 1 else 0 end; end
+  if op == 20; return if av != 0 || bv != 0 then 1 else 0 end; end
+  if op == 21; return if av < bv then av else bv end; end
+  if op == 22; return if av > bv then av else bv end; end
+  return 0
+
+// Sound target-aware intra-function CFG reachability scan for functions that query
+// `native_image_target` (`op == 61`). Does not mutate IR; only skips branches proven
+// unreachable when `op == 61` evaluates to `target_id >= 0`.
+fn __u_opt_dce_scan_fn_target (cv:vec, s_pc, e_pc, nl, target_id, live:vec, q:vec, nf) effects(read,write,alloc)
+  n_insns = (e_pc - s_pc) >> 2
+  if n_insns <= 0 || nl <= 0
+    return 0
+  end
+  def_cnt = array i64 nl
+  g_known = array i64 nl
+  g_val = array i64 nl
+  is_leader = array i64 n_insns
+  vis = array i64 n_insns
+  is_leader[0] = 1
+  for i in 0..n_insns
+    pc = s_pc + (i << 2)
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    if (__u_dce_insn_writes_slot op) != 0 && dst >= 0 && dst < nl
+      def_cnt[dst] = def_cnt[dst] + 1
+    end
+    if op == 26 || op == 27
+      ti = (a - s_pc) >> 2
+      if ti >= 0 && ti < n_insns
+        is_leader[ti] = 1
+      end
+      if op == 27 && (i + 1) < n_insns
+        is_leader[i + 1] = 1
+      end
+    end
+  end
+  // Single-def constants (`op == 61` native_image_target, `op == 1` imm) hold across all blocks.
+  for i in 0..n_insns
+    pc = s_pc + (i << 2)
+    op = cv[pc]
+    dst = cv[pc + 1]
+    if dst >= 0 && dst < nl && def_cnt[dst] == 1
+      if op == 61
+        g_known[dst] = 1
+        g_val[dst] = target_id
+      elif op == 1
+        g_known[dst] = 1
+        g_val[dst] = cv[pc + 2]
+      end
+    end
+  end
+  // Propagate single-def `mov` copies of global constants across basic blocks.
+  for i in 0..n_insns
+    pc = s_pc + (i << 2)
+    if cv[pc] == 2
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      if dst >= 0 && dst < nl && a >= 0 && a < nl && def_cnt[dst] == 1 && g_known[a] != 0
+        g_known[dst] = 1
+        g_val[dst] = g_val[a]
+      end
+    end
+  end
+  cknown = array i64 nl
+  cval = array i64 nl
+  bq = vec_new 16
+  vis[0] = 1
+  vec_push bq 0
+  bh = 0
+  while bh < (vec_len bq)
+    idx = bq[bh]
+    bh += 1
+    for s in 0..nl
+      cknown[s] = g_known[s]
+      cval[s] = g_val[s]
+    end
+    while idx < n_insns
+      pc = s_pc + (idx << 2)
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      b = cv[pc + 3]
+      if op == 29 || op == 60
+        if a >= 0 && a < nf && live[a] == 0
+          live[a] = 1
+          vec_push q a
+        end
+        if dst >= 0 && dst < nl
+          cknown[dst] = 0
+        end
+      elif op == 61
+        if dst >= 0 && dst < nl
+          cknown[dst] = 1
+          cval[dst] = target_id
+        end
+      elif op == 1
+        if dst >= 0 && dst < nl
+          cknown[dst] = 1
+          cval[dst] = a
+        end
+      elif op == 2
+        if dst >= 0 && dst < nl
+          if a >= 0 && a < nl && cknown[a] != 0
+            cknown[dst] = 1
+            cval[dst] = cval[a]
+          else
+            cknown[dst] = 0
+          end
+        end
+      elif ((op >= 3 && op <= 5) || (op >= 8 && op <= 22))
+        if dst >= 0 && dst < nl
+          if a >= 0 && a < nl && b >= 0 && b < nl && cknown[a] != 0 && cknown[b] != 0
+            cknown[dst] = 1
+            cval[dst] = __u_dce_eval_bin op cval[a] cval[b]
+          else
+            cknown[dst] = 0
+          end
+        end
+      elif op == 23 || op == 24 || op == 25
+        if dst >= 0 && dst < nl
+          if a >= 0 && a < nl && cknown[a] != 0
+            av = cval[a]
+            cknown[dst] = 1
+            if op == 23; cval[dst] = 0 - av
+            elif op == 24; cval[dst] = if av == 0 then 1 else 0 end
+            else; cval[dst] = if av < 0 then (0 - av) else av end
+            end
+          else
+            cknown[dst] = 0
+          end
+        end
+      elif op == 26
+        ti = (a - s_pc) >> 2
+        if ti >= 0 && ti < n_insns && vis[ti] == 0
+          vis[ti] = 1
+          vec_push bq ti
+        end
+        break
+      elif op == 27
+        ti = (a - s_pc) >> 2
+        ni = idx + 1
+        if dst >= 0 && dst < nl && cknown[dst] != 0
+          if cval[dst] == 0
+            if ti >= 0 && ti < n_insns && vis[ti] == 0
+              vis[ti] = 1
+              vec_push bq ti
+            end
+          else
+            if ni < n_insns && vis[ni] == 0
+              vis[ni] = 1
+              vec_push bq ni
+            end
+          end
+        else
+          if ti >= 0 && ti < n_insns && vis[ti] == 0
+            vis[ti] = 1
+            vec_push bq ti
+          end
+          if ni < n_insns && vis[ni] == 0
+            vis[ni] = 1
+            vec_push bq ni
+          end
+        end
+        break
+      elif op == 30
+        break
+      elif (__u_dce_insn_writes_slot op) != 0
+        if dst >= 0 && dst < nl
+          cknown[dst] = 0
+        end
+      end
+      idx += 1
+      if idx < n_insns && is_leader[idx] != 0
+        if vis[idx] == 0
+          vis[idx] = 1
+          vec_push bq idx
+        end
+        break
+      end
+    end
+  end
+  return 0
+
+fn __u_opt_dce_target (u:UltraEnv, is_test, target_id) effects(read,write,alloc)
   nf = u.fn_count
   live = vec_new (if nf > 0 then nf else 1 end)
   if nf <= 0
@@ -21594,27 +21800,46 @@ fn __u_opt_dce (u:UltraEnv, is_test) effects(read,write,alloc)
   cv:vec = u.code
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
   qh = 0
   while qh < (vec_len q)
     cur = q[qh]
     qh += 1
     pc = fpc[cur]
     epc = fepc[cur]
-    while pc < epc
-      if cv[pc] == 29 || cv[pc] == 60
-        tgt = cv[pc + 2]
-        if tgt >= 0 && tgt < nf && live[tgt] == 0
-          live[tgt] = 1
-          vec_push q tgt
+    has_tgt = 0
+    if target_id >= 0
+      sp = pc
+      while sp < epc
+        if cv[sp] == 61
+          has_tgt = 1
+          break
         end
+        sp += 4
       end
-      pc += 4
+    end
+    if has_tgt != 0
+      _ = __u_opt_dce_scan_fn_target cv pc epc floc[cur] target_id live q nf
+    else
+      while pc < epc
+        if cv[pc] == 29 || cv[pc] == 60
+          tgt = cv[pc + 2]
+          if tgt >= 0 && tgt < nf && live[tgt] == 0
+            live[tgt] = 1
+            vec_push q tgt
+          end
+        end
+        pc += 4
+      end
     end
   end
   return live
 
+fn ultra_opt_dce_target (u:UltraEnv, is_test, target_id) effects(read,write,alloc)
+  return __u_opt_dce_target u is_test target_id
+
 fn ultra_opt_dce (u:UltraEnv, is_test) effects(read,write,alloc)
-  return __u_opt_dce u is_test
+  return __u_opt_dce_target u is_test (-1)
 
 fn __u_check_proto_compat (u:UltraEnv, c:__UComp) effects(read,write,alloc)
   if u.epoch == 0 || u.proto_count == 0
