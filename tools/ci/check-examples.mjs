@@ -398,7 +398,8 @@ async function runTestSuite(suite, cfg, binDir, tmpRoot) {
     timeoutMs: 300000,
   });
   const combined = (r.stdout + "\n" + r.stderr).trim();
-  const tail = combined.split("\n").slice(-3).join(" | ");
+  const lines = combined.split("\n");
+  const tail = (r.code === 0 ? lines.slice(-2) : lines.slice(-12)).join(" | ");
   return { suite, ok: r.code === 0, code: r.code, ms: r.ms, tail };
 }
 
