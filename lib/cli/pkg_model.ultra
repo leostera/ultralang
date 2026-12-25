@@ -1,0 +1,377 @@
+// Formally Verified RFD0039 T5 Package Loader & Cache State Machine (`ext:0`)
+// Exhaustive COI-sliced BFS model (`exhaustive:true`) modeling the end-to-end
+// lifecycle implemented in `lib/compiler/loader.ultra`, `lib/compiler/std_pin.ultra`,
+// and `lib/cli/pkg_cmd.ultra`:
+//
+//   resolve -> fetch / proxy fallback -> unpack (${mod}@${ver}/ prefix + tar safety)
+//           -> verify (h1: dirhash + 3-color DFS cycle check)
+//           -> atomic cache put / lock commit -> warm cache get
+//           -> disk-tamper invalidation / cache-gc eviction
+//
+// Bounded 2-slot cache/lock domain (slot 0 = pinned `std`, slot 1 = evictable remote module;
+// MVS versions 1..2; comma-separated `--proxy` chain `proxy_idx` 0..2):
+//   Cache slot `i` (`i in {0, 1}`):
+//     `c{i}_present`  (0..1): slot populated in content-addressed `/src/h1/<hex>` cache
+//     `c{i}_verified` (0..1): on-disk tree matches verified `h1:` dirhash (0 = disk-tampered)
+//     `c{i}_src_ok`   (0..1): verified provenance (clean `${mod}@${ver}/` unpack + h1 check)
+//     `c{i}_ver`      (0..2): cached version (`0` iff absent, `1..2` when present)
+//   Lock slot `i` (`i in {0, 1}`):
+//     `l{i}_ok`       (0..1): committed `RESOLVED_OK` in `ultra.lock` (strictly monotonic!)
+//     `l{i}_ver`      (0..2): locked MVS version (`0` iff unlocked; never downgrades!)
+//     `l{i}_acyclic`  (0..1): verified cycle-free by 3-color DFS before commit
+//   Active verified serve handle (`s0_served`, `s1_served` in `0..1`):
+//     1 iff slot is currently mounted/served to the compiler loader
+//
+// Request pipeline (`phase`):
+//   0 = IDLE       (persistent cache/lock preserved; transient request state clean)
+//   1 = RESOLVING  (warm cache lookup, tamper check, --offline gate, DFS entry)
+//   2 = FETCHING   (walking comma-separated --proxy chain `proxy_idx` 0 -> 1 -> 2)
+//   3 = UNPACKING  (gzip+USTAR unpack, strict `${mod}@${ver}/` prefix strip & tar-bomb/symlink guard)
+//   4 = VERIFYING  (h1: dirhash + X-Ultra-Dirhash + 3-color DFS cycle check + --frozen check)
+//   5 = REJECTED   (fail-closed request error: RFD0039 §3.10 exit 3, 4, or 5)
+//   6 = COMMITTED  (verified cache install + monotonic RESOLVED_OK lock commit)
+
+state PkgLoaderCache
+// Persistent 2-slot cache (slot 0 = pinned `std`, slot 1 = evictable remote module)
+reg c0_present 0..1 0
+reg c0_verified 0..1 0
+reg c0_src_ok 0..1 0
+reg c0_ver 0..2 0
+reg c1_present 0..1 0
+reg c1_verified 0..1 0
+reg c1_src_ok 0..1 0
+reg c1_ver 0..2 0
+
+// Persistent `ultra.lock` state (monotonic RESOLVED_OK + MVS versions)
+reg l0_ok 0..1 0
+reg l0_ver 0..2 0
+reg l0_acyclic 0..1 0
+reg l1_ok 0..1 0
+reg l1_ver 0..2 0
+reg l1_acyclic 0..1 0
+
+// Active verified load handles & cardinality/monotonicity counters
+reg s0_served 0..1 0
+reg s1_served 0..1 0
+reg cache_cnt 0..2 0
+reg lock_cnt 0..2 0
+reg locked_ever 0..2 0
+reg ver_hi_0 0..2 0
+reg ver_hi_1 0..2 0
+
+// Per-request pipeline registers
+reg phase 0..6 0
+reg offline 0..1 0
+reg frozen 0..1 0
+reg active_slot 0..1 0
+reg req_ver 1..2 1
+reg proxy_idx 0..2 0
+reg prefix_ok 0..1 0
+reg h1_ok 0..1 0
+reg cycle_tainted 0..1 0
+reg integrity_err 0..1 0
+reg exit_code 0..5 0
+
+// ---- Capacity & Exact Cardinality Invariants ----
+inv cache_cap reg_bound cache_cnt <= 2
+inv lock_cap reg_bound lock_cnt <= 2
+inv cache_cnt_exact expr cache_cnt == c0_present + c1_present
+inv lock_cnt_exact expr lock_cnt == l0_ok + l1_ok
+
+// ---- Cache Provenance & Referential Integrity Invariants ----
+inv c0_no_unverified_src expr c0_present == 0 || (c0_src_ok == 1 && c0_ver >= 1)
+inv c1_no_unverified_src expr c1_present == 0 || (c1_src_ok == 1 && c1_ver >= 1)
+inv c0_absent_clean expr c0_present == 1 || (c0_verified == 0 && c0_src_ok == 0 && c0_ver == 0)
+inv c1_absent_clean expr c1_present == 1 || (c1_verified == 0 && c1_src_ok == 0 && c1_ver == 0)
+inv lock0_backed_by_cache expr l0_ok == 0 || (c0_present == 1 && c0_src_ok == 1 && l0_acyclic == 1 && l0_ver >= 1)
+inv lock1_backed_by_cache expr l1_ok == 0 || (c1_present == 1 && c1_src_ok == 1 && l1_acyclic == 1 && l1_ver >= 1)
+inv serve0_requires_verified_cache expr s0_served == 0 || (c0_present == 1 && c0_verified == 1 && c0_src_ok == 1)
+inv serve1_requires_verified_cache expr s1_served == 0 || (c1_present == 1 && c1_verified == 1 && c1_src_ok == 1)
+
+// ---- Lock & MVS Monotonicity Invariants ----
+inv lock_monotonic expr lock_cnt >= locked_ever
+inv lock0_ver_monotonic expr l0_ok == 0 || l0_ver == ver_hi_0
+inv lock1_ver_monotonic expr l1_ok == 0 || l1_ver == ver_hi_1
+inv lock0_never_drops_ver expr ver_hi_0 == 0 || (l0_ok == 1 && l0_ver >= ver_hi_0)
+inv lock1_never_drops_ver expr ver_hi_1 == 0 || (l1_ok == 1 && l1_ver >= ver_hi_1)
+
+// ---- Protocol Ordering, Fallback & Fail-Closed Safety Invariants ----
+inv phase_valid reg_bound phase <= 6
+inv proxy_idx_bounded reg_bound proxy_idx <= 2
+inv offline_never_fetches expr offline == 0 || phase != 2
+inv verify_requires_valid_prefix expr phase != 4 || prefix_ok == 1
+inv commit_requires_full_verify expr phase != 6 || (prefix_ok == 1 && h1_ok == 1 && cycle_tainted == 0 && integrity_err == 0 && exit_code == 0)
+inv integrity_never_falls_back expr integrity_err == 0 || (phase == 5 && exit_code == 5)
+inv cycle_forces_exit3 expr cycle_tainted == 0 || (phase == 5 && exit_code == 3)
+inv reject_has_valid_exit expr phase != 5 || (exit_code == 3 || exit_code == 4 || exit_code == 5)
+inv non_reject_zero_exit expr phase == 5 || exit_code == 0
+inv idle_clean_transients expr phase != 0 || (offline == 0 && frozen == 0 && active_slot == 0 && req_ver == 1 && proxy_idx == 0 && prefix_ok == 0 && h1_ok == 0 && cycle_tainted == 0 && integrity_err == 0 && exit_code == 0 && s0_served == 0 && s1_served == 0)
+
+// 1. Start resolving `(slot, ver)` under `(--offline, --frozen)`.
+//    Slot 0 is pinned `std` (single compiler-pinned version `1`); slot 1 is a remote module (`ver` in `1..2`).
+tx START_RESOLVE (slot:0..1, ver:1..2, is_offline:0..1, is_frozen:0..1) effects(state)
+  guard phase == 0
+  guard slot == 1 || ver == 1
+  active_slot = slot
+  req_ver = ver
+  offline = is_offline
+  frozen = is_frozen
+  proxy_idx = 0
+  prefix_ok = 0
+  h1_ok = 0
+  cycle_tainted = 0
+  integrity_err = 0
+  exit_code = 0
+  phase = 1
+end
+
+// 2. Warm verified cache hit for slot 0 (`std`) — zero network, preserves lock monotonicity & --frozen.
+tx CACHE_HIT_SLOT0 () effects(state)
+  guard phase == 1 && active_slot == 0
+  guard c0_present == 1 && c0_verified == 1 && c0_src_ok == 1 && c0_ver >= req_ver
+  guard frozen == 0 || (l0_ok == 1 && l0_ver >= req_ver)
+  guard l0_ok == 1 || (lock_cnt < 2 && locked_ever < 2)
+  was_locked = l0_ok
+  new_ver = if l0_ok == 1 && l0_ver > c0_ver then l0_ver else c0_ver end
+  l0_ok = 1
+  l0_ver = new_ver
+  l0_acyclic = 1
+  lock_cnt = if was_locked == 0 then lock_cnt + 1 else lock_cnt end
+  locked_ever = if was_locked == 0 then locked_ever + 1 else locked_ever end
+  ver_hi_0 = if new_ver > ver_hi_0 then new_ver else ver_hi_0 end
+  s0_served = 1
+  prefix_ok = 1
+  h1_ok = 1
+  phase = 6
+end
+
+// 3. Warm verified cache hit for slot 1 (remote module) — zero network, preserves lock monotonicity & --frozen.
+tx CACHE_HIT_SLOT1 () effects(state)
+  guard phase == 1 && active_slot == 1
+  guard c1_present == 1 && c1_verified == 1 && c1_src_ok == 1 && c1_ver >= req_ver
+  guard frozen == 0 || (l1_ok == 1 && l1_ver >= req_ver)
+  guard l1_ok == 1 || (lock_cnt < 2 && locked_ever < 2)
+  was_locked = l1_ok
+  new_ver = if l1_ok == 1 && l1_ver > c1_ver then l1_ver else c1_ver end
+  l1_ok = 1
+  l1_ver = new_ver
+  l1_acyclic = 1
+  lock_cnt = if was_locked == 0 then lock_cnt + 1 else lock_cnt end
+  locked_ever = if was_locked == 0 then locked_ever + 1 else locked_ever end
+  ver_hi_1 = if new_ver > ver_hi_1 then new_ver else ver_hi_1 end
+  s1_served = 1
+  prefix_ok = 1
+  h1_ok = 1
+  phase = 6
+end
+
+// 4. Tampered cache entry detected during resolve -> fail closed with exit 5 (`PKG_EXIT_INTEGRITY`).
+tx CACHE_TAMPER_REJECT () effects(state)
+  guard phase == 1
+  guard (active_slot == 0 && c0_present == 1 && c0_verified == 0) || (active_slot == 1 && c1_present == 1 && c1_verified == 0)
+  integrity_err = 1
+  exit_code = 5
+  phase = 5
+end
+
+// 5. Cold cache (or older version) in `--offline` mode -> fail closed with exit 4 (`ultra setup` hint).
+tx OFFLINE_CACHE_MISS () effects(state)
+  guard phase == 1 && offline == 1
+  guard (active_slot == 0 && (c0_present == 0 || (c0_verified == 1 && c0_ver < req_ver))) || (active_slot == 1 && (c1_present == 0 || (c1_verified == 1 && c1_ver < req_ver)))
+  exit_code = 4
+  phase = 5
+end
+
+// 6. `--frozen` lockfile drift on warm cache hit -> fail closed with exit 5.
+tx FROZEN_WARM_DRIFT () effects(state)
+  guard phase == 1 && frozen == 1
+  guard (active_slot == 0 && c0_present == 1 && c0_verified == 1 && c0_ver >= req_ver && (l0_ok == 0 || l0_ver < req_ver)) || (active_slot == 1 && c1_present == 1 && c1_verified == 1 && c1_ver >= req_ver && (l1_ok == 0 || l1_ver < req_ver))
+  integrity_err = 1
+  exit_code = 5
+  phase = 5
+end
+
+// 7. 3-color DFS detects dependency cycle during resolve or verify -> fail closed exit 3, never commits.
+tx DFS_CYCLE_REJECT () effects(state)
+  guard phase == 1 || phase == 4
+  cycle_tainted = 1
+  exit_code = 3
+  phase = 5
+end
+
+// 8. Cache miss / upgrade / online self-heal -> enter proxy fallback chain at `proxy_idx = 0`.
+tx BEGIN_FETCH () effects(state)
+  guard phase == 1 && offline == 0
+  guard (active_slot == 0 && (c0_present == 0 || c0_verified == 0 || c0_ver < req_ver)) || (active_slot == 1 && (c1_present == 0 || c1_verified == 0 || c1_ver < req_ver))
+  proxy_idx = 0
+  phase = 2
+end
+
+// 9. Proxy returns 404/410/5xx/transport error -> advance monotonically to next proxy in `--proxy url1,url2`.
+//    Guarded by `integrity_err == 0`: exit-5 integrity errors NEVER trigger proxy fallback.
+tx PROXY_FALLBACK () effects(state)
+  guard phase == 2 && integrity_err == 0 && proxy_idx < 2
+  proxy_idx += 1
+end
+
+// 10. All proxies in chain exhausted -> fail closed exit 4.
+tx PROXY_EXHAUSTED () effects(state)
+  guard phase == 2 && proxy_idx == 2
+  proxy_idx = 0
+  exit_code = 4
+  phase = 5
+end
+
+// 11. Proxy returned HTTP 200 tarball -> proceed to gzip+USTAR unpack & `${mod}@${ver}/` prefix check.
+tx FETCH_OK_UNPACK () effects(state)
+  guard phase == 2
+  proxy_idx = 0
+  phase = 3
+end
+
+// 12. Unpack verified canonical `${mod}@${ver}/` prefix & tar safety (no traversal/symlink/64MiB bomb).
+tx UNPACK_PREFIX_OK () effects(state)
+  guard phase == 3
+  prefix_ok = 1
+  phase = 4
+end
+
+// 13. Unpack rejected wrong prefix, path traversal, symlink, or 64 MiB tar bomb -> fail closed exit 5.
+tx UNPACK_PREFIX_FAIL () effects(state)
+  guard phase == 3
+  prefix_ok = 0
+  integrity_err = 1
+  exit_code = 5
+  phase = 5
+end
+
+// 14. `h1:` dirhash (or `X-Ultra-Dirhash`) mismatch -> fail closed exit 5, NEVER falls back to next proxy.
+tx VERIFY_H1_MISMATCH () effects(state)
+  guard phase == 4 && prefix_ok == 1
+  h1_ok = 0
+  integrity_err = 1
+  exit_code = 5
+  phase = 5
+end
+
+// 15. `--frozen` drift during verify (lockfile missing or version != requested) -> fail closed exit 5.
+tx VERIFY_FROZEN_DRIFT () effects(state)
+  guard phase == 4 && prefix_ok == 1 && frozen == 1
+  guard (active_slot == 0 && (l0_ok == 0 || l0_ver != req_ver)) || (active_slot == 1 && (l1_ok == 0 || l1_ver != req_ver))
+  integrity_err = 1
+  exit_code = 5
+  phase = 5
+end
+
+// 16. `h1:` verified + `${mod}@${ver}/` prefix clean + cycle-free -> atomic cache install & monotonic lock commit (slot 0).
+tx VERIFY_AND_COMMIT_SLOT0 () effects(state)
+  guard phase == 4 && active_slot == 0 && prefix_ok == 1 && cycle_tainted == 0 && integrity_err == 0
+  guard frozen == 0 || (l0_ok == 1 && l0_ver == req_ver)
+  guard c0_present == 1 || cache_cnt < 2
+  guard l0_ok == 1 || (lock_cnt < 2 && locked_ever < 2)
+  was_cached = c0_present
+  was_locked = l0_ok
+  eff_ver = if l0_ok == 1 && l0_ver > req_ver then l0_ver else req_ver end
+  c0_present = 1
+  c0_verified = 1
+  c0_src_ok = 1
+  c0_ver = if eff_ver > c0_ver then eff_ver else c0_ver end
+  cache_cnt = if was_cached == 0 then cache_cnt + 1 else cache_cnt end
+  l0_ok = 1
+  l0_ver = if eff_ver > l0_ver then eff_ver else l0_ver end
+  l0_acyclic = 1
+  lock_cnt = if was_locked == 0 then lock_cnt + 1 else lock_cnt end
+  locked_ever = if was_locked == 0 then locked_ever + 1 else locked_ever end
+  ver_hi_0 = if l0_ver > ver_hi_0 then l0_ver else ver_hi_0 end
+  s0_served = 1
+  h1_ok = 1
+  phase = 6
+end
+
+// 17. `h1:` verified + `${mod}@${ver}/` prefix clean + cycle-free -> atomic cache install & monotonic lock commit (slot 1).
+tx VERIFY_AND_COMMIT_SLOT1 () effects(state)
+  guard phase == 4 && active_slot == 1 && prefix_ok == 1 && cycle_tainted == 0 && integrity_err == 0
+  guard frozen == 0 || (l1_ok == 1 && l1_ver == req_ver)
+  guard c1_present == 1 || cache_cnt < 2
+  guard l1_ok == 1 || (lock_cnt < 2 && locked_ever < 2)
+  was_cached = c1_present
+  was_locked = l1_ok
+  eff_ver = if l1_ok == 1 && l1_ver > req_ver then l1_ver else req_ver end
+  c1_present = 1
+  c1_verified = 1
+  c1_src_ok = 1
+  c1_ver = if eff_ver > c1_ver then eff_ver else c1_ver end
+  cache_cnt = if was_cached == 0 then cache_cnt + 1 else cache_cnt end
+  l1_ok = 1
+  l1_ver = if eff_ver > l1_ver then eff_ver else l1_ver end
+  l1_acyclic = 1
+  lock_cnt = if was_locked == 0 then lock_cnt + 1 else lock_cnt end
+  locked_ever = if was_locked == 0 then locked_ever + 1 else locked_ever end
+  ver_hi_1 = if l1_ver > ver_hi_1 then l1_ver else ver_hi_1 end
+  s1_served = 1
+  h1_ok = 1
+  phase = 6
+end
+
+// 18. Populate unreferenced verified pinned `std` slot 0 (e.g. `ultra setup` before any project lock).
+tx CACHE_PUT_UNREF_SLOT0 () effects(state)
+  guard phase == 0 && c0_present == 0 && l0_ok == 0 && cache_cnt < 2
+  c0_present = 1
+  c0_verified = 1
+  c0_src_ok = 1
+  c0_ver = 1
+  cache_cnt += 1
+end
+
+// 19. Populate unreferenced verified remote slot 1 (e.g. from another workspace, later eligible for `cache-gc`).
+tx CACHE_PUT_UNREF_SLOT1 (ver:1..2) effects(state)
+  guard phase == 0 && c1_present == 0 && l1_ok == 0 && cache_cnt < 2
+  c1_present = 1
+  c1_verified = 1
+  c1_src_ok = 1
+  c1_ver = ver
+  cache_cnt += 1
+end
+
+// 20. `ultra mod cache-gc` evicts ONLY unpinned (`slot == 1`, never pinned `std` slot 0) & unreferenced (`l1_ok == 0`) cache entries.
+tx CACHE_GC_EVICT () effects(state)
+  guard phase == 0 && c1_present == 1 && l1_ok == 0 && cache_cnt >= 1
+  s1_served = 0
+  c1_present = 0
+  c1_verified = 0
+  c1_src_ok = 0
+  c1_ver = 0
+  cache_cnt -= 1
+end
+
+// 21. External disk tamper invalidates cached slot 0 (`verified -> 0`) while IDLE.
+tx DISK_TAMPER_SLOT0 () effects(state)
+  guard phase == 0 && c0_present == 1 && c0_verified == 1
+  s0_served = 0
+  c0_verified = 0
+end
+
+// 22. External disk tamper invalidates cached slot 1 (`verified -> 0`) while IDLE.
+tx DISK_TAMPER_SLOT1 () effects(state)
+  guard phase == 0 && c1_present == 1 && c1_verified == 1
+  s1_served = 0
+  c1_verified = 0
+end
+
+// 23. Complete request (COMMITTED or REJECTED) and reset transient per-request registers to IDLE.
+tx FINISH_REQUEST () effects(state)
+  guard phase == 5 || phase == 6
+  s0_served = 0
+  s1_served = 0
+  offline = 0
+  frozen = 0
+  active_slot = 0
+  req_ver = 1
+  proxy_idx = 0
+  prefix_ok = 0
+  h1_ok = 0
+  cycle_tainted = 0
+  integrity_err = 0
+  exit_code = 0
+  phase = 0
+end

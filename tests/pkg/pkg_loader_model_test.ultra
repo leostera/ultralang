@@ -1,0 +1,250 @@
+// Exhaustive COI-sliced BFS model-checking tests for RFD0039 T5 pkg loader/cache
+// (`lib/cli/pkg_model.ultra` + relational `tbl`/`rel` companion + 8 adversarial negative mutations).
+//
+// Proves:
+//   1. `lib/cli/pkg_model.ultra` passes exhaustive BFS (`exhaustive:true`, 0 violations, 27 invariants).
+//   2. Relational `tbl` + `rel` encoding (`no_dangling`, `col_implies_no_rel`, `count_eq`, `count_bound`)
+//      passes exhaustive BFS (`exhaustive:true`, 0 violations).
+//   3. All 8 injected protocol bugs (fallback after integrity error, missing `${mod}@${ver}/` prefix gate,
+//      cycle commit, cache-gc evicting locked entry, serving tampered cache, --offline network fetch,
+//      cache entry without verified source, lock monotonicity revert) produce real BFS counterexamples.
+
+use std/checker
+
+fn _pm_replace_once (src:bytes, old_s, new_s) -> bytes effects(read,write,alloc,io,trap)
+  sp = bytes_as_ptr src
+  sl = bytes_len src
+  ol = str_len old_s
+  nl = str_len new_s
+  idx = mem_find sp sl old_s ol
+  assert (idx >= 0)
+  out = bytes_new (sl + nl + 16)
+  bytes_push out sp idx
+  bytes_push out new_s nl
+  bytes_push out (sp + idx + ol) (sl - idx - ol)
+  return out
+end
+
+fn _pm_build_tbl_rel_spec () -> bytes effects(read,write,alloc)
+  s = bytes_new 4096
+  bytes_push s "state PkgLoaderRelational\n"
+  bytes_push s "tbl cache cap 2 (verified, pinned, src_ok, ver)\n"
+  bytes_push s "tbl locked cap 2 (state_ok, ver, cycle_free)\n"
+  bytes_push s "rel lock_refs cap 2 arity 2\n"
+  bytes_push s "rel served_refs cap 2 arity 2\n"
+  bytes_push s "reg phase 0..6 0\n"
+  bytes_push s "reg offline 0..1 0\n"
+  bytes_push s "reg active_slot 0..1 0\n"
+  bytes_push s "reg proxy_idx 0..2 0\n"
+  bytes_push s "reg prefix_ok 0..1 0\n"
+  bytes_push s "reg h1_ok 0..1 0\n"
+  bytes_push s "reg cycle_tainted 0..1 0\n"
+  bytes_push s "reg integrity_err 0..1 0\n"
+  bytes_push s "reg exit_code 0..5 0\n"
+  bytes_push s "reg cache_cnt 0..2 0\n"
+  bytes_push s "reg lock_cnt 0..2 0\n"
+  bytes_push s "reg locked_ever 0..2 0\n"
+  bytes_push s "inv cache_cap count_bound tbl cache <= 2\n"
+  bytes_push s "inv lock_cap count_bound tbl locked <= 2\n"
+  bytes_push s "inv cache_cnt_exact count_eq tbl cache cache_cnt\n"
+  bytes_push s "inv lock_cnt_exact count_eq tbl locked lock_cnt\n"
+  bytes_push s "inv lock_refs_valid_lock no_dangling lock_refs 0 locked\n"
+  bytes_push s "inv lock_refs_valid_cache no_dangling lock_refs 1 cache\n"
+  bytes_push s "inv served_refs_valid_cache no_dangling served_refs 1 cache\n"
+  bytes_push s "inv no_serve_without_verified_src col_implies_no_rel cache src_ok 0 served_refs 1\n"
+  bytes_push s "inv no_serve_when_tampered col_implies_no_rel cache verified 0 served_refs 1\n"
+  bytes_push s "inv no_lock_without_verified_src col_implies_no_rel cache src_ok 0 lock_refs 1\n"
+  bytes_push s "inv no_cycle_tainted_lock col_implies_no_rel locked cycle_free 0 lock_refs 0\n"
+  bytes_push s "inv no_unresolved_lock col_implies_no_rel locked state_ok 0 lock_refs 0\n"
+  bytes_push s "inv lock_monotonic expr lock_cnt >= locked_ever\n"
+  bytes_push s "inv offline_never_fetches expr offline == 0 || phase != 2\n"
+  bytes_push s "inv verify_requires_valid_prefix expr phase != 4 || prefix_ok == 1\n"
+  bytes_push s "inv commit_requires_full_verify expr phase != 6 || (prefix_ok == 1 && h1_ok == 1 && cycle_tainted == 0 && integrity_err == 0 && exit_code == 0)\n"
+  bytes_push s "inv integrity_never_falls_back expr integrity_err == 0 || (phase == 5 && exit_code == 5)\n"
+  bytes_push s "inv cycle_forces_exit3 expr cycle_tainted == 0 || (phase == 5 && exit_code == 3)\n"
+  bytes_push s "tx START_RESOLVE (slot:0..1, is_offline:0..1) effects(state)\n"
+  bytes_push s "  guard phase == 0\n"
+  bytes_push s "  active_slot = slot\n"
+  bytes_push s "  offline = is_offline\n"
+  bytes_push s "  proxy_idx = 0; prefix_ok = 0; h1_ok = 0; cycle_tainted = 0; integrity_err = 0; exit_code = 0\n"
+  bytes_push s "  phase = 1\n"
+  bytes_push s "tx CACHE_HIT_GET () effects(state)\n"
+  bytes_push s "  guard phase == 1 && (tbl_has cache active_slot) && (tbl_get cache active_slot verified) == 1 && (tbl_get cache active_slot src_ok) == 1\n"
+  bytes_push s "  guard (tbl_has locked active_slot) || (lock_cnt < 2 && locked_ever < 2)\n"
+  bytes_push s "  was_l = tbl_has locked active_slot\n"
+  bytes_push s "  tbl_put locked active_slot 1 1 1\n"
+  bytes_push s "  lock_cnt = if was_l == 0 then lock_cnt + 1 else lock_cnt end\n"
+  bytes_push s "  locked_ever = if was_l == 0 then locked_ever + 1 else locked_ever end\n"
+  bytes_push s "  rel_add lock_refs active_slot active_slot\n"
+  bytes_push s "  rel_add served_refs active_slot active_slot\n"
+  bytes_push s "  prefix_ok = 1; h1_ok = 1; phase = 6\n"
+  bytes_push s "tx CACHE_TAMPER_REJECT () effects(state)\n"
+  bytes_push s "  guard phase == 1 && (tbl_has cache active_slot) && (tbl_get cache active_slot verified) == 0\n"
+  bytes_push s "  integrity_err = 1; exit_code = 5; phase = 5\n"
+  bytes_push s "tx OFFLINE_MISS () effects(state)\n"
+  bytes_push s "  guard phase == 1 && offline == 1 && (tbl_has cache active_slot) == 0\n"
+  bytes_push s "  exit_code = 4; phase = 5\n"
+  bytes_push s "tx DFS_CYCLE_REJECT () effects(state)\n"
+  bytes_push s "  guard phase == 1 || phase == 4\n"
+  bytes_push s "  cycle_tainted = 1; exit_code = 3; phase = 5\n"
+  bytes_push s "tx BEGIN_FETCH () effects(state)\n"
+  bytes_push s "  guard phase == 1 && offline == 0 && ((tbl_has cache active_slot) == 0 || (tbl_get cache active_slot verified) == 0)\n"
+  bytes_push s "  proxy_idx = 0; phase = 2\n"
+  bytes_push s "tx PROXY_FALLBACK () effects(state)\n"
+  bytes_push s "  guard phase == 2 && integrity_err == 0 && proxy_idx < 2\n"
+  bytes_push s "  proxy_idx += 1\n"
+  bytes_push s "tx PROXY_EXHAUSTED () effects(state)\n"
+  bytes_push s "  guard phase == 2 && proxy_idx == 2\n"
+  bytes_push s "  proxy_idx = 0; exit_code = 4; phase = 5\n"
+  bytes_push s "tx FETCH_OK_UNPACK () effects(state)\n"
+  bytes_push s "  guard phase == 2\n"
+  bytes_push s "  proxy_idx = 0; phase = 3\n"
+  bytes_push s "tx UNPACK_PREFIX_OK () effects(state)\n"
+  bytes_push s "  guard phase == 3\n"
+  bytes_push s "  prefix_ok = 1; phase = 4\n"
+  bytes_push s "tx UNPACK_PREFIX_FAIL () effects(state)\n"
+  bytes_push s "  guard phase == 3\n"
+  bytes_push s "  prefix_ok = 0; integrity_err = 1; exit_code = 5; phase = 5\n"
+  bytes_push s "tx VERIFY_H1_MISMATCH () effects(state)\n"
+  bytes_push s "  guard phase == 4 && prefix_ok == 1\n"
+  bytes_push s "  h1_ok = 0; integrity_err = 1; exit_code = 5; phase = 5\n"
+  bytes_push s "tx VERIFY_AND_COMMIT () effects(state)\n"
+  bytes_push s "  guard phase == 4 && prefix_ok == 1 && cycle_tainted == 0 && integrity_err == 0\n"
+  bytes_push s "  guard (tbl_has cache active_slot) || cache_cnt < 2\n"
+  bytes_push s "  guard (tbl_has locked active_slot) || (lock_cnt < 2 && locked_ever < 2)\n"
+  bytes_push s "  was_c = tbl_has cache active_slot\n"
+  bytes_push s "  was_l = tbl_has locked active_slot\n"
+  bytes_push s "  pin = if active_slot == 0 then 1 else 0 end\n"
+  bytes_push s "  tbl_put cache active_slot 1 pin 1 1\n"
+  bytes_push s "  cache_cnt = if was_c == 0 then cache_cnt + 1 else cache_cnt end\n"
+  bytes_push s "  tbl_put locked active_slot 1 1 1\n"
+  bytes_push s "  lock_cnt = if was_l == 0 then lock_cnt + 1 else lock_cnt end\n"
+  bytes_push s "  locked_ever = if was_l == 0 then locked_ever + 1 else locked_ever end\n"
+  bytes_push s "  rel_add lock_refs active_slot active_slot\n"
+  bytes_push s "  rel_add served_refs active_slot active_slot\n"
+  bytes_push s "  h1_ok = 1; phase = 6\n"
+  bytes_push s "tx CACHE_PUT_UNREF (slot:0..1) effects(state)\n"
+  bytes_push s "  guard phase == 0 && (tbl_has cache slot) == 0 && (tbl_has locked slot) == 0 && cache_cnt < 2\n"
+  bytes_push s "  pin = if slot == 0 then 1 else 0 end\n"
+  bytes_push s "  tbl_put cache slot 1 pin 1 1\n"
+  bytes_push s "  cache_cnt += 1\n"
+  bytes_push s "tx CACHE_GC_EVICT () effects(state)\n"
+  bytes_push s "  guard phase == 0 && (tbl_has cache 1) && (tbl_get cache 1 pinned) == 0 && (rel_has lock_refs 1 1) == 0 && cache_cnt >= 1\n"
+  bytes_push s "  rel_del_where served_refs 1 1\n"
+  bytes_push s "  tbl_del cache 1\n"
+  bytes_push s "  cache_cnt -= 1\n"
+  bytes_push s "tx DISK_TAMPER (slot:0..1) effects(state)\n"
+  bytes_push s "  guard phase == 0 && (tbl_has cache slot) && (tbl_get cache slot verified) == 1\n"
+  bytes_push s "  rel_del_where served_refs 1 slot\n"
+  bytes_push s "  tbl_set cache slot verified 0\n"
+  bytes_push s "tx FINISH_REQUEST () effects(state)\n"
+  bytes_push s "  guard phase == 5 || phase == 6\n"
+  bytes_push s "  rel_del_where served_refs 1 active_slot\n"
+  bytes_push s "  offline = 0; active_slot = 0; proxy_idx = 0; prefix_ok = 0; h1_ok = 0; cycle_tainted = 0; integrity_err = 0; exit_code = 0\n"
+  bytes_push s "  phase = 0\n"
+  return s
+end
+
+test pkg_model_file_exhaustive_and_clean
+  src:bytes = file_read "lib/cli/pkg_model.ultra" 23
+  assert (src != 0)
+  ch:UltraChecker = checker_parse (bytes_as_ptr src) (bytes_len src)
+  assert_eq (checker_run ch 4096) 1
+  assert_eq (checker_ok ch) 1
+  assert_eq (checker_exhaustive ch) 1
+  assert_eq (checker_inv_count ch) 27
+  assert_eq (checker_tx_count ch) 23
+  assert ((checker_states ch) > 10000)
+  assert ((checker_transitions ch) > 10000)
+end
+
+test pkg_model_relational_tbl_rel_exhaustive
+  spec = _pm_build_tbl_rel_spec
+  ch:UltraChecker = checker_parse (bytes_as_ptr spec) (bytes_len spec)
+  assert_eq (checker_run ch 4096) 1
+  assert_eq (checker_ok ch) 1
+  assert_eq (checker_exhaustive ch) 1
+  assert_eq (checker_tbl_count ch) 2
+  assert_eq (checker_rel_count ch) 2
+  assert_eq (checker_inv_count ch) 18
+  assert ((checker_states ch) > 500)
+end
+
+test pkg_model_negative_mutations_all_caught
+  src:bytes = file_read "lib/cli/pkg_model.ultra" 23
+  assert (src != 0)
+  rel_spec = _pm_build_tbl_rel_spec
+  viol = bytes_new 64
+
+  // Mutation 1: allow h1 integrity mismatch to fall back to proxy fetch (phase = 2) instead of fail-closed exit 5
+  m1 = _pm_replace_once src "tx VERIFY_H1_MISMATCH () effects(state)\n  guard phase == 4 && prefix_ok == 1\n  h1_ok = 0\n  integrity_err = 1\n  exit_code = 5\n  phase = 5\nend" "tx VERIFY_H1_MISMATCH () effects(state)\n  guard phase == 4 && prefix_ok == 1\n  h1_ok = 0\n  integrity_err = 1\n  exit_code = 0\n  phase = 2\nend"
+  ch1:UltraChecker = checker_parse (bytes_as_ptr m1) (bytes_len m1)
+  assert_eq (checker_run ch1 4096) 0
+  assert_eq (checker_ok ch1) 0
+  bytes_clear viol
+  checker_violated_inv ch1 viol
+  assert (str_eq (bytes_as_ptr viol) (bytes_len viol) "integrity_never_falls_back")
+
+  // Mutation 2: skip `${mod}@${ver}/` prefix gate before entering VERIFYING
+  m2 = _pm_replace_once src "tx UNPACK_PREFIX_OK () effects(state)\n  guard phase == 3\n  prefix_ok = 1\n  phase = 4\nend" "tx UNPACK_PREFIX_OK () effects(state)\n  guard phase == 3\n  prefix_ok = 0\n  phase = 4\nend"
+  ch2:UltraChecker = checker_parse (bytes_as_ptr m2) (bytes_len m2)
+  assert_eq (checker_run ch2 4096) 0
+  assert_eq (checker_ok ch2) 0
+  bytes_clear viol
+  checker_violated_inv ch2 viol
+  assert (str_eq (bytes_as_ptr viol) (bytes_len viol) "verify_requires_valid_prefix")
+
+  // Mutation 3: commit a cycle-tainted resolution instead of rejecting with exit 3
+  m3 = _pm_replace_once src "tx DFS_CYCLE_REJECT () effects(state)\n  guard phase == 1 || phase == 4\n  cycle_tainted = 1\n  exit_code = 3\n  phase = 5\nend" "tx DFS_CYCLE_REJECT () effects(state)\n  guard phase == 1 || phase == 4\n  cycle_tainted = 1\n  exit_code = 0\n  phase = 6\nend"
+  ch3:UltraChecker = checker_parse (bytes_as_ptr m3) (bytes_len m3)
+  assert_eq (checker_run ch3 4096) 0
+  assert_eq (checker_ok ch3) 0
+  bytes_clear viol
+  checker_violated_inv ch3 viol
+  assert ((str_eq (bytes_as_ptr viol) (bytes_len viol) "cycle_forces_exit3") || (str_eq (bytes_as_ptr viol) (bytes_len viol) "commit_requires_full_verify"))
+
+  // Mutation 4: cache-gc evicts a locked entry (dangling `lock_refs` caught by relational `no_dangling`!)
+  m4 = _pm_replace_once rel_spec "guard phase == 0 && (tbl_has cache 1) && (tbl_get cache 1 pinned) == 0 && (rel_has lock_refs 1 1) == 0 && cache_cnt >= 1" "guard phase == 0 && (tbl_has cache 1) && (tbl_get cache 1 pinned) == 0 && cache_cnt >= 1"
+  ch4:UltraChecker = checker_parse (bytes_as_ptr m4) (bytes_len m4)
+  assert_eq (checker_run ch4 4096) 0
+  assert_eq (checker_ok ch4) 0
+  bytes_clear viol
+  checker_violated_inv ch4 viol
+  assert (str_eq (bytes_as_ptr viol) (bytes_len viol) "lock_refs_valid_cache")
+
+  // Mutation 5: serve a disk-tampered (`verified == 0`) cache entry (caught by relational `col_implies_no_rel`!)
+  m5 = _pm_replace_once rel_spec "guard phase == 1 && (tbl_has cache active_slot) && (tbl_get cache active_slot verified) == 1 && (tbl_get cache active_slot src_ok) == 1" "guard phase == 1 && (tbl_has cache active_slot) && (tbl_get cache active_slot src_ok) == 1"
+  ch5:UltraChecker = checker_parse (bytes_as_ptr m5) (bytes_len m5)
+  assert_eq (checker_run ch5 4096) 0
+  assert_eq (checker_ok ch5) 0
+  bytes_clear viol
+  checker_violated_inv ch5 viol
+  assert (str_eq (bytes_as_ptr viol) (bytes_len viol) "no_serve_when_tampered")
+
+  // Mutation 6: `--offline` mode allowed to enter `FETCHING` (phase 2)
+  m6 = _pm_replace_once src "guard phase == 1 && offline == 0" "guard phase == 1"
+  ch6:UltraChecker = checker_parse (bytes_as_ptr m6) (bytes_len m6)
+  assert_eq (checker_run ch6 4096) 0
+  assert_eq (checker_ok ch6) 0
+  bytes_clear viol
+  checker_violated_inv ch6 viol
+  assert (str_eq (bytes_as_ptr viol) (bytes_len viol) "offline_never_fetches")
+
+  // Mutation 7: insert a cached entry without verified provenance (`src_ok = 0`)
+  m7 = _pm_replace_once src "tx CACHE_PUT_UNREF_SLOT1 (ver:1..2) effects(state)\n  guard phase == 0 && c1_present == 0 && l1_ok == 0 && cache_cnt < 2\n  c1_present = 1\n  c1_verified = 1\n  c1_src_ok = 1" "tx CACHE_PUT_UNREF_SLOT1 (ver:1..2) effects(state)\n  guard phase == 0 && c1_present == 0 && l1_ok == 0 && cache_cnt < 2\n  c1_present = 1\n  c1_verified = 1\n  c1_src_ok = 0"
+  ch7:UltraChecker = checker_parse (bytes_as_ptr m7) (bytes_len m7)
+  assert_eq (checker_run ch7 4096) 0
+  assert_eq (checker_ok ch7) 0
+  bytes_clear viol
+  checker_violated_inv ch7 viol
+  assert (str_eq (bytes_as_ptr viol) (bytes_len viol) "c1_no_unverified_src")
+
+  // Mutation 8: revert a committed `RESOLVED_OK` locked entry (violating lock monotonicity!)
+  m8 = _pm_replace_once src "tx CACHE_GC_EVICT () effects(state)\n  guard phase == 0 && c1_present == 1 && l1_ok == 0 && cache_cnt >= 1\n  s1_served = 0\n  c1_present = 0\n  c1_verified = 0\n  c1_src_ok = 0\n  c1_ver = 0\n  cache_cnt -= 1\nend" "tx CACHE_GC_EVICT () effects(state)\n  guard phase == 0 && c1_present == 1 && l1_ok == 1 && cache_cnt >= 1 && lock_cnt >= 1\n  s1_served = 0\n  c1_present = 0\n  c1_verified = 0\n  c1_src_ok = 0\n  c1_ver = 0\n  l1_ok = 0\n  l1_ver = 0\n  l1_acyclic = 0\n  cache_cnt -= 1\n  lock_cnt -= 1\nend"
+  ch8:UltraChecker = checker_parse (bytes_as_ptr m8) (bytes_len m8)
+  assert_eq (checker_run ch8 4096) 0
+  assert_eq (checker_ok ch8) 0
+  bytes_clear viol
+  checker_violated_inv ch8 viol
+  assert ((str_eq (bytes_as_ptr viol) (bytes_len viol) "lock_monotonic") || (str_eq (bytes_as_ptr viol) (bytes_len viol) "lock1_never_drops_ver"))
+end
