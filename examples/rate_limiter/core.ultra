@@ -1,191 +1,100 @@
-// Token-bucket core for examples/rate_limiter (Agent C).
-// Pure refill math, checked transactions, and heap-keyed IO API.
+// Millitoken-precision token bucket engine and command dispatcher.
 
-// ---------- Pure refill math (Cranelift-native) ----------
+use fmt
+use ./schema
 
-fn rl_refill_tokens (tokens_m:i64, burst_m:i64, rate_m:i64, dt_ms:i64) -> i64 effects(pure)
-d0 = max dt_ms 0
-dt = min d0 3600000
-add_m = mul dt rate_m
-refill = div add_m 1000
-sum = add tokens_m refill
-out = min burst_m sum
-out
+fn rl_new () -> RateLimiterState effects(read,write,alloc,trap)
+  st = alloc RateLimiterState
+  st.idx_map = map_new 256
+  st.keys = vec_new 128
+  st.caps = vec_new 128
+  st.rates = vec_new 128
+  st.mtoks = vec_new 128
+  st.last_ms = vec_new 128
+  st.alive = vec_new 128
+  st.bucket_count = 0
+  st.allowed_total = 0
+  st.denied_total = 0
+  return st
+end
 
-// ---------- Checked transactions ----------
+fn _rl_refill (st: RateLimiterState, slot: i64, now_ms: i64) -> i64 effects(read,write,trap)
+  prev = st.last_ms[slot]
+  if now_ms > prev
+    dt = now_ms - prev
+    // rate tokens/sec * dt ms == rate * dt millitokens
+    cap_m = st.caps[slot] * 1000
+    cur = st.mtoks[slot] + dt * st.rates[slot]
+    st.mtoks[slot] = if cur > cap_m then cap_m else cur end
+    st.last_ms[slot] = now_ms
+  end
+  return st.mtoks[slot] / 1000
+end
 
-tx RL_TICK () effects(state)
-t = reg_get tick
-t1 = add t 1
-t2 = min t1 1000000000
-reg_set tick t2
-
-tx RL_STOP () effects(state)
-reg_set running 0
-
-tx RL_UPSERT_BUCKET (slot:0..127, kptr:i64, klen:0..256, tokens_m:0..100000000, burst_m:1000..100000000, rate_m:1..100000000, now_ms:i64) effects(state)
-tok = min tokens_m burst_m
-tbl_put buckets slot kptr klen tok burst_m rate_m now_ms
-bc = tbl_count buckets
-reg_set bucket_count bc
-
-tx RL_DEL_BUCKET (slot:0..127) effects(state)
-tbl_del buckets slot
-bc = tbl_count buckets
-reg_set bucket_count bc
-
-tx RL_RECORD_ALLOW () effects(state)
-a = reg_get allowed_total
-a1 = add a 1
-a2 = min a1 100000000
-reg_set allowed_total a2
-
-tx RL_RECORD_DENY () effects(state)
-d = reg_get denied_total
-d1 = add d 1
-d2 = min d1 100000000
-reg_set denied_total d2
-
-// ---------- Private IO helpers ----------
-
-fn rl_bytes_eq (a, alen, b, blen) -> i64 effects(read)
-res = 0
-le = eq alen blen
-if le
-  z = eq alen 0
-  if z
-    set res 1
+fn rl_create (st: RateLimiterState, key: bytes, cap: i64, rate: i64, now_ms: i64) -> i64 effects(read,write,alloc,state,trap)
+  if cap <= 0 || rate <= 0; return -1; end
+  slot = map_get_i64 st.idx_map (bytes_ptr key) key.len -1
+  if slot >= 0
+    st.caps[slot] = cap
+    st.rates[slot] = rate
+    st.mtoks[slot] = cap * 1000
+    st.last_ms[slot] = now_ms
+    if st.alive[slot] == 0
+      st.alive[slot] = 1
+      st.bucket_count += 1
+    end
   else
-    cmp = c_memcmp a b alen
-    c0 = eq cmp 0
-    if c0
-      set res 1
-    end
+    if st.bucket_count >= RL_MAX_BUCKETS; return -2; end
+    slot = st.keys.len
+    vec_push st.keys key
+    vec_push st.caps cap
+    vec_push st.rates rate
+    vec_push st.mtoks (cap * 1000)
+    vec_push st.last_ms now_ms
+    vec_push st.alive 1
+    map_set_i64 st.idx_map (bytes_ptr key) key.len slot
+    st.bucket_count += 1
   end
+  RL_MUTATE 1
+  return slot
 end
-res
 
-fn rl_find_free_slot () -> i64 effects(read,write,alloc,io,state,trap)
-free = -1
-for_range s 0 128
-  unset = eq free -1
-  if unset
-    has = tbl_has buckets s
-    if not has
-      set free s
-      break
-    end
+// Returns >=0 remaining whole tokens if ALLOWED, or -(remaining + 1) if DENIED, or -999999 if missing.
+fn rl_check (st: RateLimiterState, key: bytes, cost: i64, now_ms: i64) -> i64 effects(read,write,state,trap)
+  slot = map_get_i64 st.idx_map (bytes_ptr key) key.len -1
+  if slot < 0 || st.alive[slot] == 0; return -999999; end
+  rem = _rl_refill st slot now_ms
+  need = cost * 1000
+  if st.mtoks[slot] >= need
+    st.mtoks[slot] -= need
+    st.allowed_total += 1
+    return st.mtoks[slot] / 1000
   end
+  st.denied_total += 1
+  RL_RECORD_DENY
+  return 0 - (rem + 1)
 end
-free
 
-// ---------- High-level IO API ----------
-
-fn rl_now_ms () -> i64 effects(read,write,alloc,io,trap)
-tv = buf_alloc 16
-c_gettimeofday tv 0
-sec = buf_get_i64 tv 0
-usec = buf_get_u32 tv 8
-ms = mul sec 1000
-ums = divz usec 1000
-res = add ms ums
-res
-
-fn rl_find_bucket (kptr, klen) -> i64 effects(read,write,alloc,io,state,trap)
-kl = min (max klen 0) 256
-found = -1
-for_tbl buckets slot
-  unset = eq found -1
-  if unset
-    ekl = tbl_get buckets slot klen
-    klm = eq ekl kl
-    if klm
-      ekp = tbl_get buckets slot kptr
-      same = call rl_bytes_eq ekp kl kptr kl
-      if same
-        set found slot
-      end
-    end
-  end
+fn rl_peek (st: RateLimiterState, key: bytes, now_ms: i64) -> i64 effects(read,write,trap)
+  slot = map_get_i64 st.idx_map (bytes_ptr key) key.len -1
+  if slot < 0 || st.alive[slot] == 0; return -1; end
+  return _rl_refill st slot now_ms
 end
-found
 
-fn rl_configure (kptr, klen, burst_tokens, rate_per_sec) -> i64 effects(read,write,alloc,trap)
-kl = min (max klen 0) 256
-bm0 = mul burst_tokens 1000
-bm = min (max bm0 1000) 100000000
-rm0 = mul rate_per_sec 1000
-rm = min (max rm0 1) 100000000
-slot = call rl_find_bucket kptr kl
-res = slot
-ok = ge slot 0
-if ok
-  ekp = tbl_get buckets slot kptr
-  now = call rl_now_ms
-  step RL_UPSERT_BUCKET slot ekp kl bm bm rm now
-else
-  free = call rl_find_free_slot
-  freok = ge free 0
-  if freok
-    n = max kl 1
-    kdup = c_malloc n
-    gt0 = gt kl 0
-    if gt0
-      c_memcpy kdup kptr kl
-    end
-    now = call rl_now_ms
-    step RL_UPSERT_BUCKET free kdup kl bm bm rm now
-    set res free
-  end
+fn rl_reset (st: RateLimiterState, key: bytes, now_ms: i64) -> i64 effects(read,write,trap)
+  slot = map_get_i64 st.idx_map (bytes_ptr key) key.len -1
+  if slot < 0 || st.alive[slot] == 0; return 0; end
+  st.mtoks[slot] = st.caps[slot] * 1000
+  st.last_ms[slot] = now_ms
+  return 1
 end
-res
 
-fn rl_check (kptr, klen, cost_tokens, out_rem_ptr) -> i64 effects(read,write,alloc,trap)
-slot = call rl_find_bucket kptr klen
-have = ge slot 0
-if not have
-  slot = call rl_configure kptr klen 10 5
+fn rl_delete (st: RateLimiterState, key: bytes) -> i64 effects(read,write,alloc,state,trap)
+  slot = map_get_i64 st.idx_map (bytes_ptr key) key.len -1
+  if slot < 0 || st.alive[slot] == 0; return 0; end
+  st.alive[slot] = 0
+  map_del st.idx_map (bytes_ptr key) key.len
+  if st.bucket_count > 0; st.bucket_count -= 1; end
+  RL_MUTATE (if st.bucket_count > 0 then 1 else 0 end)
+  return 1
 end
-res = 0
-valid = ge slot 0
-if valid
-  ekp = tbl_get buckets slot kptr
-  ekl = tbl_get buckets slot klen
-  tok = tbl_get buckets slot tokens_m
-  burst = tbl_get buckets slot burst_m
-  rate = tbl_get buckets slot rate_m
-  last = tbl_get buckets slot last_ms
-  now = call rl_now_ms
-  dt = sub now last
-  refilled = call rl_refill_tokens tok burst rate dt
-  ct = min (max cost_tokens 0) 100000000
-  cost_m = mul ct 1000
-  enough = ge refilled cost_m
-  if enough
-    rem_m = sub refilled cost_m
-    step RL_UPSERT_BUCKET slot ekp ekl rem_m burst rate now
-    step RL_RECORD_ALLOW
-    whole = divz rem_m 1000
-    ptr_write_i64 out_rem_ptr 0 whole
-    set res 1
-  else
-    step RL_UPSERT_BUCKET slot ekp ekl refilled burst rate now
-    step RL_RECORD_DENY
-    whole = divz refilled 1000
-    ptr_write_i64 out_rem_ptr 0 whole
-    set res 0
-  end
-end
-res
-
-fn rl_reset (kptr, klen) -> i64 effects(read,write,alloc,trap)
-slot = call rl_find_bucket kptr klen
-res = 0
-ok = ge slot 0
-if ok
-  ekp = tbl_get buckets slot kptr
-  c_free ekp
-  step RL_DEL_BUCKET slot
-  set res 1
-end
-res

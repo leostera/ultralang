@@ -1,404 +1,143 @@
-// Life Studio simulation core, transactions, and input handling (Agent A).
-// 80x60 toroidal grid = 4800 bytes. Cell values: 0=dead, 1=alive, 2=dying.
+// Double-buffered toroidal 4-rule cellular automaton engine (`ptr u8`).
 
-// ---------------------------------------------------------------------------
-// Pure Cranelift-native compute routines (no externs, regs, or tx inside).
-// ---------------------------------------------------------------------------
-fn ca_step_native (src: ptr u8, dst: ptr u8, rule_id) -> i64 effects(read,write,state,trap)
+use ./schema
+
+fn life_new () -> LifeGrid effects(read,write,alloc,trap)
+  g = alloc LifeGrid
+  g.w = LIFE_W
+  g.h = LIFE_H
+  g.buf_a = bytes_new LIFE_CELLS
+  g.buf_b = bytes_new LIFE_CELLS
+  for _ in 0..LIFE_CELLS
+    bytes_push_u8 g.buf_a 0
+    bytes_push_u8 g.buf_b 0
+  end
+  g.active = 0
+  g.gen = 0
+  g.pop = 0
+  g.rule_id = RULE_CONWAY
+  g.paused = 0
+  g.preset_id = PRESET_GLIDER
+  return g
+end
+
+fn life_cur_buf (g: LifeGrid) -> bytes effects(read)
+  return if g.active == 0 then g.buf_a else g.buf_b end
+end
+
+fn life_clear (g: LifeGrid) -> i64 effects(read,write,state,trap)
+  mem_set (bytes_ptr g.buf_a) 0 LIFE_CELLS
+  mem_set (bytes_ptr g.buf_b) 0 LIFE_CELLS
+  g.gen = 0
+  g.pop = 0
+  LIFE_CLEAR
+  return 0
+end
+
+fn life_set_cell (g: LifeGrid, x: i64, y: i64, v: i64) -> i64 effects(read,write,trap)
+  if x < 0 || x >= g.w || y < 0 || y >= g.h; return 0; end
+  b = life_cur_buf g
+  idx = y * g.w + x
+  old = b[idx]
+  nv = if v != 0 then 1 else 0 end
+  b[idx] = nv
+  if old == 0 && nv == 1; g.pop += 1; end
+  if old == 1 && nv == 0; g.pop -= 1; end
+  return 0
+end
+
+fn life_get_cell (g: LifeGrid, x: i64, y: i64) -> i64 effects(read,trap)
+  if x < 0 || x >= g.w || y < 0 || y >= g.h; return 0; end
+  b = life_cur_buf g
+  return b[y * g.w + x]
+end
+
+fn life_rule_next (rule_id: i64, alive: i64, n: i64) -> i64 effects(pure)
+  if rule_id == RULE_CONWAY
+    if alive != 0; return if n == 2 || n == 3 then 1 else 0 end; end
+    return if n == 3 then 1 else 0 end
+  elif rule_id == RULE_HIGHLIFE
+    if alive != 0; return if n == 2 || n == 3 then 1 else 0 end; end
+    return if n == 3 || n == 6 then 1 else 0 end
+  elif rule_id == RULE_SEEDS
+    if alive != 0; return 0; end
+    return if n == 2 then 1 else 0 end
+  end
+  // Day & Night: B3678 / S34678
+  if alive != 0
+    return if n == 3 || n == 4 || n == 6 || n == 7 || n == 8 then 1 else 0 end
+  end
+  return if n == 3 || n == 6 || n == 7 || n == 8 then 1 else 0 end
+end
+
+fn life_step (g: LifeGrid) -> i64 effects(read,write,state,trap)
+  w = g.w
+  h = g.h
+  src = bytes_as_ptr (if g.active == 0 then g.buf_a else g.buf_b end)
+  dst = bytes_as_ptr (if g.active == 0 then g.buf_b else g.buf_a end)
+  rule = g.rule_id
   pop = 0
-  for_range y 0 60
-    ym1 = sub y 1
-    yzero = eq y 0
-    ym = sel yzero 59 ym1
-    yp1 = add y 1
-    ylast = eq y 59
-    yp = sel ylast 0 yp1
-    row_m = mul ym 80
-    row_0 = mul y 80
-    row_p = mul yp 80
-    for_range x 0 80
-      xm1 = sub x 1
-      xzero = eq x 0
-      xm = sel xzero 79 xm1
-      xp1 = add x 1
-      xlast = eq x 79
-      xp = sel xlast 0 xp1
-
-      vtl = src[row_m + xm]
-      vtc = src[row_m + x]
-      vtr = src[row_m + xp]
-      vml = src[row_0 + xm]
-      vmr = src[row_0 + xp]
-      vbl = src[row_p + xm]
-      vbc = src[row_p + x]
-      vbr = src[row_p + xp]
-
-      atl = eq vtl 1
-      atc = eq vtc 1
-      atr = eq vtr 1
-      aml = eq vml 1
-      amr = eq vmr 1
-      abl = eq vbl 1
-      abc = eq vbc 1
-      abr = eq vbr 1
-
-      n0 = add atl atc
-      n1 = add atr aml
-      n2 = add amr abl
-      n3 = add abc abr
-      n4 = add n0 n1
-      n5 = add n2 n3
-      n = add n4 n5
-
-      cur = src[row_0 + x]
-      nv = 0
-
-      if eq rule_id 2
-        // Brian's Brain: 1 -> 2 -> 0; dead with exactly 2 live neighbors -> 1.
-        if eq cur 1
-          set nv 2
-        elif eq cur 2
-          set nv 0
-        else
-          born2 = eq n 2
-          set nv (sel born2 1 0)
-        end
-      elif eq rule_id 0
-        // Conway B3/S23.
-        alive = eq cur 1
-        s2 = eq n 2
-        s3 = eq n 3
-        surv = or s2 s3
-        keep = and alive surv
-        b3 = eq n 3
-        new = or keep b3
-        set nv (sel new 1 0)
-      elif eq rule_id 1
-        // HighLife B36/S23.
-        alive = eq cur 1
-        s2 = eq n 2
-        s3 = eq n 3
-        surv = or s2 s3
-        keep = and alive surv
-        b3 = eq n 3
-        b6 = eq n 6
-        born = or b3 b6
-        new = or keep born
-        set nv (sel new 1 0)
-      else
-        // Day & Night B3678/S34678.
-        alive = eq cur 1
-        s3 = eq n 3
-        s4 = eq n 4
-        s6 = eq n 6
-        s7 = eq n 7
-        s8 = eq n 8
-        sa = or s3 s4
-        sb = or s6 s7
-        sc = or sa sb
-        surv = or sc s8
-        b3 = eq n 3
-        b6 = eq n 6
-        b7 = eq n 7
-        b8 = eq n 8
-        ba = or b3 b6
-        bb = or b7 b8
-        born = or ba bb
-        keep = and alive surv
-        new = or keep born
-        set nv (sel new 1 0)
-      end
-
+  for y in 0..h
+    ym = if y == 0 then h - 1 else y - 1 end
+    yp = if y + 1 == h then 0 else y + 1 end
+    row_m = ym * w
+    row_0 = y * w
+    row_p = yp * w
+    for x in 0..w
+      xm = if x == 0 then w - 1 else x - 1 end
+      xp = if x + 1 == w then 0 else x + 1 end
+      nb = src[row_m + xm] + src[row_m + x] + src[row_m + xp]
+      nb += src[row_0 + xm] + src[row_0 + xp]
+      nb += src[row_p + xm] + src[row_p + x] + src[row_p + xp]
+      nv = life_rule_next rule src[row_0 + x] nb
       dst[row_0 + x] = nv
-      is_alive = eq nv 1
-      set pop (add pop is_alive)
+      pop += nv
     end
   end
-  id pop
+  g.active = 1 - g.active
+  g.gen += 1
+  g.pop = pop
+  LIFE_SWAP (if pop > 0 then 1 else 0 end)
+  return pop
+end
 
-fn ca_clear_native (buf: ptr u8) -> i64 effects(read,write,state,trap)
-  for_range i 0 4800
-    buf[i] = 0
-  end
-  id 0
-
-// Gosper Glider Gun top-left at (4, 10); base offset = 10*80 + 4 = 804.
-fn ca_seed_glider_gun (buf: ptr u8) -> i64 effects(read,write,state,trap)
-  buf[828] = 1
-  buf[906] = 1
-  buf[908] = 1
-  buf[977] = 1
-  buf[978] = 1
-  buf[986] = 1
-  buf[988] = 1
-  buf[998] = 1
-  buf[999] = 1
-  buf[1056] = 1
-  buf[1060] = 1
-  buf[1078] = 1
-  buf[1079] = 1
-  buf[1124] = 1
-  buf[1125] = 1
-  buf[1134] = 1
-  buf[1135] = 1
-  buf[1141] = 1
-  buf[1142] = 1
-  buf[1204] = 1
-  buf[1205] = 1
-  buf[1214] = 1
-  buf[1215] = 1
-  buf[1219] = 1
-  buf[1221] = 1
-  buf[1222] = 1
-  buf[1224] = 1
-  buf[1225] = 1
-  buf[1294] = 1
-  buf[1295] = 1
-  buf[1304] = 1
-  buf[1305] = 1
-  buf[1376] = 1
-  buf[1380] = 1
-  buf[1457] = 1
-  buf[1458] = 1
-  id 36
-
-fn ca_seed_random (buf: ptr u8, seed) -> i64 effects(read,write,state,trap)
-  s = or seed 1
-  pop = 0
-  for_range i 0 4800
-    a = mul s 1103515245
-    b = add a 12345
-    s = and b 0x7FFFFFFF
-    hi = shr s 16
-    bits = and hi 127
-    alive = lt bits 36
-    v = sel alive 1 0
-    buf[i] = v
-    set pop (add pop v)
-  end
-  id pop
-
-// ---------------------------------------------------------------------------
-// Transactions on state LifeStudio.
-// ---------------------------------------------------------------------------
-tx LIFE_INIT_BUFS (ga:i64, gb:i64) effects(read,write,state,trap)
-ga0 = max ga 0
-gb0 = max gb 0
-reg_set grid_a ga0
-reg_set grid_b gb0
-reg_set active_buf 0
-reg_set tick 0
-reg_set gen 0
-reg_set pop 0
-reg_set paused 0
-
-tx LIFE_TICK () effects(read,write,state,trap)
-t = reg_get tick
-t1 = add t 1
-t2 = min t1 1000000000
-reg_set tick t2
-
-kc = reg_get key_cd
-kc1 = sub kc 1
-kc2 = max kc1 0
-reg_set key_cd kc2
-
-tx LIFE_AFTER_STEP (pop_v:0..4800, next_buf:0..1) effects(read,write,state,trap)
-reg_set pop pop_v
-reg_set active_buf next_buf
-g = reg_get gen
-g1 = add g 1
-g2 = min g1 10000000
-reg_set gen g2
-
-tx LIFE_SET_POP (pop_v:0..4800) effects(state)
-reg_set pop pop_v
-
-tx LIFE_TOGGLE_PAUSE () effects(read,write,state,trap)
-p = reg_get paused
-np = sub 1 p
-reg_set paused np
-
-tx LIFE_SET_RULE (r:0..3) effects(state)
-reg_set rule_id r
-
-tx LIFE_SET_DIV (d:1..20) effects(state)
-reg_set step_div d
-
-tx LIFE_SET_KEY_CD (k:0..15) effects(state)
-reg_set key_cd k
-
-tx LIFE_RESET_GEN () effects(read,write,state,trap)
-reg_set gen 0
-
-// ---------------------------------------------------------------------------
-// Runtime setup, grid selection, and per-frame update.
-// ---------------------------------------------------------------------------
-fn init_life () effects(read,write,alloc,state,trap)
-  ga = ptr_cast(u8, c_malloc 4800)
-  gb = ptr_cast(u8, c_malloc 4800)
-  step LIFE_INIT_BUFS (ptr_to_i64 ga) (ptr_to_i64 gb)
-  call ca_clear_native ga
-  call ca_clear_native gb
-  alive = call ca_seed_glider_gun ga
-  step LIFE_SET_POP alive
-  id 0
-
-fn life_cur_grid () -> ptr u8 effects(read,state,trap)
-  ab = reg_get active_buf
-  ga = reg_get grid_a
-  gb = reg_get grid_b
-  is_a = eq ab 0
-  res = sel is_a ga gb
-  return ptr_cast(u8, res)
-
-fn life_advance () effects(read,write,state,trap)
-  src = call life_cur_grid
-  ab = reg_get active_buf
-  ga = reg_get grid_a
-  gb = reg_get grid_b
-  is_a = eq ab 0
-  dst = ptr_cast(u8, sel is_a gb ga)
-  r = reg_get rule_id
-  pop = call ca_step_native src dst r
-  nextb = sub 1 ab
-  step LIFE_AFTER_STEP pop nextb
-  id 0
-
-fn update_life (keys, mxy) effects(read,write,alloc,state,trap)
-  step LIFE_TICK
-  kc = reg_get key_cd
-  k = ptr_cast(u8, keys)
-
-  // Space: pause / resume (debounced with key_cd).
-  sp = k[44]
-  can_sp = and sp (eq kc 0)
-  if can_sp
-    step LIFE_TOGGLE_PAUSE
-    step LIFE_SET_KEY_CD 8
-  end
-
-  // S: single-step while paused.
-  sk = k[22]
-  paused_now = reg_get paused
-  fire_s = and sk paused_now
-  if fire_s
-    call life_advance
-  end
-
-  // 1..4: select rule 0..3.
-  k1 = k[30]
-  k2 = k[31]
-  k3 = k[32]
-  k4 = k[33]
-  if k1
-    step LIFE_SET_RULE 0
-  elif k2
-    step LIFE_SET_RULE 1
-  elif k3
-    step LIFE_SET_RULE 2
-  elif k4
-    step LIFE_SET_RULE 3
-  end
-
-  // G: clear active grid and seed Gosper Glider Gun.
-  gk = k[10]
-  if gk
-    cur_g = call life_cur_grid
-    call ca_clear_native cur_g
-    n_g = call ca_seed_glider_gun cur_g
-    step LIFE_SET_POP n_g
-    step LIFE_RESET_GEN
-  end
-
-  // R: clear active grid and seed deterministic random soup.
-  rk = k[21]
-  if rk
-    cur_r = call life_cur_grid
-    call ca_clear_native cur_r
-    t = reg_get tick
-    sd = add t 12345
-    n_r = call ca_seed_random cur_r sd
-    step LIFE_SET_POP n_r
-    step LIFE_RESET_GEN
-  end
-
-  // C: clear active grid.
-  ck = k[6]
-  if ck
-    cur_c = call life_cur_grid
-    call ca_clear_native cur_c
-    step LIFE_SET_POP 0
-    step LIFE_RESET_GEN
-  end
-
-  // Up/Down: faster (smaller divider) / slower (larger divider).
-  upk = k[82]
-  dnk = k[81]
-  if upk
-    dv1 = reg_get step_div
-    if gt dv1 1
-      ndv1 = sub dv1 1
-      step LIFE_SET_DIV ndv1
+fn life_load_preset (g: LifeGrid, preset: i64) -> i64 effects(read,write,state,trap)
+  life_clear g
+  g.preset_id = preset
+  cx = g.w / 2
+  cy = g.h / 2
+  if preset == PRESET_GLIDER
+    // Classic 5-cell glider translating (+1, +1) every 4 generations
+    life_set_cell g 10 8 1
+    life_set_cell g 11 9 1
+    life_set_cell g 9 10 1
+    life_set_cell g 10 10 1
+    life_set_cell g 11 10 1
+  elif preset == PRESET_PULSAR
+    // Period-3 pulsar (4-way symmetric)
+    offs = stack_array i64 6
+    offs[0] = 2; offs[1] = 3; offs[2] = 4
+    offs[3] = 6; offs[4] = 1; offs[5] = 6
+    for sx in 0..2
+      dx = if sx == 0 then -1 else 1 end
+      for sy in 0..2
+        dy = if sy == 0 then -1 else 1 end
+        for k in 0..3
+          d = offs[k]
+          life_set_cell g (cx + dx * d) (cy + dy * 1) 1
+          life_set_cell g (cx + dx * d) (cy + dy * 6) 1
+          life_set_cell g (cx + dx * 1) (cy + dy * d) 1
+          life_set_cell g (cx + dx * 6) (cy + dy * d) 1
+        end
+      end
     end
-  elif dnk
-    dv2 = reg_get step_div
-    if lt dv2 20
-      ndv2 = add dv2 1
-      step LIFE_SET_DIV ndv2
-    end
+  else
+    // R-pentomino methuselah
+    life_set_cell g cx (cy - 1) 1
+    life_set_cell g (cx + 1) (cy - 1) 1
+    life_set_cell g (cx - 1) cy 1
+    life_set_cell g cx cy 1
+    life_set_cell g cx (cy + 1) 1
   end
-
-  // Mouse painting: playfield x=0..640, y=48..528, 8x8 px cells.
-  yoff = add mxy 4
-  btn = SDL_GetMouseState mxy yoff
-  mp = ptr_cast(i32, mxy)
-  mx = mp[0]
-  my = mp[1]
-  left = and btn 1
-  right = and btn 4
-  paint = or left right
-  gx = ge mx 0
-  lx = lt mx 640
-  inx = and gx lx
-  gy = ge my 48
-  ly = lt my 528
-  iny = and gy ly
-  inside = and inx iny
-  doit = and inside paint
-  if doit
-    col = div mx 8
-    offy = sub my 48
-    row = div offy 8
-    rbase = mul row 80
-    idx = add rbase col
-    curp = call life_cur_grid
-    old = curp[idx]
-    target = sel left 1 0
-    changed = ne old target
-    if changed
-      curp[idx] = target
-      pop = reg_get pop
-      oldalive = eq old 1
-      newalive = eq target 1
-      pop_dec = sub pop 1
-      p1 = sel oldalive pop_dec pop
-      pop_inc = add p1 1
-      p2 = sel newalive pop_inc p1
-      p3 = max p2 0
-      p4 = min p3 4800
-      step LIFE_SET_POP p4
-    end
-  end
-
-  // Advance one generation when running and tick is on the divider phase.
-  paused2 = reg_get paused
-  if eq paused2 0
-    tick = reg_get tick
-    dv3 = reg_get step_div
-    phase = mod tick dv3
-    if eq phase 0
-      call life_advance
-    end
-  end
-  id 0
+  return g.pop
+end

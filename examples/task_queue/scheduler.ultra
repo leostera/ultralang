@@ -1,251 +1,148 @@
-// Model-checked job scheduler and lease engine for examples/task_queue.
-// Agent C owns this file: scheduler.ultra
+// Priority scheduler, worker leases, retry policy, dead-lettering, and lease reaper.
 
-// ---------- Model-checked transitions on state TaskQueue ----------
+use ./schema
 
-tx TQ_TICK () effects(state)
-t = reg_get tick
-t1 = add t 1
-t2 = min t1 1000000000
-reg_set tick t2
-id 1
+fn tq_new () -> TaskBroker effects(read,write,alloc,trap)
+  b = alloc TaskBroker
+  b.job_ids = vec_new 128
+  b.job_prios = vec_new 128
+  b.job_status = vec_new 128
+  b.job_tries = vec_new 128
+  b.job_max_tries = vec_new 128
+  b.job_owner = vec_new 128
+  b.job_lease_until = vec_new 128
+  b.job_payloads = vec_new 128
+  b.workers = vec_new 32
+  b.worker_map = map_new 64
+  b.next_job_id = 1
+  b.active_jobs = 0
+  b.leased_count = 0
+  b.acked_total = 0
+  b.dead_total = 0
+  return b
+end
 
-tx TQ_STOP () effects(state)
-reg_set running 0
-id 1
+fn tq_register_worker (b: TaskBroker, name: bytes) -> i64 effects(read,write,alloc,trap)
+  wid = map_get_i64 b.worker_map (bytes_ptr name) name.len -1
+  if wid >= 0; return wid; end
+  if b.workers.len >= TQ_MAX_WORKERS; return -1; end
+  wid = b.workers.len
+  vec_push b.workers name
+  map_set_i64 b.worker_map (bytes_ptr name) name.len wid
+  return wid
+end
 
-tx TQ_WORKER_REG (wid:1..32) effects(state)
-tbl_put workers wid 1
-wc = tbl_count workers
-reg_set worker_count wc
-id 1
+fn tq_push (b: TaskBroker, prio: i64, max_tries: i64, payload: bytes) -> i64 effects(read,write,alloc,state,trap)
+  if b.active_jobs >= TQ_MAX_JOBS || max_tries <= 0; return -1; end
+  id = b.next_job_id
+  b.next_job_id += 1
+  vec_push b.job_ids id
+  vec_push b.job_prios prio
+  vec_push b.job_status JOB_READY
+  vec_push b.job_tries 0
+  vec_push b.job_max_tries max_tries
+  vec_push b.job_owner -1
+  vec_push b.job_lease_until 0
+  vec_push b.job_payloads payload
+  b.active_jobs += 1
+  TQ_ENQUEUE
+  return id
+end
 
-tx TQ_WORKER_UNREG (wid:1..32) effects(state)
-rel_del_where leases 1 wid
-tbl_del workers wid
-wc = tbl_count workers
-reg_set worker_count wc
-lc = rel_count leases
-reg_set lease_count lc
-id 1
-
-tx TQ_ENQUEUE (jid:1..128, prio:0..9, max_att:1..10, pptr:i64, plen:i64) effects(state)
-has = tbl_has jobs jid
-ok = not has
-guard ok
-tbl_put jobs jid 0 prio 0 max_att 0 pptr plen
-jc = tbl_count jobs
-reg_set job_count jc
-id 1
-
-tx TQ_LEASE (jid:1..128, wid:1..32, exp_ms:i64) effects(state)
-has_j = tbl_has jobs jid
-has_w = tbl_has workers wid
-guard has_j
-guard has_w
-st = tbl_get jobs jid status
-ready = eq st 0
-guard ready
-at = tbl_get jobs jid attempts
-ma = tbl_get jobs jid max_attempts
-can_try = lt at ma
-guard can_try
-lc0 = rel_count leases
-room = lt lc0 128
-guard room
-pr = tbl_get jobs jid priority
-pt = tbl_get jobs jid payload_ptr
-pl = tbl_get jobs jid payload_len
-at1 = add at 1
-tbl_put jobs jid 1 pr at1 ma exp_ms pt pl
-rel_add leases jid wid
-lc = rel_count leases
-reg_set lease_count lc
-id 1
-
-tx TQ_ACK (jid:1..128, wid:1..32) effects(state)
-has_j = tbl_has jobs jid
-guard has_j
-leased = rel_has leases jid wid
-guard leased
-rel_del_where leases 0 jid
-pr = tbl_get jobs jid priority
-at = tbl_get jobs jid attempts
-ma = tbl_get jobs jid max_attempts
-exp = tbl_get jobs jid lease_exp_ms
-pt = tbl_get jobs jid payload_ptr
-pl = tbl_get jobs jid payload_len
-tbl_put jobs jid 2 pr at ma exp pt pl
-a = reg_get acked_total
-a1 = add a 1
-a2 = min a1 10000000
-reg_set acked_total a2
-lc = rel_count leases
-reg_set lease_count lc
-id 1
-
-tx TQ_NACK (jid:1..128, wid:1..32) effects(state)
-has_j = tbl_has jobs jid
-guard has_j
-leased = rel_has leases jid wid
-guard leased
-rel_del_where leases 0 jid
-pr = tbl_get jobs jid priority
-at = tbl_get jobs jid attempts
-ma = tbl_get jobs jid max_attempts
-exp = tbl_get jobs jid lease_exp_ms
-pt = tbl_get jobs jid payload_ptr
-pl = tbl_get jobs jid payload_len
-dead = ge at ma
-nst = sel dead 3 0
-tbl_put jobs jid nst pr at ma exp pt pl
-dt = reg_get dead_total
-inc = sel dead 1 0
-dt1 = add dt inc
-dt2 = min dt1 10000000
-reg_set dead_total dt2
-lc = rel_count leases
-reg_set lease_count lc
-sel dead 2 1
-
-tx TQ_RECLAIM (jid:1..128) effects(state)
-has_j = tbl_has jobs jid
-guard has_j
-st = tbl_get jobs jid status
-leased = eq st 1
-guard leased
-rel_del_where leases 0 jid
-pr = tbl_get jobs jid priority
-at = tbl_get jobs jid attempts
-ma = tbl_get jobs jid max_attempts
-exp = tbl_get jobs jid lease_exp_ms
-pt = tbl_get jobs jid payload_ptr
-pl = tbl_get jobs jid payload_len
-dead = ge at ma
-nst = sel dead 3 0
-tbl_put jobs jid nst pr at ma exp pt pl
-dt = reg_get dead_total
-inc = sel dead 1 0
-dt1 = add dt inc
-dt2 = min dt1 10000000
-reg_set dead_total dt2
-lc = rel_count leases
-reg_set lease_count lc
-id 1
-
-tx TQ_DELETE_JOB (jid:1..128) effects(state)
-rel_del_where leases 0 jid
-tbl_del jobs jid
-jc = tbl_count jobs
-reg_set job_count jc
-lc = rel_count leases
-reg_set lease_count lc
-id 1
-
-// ---------- Effectful helpers for server.ultra ----------
-
-fn tq_now_ms () -> i64 effects(read,write,alloc,io,trap)
-  tv = buf_alloc 16
-  c_gettimeofday tv 0
-  sec = buf_get_i64 tv 0
-  usec = buf_get_u32 tv 8
-  ms = mul sec 1000
-  ums = divz usec 1000
-  res = add ms ums
-  res
-
-fn tq_enqueue (prio, max_att, pptr, plen) -> i64 effects(read,write,alloc,io,state,trap)
-  free_id = 0
-  for_range i 1 129
-    if eq free_id 0
-      h = tbl_has jobs i
-      if eq h 0
-        set free_id i
+fn tq_reap (b: TaskBroker, now_ms: i64) -> i64 effects(read,write,state,trap)
+  reaped = 0
+  dead_added = 0
+  for i in 0..b.job_ids.len
+    if b.job_status[i] == JOB_LEASED && now_ms >= b.job_lease_until[i]
+      b.leased_count -= 1
+      b.job_owner[i] = -1
+      b.job_lease_until[i] = 0
+      if b.job_tries[i] >= b.job_max_tries[i]
+        b.job_status[i] = JOB_DEAD
+        b.active_jobs -= 1
+        b.dead_total += 1
+        dead_added = 1
+      else
+        b.job_status[i] = JOB_READY
       end
+      reaped += 1
     end
   end
-  res = -1
-  if gt free_id 0
-    n = max plen 1
-    buf = c_malloc n
-    gt0 = gt plen 0
-    if gt0
-      c_memcpy buf pptr plen
-    end
-    ok = step TQ_ENQUEUE free_id prio max_att buf plen
-    if ok
-      set res free_id
-    else
-      c_free buf
-    end
+  if reaped > 0
+    TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) dead_added
   end
-  res
+  return reaped
+end
 
-fn tq_reap_expired () -> i64 effects(read,write,alloc,trap)
-  now = call tq_now_ms
-  count = 0
-  for_range jid 1 129
-    has = tbl_has jobs jid
-    if has
-      st = tbl_get jobs jid status
-      if eq st 1
-        exp = tbl_get jobs jid lease_exp_ms
-        if le exp now
-          ok = step TQ_RECLAIM jid
-          if ok
-            set count add count 1
-          end
-        end
-      end
-    end
-  end
-  count
-
-fn tq_lease_best (wid, ttl_ms) -> i64 effects(read,write,alloc,trap)
-  call tq_reap_expired
-  now = call tq_now_ms
-  exp_ms = add now ttl_ms
-  best = 0
+// Claims highest-priority READY job for registered worker. Returns slot index or -1.
+fn tq_claim (b: TaskBroker, worker_name: bytes, lease_ms: i64, now_ms: i64) -> i64 effects(read,write,state,trap)
+  wid = map_get_i64 b.worker_map (bytes_ptr worker_name) worker_name.len -1
+  if wid < 0; return -2; end
+  tq_reap b now_ms
+  best = -1
   best_prio = -1
-  for_range jid 1 129
-    has = tbl_has jobs jid
-    if has
-      st = tbl_get jobs jid status
-      if eq st 0
-        pr = tbl_get jobs jid priority
-        if gt pr best_prio
-          set best jid
-          set best_prio pr
-        end
+  for i in 0..b.job_ids.len
+    if b.job_status[i] == JOB_READY
+      pr = b.job_prios[i]
+      if best < 0 || pr > best_prio
+        best = i
+        best_prio = pr
       end
     end
   end
-  res = 0
-  if gt best 0
-    ok = step TQ_LEASE best wid exp_ms
-    if ok
-      set res best
-    end
+  if best < 0; return -1; end
+  b.job_status[best] = JOB_LEASED
+  b.job_owner[best] = wid
+  b.job_tries[best] += 1
+  b.job_lease_until[best] = now_ms + (if lease_ms > 0 then lease_ms else 5000 end)
+  b.leased_count += 1
+  TQ_LEASE
+  return best
+end
+
+fn _tq_find_job (b: TaskBroker, job_id: i64) -> i64 effects(read,trap)
+  for i in 0..b.job_ids.len
+    if b.job_ids[i] == job_id; return i; end
   end
-  res
+  return -1
+end
 
-fn tq_ack (jid, wid) -> i64 effects(read,write,alloc,trap)
-  r = step TQ_ACK jid wid
-  r
+fn tq_ack (b: TaskBroker, job_id: i64, worker_name: bytes) -> i64 effects(read,write,state,trap)
+  wid = map_get_i64 b.worker_map (bytes_ptr worker_name) worker_name.len -1
+  slot = _tq_find_job b job_id
+  if wid < 0 || slot < 0 || b.job_status[slot] != JOB_LEASED || b.job_owner[slot] != wid; return 0; end
+  b.job_status[slot] = JOB_ACKED
+  b.job_owner[slot] = -1
+  b.job_lease_until[slot] = 0
+  b.leased_count -= 1
+  b.active_jobs -= 1
+  b.acked_total += 1
+  TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) 0
+  return 1
+end
 
-fn tq_nack (jid, wid) -> i64 effects(read,write,alloc,trap)
-  r = step TQ_NACK jid wid
-  r
-
-fn tq_unregister_worker (wid) -> i64 effects(read,write,alloc,io,state,trap)
-  for_range jid 1 129
-    has = tbl_has jobs jid
-    if has
-      st = tbl_get jobs jid status
-      if eq st 1
-        r = step TQ_NACK jid wid
-      end
-    end
+// Returns 1 if requeued as READY, 2 if moved to DEAD, 0 on error.
+fn tq_nack (b: TaskBroker, job_id: i64, worker_name: bytes) -> i64 effects(read,write,state,trap)
+  wid = map_get_i64 b.worker_map (bytes_ptr worker_name) worker_name.len -1
+  slot = _tq_find_job b job_id
+  if wid < 0 || slot < 0 || b.job_status[slot] != JOB_LEASED || b.job_owner[slot] != wid; return 0; end
+  b.job_owner[slot] = -1
+  b.job_lease_until[slot] = 0
+  b.leased_count -= 1
+  if b.job_tries[slot] >= b.job_max_tries[slot]
+    b.job_status[slot] = JOB_DEAD
+    b.active_jobs -= 1
+    b.dead_total += 1
+    TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) 1
+    return 2
   end
-  u = step TQ_WORKER_UNREG wid
-  u
+  b.job_status[slot] = JOB_READY
+  TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) 0
+  return 1
+end
+
+fn tq_status (b: TaskBroker, job_id: i64) -> i64 effects(read,trap)
+  slot = _tq_find_job b job_id
+  if slot < 0; return -1; end
+  return b.job_status[slot]
+end
