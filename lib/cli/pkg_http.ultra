@@ -3,6 +3,8 @@
 // Zero external binaries (no curl, git, tar) and zero new environment variables.
 use compiler/loader
 use compiler/std_pin
+use cli/pkg_auth
+use cli/pkg_auth_ct
 use crypto/sha256
 use net/http1
 use net/tls13
@@ -246,10 +248,52 @@ fn _pkg_now_unix () -> i64 effects(read,write,alloc,io,state)
   return 1798156800
 end
 
+fn _pkg_resolve_redirect_url (cur: PkgUrl, loc: bytes, out_url: bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_url
+  ll = bytes_len loc
+  if ll <= 0
+    return 0
+  end
+  lp = bytes_as_ptr loc
+  if (ll >= 8 && (mem_cmp_ci lp 8 "https://" 8) == 0) || (ll >= 7 && (mem_cmp_ci lp 7 "http://" 7) == 0)
+    bytes_push out_url lp ll
+    return 1
+  end
+  if ll >= 2 && loc[0] == '/' && loc[1] == '/'
+    if cur.scheme == 2
+      bytes_push out_url "https:" 6
+    else
+      bytes_push out_url "http:" 5
+    end
+    bytes_push out_url lp ll
+    return 1
+  end
+  if loc[0] == '/'
+    if cur.scheme == 2
+      bytes_push out_url "https://" 8
+    else
+      bytes_push out_url "http://" 7
+    end
+    ch: bytes = cur.host
+    bytes_push out_url (bytes_as_ptr ch) (bytes_len ch)
+    def_p = if cur.scheme == 2 then 443 else 80 end
+    if cur.port != def_p
+      bytes_push_u8 out_url ':'
+      bytes_push_i64 out_url cur.port
+    end
+    bytes_push out_url lp ll
+    return 1
+  end
+  return 0
+end
+
 // Returns 1 if HTTP/HTTPS/file response received (status in out_status[0], body in out_body), 0 on transport error.
 // Optionally populates `out_hdr_h1` (X-Ultra-Dirhash) and `out_hdr_sha` (X-Ultra-Sha256) when non-zero.
-// Uses pure-Ultra `lib/net/http1` -> `lib/net/tls13` (TLS 1.3 + WebPKI/--ca-bundle) + `lib/net/win_tcp` (dual-stack IPv4/IPv6 + WinSock2).
-fn pkg_http_get_ex (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], out_hdr_h1:bytes, out_hdr_sha:bytes, out_err:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
+// When `is_direct != 0 && auth_store != 0`, attaches formatted `Authorization` header ONLY on
+// direct-mode HTTPS requests to the origin host, strips it permanently on any cross-host/port
+// redirect, blocks HTTPS->HTTP downgrades, and wipes secret header buffers immediately after each hop.
+// Never sends `Authorization` when `is_direct == 0` (`--proxy` mode).
+fn pkg_http_get_auth (url_p, url_l, ca_p, ca_l, is_direct: i64, auth_store: PkgAuthStore, out_body:bytes, out_status:i64[], out_hdr_h1:bytes, out_hdr_sha:bytes, out_err:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
   bytes_clear out_body
   bytes_clear out_err
   if out_hdr_h1 != 0; bytes_clear out_hdr_h1; end
@@ -277,12 +321,6 @@ fn pkg_http_get_ex (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], 
     return 1
   end
 
-  url_b = bytes_new (url_l + 4)
-  bytes_push url_b url_p url_l
-  opts:HttpOpts = http_opts_default
-  opts.max_body_bytes = PKG_MAX_TGZ_BYTES
-  opts.max_redirects = 5
-  opts.allow_cross_host_redirect = 1
   sver = bytes_new 16
   ultra_std_version_push sver
   ua = bytes_new 24
@@ -292,7 +330,7 @@ fn pkg_http_get_ex (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], 
   else
     bytes_push ua (bytes_as_ptr sver) (bytes_len sver)
   end
-  opts.user_agent = ua
+
   tcfg:Tls13Config = tls13_config_default
   if u.scheme == 2
     tcfg.now_unix = _pkg_now_unix
@@ -302,22 +340,122 @@ fn pkg_http_get_ex (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], 
     bytes_push cp_b ca_p ca_l
     tcfg.ca_path = cp_b
   end
-  opts.tls_cfg = tcfg
+
+  cur_url = bytes_new (url_l + 16)
+  bytes_push cur_url url_p url_l
+  orig_host: bytes = u.host
+  orig_port = u.port
+  same_host = 1
+  use_auth_loop = if is_direct != 0 && auth_store != 0 then 1 else 0 end
 
   resp:HttpResp = http_resp_new
-  rc = http_get url_b resp opts
-  if rc != HTTP1_OK
-    emsg:bytes = http1_err_msg rc
-    bytes_push out_err (bytes_as_ptr emsg) (bytes_len emsg)
-    if resp.tls_err != TLS13_OK
-      tmsg:bytes = tls13_err_msg resp.tls_err
-      bytes_push out_err " (" 2
-      bytes_push out_err (bytes_as_ptr tmsg) (bytes_len tmsg)
-      bytes_push_u8 out_err ')'
+  auth_hdr = bytes_new 256
+  extra_hdr = bytes_new 264
+  loc_name = bytes_new 10
+  bytes_push loc_name "location" 8
+  loc_val = bytes_new 256
+  next_url = bytes_new 256
+  host_port = bytes_new 128
+
+  hops = 0
+  while 1
+    cur_u:PkgUrl = pkg_parse_url (bytes_as_ptr cur_url) (bytes_len cur_url)
+    if cur_u.scheme == 0 || cur_u.scheme == 3
+      bytes_push out_err "invalid URL: " 13
+      bytes_push out_err (bytes_as_ptr cur_url) (bytes_len cur_url)
+      return 0
     end
-    bytes_push out_err ": " 2
-    bytes_push out_err url_p url_l
-    return 0
+    if cur_u.scheme == 2 && tcfg.now_unix == 0
+      tcfg.now_unix = _pkg_now_unix
+    end
+
+    opts:HttpOpts = http_opts_default
+    opts.max_body_bytes = PKG_MAX_TGZ_BYTES
+    opts.allow_cross_host_redirect = 1
+    opts.user_agent = ua
+    opts.tls_cfg = tcfg
+    opts.extra_headers = 0
+
+    if use_auth_loop != 0
+      // Manual hop-by-hop redirect loop so `Authorization` is stripped on any cross-host redirect.
+      opts.max_redirects = 0
+      is_https = if cur_u.scheme == 2 then 1 else 0 end
+      ch: bytes = cur_u.host
+      got_hdr = pkg_auth_format_header auth_store (ptr_cast(u8, bytes_as_ptr ch)) (bytes_len ch) 1 is_https same_host auth_hdr
+      if got_hdr == 0 && cur_u.port != 443 && cur_u.port != 80
+        bytes_clear host_port
+        bytes_push host_port (bytes_as_ptr ch) (bytes_len ch)
+        bytes_push_u8 host_port ':'
+        bytes_push_i64 host_port cur_u.port
+        got_hdr = pkg_auth_format_header auth_store (ptr_cast(u8, bytes_as_ptr host_port)) (bytes_len host_port) 1 is_https same_host auth_hdr
+      end
+      if got_hdr != 0 && (bytes_len auth_hdr) > 0
+        bytes_clear extra_hdr
+        bytes_push extra_hdr (bytes_as_ptr auth_hdr) (bytes_len auth_hdr)
+        bytes_push extra_hdr "\r\n" 2
+        opts.extra_headers = extra_hdr
+      end
+    else
+      opts.max_redirects = 5
+    end
+
+    rc = http_get cur_url resp opts
+    _ = pkg_auth_wipe_bytes auth_hdr
+    _ = pkg_auth_wipe_bytes extra_hdr
+    bytes_clear auth_hdr
+    bytes_clear extra_hdr
+
+    sc = resp.status
+    if use_auth_loop != 0 && (rc == HTTP1_OK || rc == HTTP1_ERR_TOO_MANY_REDIRECTS) && (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308)
+      bytes_clear loc_val
+      if (http_resp_header resp loc_name loc_val) != 0 && (bytes_len loc_val) > 0
+        if hops >= 5
+          bytes_push out_err "http1: too many redirects: " 27
+          bytes_push out_err (bytes_as_ptr cur_url) (bytes_len cur_url)
+          return 0
+        end
+        if (_pkg_resolve_redirect_url cur_u loc_val next_url) == 0
+          bytes_push out_err "http1: invalid redirect Location: " 34
+          bytes_push out_err (bytes_as_ptr cur_url) (bytes_len cur_url)
+          return 0
+        end
+        next_u:PkgUrl = pkg_parse_url (bytes_as_ptr next_url) (bytes_len next_url)
+        if next_u.scheme == 0 || next_u.scheme == 3
+          bytes_push out_err "http1: invalid redirect target: " 32
+          bytes_push out_err (bytes_as_ptr next_url) (bytes_len next_url)
+          return 0
+        end
+        // Security policy: NEVER downgrade HTTPS -> HTTP
+        if cur_u.scheme == 2 && next_u.scheme != 2
+          bytes_push out_err "http1: redirect blocked by security policy (HTTPS->HTTP downgrade)" 66
+          return 0
+        end
+        // Security policy: strip `Authorization` permanently once leaving origin (host, port)
+        nh: bytes = next_u.host
+        if (bytes_len nh) != (bytes_len orig_host) || (mem_cmp_ci (bytes_as_ptr nh) (bytes_len nh) (bytes_as_ptr orig_host) (bytes_len orig_host)) != 0 || next_u.port != orig_port
+          same_host = 0
+        end
+        bytes_clear cur_url
+        bytes_push cur_url (bytes_as_ptr next_url) (bytes_len next_url)
+        hops += 1
+        continue
+      end
+    end
+
+    if rc != HTTP1_OK
+      emsg:bytes = http1_err_msg rc
+      bytes_push out_err (bytes_as_ptr emsg) (bytes_len emsg)
+      if resp.tls_err != TLS13_OK
+        tmsg:bytes = tls13_err_msg resp.tls_err
+        bytes_push out_err " (" 2
+        bytes_push out_err (bytes_as_ptr tmsg) (bytes_len tmsg)
+        bytes_push_u8 out_err ')'
+      end
+      bytes_push out_err ": " 2
+      bytes_push out_err (bytes_as_ptr cur_url) (bytes_len cur_url)
+      return 0
+    end
+    break
   end
 
   out_status[0] = resp.status
@@ -336,6 +474,10 @@ fn pkg_http_get_ex (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], 
     bytes_push out_body (bytes_as_ptr rb) (bytes_len rb)
   end
   return 1
+end
+
+fn pkg_http_get_ex (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], out_hdr_h1:bytes, out_hdr_sha:bytes, out_err:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)
+  return pkg_http_get_auth url_p url_l ca_p ca_l 0 0 out_body out_status out_hdr_h1 out_hdr_sha out_err
 end
 
 fn pkg_http_get (url_p, url_l, ca_p, ca_l, out_body:bytes, out_status:i64[], out_err:bytes) -> i64 effects(read,write,alloc,io,net,state,trap)

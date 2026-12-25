@@ -78,6 +78,38 @@ fn _pkg_resolve_cache_dir (o:PkgCliOpts, out:bytes) effects(read,write,alloc,io)
   return 0
 end
 
+// Check if comma-separated `--direct` glob pattern list matches `mod_p[0..mod_l]`.
+fn _pkg_direct_matches (direct: bytes, mod_p: ptr u8, mod_l) -> i64 effects(read)
+  if direct == 0 || (bytes_len direct) == 0 || mod_l <= 0
+    return 0
+  end
+  dp = bytes_as_ptr direct
+  dl = bytes_len direct
+  pos = 0
+  while pos < dl
+    c = mem_find_u8 (dp + pos) (dl - pos) ','
+    ep = if c >= 0 then (pos + c) else dl end
+    s = pos
+    e = ep
+    while s < e && (direct[s] == ' ' || direct[s] == '\t'); s += 1; end
+    while e > s && (direct[e - 1] == ' ' || direct[e - 1] == '\t'); e -= 1; end
+    pl = e - s
+    if pl == 1 && direct[s] == '*'
+      return 1
+    end
+    if pl > 1 && direct[e - 1] == '*'
+      pfx_l = pl - 1
+      if mod_l >= pfx_l && (mem_eq (dp + s) mod_p pfx_l) != 0
+        return 1
+      end
+    elif pl > 0 && pl == mod_l && (mem_eq (dp + s) mod_p pl) != 0
+      return 1
+    end
+    pos = ep + 1
+  end
+  return 0
+end
+
 // Extract the `idx`-th (0-based) entry from comma-separated `--proxy` list (strips trailing '/').
 // Returns: 1=URL written to out, 2=direct, 0=off, -1=end of list.
 fn _pkg_proxy_nth (o:PkgCliOpts, idx, out:bytes) -> i64 effects(read,write,alloc)
@@ -506,16 +538,68 @@ fn _pkg_fetch_one (o:PkgCliOpts, cache_p, cache_l, mod_p, mod_l, ver_p, ver_l, e
   bytes_push last_err "` is not in cache" 17
   last_rc = PKG_EXIT_OFFLINE
 
-  for pi in 0..8
-    pm = _pkg_proxy_nth o pi proxy_base
+  force_direct = _pkg_direct_matches o.direct (ptr_cast(u8, mod_p)) mod_l
+  tried_direct = 0
+
+  for pi in 0..9
+    pm = if pi < 8 then (_pkg_proxy_nth o pi proxy_base) else (-1) end
+    if force_direct != 0 && pm == 1
+      continue
+    end
     if pm < 0 || pm == 0
-      break
+      if force_direct != 0 && tried_direct == 0
+        pm = 2
+      else
+        break
+      end
     end
     if pm == 2
-      bytes_clear last_err
-      bytes_push last_err "direct host fetch requires HTTPS TLS 1.3 (pass --proxy <url> for local/mock proxy)" 82
-      last_rc = PKG_EXIT_OFFLINE
-      continue
+      tried_direct = 1
+      // Direct HTTPS fetch to origin host (`https://<mod>/archive/refs/tags/<ver>.tar.gz`).
+      // Attaches `--auth-file` Authorization header ONLY on direct HTTPS same-host requests,
+      // strips it permanently on any cross-host redirect, and never sends it to `--proxy`.
+      bytes_clear res_src
+      bytes_push res_src "https://" 8
+      bytes_push res_src mod_p mod_l
+      bytes_push res_src "/archive/refs/tags/" 19
+      bytes_push res_src vp vl
+      bytes_push res_src ".tar.gz" 7
+
+      info_h1 = bytes_new 64
+      info_sha = bytes_new 64
+      if exp_h1_l > 0; bytes_push info_h1 exp_h1_p exp_h1_l; end
+      if exp_sha_l > 0; bytes_push info_sha exp_sha_p exp_sha_l; end
+
+      if (pkg_http_get_auth (bytes_as_ptr res_src) (bytes_len res_src) (bytes_as_ptr o.ca_bundle) (bytes_len o.ca_bundle) 1 o.auth_store body st_arr hdr_h1 hdr_sha err_b) == 0
+        bytes_clear last_err
+        bytes_push last_err (bytes_as_ptr err_b) (bytes_len err_b)
+        last_rc = PKG_EXIT_OFFLINE
+        continue
+      end
+      if st_arr[0] != 200
+        bytes_clear last_err
+        bytes_push last_err "direct fetch failed (HTTP " 26
+        bytes_push_i64 last_err st_arr[0]
+        bytes_push last_err ") for " 6
+        bytes_push last_err (bytes_as_ptr res_src) (bytes_len res_src)
+        last_rc = PKG_EXIT_OFFLINE
+        continue
+      end
+      if (bytes_len info_h1) == 0 && (bytes_len hdr_h1) > 0
+        bytes_push info_h1 (bytes_as_ptr hdr_h1) (bytes_len hdr_h1)
+      end
+      if (bytes_len info_sha) == 0 && (bytes_len hdr_sha) > 0
+        bytes_push info_sha (bytes_as_ptr hdr_sha) (bytes_len hdr_sha)
+      end
+      inst_hex = bytes_new 64
+      irc = pkg_cache_install_targz cache_p cache_l ep el vp vl body (bytes_as_ptr info_sha) (bytes_len info_sha) (bytes_as_ptr info_h1) (bytes_len info_h1) res_h1 inst_hex res_sha err_b
+      if irc == -5
+        return _pkg_err PKG_EXIT_INTEGRITY (bytes_as_ptr err_b) (bytes_len err_b)
+      end
+      if irc != 1
+        return _pkg_err PKG_EXIT_ERR (bytes_as_ptr err_b) (bytes_len err_b)
+      end
+      return PKG_EXIT_OK
     end
 
     bytes_clear res_src

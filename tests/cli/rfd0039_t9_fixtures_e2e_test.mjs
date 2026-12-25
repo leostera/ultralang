@@ -8,12 +8,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startMockRegistry } from '../../tools/pkg/mock_registry.mjs';
-import { collectDirFiles, computeDirHashH1 } from '../../tools/pkg/archive.mjs';
+import { buildModuleTarGz, collectDirFiles, computeDirHashH1 } from '../../tools/pkg/archive.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -253,7 +254,127 @@ try {
   const authBad = await runUltra(['setup', '--no-std', '--auth-file', path.join(tmpRoot, 'nope.json')], { cwd: tmpRoot });
   assert.equal(authBad.status, 2, `--auth-file missing must exit 2, got ${authBad.status}`);
 
-  console.log(JSON.stringify({ status: 'PASS', transport: 'TLS1.3+HTTPS', checks: 20, timings_ms: timings }, null, 2));
+  // 19-22. Live TLS 1.3 Phase 1b `--auth-file` E2E:
+  //   - `--proxy` NEVER receives `Authorization` header
+  //   - direct HTTPS receives `Authorization: Bearer` & `Authorization: Basic`
+  //   - cross-host/port 302 redirect STRIPS `Authorization` permanently
+  //   - direct HTTPS->HTTP 302 downgrade is rejected fail-closed
+  const tlsDir = path.dirname(reg.caPath);
+  const leafKey = fs.readFileSync(path.join(tlsDir, 'leaf.key'));
+  const leafCert = fs.readFileSync(path.join(tlsDir, 'leaf.pem'));
+  const baseFiles = collectDirFiles(path.join(FIXTURES, 'github.com/acme/base@v1.1.0'));
+  const directTar = buildModuleTarGz(baseFiles, 'base-1.1.0');
+
+  const seenTargetAuth = [];
+  const targetSrv = https.createServer({ key: leafKey, cert: leafCert, minVersion: 'TLSv1.3' }, (req, res) => {
+    seenTargetAuth.push(req.headers.authorization ?? null);
+    res.writeHead(200, { 'Content-Type': 'application/gzip' });
+    res.end(directTar);
+  });
+  await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r));
+  const targetPort = targetSrv.address().port;
+
+  let originMode = 'bearer';
+  const seenOriginAuth = [];
+  const originSrv = https.createServer({ key: leafKey, cert: leafCert, minVersion: 'TLSv1.3' }, (req, res) => {
+    seenOriginAuth.push({ url: req.url, auth: req.headers.authorization ?? null });
+    if (originMode === 'proxy-no-auth') {
+      if (req.headers.authorization) {
+        res.writeHead(400); res.end('proxy must never receive Authorization'); return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/gzip' });
+      res.end(directTar);
+      return;
+    }
+    if (originMode === 'bearer') {
+      if (req.headers.authorization !== 'Bearer ghp_DIRECT_SECRET_BEARER') {
+        res.writeHead(401); res.end('missing bearer'); return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/gzip' });
+      res.end(directTar);
+      return;
+    }
+    if (originMode === 'basic') {
+      if (req.headers.authorization !== 'Basic YWxpY2U6czNjcjN0') {
+        res.writeHead(401); res.end('missing basic'); return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/gzip' });
+      res.end(directTar);
+      return;
+    }
+    if (originMode === 'redirect-cross-host') {
+      if (req.headers.authorization !== 'Bearer ghp_DIRECT_SECRET_BEARER') {
+        res.writeHead(401); res.end('missing bearer before redirect'); return;
+      }
+      res.writeHead(302, { Location: `https://127.0.0.1:${targetPort}/blob.tar.gz` });
+      res.end();
+      return;
+    }
+    if (originMode === 'redirect-downgrade') {
+      res.writeHead(302, { Location: 'http://127.0.0.1:9/downgrade.tar.gz' });
+      res.end();
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((r) => originSrv.listen(0, '127.0.0.1', r));
+  const originPort = originSrv.address().port;
+
+  try {
+    const bearerAuth = path.join(tmpRoot, 'auth-bearer.json');
+    fs.writeFileSync(bearerAuth, JSON.stringify({ [`127.0.0.1:${originPort}`]: 'ghp_DIRECT_SECRET_BEARER' }) + '\n', { mode: 0o600 });
+    fs.chmodSync(bearerAuth, 0o600);
+
+    // 19. Proxy request with `--auth-file` MUST NOT receive `Authorization`
+    originMode = 'proxy-no-auth';
+    const pNoAuthCache = path.join(tmpRoot, 'cache-proxy-noauth');
+    const pNoAuth = await runUltra(['get', 'github.com/acme/base@v1.1.0', '--cache-dir', pNoAuthCache, ...caFlags, '--proxy', `https://127.0.0.1:${originPort}/pkg`, '--auth-file', bearerAuth], { cwd: tmpRoot });
+    assert.equal(pNoAuth.status, 0, `proxy-no-auth failed: ${pNoAuth.stderr}`);
+    assert.ok(seenOriginAuth.every((e) => e.auth === null), `proxy must never see Authorization: ${JSON.stringify(seenOriginAuth)}`);
+
+    // 20. Direct HTTPS Bearer request sends `Authorization: Bearer ...`
+    originMode = 'bearer';
+    seenOriginAuth.length = 0;
+    const dBearerCache = path.join(tmpRoot, 'cache-direct-bearer');
+    const dBearer = await runUltra(['get', `127.0.0.1:${originPort}/acme/base@v1.1.0`, '--cache-dir', dBearerCache, ...caFlags, '--proxy', 'direct', '--auth-file', bearerAuth], { cwd: tmpRoot });
+    assert.equal(dBearer.status, 0, `direct Bearer failed: ${dBearer.stderr}`);
+    assert.equal(seenOriginAuth.length, 1);
+    assert.equal(seenOriginAuth[0].auth, 'Bearer ghp_DIRECT_SECRET_BEARER');
+
+    // 21. Direct HTTPS Basic request sends `Authorization: Basic YWxpY2U6czNjcjN0`
+    const basicAuth = path.join(tmpRoot, 'auth-basic.json');
+    fs.writeFileSync(basicAuth, JSON.stringify({ [`127.0.0.1:${originPort}`]: { type: 'basic', user: 'alice', token: 's3cr3t' } }) + '\n', { mode: 0o600 });
+    fs.chmodSync(basicAuth, 0o600);
+    originMode = 'basic';
+    seenOriginAuth.length = 0;
+    const dBasicCache = path.join(tmpRoot, 'cache-direct-basic');
+    const dBasic = await runUltra(['get', `127.0.0.1:${originPort}/acme/base@v1.1.0`, '--cache-dir', dBasicCache, ...caFlags, '--proxy', 'direct', '--auth-file', basicAuth], { cwd: tmpRoot });
+    assert.equal(dBasic.status, 0, `direct Basic failed: ${dBasic.stderr}`);
+    assert.equal(seenOriginAuth[0].auth, 'Basic YWxpY2U6czNjcjN0');
+
+    // 22. Cross-host/port 302 redirect: origin sees Bearer, redirect target sees NO Authorization!
+    originMode = 'redirect-cross-host';
+    seenOriginAuth.length = 0;
+    seenTargetAuth.length = 0;
+    const dRedirCache = path.join(tmpRoot, 'cache-direct-redir');
+    const dRedir = await runUltra(['get', `127.0.0.1:${originPort}/acme/base@v1.1.0`, '--cache-dir', dRedirCache, ...caFlags, '--proxy', 'direct', '--auth-file', bearerAuth], { cwd: tmpRoot });
+    assert.equal(dRedir.status, 0, `direct cross-host redirect failed: ${dRedir.stderr}`);
+    assert.equal(seenOriginAuth[0].auth, 'Bearer ghp_DIRECT_SECRET_BEARER');
+    assert.equal(seenTargetAuth.length, 1);
+    assert.equal(seenTargetAuth[0], null, `cross-host redirect target must NOT receive Authorization, got ${seenTargetAuth[0]}`);
+
+    // 23. Direct HTTPS->HTTP 302 downgrade blocked fail-closed
+    originMode = 'redirect-downgrade';
+    const dDownCache = path.join(tmpRoot, 'cache-direct-downgrade');
+    const dDown = await runUltra(['get', `127.0.0.1:${originPort}/acme/base@v1.1.0`, '--cache-dir', dDownCache, ...caFlags, '--proxy', 'direct', '--auth-file', bearerAuth], { cwd: tmpRoot });
+    assert.notEqual(dDown.status, 0, 'direct HTTPS->HTTP downgrade must fail closed');
+    assert.match(dDown.stderr, /redirect/i);
+  } finally {
+    await new Promise((r) => originSrv.close(r));
+    await new Promise((r) => targetSrv.close(r));
+  }
+
+  console.log(JSON.stringify({ status: 'PASS', transport: 'TLS1.3+HTTPS', checks: 24, timings_ms: timings }, null, 2));
 } finally {
   await reg.close();
   await fallbackReg.close();
