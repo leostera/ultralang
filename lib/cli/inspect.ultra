@@ -1444,6 +1444,491 @@ fn _ins_emit_fn_json (u:UltraEnv, fid, arch, want_ir, want_asm, s_kind:i64[], s_
   return 0
 end
 
+fn _ins_is_ws (c) -> i64 effects(pure)
+  return if c == ' ' || c == 9 || c == 13 then 1 else 0 end
+end
+
+fn _ins_code_end (rp: ptr u8, ls, le) -> i64 effects(read)
+  in_s = 0
+  p = ls
+  while p < le
+    ch = rp[p]
+    if in_s != 0
+      if ch == 92 && p + 1 < le; p += 2; continue; end
+      if ch == '"'; in_s = 0; end
+      p += 1; continue
+    end
+    if ch == '"'; in_s = 1; p += 1; continue; end
+    if ch == '/' && p + 1 < le && rp[p + 1] == '/'
+      return p
+    end
+    p += 1
+  end
+  return le
+end
+
+fn _ins_kw_at (rp: ptr u8, pos, lim, kw: ptr u8, kw_l) -> i64 effects(read)
+  if pos + kw_l > lim; return 0; end
+  if (mem_eq (rp + pos) kw kw_l) == 0; return 0; end
+  if pos + kw_l < lim && (_ins_is_ident_ch rp[pos + kw_l]) != 0; return 0; end
+  return 1
+end
+
+fn _ins_read_tok (rp: ptr u8, pos, lim, out_se:i64[]) -> i64 effects(read,write)
+  p = pos
+  while p < lim && (_ins_is_ws rp[p]) != 0; p += 1; end
+  if p >= lim; return 0; end
+  s = p
+  while p < lim && (_ins_is_ident_ch rp[p]) != 0; p += 1; end
+  if p == s; return 0; end
+  out_se[0] = s
+  out_se[1] = p - s
+  return p
+end
+
+fn _ins_parse_signed_i64 (rp: ptr u8, pos, lim, out_v:i64[]) -> i64 effects(read,write)
+  p = pos
+  while p < lim && (_ins_is_ws rp[p]) != 0; p += 1; end
+  if p >= lim; return -1; end
+  neg = 0
+  if rp[p] == '-'; neg = 1; p += 1; end
+  if p >= lim || rp[p] < '0' || rp[p] > '9'; return -1; end
+  v = 0
+  while p < lim && rp[p] >= '0' && rp[p] <= '9'
+    v = v * 10 + (rp[p] - '0')
+    p += 1
+  end
+  out_v[0] = if neg != 0 then (-v) else v end
+  return p
+end
+
+fn _ins_is_inv_kind (p: ptr u8, l) -> i64 effects(read)
+  if (str_eq p l "expr" 4) != 0; return 1; end
+  if (str_eq p l "reg_bound" 9) != 0; return 1; end
+  if (str_eq p l "count_eq" 8) != 0; return 1; end
+  if (str_eq p l "count_bound" 11) != 0; return 1; end
+  if (str_eq p l "no_dangling" 11) != 0; return 1; end
+  if (str_eq p l "col_implies_no_rel" 18) != 0; return 1; end
+  return 0
+end
+
+// Single-pass O(N) model-check surface extractor over `u.raw_src`.
+// Emits `,"model":{has_model,states,regs,tbls,rels,queues,txs,invs,step_invs,terminals,goals,liveness,fairness,inductives}`.
+fn _ins_write_model_json (u:UltraEnv, out:bytes) effects(read,write,alloc)
+  b_states = bytes_new 64
+  b_regs = bytes_new 256
+  b_tbls = bytes_new 128
+  b_rels = bytes_new 128
+  b_queues = bytes_new 128
+  b_txs = bytes_new 256
+  b_invs = bytes_new 256
+  b_step_invs = bytes_new 64
+  b_terminals = bytes_new 64
+  b_goals = bytes_new 64
+  b_liveness = bytes_new 128
+  b_fairness = bytes_new 128
+  b_inductives = bytes_new 64
+
+  n_states = 0; n_regs = 0; n_tbls = 0; n_rels = 0; n_queues = 0
+  n_txs = 0; n_invs = 0; n_step_invs = 0; n_terminals = 0; n_goals = 0
+  n_liveness = 0; n_fairness = 0; n_inductives = 0
+
+  if u.raw_src != 0
+    raw:bytes = u.raw_src
+    rp = bytes_as_ptr raw
+    rl = bytes_len raw
+    local_line = 0
+    se = array i64 2
+    se2 = array i64 2
+    num_v = array i64 1
+    tmp = bytes_new 64
+    pos = 0
+    while pos < rl
+      ls = pos
+      while pos < rl && rp[pos] != 10; pos += 1; end
+      le = pos
+      if pos < rl && rp[pos] == 10; pos += 1; end
+      ll = le - ls
+
+      if ll >= 2 && rp[ls] == '#' && rp[ls + 1] == '@'
+        if ll >= 6 && (mem_eq (rp + ls) "#@mod " 6) != 0
+          local_line = 0
+        end
+        continue
+      end
+      local_line += 1
+      if ll <= 2 || rp[ls] == ' ' || rp[ls] == 9; continue; end
+      ce = _ins_code_end rp ls le
+      while ce > ls && (_ins_is_ws rp[ce - 1]) != 0; ce -= 1; end
+      if ce <= ls; continue; end
+
+      // state <Name>
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "state")) 5) != 0
+        if (_ins_read_tok rp (ls + 5) ce se) > 0
+          if n_states > 0; bytes_push_u8 b_states ','; end
+          json_write_str b_states (rp + se[0]) se[1]
+          n_states += 1
+        end
+        continue
+      end
+
+      // reg <name> <lo>..<hi> <init>
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "reg")) 3) != 0
+        p1 = _ins_read_tok rp (ls + 3) ce se
+        if p1 > 0
+          lo_v = 0; hi_v = 0; init_v = 0
+          p2 = _ins_parse_signed_i64 rp p1 ce num_v
+          if p2 > 0
+            lo_v = num_v[0]
+            if p2 + 2 <= ce && rp[p2] == '.' && rp[p2 + 1] == '.'
+              p3 = _ins_parse_signed_i64 rp (p2 + 2) ce num_v
+              if p3 > 0
+                hi_v = num_v[0]
+                p4 = _ins_parse_signed_i64 rp p3 ce num_v
+                if p4 > 0; init_v = num_v[0]; else; init_v = lo_v; end
+              end
+            end
+          end
+          if n_regs > 0; bytes_push_u8 b_regs ','; end
+          bytes_push_u8 b_regs '{'
+          json_write_kv_str b_regs "name" 4 (rp + se[0]) se[1] 0
+          json_write_kv_i64 b_regs "lo" 2 lo_v 1
+          json_write_kv_i64 b_regs "hi" 2 hi_v 1
+          json_write_kv_i64 b_regs "init" 4 init_v 1
+          json_write_kv_i64 b_regs "line" 4 local_line 1
+          bytes_push_u8 b_regs '}'
+          n_regs += 1
+        end
+        continue
+      end
+
+      // tbl|table <name> cap <N> [(c0, c1) | cols <K>]
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "tbl")) 3) != 0 || (_ins_kw_at rp ls ce (ptr_cast(u8, "table")) 5) != 0
+        kwl = if rp[ls + 2] == 'l' then 3 else 5 end
+        p1 = _ins_read_tok rp (ls + kwl) ce se
+        if p1 > 0
+          cap_v = 0
+          p2 = p1
+          while p2 < ce && (_ins_is_ws rp[p2]) != 0; p2 += 1; end
+          if (_ins_kw_at rp p2 ce (ptr_cast(u8, "cap")) 3) != 0
+            p3 = _ins_parse_signed_i64 rp (p2 + 3) ce num_v
+            if p3 > 0; cap_v = num_v[0]; p2 = p3; end
+          end
+          if n_tbls > 0; bytes_push_u8 b_tbls ','; end
+          bytes_push_u8 b_tbls '{'
+          json_write_kv_str b_tbls "name" 4 (rp + se[0]) se[1] 0
+          json_write_kv_i64 b_tbls "cap" 3 cap_v 1
+          bytes_push b_tbls ",\"cols\":[" 9
+          while p2 < ce && (_ins_is_ws rp[p2]) != 0; p2 += 1; end
+          col_w = 0
+          if p2 < ce && rp[p2] == '('
+            p2 += 1
+            while p2 < ce && rp[p2] != ')'
+              while p2 < ce && ((_ins_is_ws rp[p2]) != 0 || rp[p2] == ','); p2 += 1; end
+              if p2 >= ce || rp[p2] == ')'; break; end
+              cs = p2
+              while p2 < ce && (_ins_is_ident_ch rp[p2]) != 0; p2 += 1; end
+              if p2 > cs
+                if col_w > 0; bytes_push_u8 b_tbls ','; end
+                json_write_str b_tbls (rp + cs) (p2 - cs)
+                col_w += 1
+              else
+                p2 += 1
+              end
+            end
+          elif (_ins_kw_at rp p2 ce (ptr_cast(u8, "cols")) 4) != 0
+            p3 = _ins_parse_signed_i64 rp (p2 + 4) ce num_v
+            if p3 > 0 && num_v[0] > 0 && num_v[0] <= 32
+              for ci in 0..num_v[0]
+                if ci > 0; bytes_push_u8 b_tbls ','; end
+                bytes_clear tmp
+                bytes_push tmp "col" 3
+                bytes_push_i64 tmp ci
+                json_write_str b_tbls (bytes_as_ptr tmp) (bytes_len tmp)
+              end
+            end
+          end
+          bytes_push_u8 b_tbls ']'
+          json_write_kv_i64 b_tbls "line" 4 local_line 1
+          bytes_push_u8 b_tbls '}'
+          n_tbls += 1
+        end
+        continue
+      end
+
+      // rel <name> cap <N> [arity <A>]
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "rel")) 3) != 0
+        p1 = _ins_read_tok rp (ls + 3) ce se
+        if p1 > 0
+          cap_v = 0; ar_v = 2
+          p2 = p1
+          while p2 < ce
+            while p2 < ce && (_ins_is_ws rp[p2]) != 0; p2 += 1; end
+            if (_ins_kw_at rp p2 ce (ptr_cast(u8, "cap")) 3) != 0
+              p3 = _ins_parse_signed_i64 rp (p2 + 3) ce num_v
+              if p3 > 0; cap_v = num_v[0]; p2 = p3; continue; end
+            elif (_ins_kw_at rp p2 ce (ptr_cast(u8, "arity")) 5) != 0
+              p3 = _ins_parse_signed_i64 rp (p2 + 5) ce num_v
+              if p3 > 0; ar_v = num_v[0]; p2 = p3; continue; end
+            end
+            break
+          end
+          if n_rels > 0; bytes_push_u8 b_rels ','; end
+          bytes_push_u8 b_rels '{'
+          json_write_kv_str b_rels "name" 4 (rp + se[0]) se[1] 0
+          json_write_kv_i64 b_rels "cap" 3 cap_v 1
+          json_write_kv_i64 b_rels "arity" 5 ar_v 1
+          json_write_kv_i64 b_rels "line" 4 local_line 1
+          bytes_push_u8 b_rels '}'
+          n_rels += 1
+        end
+        continue
+      end
+
+      // queue <name> cap <N>
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "queue")) 5) != 0
+        p1 = _ins_read_tok rp (ls + 5) ce se
+        if p1 > 0
+          cap_v = 0
+          p2 = p1
+          while p2 < ce && (_ins_is_ws rp[p2]) != 0; p2 += 1; end
+          if (_ins_kw_at rp p2 ce (ptr_cast(u8, "cap")) 3) != 0
+            p3 = _ins_parse_signed_i64 rp (p2 + 3) ce num_v
+            if p3 > 0; cap_v = num_v[0]; end
+          end
+          if n_queues > 0; bytes_push_u8 b_queues ','; end
+          bytes_push_u8 b_queues '{'
+          json_write_kv_str b_queues "name" 4 (rp + se[0]) se[1] 0
+          json_write_kv_i64 b_queues "cap" 3 cap_v 1
+          json_write_kv_i64 b_queues "line" 4 local_line 1
+          bytes_push_u8 b_queues '}'
+          n_queues += 1
+        end
+        continue
+      end
+
+      // tx <NAME> (...) | hidden tx <NAME> (...)
+      is_tx = 0; is_hid = 0; tx_off = ls
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "tx")) 2) != 0
+        is_tx = 1; tx_off = ls + 2
+      elif (_ins_kw_at rp ls ce (ptr_cast(u8, "hidden")) 6) != 0
+        hk = ls + 6
+        while hk < ce && (_ins_is_ws rp[hk]) != 0; hk += 1; end
+        if (_ins_kw_at rp hk ce (ptr_cast(u8, "tx")) 2) != 0
+          is_tx = 1; is_hid = 1; tx_off = hk + 2
+        end
+      end
+      if is_tx != 0
+        p1 = _ins_read_tok rp tx_off ce se
+        if p1 > 0
+          if n_txs > 0; bytes_push_u8 b_txs ','; end
+          bytes_push_u8 b_txs '{'
+          json_write_kv_str b_txs "name" 4 (rp + se[0]) se[1] 0
+          json_write_kv_bool b_txs "hidden" 6 is_hid 1
+          bytes_push b_txs ",\"params\":[" 11
+          p2 = p1
+          while p2 < ce && (_ins_is_ws rp[p2]) != 0; p2 += 1; end
+          if p2 < ce && rp[p2] == '('
+            p2 += 1
+            pw = 0
+            while p2 < ce && rp[p2] != ')'
+              while p2 < ce && ((_ins_is_ws rp[p2]) != 0 || rp[p2] == ','); p2 += 1; end
+              if p2 >= ce || rp[p2] == ')'; break; end
+              ps = p2
+              while p2 < ce && rp[p2] != ',' && rp[p2] != ')'; p2 += 1; end
+              pe = p2
+              while pe > ps && (_ins_is_ws rp[pe - 1]) != 0; pe -= 1; end
+              if pe > ps
+                if pw > 0; bytes_push_u8 b_txs ','; end
+                json_write_str b_txs (rp + ps) (pe - ps)
+                pw += 1
+              end
+            end
+          end
+          bytes_push_u8 b_txs ']'
+          json_write_kv_i64 b_txs "line" 4 local_line 1
+          bytes_push_u8 b_txs '}'
+          n_txs += 1
+        end
+        continue
+      end
+
+      // inv [name] <kind> ...
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "inv")) 3) != 0
+        p1 = _ins_read_tok rp (ls + 3) ce se
+        if p1 > 0
+          if n_invs > 0; bytes_push_u8 b_invs ','; end
+          bytes_push_u8 b_invs '{'
+          if (_ins_is_inv_kind (rp + se[0]) se[1]) != 0
+            bytes_clear tmp
+            bytes_push tmp "inv_" 4
+            bytes_push_i64 tmp n_invs
+            json_write_kv_str b_invs "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 0
+            json_write_kv_str b_invs "kind" 4 (rp + se[0]) se[1] 1
+          else
+            json_write_kv_str b_invs "name" 4 (rp + se[0]) se[1] 0
+            if (_ins_read_tok rp p1 ce se2) > 0 && (_ins_is_inv_kind (rp + se2[0]) se2[1]) != 0
+              json_write_kv_str b_invs "kind" 4 (rp + se2[0]) se2[1] 1
+            else
+              json_write_kv_str b_invs "kind" 4 "expr" 4 1
+            end
+          end
+          json_write_kv_i64 b_invs "line" 4 local_line 1
+          bytes_push_u8 b_invs '}'
+          n_invs += 1
+        end
+        continue
+      end
+
+      // step_inv <name> ...
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "step_inv")) 8) != 0
+        p1 = _ins_read_tok rp (ls + 8) ce se
+        if p1 > 0
+          if n_step_invs > 0; bytes_push_u8 b_step_invs ','; end
+          bytes_push_u8 b_step_invs '{'
+          json_write_kv_str b_step_invs "name" 4 (rp + se[0]) se[1] 0
+          json_write_kv_i64 b_step_invs "line" 4 local_line 1
+          bytes_push_u8 b_step_invs '}'
+          n_step_invs += 1
+        end
+        continue
+      end
+
+      // terminal <name> ...
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "terminal")) 8) != 0
+        p1 = _ins_read_tok rp (ls + 8) ce se
+        if n_terminals > 0; bytes_push_u8 b_terminals ','; end
+        bytes_push_u8 b_terminals '{'
+        if p1 > 0
+          json_write_kv_str b_terminals "name" 4 (rp + se[0]) se[1] 0
+        else
+          bytes_clear tmp; bytes_push tmp "terminal_" 9; bytes_push_i64 tmp n_terminals
+          json_write_kv_str b_terminals "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 0
+        end
+        json_write_kv_i64 b_terminals "line" 4 local_line 1
+        bytes_push_u8 b_terminals '}'
+        n_terminals += 1
+        continue
+      end
+
+      // goal <name> ...
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "goal")) 4) != 0
+        p1 = _ins_read_tok rp (ls + 4) ce se
+        if n_goals > 0; bytes_push_u8 b_goals ','; end
+        bytes_push_u8 b_goals '{'
+        if p1 > 0
+          json_write_kv_str b_goals "name" 4 (rp + se[0]) se[1] 0
+        else
+          bytes_clear tmp; bytes_push tmp "goal_" 5; bytes_push_i64 tmp n_goals
+          json_write_kv_str b_goals "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 0
+        end
+        json_write_kv_i64 b_goals "line" 4 local_line 1
+        bytes_push_u8 b_goals '}'
+        n_goals += 1
+        continue
+      end
+
+      // live | eventually | always_eventually
+      lv_kind = 0; lv_kwl = 0
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "live")) 4) != 0
+        lv_kind = 1; lv_kwl = 4
+      elif (_ins_kw_at rp ls ce (ptr_cast(u8, "eventually")) 10) != 0
+        lv_kind = 2; lv_kwl = 10
+      elif (_ins_kw_at rp ls ce (ptr_cast(u8, "always_eventually")) 17) != 0
+        lv_kind = 3; lv_kwl = 17
+      end
+      if lv_kind != 0
+        p1 = _ins_read_tok rp (ls + lv_kwl) ce se
+        if n_liveness > 0; bytes_push_u8 b_liveness ','; end
+        bytes_push_u8 b_liveness '{'
+        if p1 > 0
+          json_write_kv_str b_liveness "name" 4 (rp + se[0]) se[1] 0
+        else
+          bytes_clear tmp; bytes_push tmp "live_" 5; bytes_push_i64 tmp n_liveness
+          json_write_kv_str b_liveness "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 0
+        end
+        if lv_kind == 1
+          json_write_kv_str b_liveness "kind" 4 "leads_to" 8 1
+        elif lv_kind == 2
+          json_write_kv_str b_liveness "kind" 4 "eventually" 10 1
+        else
+          json_write_kv_str b_liveness "kind" 4 "always_eventually" 17 1
+        end
+        json_write_kv_i64 b_liveness "line" 4 local_line 1
+        bytes_push_u8 b_liveness '}'
+        n_liveness += 1
+        continue
+      end
+
+      // wf | sf (* | TX | TX(args))
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "wf")) 2) != 0 || (_ins_kw_at rp ls ce (ptr_cast(u8, "sf")) 2) != 0
+        fk = ls + 2
+        while fk < ce && (_ins_is_ws rp[fk]) != 0; fk += 1; end
+        if fk < ce
+          if n_fairness > 0; bytes_push_u8 b_fairness ','; end
+          bytes_push_u8 b_fairness '{'
+          json_write_kv_str b_fairness "kind" 4 (rp + ls) 2 0
+          if rp[fk] == '*'
+            json_write_kv_str b_fairness "target" 6 "*" 1 1
+            json_write_kv_bool b_fairness "wildcard" 8 1 1
+            json_write_kv_bool b_fairness "per_instance" 12 0 1
+          else
+            ts = fk
+            while fk < ce && (_ins_is_ident_ch rp[fk]) != 0; fk += 1; end
+            per_inst = 0
+            pk = fk
+            while pk < ce && (_ins_is_ws rp[pk]) != 0; pk += 1; end
+            if pk < ce && rp[pk] == '('; per_inst = 1; end
+            json_write_kv_str b_fairness "target" 6 (rp + ts) (fk - ts) 1
+            json_write_kv_bool b_fairness "wildcard" 8 0 1
+            json_write_kv_bool b_fairness "per_instance" 12 per_inst 1
+          end
+          json_write_kv_i64 b_fairness "line" 4 local_line 1
+          bytes_push_u8 b_fairness '}'
+          n_fairness += 1
+        end
+        continue
+      end
+
+      // inductive <name> ...
+      if (_ins_kw_at rp ls ce (ptr_cast(u8, "inductive")) 9) != 0
+        p1 = _ins_read_tok rp (ls + 9) ce se
+        if n_inductives > 0; bytes_push_u8 b_inductives ','; end
+        bytes_push_u8 b_inductives '{'
+        if p1 > 0
+          json_write_kv_str b_inductives "name" 4 (rp + se[0]) se[1] 0
+        else
+          bytes_clear tmp; bytes_push tmp "inductive_" 10; bytes_push_i64 tmp n_inductives
+          json_write_kv_str b_inductives "name" 4 (bytes_as_ptr tmp) (bytes_len tmp) 0
+        end
+        json_write_kv_i64 b_inductives "line" 4 local_line 1
+        bytes_push_u8 b_inductives '}'
+        n_inductives += 1
+        continue
+      end
+    end
+  end
+
+  has_m = if (n_states + n_regs + n_tbls + n_rels + n_queues + n_txs + n_invs + n_step_invs + n_terminals + n_goals + n_liveness + n_fairness + n_inductives) > 0 then 1 else 0 end
+  bytes_push out ",\"model\":{" 10
+  json_write_kv_bool out "has_model" 9 has_m 0
+  bytes_push out ",\"states\":[" 11; bytes_push out (bytes_as_ptr b_states) (bytes_len b_states); bytes_push_u8 out ']'
+  bytes_push out ",\"regs\":[" 9; bytes_push out (bytes_as_ptr b_regs) (bytes_len b_regs); bytes_push_u8 out ']'
+  bytes_push out ",\"tbls\":[" 9; bytes_push out (bytes_as_ptr b_tbls) (bytes_len b_tbls); bytes_push_u8 out ']'
+  bytes_push out ",\"rels\":[" 9; bytes_push out (bytes_as_ptr b_rels) (bytes_len b_rels); bytes_push_u8 out ']'
+  bytes_push out ",\"queues\":[" 11; bytes_push out (bytes_as_ptr b_queues) (bytes_len b_queues); bytes_push_u8 out ']'
+  bytes_push out ",\"txs\":[" 8; bytes_push out (bytes_as_ptr b_txs) (bytes_len b_txs); bytes_push_u8 out ']'
+  bytes_push out ",\"invs\":[" 9; bytes_push out (bytes_as_ptr b_invs) (bytes_len b_invs); bytes_push_u8 out ']'
+  bytes_push out ",\"step_invs\":[" 14; bytes_push out (bytes_as_ptr b_step_invs) (bytes_len b_step_invs); bytes_push_u8 out ']'
+  bytes_push out ",\"terminals\":[" 14; bytes_push out (bytes_as_ptr b_terminals) (bytes_len b_terminals); bytes_push_u8 out ']'
+  bytes_push out ",\"goals\":[" 10; bytes_push out (bytes_as_ptr b_goals) (bytes_len b_goals); bytes_push_u8 out ']'
+  bytes_push out ",\"liveness\":[" 13; bytes_push out (bytes_as_ptr b_liveness) (bytes_len b_liveness); bytes_push_u8 out ']'
+  bytes_push out ",\"fairness\":[" 13; bytes_push out (bytes_as_ptr b_fairness) (bytes_len b_fairness); bytes_push_u8 out ']'
+  bytes_push out ",\"inductives\":[" 15; bytes_push out (bytes_as_ptr b_inductives) (bytes_len b_inductives); bytes_push_u8 out ']'
+  bytes_push_u8 out '}'
+  return 0
+end
+
 // Public reusable emitter for tests and CLI.
 // Returns 1 on success, 0 on error (writes diagnostic to `out`).
 fn ultra_inspect_emit_json (u:UltraEnv, src_p: ptr u8, src_l, fn_p: ptr u8, fn_l, arch, want_ir, want_asm, include_tests, out:bytes) -> i64 effects(read,write,alloc,trap)
@@ -1503,7 +1988,7 @@ fn ultra_inspect_emit_json (u:UltraEnv, src_p: ptr u8, src_l, fn_p: ptr u8, fn_l
   end
 
   bytes_push_u8 out '{'
-  json_write_kv_i64 out "schema_version" 14 1 0
+  json_write_kv_i64 out "schema_version" 14 2 0
   json_write_kv_str out "source" 6 src_p src_l 1
   if arch == (TD_ARCH_X86_64)
     json_write_kv_str out "arch" 4 "x86_64" 6 1
@@ -1513,6 +1998,7 @@ fn ultra_inspect_emit_json (u:UltraEnv, src_p: ptr u8, src_l, fn_p: ptr u8, fn_l
   json_write_kv_i64 out "function_count" 14 (vec_len fids) 1
   json_write_kv_i64 out "max_stack_bytes" 15 srep.max_stack_bytes 1
   json_write_kv_bool out "stack_has_cycle" 15 srep.has_cycle 1
+  _ins_write_model_json u out
   bytes_push out ",\"functions\":["
   n_emit = vec_len fids
   for fi in 0..n_emit

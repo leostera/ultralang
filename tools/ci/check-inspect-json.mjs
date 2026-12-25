@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const TOP_LEVEL_KEYS = [
   "schema_version",
@@ -24,8 +24,29 @@ const TOP_LEVEL_KEYS = [
   "function_count",
   "max_stack_bytes",
   "stack_has_cycle",
+  "model",
   "functions",
 ];
+
+const MODEL_KEYS = [
+  "has_model",
+  "states",
+  "regs",
+  "tbls",
+  "rels",
+  "queues",
+  "txs",
+  "invs",
+  "step_invs",
+  "terminals",
+  "goals",
+  "liveness",
+  "fairness",
+  "inductives",
+];
+
+const MODEL_LIVENESS_KINDS = new Set(["leads_to", "eventually", "always_eventually"]);
+const MODEL_FAIRNESS_KINDS = new Set(["wf", "sf"]);
 
 const FN_REQUIRED_KEYS = [
   "id",
@@ -325,6 +346,126 @@ function validateAsm(asm, ctx, errs) {
   }
 }
 
+function validateModel(m, ctx, errs) {
+  if (!isPlainObj(m)) {
+    errs.push(`${ctx}: expected object`);
+    return;
+  }
+  checkExactKeys(m, MODEL_KEYS, ctx, errs);
+  if (typeof m.has_model !== "boolean") errs.push(`${ctx}.has_model: expected boolean`);
+  if (!Array.isArray(m.states) || !m.states.every((s) => typeof s === "string" && s.length > 0)) {
+    errs.push(`${ctx}.states: expected string[]`);
+  }
+  if (!Array.isArray(m.regs)) errs.push(`${ctx}.regs: expected array`);
+  else {
+    for (let i = 0; i < m.regs.length; i++) {
+      const r = m.regs[i];
+      const rctx = `${ctx}.regs[${i}]`;
+      if (!isPlainObj(r)) { errs.push(`${rctx}: expected object`); continue; }
+      checkExactKeys(r, ["name", "lo", "hi", "init", "line"], rctx, errs);
+      if (typeof r.name !== "string" || !r.name) errs.push(`${rctx}.name: expected nonempty string`);
+      if (!isInt(r.lo) || !isInt(r.hi) || !isInt(r.init) || !isInt(r.line) || r.line < 1) {
+        errs.push(`${rctx}: expected int lo/hi/init and positive int line`);
+      }
+    }
+  }
+  if (!Array.isArray(m.tbls)) errs.push(`${ctx}.tbls: expected array`);
+  else {
+    for (let i = 0; i < m.tbls.length; i++) {
+      const t = m.tbls[i];
+      const tctx = `${ctx}.tbls[${i}]`;
+      if (!isPlainObj(t)) { errs.push(`${tctx}: expected object`); continue; }
+      checkExactKeys(t, ["name", "cap", "cols", "line"], tctx, errs);
+      if (typeof t.name !== "string" || !t.name) errs.push(`${tctx}.name: expected nonempty string`);
+      if (!isInt(t.cap) || t.cap < 0 || !isInt(t.line) || t.line < 1) errs.push(`${tctx}: invalid cap/line`);
+      if (!Array.isArray(t.cols) || !t.cols.every((c) => typeof c === "string")) errs.push(`${tctx}.cols: expected string[]`);
+    }
+  }
+  if (!Array.isArray(m.rels)) errs.push(`${ctx}.rels: expected array`);
+  else {
+    for (let i = 0; i < m.rels.length; i++) {
+      const r = m.rels[i];
+      const rctx = `${ctx}.rels[${i}]`;
+      if (!isPlainObj(r)) { errs.push(`${rctx}: expected object`); continue; }
+      checkExactKeys(r, ["name", "cap", "arity", "line"], rctx, errs);
+      if (typeof r.name !== "string" || !r.name) errs.push(`${rctx}.name: expected nonempty string`);
+      if (!isInt(r.cap) || r.cap < 0 || !isInt(r.arity) || r.arity < 1 || !isInt(r.line) || r.line < 1) {
+        errs.push(`${rctx}: invalid cap/arity/line`);
+      }
+    }
+  }
+  if (!Array.isArray(m.queues)) errs.push(`${ctx}.queues: expected array`);
+  else {
+    for (let i = 0; i < m.queues.length; i++) {
+      const q = m.queues[i];
+      const qctx = `${ctx}.queues[${i}]`;
+      if (!isPlainObj(q)) { errs.push(`${qctx}: expected object`); continue; }
+      checkExactKeys(q, ["name", "cap", "line"], qctx, errs);
+      if (typeof q.name !== "string" || !q.name || !isInt(q.cap) || q.cap < 0 || !isInt(q.line) || q.line < 1) {
+        errs.push(`${qctx}: invalid queue entry`);
+      }
+    }
+  }
+  if (!Array.isArray(m.txs)) errs.push(`${ctx}.txs: expected array`);
+  else {
+    for (let i = 0; i < m.txs.length; i++) {
+      const tx = m.txs[i];
+      const tctx = `${ctx}.txs[${i}]`;
+      if (!isPlainObj(tx)) { errs.push(`${tctx}: expected object`); continue; }
+      checkExactKeys(tx, ["name", "hidden", "params", "line"], tctx, errs);
+      if (typeof tx.name !== "string" || !tx.name || typeof tx.hidden !== "boolean" || !Array.isArray(tx.params) || !isInt(tx.line) || tx.line < 1) {
+        errs.push(`${tctx}: invalid tx entry`);
+      }
+    }
+  }
+  if (!Array.isArray(m.invs)) errs.push(`${ctx}.invs: expected array`);
+  else {
+    for (let i = 0; i < m.invs.length; i++) {
+      const iv = m.invs[i];
+      const ictx = `${ctx}.invs[${i}]`;
+      if (!isPlainObj(iv)) { errs.push(`${ictx}: expected object`); continue; }
+      checkExactKeys(iv, ["name", "kind", "line"], ictx, errs);
+      if (typeof iv.name !== "string" || !iv.name || typeof iv.kind !== "string" || !iv.kind || !isInt(iv.line) || iv.line < 1) {
+        errs.push(`${ictx}: invalid inv entry`);
+      }
+    }
+  }
+  for (const k of ["step_invs", "terminals", "goals", "inductives"]) {
+    if (!Array.isArray(m[k])) { errs.push(`${ctx}.${k}: expected array`); continue; }
+    for (let i = 0; i < m[k].length; i++) {
+      const el = m[k][i];
+      const ectx = `${ctx}.${k}[${i}]`;
+      if (!isPlainObj(el)) { errs.push(`${ectx}: expected object`); continue; }
+      checkExactKeys(el, ["name", "line"], ectx, errs);
+      if (typeof el.name !== "string" || !el.name || !isInt(el.line) || el.line < 1) errs.push(`${ectx}: invalid entry`);
+    }
+  }
+  if (!Array.isArray(m.liveness)) errs.push(`${ctx}.liveness: expected array`);
+  else {
+    for (let i = 0; i < m.liveness.length; i++) {
+      const lv = m.liveness[i];
+      const lctx = `${ctx}.liveness[${i}]`;
+      if (!isPlainObj(lv)) { errs.push(`${lctx}: expected object`); continue; }
+      checkExactKeys(lv, ["name", "kind", "line"], lctx, errs);
+      if (typeof lv.name !== "string" || !lv.name || !MODEL_LIVENESS_KINDS.has(lv.kind) || !isInt(lv.line) || lv.line < 1) {
+        errs.push(`${lctx}: invalid liveness entry`);
+      }
+    }
+  }
+  if (!Array.isArray(m.fairness)) errs.push(`${ctx}.fairness: expected array`);
+  else {
+    for (let i = 0; i < m.fairness.length; i++) {
+      const f = m.fairness[i];
+      const fctx = `${ctx}.fairness[${i}]`;
+      if (!isPlainObj(f)) { errs.push(`${fctx}: expected object`); continue; }
+      checkExactKeys(f, ["kind", "target", "wildcard", "per_instance", "line"], fctx, errs);
+      if (!MODEL_FAIRNESS_KINDS.has(f.kind) || typeof f.target !== "string" || !f.target || typeof f.wildcard !== "boolean" || typeof f.per_instance !== "boolean" || !isInt(f.line) || f.line < 1) {
+        errs.push(`${fctx}: invalid fairness entry`);
+      }
+    }
+  }
+}
+
 export function validateInspectDoc(doc, { expectIr = false, expectAsm = false } = {}) {
   const errs = [];
   if (!isPlainObj(doc)) {
@@ -349,6 +490,7 @@ export function validateInspectDoc(doc, { expectIr = false, expectAsm = false } 
   if (typeof doc.stack_has_cycle !== "boolean") {
     errs.push("root.stack_has_cycle: expected boolean");
   }
+  validateModel(doc.model, "root.model", errs);
   if (!Array.isArray(doc.functions)) {
     errs.push("root.functions: expected array");
     return errs;
@@ -481,12 +623,28 @@ function makeValidSample({ withIr = false, withAsm = false } = {}) {
     fn.asm = { arch: "arm64", ok: true, bytes: 8, insns: 2, hex: "000080d2c0035fd6" };
   }
   return {
-    schema_version: 1,
+    schema_version: 2,
     source: "sample.ultra",
     arch: "arm64",
     function_count: 1,
     max_stack_bytes: 32,
     stack_has_cycle: false,
+    model: {
+      has_model: false,
+      states: [],
+      regs: [],
+      tbls: [],
+      rels: [],
+      queues: [],
+      txs: [],
+      invs: [],
+      step_invs: [],
+      terminals: [],
+      goals: [],
+      liveness: [],
+      fairness: [],
+      inductives: [],
+    },
     functions: [fn],
   };
 }
@@ -496,6 +654,41 @@ function runSelfTest() {
     ["valid base doc", makeValidSample(), {}, true],
     ["valid doc with ir+asm", makeValidSample({ withIr: true, withAsm: true }), { expectIr: true, expectAsm: true }, true],
     [
+      "valid doc with full model surface",
+      (() => {
+        const d = makeValidSample();
+        d.model = {
+          has_model: true,
+          states: ["Proto"],
+          regs: [{ name: "s", lo: 0, hi: 2, init: 0, line: 2 }],
+          tbls: [{ name: "t", cap: 4, cols: ["a"], line: 3 }],
+          rels: [{ name: "r", cap: 4, arity: 2, line: 4 }],
+          queues: [{ name: "q", cap: 4, line: 5 }],
+          txs: [{ name: "STEP", hidden: true, params: ["k:0..1"], line: 6 }],
+          invs: [{ name: "ok", kind: "expr", line: 7 }],
+          step_invs: [{ name: "mono", line: 8 }],
+          terminals: [{ name: "done", line: 9 }],
+          goals: [{ name: "goal_ok", line: 10 }],
+          liveness: [{ name: "prog", kind: "leads_to", line: 11 }],
+          fairness: [{ kind: "wf", target: "STEP", wildcard: false, per_instance: true, line: 12 }],
+          inductives: [{ name: "ind_ok", line: 13 }],
+        };
+        return d;
+      })(),
+      {},
+      true,
+    ],
+    [
+      "reject drifted model key",
+      (() => {
+        const d = makeValidSample();
+        d.model.drifted = true;
+        return d;
+      })(),
+      {},
+      false,
+    ],
+    [
       "reject drifted top-level key",
       { ...makeValidSample(), extra_drift: 1 },
       {},
@@ -503,7 +696,7 @@ function runSelfTest() {
     ],
     [
       "reject wrong schema_version",
-      { ...makeValidSample(), schema_version: 2 },
+      { ...makeValidSample(), schema_version: 99 },
       {},
       false,
     ],
@@ -655,6 +848,19 @@ function main() {
           return `expected csv_read_stdin disqualifying builtin io_read, got ${JSON.stringify(f.reclaim_heap.disqualifying_op)}`;
         }
         if (f.alloc_sites.length < 1) return "expected csv_read_stdin alloc_sites >= 1";
+        return null;
+      },
+    },
+    {
+      label: "tests/modelcheck/tls13_handshake_record_spec.ultra",
+      args: ["inspect", "--json", "--lib-dir", libDir, "tests/modelcheck/tls13_handshake_record_spec.ultra"],
+      opts: { expectIr: false, expectAsm: false },
+      extraCheck: (doc) => {
+        if (!doc.model?.has_model) return "expected model.has_model=true";
+        if (doc.model.states.length !== 1) return `expected 1 state, got ${doc.model.states.length}`;
+        if (doc.model.regs.length < 8) return `expected >=8 regs, got ${doc.model.regs.length}`;
+        if (doc.model.invs.length < 10) return `expected >=10 invs, got ${doc.model.invs.length}`;
+        if (doc.model.txs.length < 8) return `expected >=8 txs, got ${doc.model.txs.length}`;
         return null;
       },
     },

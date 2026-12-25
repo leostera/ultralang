@@ -8,6 +8,7 @@ use compiler/std_pin
 use compiler/target_desc
 use cli/host
 use net/resolver as nres
+use std/checker
 use std/json
 
 const DOC_STATUS_PASS = 0
@@ -490,7 +491,66 @@ fn _doc_count_gc_candidates (cdir:bytes, keep_hex_map) -> i64 effects(read,write
   return gc
 end
 
-// Executes all 10 doctor checks and returns a populated `DoctorReport`.
+fn _doc_src_has_kw_line (src:bytes, kw: ptr u8, kw_l) -> i64 effects(read)
+  if src == 0 || (bytes_len src) == 0 || kw_l <= 0; return 0; end
+  p = bytes_as_ptr src
+  n = bytes_len src
+  pos = 0
+  while pos < n
+    ls = pos
+    while pos < n && p[pos] != 10; pos += 1; end
+    le = pos
+    if pos < n && p[pos] == 10; pos += 1; end
+    ll = le - ls
+    if ll > kw_l && p[ls] != ' ' && p[ls] != 9
+      if (mem_eq (p + ls) kw kw_l) != 0 && (p[ls + kw_l] == ' ' || p[ls + kw_l] == 9)
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+fn _doc_src_has_liveness_or_fairness (src:bytes) -> i64 effects(read)
+  if (_doc_src_has_kw_line src (ptr_cast(u8, "live")) 4) != 0; return 1; end
+  if (_doc_src_has_kw_line src (ptr_cast(u8, "eventually")) 10) != 0; return 1; end
+  if (_doc_src_has_kw_line src (ptr_cast(u8, "always_eventually")) 17) != 0; return 1; end
+  if (_doc_src_has_kw_line src (ptr_cast(u8, "wf")) 2) != 0; return 1; end
+  if (_doc_src_has_kw_line src (ptr_cast(u8, "sf")) 2) != 0; return 1; end
+  return 0
+end
+
+fn _doc_check_one_model_spec (path:bytes, name_p: ptr u8, name_l, stats:i64[], first_fail:bytes) effects(read,write,alloc,io,trap)
+  // stats[0]=specs, [1]=exhaustive, [2]=states, [3]=zero_tx_cov, [4]=live_skipped, [5]=failed
+  raw = file_read (bytes_as_ptr path) (bytes_len path)
+  if raw == 0; return 0; end
+  if (_doc_src_has_kw_line raw (ptr_cast(u8, "state")) 5) == 0
+    return 0
+  end
+  stats[0] = stats[0] + 1
+  if (_doc_src_has_liveness_or_fairness raw) != 0
+    stats[4] = stats[4] + 1
+  end
+  ch = checker_parse (bytes_as_ptr raw) (bytes_len raw)
+  _ = checker_run ch 4096
+  if (checker_ok ch) == 0
+    stats[5] = stats[5] + 1
+    if (bytes_len first_fail) == 0
+      bytes_push first_fail name_p name_l
+    end
+    return 0
+  end
+  stats[2] = stats[2] + (checker_states ch)
+  if (checker_exhaustive ch) != 0
+    stats[1] = stats[1] + 1
+  end
+  if (checker_tx_count ch) > 0 && (checker_transitions ch) == 0
+    stats[3] = stats[3] + 1
+  end
+  return 0
+end
+
+// Executes all 11 doctor checks and returns a populated `DoctorReport`.
 fn ultra_doctor_run (opts:DoctorOptions) -> DoctorReport effects(read,write,alloc,io,trap)
   t0 = clock_ns
   rep = alloc DoctorReport
@@ -807,6 +867,80 @@ fn ultra_doctor_run (opts:DoctorOptions) -> DoctorReport effects(read,write,allo
   end
   cfw_st = if has_lib_cf != 0 && has_wasm != 0 then (DOC_STATUS_PASS) else (DOC_STATUS_WARN) end
   _doc_add_check rep (ptr_cast(u8, "cf_worker_prereqs")) 17 cfw_st sum
+
+  // 11. modelcheck (specs in tests/modelcheck & schema.ultra: exhaustiveness, tx coverage, liveness wiring)
+  mc_stats = array i64 6
+  first_mc_fail = bytes_new 64
+  mc_dir = bytes_new 160
+  if cwd != 0 && (bytes_len cwd) > 0
+    _doc_join_path (bytes_as_ptr cwd) (bytes_len cwd) (ptr_cast(u8, "tests/modelcheck")) 16 mc_dir
+  else
+    bytes_push mc_dir "tests/modelcheck" 16
+  end
+  if (path_stat (bytes_as_ptr mc_dir) (bytes_len mc_dir)) == -2
+    mlist = dir_list_typed (bytes_as_ptr mc_dir) (bytes_len mc_dir)
+    if mlist != 0
+      mp_base = bytes_as_ptr mlist
+      ml_tot = bytes_len mlist
+      mfile = bytes_new 256
+      for_lines mlp mll in mp_base ml_tot
+        if mll < 9; continue; end
+        mlu = ptr_cast(u8, mlp)
+        if mlu[0] != 'f' || mlu[1] != 9; continue; end
+        fnp = mlp + 2
+        fnl = mll - 2
+        if fnl > 6 && (mem_eq (fnp + (fnl - 6)) ".ultra" 6) != 0
+          _doc_join_path (bytes_as_ptr mc_dir) (bytes_len mc_dir) (ptr_cast(u8, fnp)) fnl mfile
+          _doc_check_one_model_spec mfile (ptr_cast(u8, fnp)) fnl mc_stats first_mc_fail
+        end
+      end
+    end
+  end
+  // Also check top-level `schema.ultra` in cwd if present
+  sch_p = bytes_new 160
+  if cwd != 0 && (bytes_len cwd) > 0
+    _doc_join_path (bytes_as_ptr cwd) (bytes_len cwd) (ptr_cast(u8, "schema.ultra")) 12 sch_p
+  else
+    bytes_push sch_p "schema.ultra" 12
+  end
+  if (path_stat (bytes_as_ptr sch_p) (bytes_len sch_p)) >= 0
+    _doc_check_one_model_spec sch_p (ptr_cast(u8, "schema.ultra")) 12 mc_stats first_mc_fail
+  end
+
+  bytes_clear sum
+  mc_st = DOC_STATUS_PASS
+  if mc_stats[0] == 0
+    bytes_push sum "no modelcheck specs in cwd" 26
+  elif mc_stats[5] > 0
+    mc_st = DOC_STATUS_FAIL
+    bytes_push sum "specs=" 6
+    bytes_push_i64 sum mc_stats[0]
+    bytes_push sum ", failed=" 9
+    bytes_push_i64 sum mc_stats[5]
+    bytes_push sum " (" 2
+    bytes_push sum (bytes_as_ptr first_mc_fail) (bytes_len first_mc_fail)
+    bytes_push_u8 sum ')'
+  else
+    bytes_push sum "specs=" 6
+    bytes_push_i64 sum mc_stats[0]
+    bytes_push sum ", exhaustive=" 13
+    bytes_push_i64 sum mc_stats[1]
+    bytes_push_u8 sum '/'
+    bytes_push_i64 sum mc_stats[0]
+    bytes_push sum ", states=" 9
+    bytes_push_i64 sum mc_stats[2]
+    bytes_push sum ", zero_tx_cov=" 14
+    bytes_push_i64 sum mc_stats[3]
+    bytes_push sum ", live_skipped=" 15
+    bytes_push_i64 sum mc_stats[4]
+    if mc_stats[1] < mc_stats[0] || mc_stats[3] > 0 || mc_stats[4] > 0
+      mc_st = DOC_STATUS_WARN
+      if mc_stats[4] > 0
+        bytes_push sum " (checker_live not wired)" 25
+      end
+    end
+  end
+  _doc_add_check rep (ptr_cast(u8, "modelcheck")) 10 mc_st sum
 
   dt = ((clock_ns) - t0) / 1000000
   rep.elapsed_ms = if dt < 0 then 0 else dt end
