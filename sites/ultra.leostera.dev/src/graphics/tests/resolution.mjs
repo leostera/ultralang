@@ -75,6 +75,20 @@ async function exercise(slug, fast) {
 
     await checkPlayer(fast)
     const original = await canvas.evaluateHandle(c => c.getContext('2d').getImageData(0, 0, c.width, c.height).data)
+    await player.locator('.sim-film').click()
+    const dialog = player.getByRole('dialog')
+    const metadata = await dialog.locator('video').evaluate(async video => {
+      if (video.readyState < 2) await new Promise(resolve => video.addEventListener('loadeddata', resolve, {once:true}))
+      video.pause()
+      const seek = new Promise(resolve => video.addEventListener('seeked', resolve, {once:true}))
+      video.currentTime = 7
+      await seek
+      return [video.videoWidth, video.videoHeight, video.duration, video.currentTime]
+    })
+    assert.deepEqual(metadata, [...uhd, 10, 7])
+    await dialog.getByRole('button', {name:'Close'}).click()
+    await dialog.waitFor({state:'detached'})
+    await checkPlayer(fast)
     await quality.click()
     await checkPlayer(uhd)
     await checkDownload(page, slug)

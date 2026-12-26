@@ -76,6 +76,62 @@ export async function preview(link, signal) {
   signal.addEventListener('abort', () => {stop(); canvas.remove()}, {once:true})
 }
 
+// Some static hosts return the entire MP4 for byte-range requests. Open a
+// local object URL on demand so the native controls can seek to any frame.
+function bindRecording(root, suspend) {
+  const link = root.querySelector('.sim-film')
+  if (!link || location.protocol === 'file:' || !window.HTMLDialogElement) return
+  link.textContent = 'Watch 4K60'
+  link.setAttribute('aria-haspopup', 'dialog')
+  link.addEventListener('click', async event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    const dialog = document.createElement('dialog')
+    dialog.className = 'sim-recording'
+    dialog.setAttribute('aria-label', '4K flight recording')
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.textContent = 'Close'
+    const download = document.createElement('a')
+    download.href = link.href
+    download.download = root.closest('[data-example]').dataset.example + '-4k.mp4'
+    download.textContent = 'Download MP4'
+    const status = document.createElement('span')
+    status.setAttribute('role', 'status')
+    status.textContent = 'Loading 4K…'
+    const video = document.createElement('video')
+    video.controls = video.playsInline = video.muted = true
+    const request = new AbortController()
+    let url
+    dialog.append(close, download, status, video)
+    root.append(dialog)
+    dialog.addEventListener('keydown', e => e.stopPropagation())
+    close.addEventListener('click', () => dialog.close())
+    dialog.addEventListener('close', () => {
+      request.abort()
+      video.pause()
+      if (url) URL.revokeObjectURL(url)
+      dialog.remove()
+      suspend(false)
+    }, {once:true})
+    suspend(true)
+    dialog.showModal()
+    try {
+      const response = await fetch(link.href, {signal:request.signal})
+      if (!response.ok) throw Error('Recording unavailable')
+      const blob = await response.blob()
+      if (!dialog.open) return
+      url = URL.createObjectURL(blob)
+      video.src = url
+      status.textContent = ''
+      await video.play()
+    } catch (error) {
+      if (dialog.open) status.textContent = error.name === 'NotAllowedError'
+        ? 'Press play' : 'Playback unavailable'
+    }
+  })
+}
+
 export async function mount(root, slug) {
   const canvas = root.querySelector('canvas')
   const player = await surface(canvas, slug)
@@ -88,6 +144,7 @@ export async function mount(root, slug) {
   const full = button('full')
   const counter = root.querySelector('output')
   const motion = matchMedia('(prefers-reduced-motion: reduce)')
+  let watching = false
   let playing = !motion.matches
   let poster = !playing && typeof sim.web_seek === 'function'
   let visible = false
@@ -154,7 +211,7 @@ export async function mount(root, slug) {
     stop?.()
     toggle.textContent = playing ? 'Pause' : 'Play'
     counter.value = playing ? canvas.width + ' × ' + canvas.height : 'Paused'
-    if (playing && visible && !document.hidden) {
+    if (playing && !watching && visible && !document.hidden) {
       stop = animate(tick, draw, counter, uhd ? 30 : 2)
     } else clearInput()
   }
@@ -220,6 +277,11 @@ export async function mount(root, slug) {
       if (playing && sim.web_keys) canvas.focus({preventScroll:true})
     })
     save.before(quality)
+    bindRecording(root, active => {
+      watching = active
+      schedule()
+      if (!active && playing && sim.web_keys) canvas.focus({preventScroll:true})
+    })
   }
   if (sim.web_photo) {
     save.title = 'Save a 3840 × 2160 PNG'
