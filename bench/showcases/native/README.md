@@ -1,0 +1,61 @@
+# Native games and six-shot reel
+
+On an Apple silicon Mac with Metal, play two short encounters or render their scripted inputs. Both use a fixed 60 Hz Ultra simulation. Ultra constructs the Metal shader source and the Mac GPU draws each frame. The live viewport is 1280 × 720. Frame rate settings describe simulation and export timing.
+
+| Encounter | Goal and scope | Controls |
+| --- | --- | --- |
+| [UltraVesper](fps/lib.ultra) · [shader](fps/metal.ultra) | Take down four walkers with 24 rounds in 15 seconds. This first-person encounter limits movement and aim to the foundry corridor. | WASD moves. Aim with the mouse and click or hold to fire. |
+| [UltraAshfall](rpg/lib.ultra) · [shaders](rpg/encounter.ultra) | Clear the first chapel of the [Ashfall simulation](../../../examples/ashfall/main.ultra) in an isometric 3D view. The encounter ends on victory or death. | Click or use WASD to move. Melee is automatic. Space casts nova and H drinks a flask. |
+
+**R** restarts either encounter. **Escape** quits.
+
+## Build
+
+Run from the repository root. Set `ULTRAC` and `RUN_NATIVE` to the absolute paths of the [verified compiler and execution launchers](../../../tools/ultraboot/ci/README.md). Set `TMPDIR` to their writable scratch directory. Use fresh output paths.
+
+```sh
+export ULTRA_LIB_PATH="$PWD/lib"
+project=$(mktemp -d "$TMPDIR/Native-Games.XXXXXX")
+bin="$project/bin"
+masters="$project/Masters"
+mkdir "$bin" "$masters"
+
+for name in shooter dungeon rift afterlight reel
+do
+  "$ULTRAC" build --native --deny-legacy-ptrs --strip --lib-dir lib \
+    "bench/showcases/native/$name.ultra" -o "$bin/$name"
+done
+"$ULTRAC" build --native --deny-legacy-ptrs --strip --lib-dir lib \
+  pkg/UltraStudio/main.ultra -o "$bin/studio"
+```
+
+## Play or check a frame
+
+Each game replays five seconds of predetermined inputs for capture. `--frame` advances the simulation from the start through tick 0–299. Put `--4k` before `--frame` or `--movie` for 3840 × 2160.
+
+```sh
+"$RUN_NATIVE" "$bin/shooter" --play
+"$RUN_NATIVE" "$bin/dungeon" --play
+"$RUN_NATIVE" "$bin/shooter" --frame 45 "$project/Foundry.png"
+"$RUN_NATIVE" "$bin/dungeon" --4k --frame 157 "$project/Nova.png"
+```
+
+## Render the six masters and assemble the reel
+
+[UltraStudio](../../../pkg/UltraStudio/README.md) renders Meridian and Atlas. [Rift](rift.ultra) and [Afterlight](afterlight.ultra) link the existing flight examples directly and render on the CPU. All six masters use 60 fps. Keep `Masters/` beside the saved project so its relative paths resolve.
+
+```sh
+"$RUN_NATIVE" "$bin/studio" --meridian --dolly --4k --fps 60 --final \
+  --movie "$masters/Meridian-Final.mov"
+"$RUN_NATIVE" "$bin/rift" "$masters/UltraRift.mov"
+"$RUN_NATIVE" "$bin/shooter" --4k --movie "$masters/UltraVesper.mov"
+"$RUN_NATIVE" "$bin/dungeon" --4k --movie "$masters/UltraAshfall.mov"
+"$RUN_NATIVE" "$bin/afterlight" "$masters/UltraAfterlight.mov"
+"$RUN_NATIVE" "$bin/studio" --atlas --macro --4k --fps 60 --final \
+  --movie "$masters/Atlas-Final.mov"
+
+"$RUN_NATIVE" "$bin/reel" "$project/Native-Games.ufilm" \
+  --check --save --4k --movie "$project/Native-Games.mov"
+```
+
+[The edit](reel.ultra) runs for 20 seconds at 30 fps. It keeps both encounters in full and takes 75 timeline frames from each surrounding shot. To vary those four durations, insert `--set handle N` before `--check`, with `N` from 30 to 150.

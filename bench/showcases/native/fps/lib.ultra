@@ -1,0 +1,203 @@
+use ../../../../pkg/UltraEngine/render/optics
+use ./metal
+
+// UltraVesper. A five-second assault through a flooded foundry.
+// Positions are millimetres. The replay supplies a view ray and trigger,
+// never an enemy id. Actor state is independent of the render buffers.
+struct Assault
+  tick: i64
+  rounds: i64
+  fired: i64
+  struck: i64
+  hit_x: i64
+  hit_y: i64
+  hit_z: i64
+  target: i64
+  health: ptr i32
+  stagger: ptr i32
+  depth: ptr i32
+end
+
+reg encounter 0..2147483647 0
+
+fn game_setup () effects(alloc,state,trap)
+  if !(reg_get encounter)
+    scene = alloc Assault
+    scene.health = ptr_cast(i32,buf_alloc 16)
+    scene.stagger = ptr_cast(i32,buf_alloc 16)
+    scene.depth = ptr_cast(i32,buf_alloc 16)
+    reg_set encounter scene
+  end
+  s:Assault = reg_get encounter
+  s.tick = 0
+  s.rounds = 24
+  s.fired = -100
+  s.struck = -100
+  s.hit_x = 0
+  s.hit_y = 0
+  s.hit_z = 0
+  s.target = -1
+  for i in 0..4
+    s.health[i] = if i == 3 then 6 else 4 end
+    s.stagger[i] = -100
+  end
+  return 1
+
+fn _wave (t, scale) effects(pure)
+  return ((optic_sin (t*32768))*scale) >> 20
+
+fn _blend (a, b, t, start, duration) effects(trap)
+  if t <= start; return a; end
+  if t >= start+duration; return b; end
+  u = (t-start)*1024/duration
+  return a + (b-a)*u*u*(3072-2*u)/1073741824
+
+fn _trigger (t) effects(pure)
+  return (t >= 32 && t < 57) || (t >= 101 && t < 126) || (t >= 174 && t < 199) || (t >= 240 && t < 281)
+
+fn _aim (t, a, b, c, d) effects(trap)
+  v = _blend a b t 62 33
+  v = _blend v c t 132 35
+  return _blend v d t 204 31
+
+// Project the bore onto each chest plane, front to back. A miss
+// spends a round. Targets behind the player never register a hit.
+fn _shoot (s:Assault, p:ptr i32) effects(write)
+  if !s.rounds || s.tick-s.fired < 8; return 0; end
+  s.fired = s.tick
+  s.rounds -= 1
+  for i in 0..4
+    k = 16 + i*4
+    dz = p[k+1]-p[5]
+    if !s.health[i] || dz <= 0; continue; end
+    dx = p[3]+p[6]*dz/100000-p[k]
+    elevation = p[4]+p[7]*dz/100000
+    if i == 3
+      dx = dx*100/127
+      elevation = elevation*100/127
+    end
+    // The visor, centre mass and paired arm cannons are vulnerable.
+    visor = (abs dx) < 228 && elevation >= 1850 && elevation < 2240
+    chest = (abs dx) < 474 && elevation >= 950 && elevation < 1850
+    arm = (abs dx) < 746 && elevation >= 1250 && elevation < 1800
+    if !visor && !chest && !arm; continue; end
+    // The shader places the impact on this ray at the front of the
+    // struck plate. Preserve that world position while the view moves.
+    offset = if arm && !chest then 780 else 300 end
+    surface = dz-(if i == 3 then offset*127/100 else offset end)
+    s.hit_x = p[3]+p[6]*surface/100000
+    s.hit_y = p[4]+p[7]*surface/100000
+    s.hit_z = p[5]+surface
+    s.target = i
+    s.struck = s.tick
+    s.stagger[i] = s.tick
+    s.health[i] -= 1
+    return 1
+  end
+  return 0
+
+// Free-look and recorded control both drive this update. Walkers stop
+// advancing after their approach, holding the gate until the round ends.
+fn assault_step (t, p:ptr i32, x, y, z, slope_x, slope_y, fire) effects(alloc,state,trap)
+  if !(reg_get encounter) || !p || t < 0 || t >= 900; return 0; end
+  s:Assault = reg_get encounter
+  if t != s.tick; return 0; end
+  p[2] = t
+  p[3] = x
+  p[4] = y
+  p[5] = z
+  p[6] = slope_x
+  p[7] = slope_y
+  for i in 0..4
+    k = 16+i*4
+    age = if s.health[i] then t else s.stagger[i] end
+    base = match i
+      0 => -1660
+      1 => 1820
+      2 => -1920
+      _ => 570
+    end
+    p[k] = base+(_wave (age*4+i*133) 280)
+    approach = if age > 299 then 299 else age end
+    if s.health[i]
+      lane = 7450+i*3750-approach*19
+      nearest = z+3100+1100*i
+      s.depth[i] = if lane > nearest then lane else nearest end
+    end
+    p[k+1] = s.depth[i]
+  end
+  if fire; _shoot s p; end
+  p[8] = t-s.fired
+  p[9] = t-s.struck
+  p[10] = s.rounds
+  p[11] = s.hit_x
+  p[12] = s.hit_y
+  p[13] = s.hit_z
+  p[14] = s.target
+  for i in 0..4
+    k = 16+i*4
+    p[k+2] = s.health[i]
+    p[k+3] = t-s.stagger[i]
+  end
+  s.tick += 1
+  return 1
+
+fn game_tick (t, p:ptr i32) effects(alloc,state,trap)
+  if t < 0 || t >= 300; return 0; end
+  px = _wave (t*3-39) 805
+  py = 1570+(_wave (t*15) 38)
+  x = _aim t (-1660) 1820 (-1920) 570
+  z = (_aim t 7450 11200 14950 18700)-50*t
+  x = _blend 600 x t 0 30
+  slope_x = (x-px+(_wave (t*6) 62))*100000/z
+  elevation = _blend 1680 1910 t 208 30
+  slope_y = (elevation-py+(_wave (t*8) 68))*100000/z
+  return assault_step t p px py (t*31) slope_x slope_y (_trigger t)
+
+test assault_replay
+  p = ptr_cast(i32,buf_alloc 2048)
+  assert game_setup
+  for t in 0..300
+    assert game_tick t p
+  end
+  assert_eq p[10] 6
+  for i in 0..4
+    assert_eq p[18+i*4] 0
+  end
+end
+
+test assault_miss
+  p = ptr_cast(i32,buf_alloc 2048)
+  assert game_setup
+  for t in 0..900
+    assert assault_step t p 0 1570 0 0 41000 1
+  end
+  assert_eq p[10] 0
+  assert_eq p[18] 4
+  assert_eq p[30] 6
+  assert_eq p[17] 3100
+end
+
+test assault_restart_and_cadence
+  p = ptr_cast(i32,buf_alloc 2048)
+  assert game_setup
+  // A level shot at the left walker spends one round per eight ticks.
+  assert assault_step 0 p 0 1650 0 (-22000) 0 1
+  assert_eq p[14] 0
+  assert_eq p[18] 3
+  assert_eq p[12] 1650
+  assert_eq p[13] 7150
+  assert_eq (assault_step 0 p 0 1650 0 (-22000) 0 1) 0
+  for t in 1..8
+    assert assault_step t p 0 1650 0 (-22000) 0 1
+    assert_eq p[18] 3
+    assert_eq p[10] 23
+  end
+  assert assault_step 8 p 0 1650 0 (-22000) 0 1
+  assert_eq p[18] 2
+  assert game_setup
+  assert game_tick 0 p
+  assert_eq p[14] (-1)
+  assert_eq p[18] 4
+  assert_eq p[10] 24
+end

@@ -1,0 +1,231 @@
+use ./combat
+
+// Both games use the same fixed tick clock. Controls are sampled in
+// logical points, independent of letterboxing and Retina backing scale.
+const ARENA_STRIP = 36
+const ARENA_KEY_D = 2
+const ARENA_KEY_R = 15
+
+struct Arena
+  capture: CombatCapture
+  bitmap: i64
+  left: i64
+  top: i64
+  width: i64
+  height: i64
+  hint: str
+  status: bytes
+  result: str
+  tick: i64
+  debt: i64
+  last: i64
+  until: i64
+  key_window: i64
+  held: i64
+  pressed: i64
+  mouse_x: i64
+  mouse_y: i64
+  down: i64
+  click: i64
+  target_x: i64
+  target_y: i64
+  walking: i64
+  restart: i64
+  finished: i64
+  dirty: i64
+end
+
+fn arena_fit (a:Arena, width, height) effects(write)
+  space = max 1 (height-ARENA_STRIP)
+  a.width = max 1 (min width (space*16/9))
+  a.height = max 1 (min space (width*9/16))
+  a.left = (width-a.width)/2
+  a.top = (space-a.height)/2
+
+fn arena_open (c:CombatCapture, title:str, hint:str) -> Arena effects(io)
+  a = alloc Arena
+  a.capture = c
+  if !c.live; return a; end
+  a.hint = hint
+  a.status = bytes_new 128
+  h = c.host
+  p = h.platform
+  v = c.view
+  a.key_window = ffi_call(p.fn_reg_sel, "isKeyWindow")
+  a.bitmap = ffi_call(p.fn_cg_bmp_create, v.pixels, v.width, v.height, 8, 4*v.width, p.cg_colorspace, 0x4001)
+  if !a.bitmap; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  name = ui_macos_nsstring p title title.len
+  ffi_call(p.fn_msg_send, h.window.ns_window, p.sel_set_title, name)
+  ffi_call(p.fn_pool_pop, pool)
+  arena_fit a h.width h.height
+  a.last = studio_now
+  if c.limit_ms; a.until = a.last+c.limit_ms; end
+  a.debt = 1000
+  return a
+
+fn arena_close (a:Arena) effects(io)
+  if a == 0 || !a.bitmap; return 0; end
+  if a.until
+    print "Simulation ticks "
+    print_i64 a.tick
+    println ""
+  end
+  p = a.capture.host.platform
+  ffi_call(p.fn_cg_ctx_release, a.bitmap)
+  a.bitmap = 0
+  return 1
+
+fn arena_event (a:Arena, e:UiEvent) effects(write,trap)
+  if e.kind == UI_EVT_CLOSE || e.kind == UI_EVT_QUIT; return 0; end
+  if e.kind == UI_EVT_RESIZE || e.kind == UI_EVT_REDRAW; a.dirty = 1; end
+  if e.kind == UI_EVT_KEY_DOWN || e.kind == UI_EVT_KEY_UP
+    if e.key == UI_KEY_ESCAPE; return 0; end
+    if e.key < 0 || e.key > 53; return 1; end
+    key = 1 << e.key
+    if e.kind == UI_EVT_KEY_UP
+      a.held = a.held & (key ^ (-1))
+    elif !(a.held & key)
+      a.held = a.held | key
+      a.pressed = a.pressed | key
+      if e.key == ARENA_KEY_R; a.restart = 1; end
+    end
+  elif e.kind == UI_EVT_MOUSE_UP && e.button == UI_BTN_LEFT
+    a.down = 0
+  elif e.kind == UI_EVT_MOUSE_MOVE || e.kind == UI_EVT_MOUSE_DRAG || e.kind == UI_EVT_MOUSE_DOWN
+    x = (i64_from_f64 e.x)-a.left
+    y = (i64_from_f64 e.y)-a.top
+    if x < 0 || x >= a.width || y < 0 || y >= a.height; return 1; end
+    // Screen coordinates are centered and measured in ten-thousandths.
+    a.mouse_x = x*10000/a.width-5000
+    a.mouse_y = y*10000/a.height-5000
+    if e.kind == UI_EVT_MOUSE_DOWN && e.button == UI_BTN_LEFT
+      a.down = 1
+      a.click = 1
+    end
+  end
+  return 1
+
+fn arena_axis (a:Arena, negative, positive) effects(read)
+  keys = a.held | a.pressed
+  return ((keys >> positive)&1)-((keys >> negative)&1)
+
+// Copy the completed Metal image into the presentation bitmap once.
+// Fill just the bars outside it. The label stays sharp at native scale.
+fn _present (a:Arena) effects(io)
+  h = a.capture.host
+  p = h.platform
+  img = ffi_call(p.fn_cg_bmp_image, a.bitmap)
+  if !img; return 0; end
+  s = h.scale
+  ia = p.iargs
+  rect = p.fargs
+  ia[0] = h.context
+  ia[1] = img
+  rect[0] = f64_bits (f64_from_i64 (a.left*s))
+  rect[1] = f64_bits (f64_from_i64 ((h.height-a.top-a.height)*s))
+  rect[2] = f64_bits (f64_from_i64 (a.width*s))
+  rect[3] = f64_bits (f64_from_i64 (a.height*s))
+  ui_macos_call_with_rect p p.fn_cg_ctx_draw_img ia 2 rect
+  ffi_call(p.fn_cg_img_release, img)
+  bottom = h.height-ARENA_STRIP
+  studio_rect h 0 0 h.width a.top 0x060708
+  studio_rect h 0 (a.top+a.height) h.width (bottom-a.top-a.height) 0x060708
+  studio_rect h 0 a.top a.left a.height 0x060708
+  studio_rect h (a.left+a.width) a.top (h.width-a.left-a.width) a.height 0x060708
+  studio_rect h 0 bottom h.width ARENA_STRIP 0x121518
+  studio_rect h 0 bottom h.width 1 0x333739
+  y = bottom+10
+  if a.finished
+    studio_text h 16 y 13 STUDIO_SEMIBOLD 0xffc784 a.result
+  else
+    studio_text_buf h 16 y 12 STUDIO_MONO 0xffc784 (ptr_cast(u8,bytes_as_ptr a.status)) a.status.len
+  end
+  hint:str = if h.width >= 855 && !a.finished then a.hint else "R  Restart      Esc  Quit" end
+  if h.width >= 530
+    x = h.width-16-(studio_measure h 12 STUDIO_REGULAR hint)
+    if x > 32+8*a.status.len
+      studio_text h x y 12 STUDIO_REGULAR 0xc2c9d2 hint
+    end
+  end
+  return studio_present h
+
+// A tick costs 1000 units and each millisecond accrues 60. Retain the
+// fraction across frames but never replay more than five stale inputs.
+fn arena_next (a:Arena) effects(io,trap)
+  c = a.capture
+  if !c.live; return a.tick < c.count; end
+  h = c.host
+  while !h.closed
+    if !a.finished && a.debt >= 1000; return 1; end
+    if a.dirty && a.tick
+      if !(_present a); return -1; end
+      a.dirty = 0
+    end
+    delay = if a.finished then 100 else max 0 ((1000-a.debt+59)/60-((studio_now)-a.last)) end
+    studio_poll h delay
+    now = studio_now
+    if a.until && now >= a.until; break; end
+    a.debt = min 5000 (a.debt+60*(max 0 (now-a.last)))
+    a.last = now
+    arena_fit a h.width h.height
+    while 1
+      e = studio_event h
+      if e == 0; break; end
+      if !(arena_event a e); return 0; end
+    end
+    // A key or button released in another app never reaches this queue.
+    p = h.platform
+    if !a.until && !(ffi_call(p.fn_msg_send, h.window.ns_window, a.key_window) & 1)
+      a.held = 0
+      a.pressed = 0
+      a.click = 0
+      a.down = 0
+      a.debt = 0
+      continue
+    end
+    if a.restart
+      a.tick = 0
+      a.restart = 0
+      a.finished = 0
+      a.debt = 1000
+      a.walking = 0
+      a.last = studio_now
+    end
+  end
+  return 0
+
+fn arena_submit (a:Arena) effects(io,state,trap)
+  c = a.capture
+  t = a.tick
+  a.tick += 1
+  if c.live
+    a.dirty = 0
+    a.click = 0
+    a.pressed = 0
+    a.debt -= 1000
+    if a.debt >= 1000 && !a.finished; return 1; end
+  end
+  if !(combat_draw c t); return 0; end
+  return !c.live || (_present a)
+
+test arena_retina_redraw
+  if ui_macos_available
+    c = alloc CombatCapture
+    c.host = studio_host 96 90 2
+    source = studio_host 16 9 1
+    a = alloc Arena
+    a.capture = c
+    a.bitmap = source.context
+    a.status = bytes_new 32
+    arena_fit a c.host.width c.host.height
+    // The same bitmap is retained across frames and redrawn at 2x.
+    for i in 0..2
+      studio_rect source 0 0 16 9 (if i then 0x123456 else 0x789abc end)
+      assert _present a
+      assert_eq c.host.pixels[54*c.host.stride+96] source.pixels[0]
+    end
+    studio_close source
+    studio_close c.host
+  end
+end

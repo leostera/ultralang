@@ -1,0 +1,132 @@
+use UltraStudio/movie/queue
+
+// Native replay driver. Simulate at 60 Hz even when capturing just one
+// frame. Both games share the shot clock, Metal ABI and Studio movie queue.
+const COMBAT_TICKS = 300
+const COMBAT_WORDS = 512
+
+struct CombatCapture
+  host: StudioHost
+  view: StudioViewport
+  movie: StudioMovie
+  queue: MovieQueue
+  output: str
+  count: i64
+  live: i64
+  limit_ms: i64
+end
+
+fn combat_close (c:CombatCapture, ok) effects(io,trap)
+  if c.queue != 0; ok = movie_queue_end c.queue ok; end
+  if c.movie != 0
+    if ok; ok = movie_finish c.movie; else movie_cancel c.movie; end
+  end
+  if c.view != 0; viewport_close c.view; end
+  if c.host != 0; studio_close c.host; end
+  return !ok
+
+// Only parameters and color are bound. The queue rotates color in slot 1
+// after each frame. No scene picking or intermediate HDR buffers are used.
+fn _combat_target (v:StudioViewport, source:bytes, w, h) effects(io)
+  ctx = metal_open
+  if ctx == 0; return 0; end
+  v.ctx = ctx
+  v.buffers = vec_new 2
+  v.scalars = vec_new 1
+  code = metal_compile_library ctx source
+  if code
+    v.pipeline = metal_pipeline ctx code "combat" 6
+    metal_release ctx code
+  end
+  if !v.pipeline; println (metal_last_error ctx); return 0; end
+  params = metal_buffer_new ctx (COMBAT_WORDS*4)
+  if !params; return 0; end
+  vec_push v.buffers params
+  color = metal_buffer_new ctx (w*h*4)
+  if !color; return 0; end
+  vec_push v.buffers color
+  v.params = ptr_cast(i32,metal_buffer_ptr ctx params)
+  v.pixels = ptr_cast(u32,metal_buffer_ptr ctx color)
+  if v.params == 0 || v.pixels == 0; return 0; end
+  v.width = w
+  v.height = h
+  v.capacity = w*h
+  v.params[0] = w
+  v.params[1] = h
+  return 1
+
+fn _combat_number (index) effects(io,trap)
+  digits:str = arg index
+  if !digits.len || digits.len > 6; return -1; end
+  for j in 0..digits.len
+    if digits[j] < '0' || digits[j] > '9'; return -1; end
+  end
+  return parse_i64 (arg_ptr index) digits.len
+
+fn combat_open (source:bytes) -> CombatCapture effects(io,trap)
+  c = alloc CombatCapture
+  if !arg_count || (arg 0) == "--play" || (arg 0) == "--play-ms"
+    if arg_count && (arg 0) == "--play-ms"
+      if arg_count != 2; return 0; end
+      c.limit_ms = _combat_number 1
+      if c.limit_ms < 1; return 0; end
+    elif arg_count > 1
+      return 0
+    end
+    c.live = 1
+    c.view = alloc StudioViewport
+    if !(_combat_target c.view source 1280 720)
+      combat_close c 0
+      return 0
+    end
+    c.host = studio_host 1120 666 0
+    if c.host == 0; combat_close c 0; return 0; end
+    return c
+  end
+  if arg_count < 2; return 0; end
+  option:str = arg 0
+  i = 0
+  w = 1280
+  if option == "--4k"
+    i = 1
+    w = 3840
+    option = arg i
+  end
+  if option == "--frame" && arg_count == i+3
+    c.count = 1+(_combat_number (i+1))
+    if !c.count || c.count > COMBAT_TICKS; return 0; end
+  elif option == "--movie" && arg_count == i+2
+    c.count = COMBAT_TICKS
+  else
+    return 0
+  end
+  c.output = arg (arg_count-1)
+  if !c.output.len || c.output[0] == 45 || (path_stat c.output c.output.len) >= 0; return 0; end
+  c.host = studio_host 64 64 1
+  if c.host == 0; return 0; end
+  c.view = alloc StudioViewport
+  if !(_combat_target c.view source w (w*9/16))
+    combat_close c 0
+    return 0
+  end
+  if option == "--movie"
+    c.movie = movie_start_rate c.host c.output c.view.width c.view.height 60
+    c.queue = movie_queue c.view c.movie
+    if c.queue == 0
+      combat_close c 0
+      return 0
+    end
+  end
+  return c
+
+fn combat_draw (c:CombatCapture, tick) effects(io,state,trap)
+  if c.queue == 0 && tick+1 < c.count; return 1; end
+  if c.queue != 0 && !(movie_queue_begin c.queue); return 0; end
+  v = c.view
+  if metal_launch_2d v.ctx v.pipeline ((v.width+7)/8) ((v.height+7)/8) 8 8 v.buffers v.scalars
+    println (metal_last_error v.ctx)
+    return 0
+  end
+  if c.queue != 0; return movie_queue_submit c.queue; end
+  if c.live; return 1; end
+  return studio_bitmap c.host c.output v.pixels v.width v.height
