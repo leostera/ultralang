@@ -35,7 +35,7 @@ const report = {
   host: { os: os.type(), kernel: os.release(), arch: os.arch(), cpu: os.cpus()[0].model,
     logicalCpus: os.cpus().length, ramBytes: os.totalmem(), node: process.version },
   config: { ticks, repeats, warmups: 1, apps, wasmFlags, concurrency: 1, budgetMs: 1000 / 60,
-    pointer: 'down continuously, x = 50% + 38% sin(t), y = 50% + 31% sin(2t), one period',
+    pointer: 'down continuously, x = 50% + 38% sin(t), y = 50% + 31% sin(2t), one period. UltraColony starts on the fire task at (390,337).',
     notes: 'Chrome performance.now; one tick per requestAnimationFrame. Samples in microseconds. Native monotonic spawn-execute-wait per 120-tick process in nanoseconds.' },
   modules: {}, points: [], errors: [], complete: false
 }
@@ -86,7 +86,7 @@ async function replayChrome(browser, app, bytes, expected) {
       ? route.fulfill({ body: bytes, contentType: 'application/wasm' })
       : route.fulfill({ body: '<canvas></canvas>', contentType: 'text/html' }))
     await page.goto('https://showcases.invalid/')
-    const meta = await page.evaluate(async ticks => {
+    const meta = await page.evaluate(async ({ticks,app}) => {
       const data = await (await fetch('/app.wasm')).arrayBuffer()
       const digest = await crypto.subtle.digest('SHA-256', data)
       const sha256 = Array.from(new Uint8Array(digest), v => v.toString(16).padStart(2, '0')).join('')
@@ -102,6 +102,8 @@ async function replayChrome(browser, app, bytes, expected) {
       const colors = new Uint8ClampedArray(api.memory.buffer, Number(address), width * height * 4)
       const image = new ImageData(colors, width, height)
       const path = Array.from({ length: ticks }, (_, i) => {
+        // Empty ground intentionally ignores taps. Start on a real command.
+        if (app === 'ultracolony' && !i) return [390n, 337n]
         const t = 2 * Math.PI * i / ticks
         return [BigInt(Math.round(width * (0.5 + 0.38 * Math.sin(t)))),
           BigInt(Math.round(height * (0.5 + 0.31 * Math.sin(2 * t))))]
@@ -132,7 +134,7 @@ async function replayChrome(browser, app, bytes, expected) {
           memoryBytes: api.memory.buffer.byteLength }
       }
       return { sha256, width, height, memoryBytes: api.memory.buffer.byteLength }
-    }, ticks)
+    }, {ticks,app})
     assert.equal(meta.sha256, sha(bytes))
     Object.assign(report.modules[app], meta)
     const checks = { idle: expected }
