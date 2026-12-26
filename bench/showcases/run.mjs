@@ -18,7 +18,10 @@ const { chromium } = createRequire(import.meta.url)(PLAYWRIGHT_MODULE)
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
 const sha = data => createHash('sha256').update(data).digest('hex')
 const out = process.argv[2] || path.join(here, 'results')
-const names = { ultralensing: 'UltraLensing', ultraflux: 'UltraFlux' }
+const names = {
+  ultradrift: 'UltraDrift', ultradusk: 'UltraDusk', ultrasilk: 'UltraSilk',
+  ultralensing: 'UltraLensing', ultraflux: 'UltraFlux'
+}
 const apps = process.argv.slice(3)
 if (!apps.length) apps.push(...Object.keys(names))
 for (const app of apps) assert(Object.hasOwn(names, app))

@@ -6,10 +6,14 @@ import path from 'node:path'
 const here = import.meta.dirname
 const files = fs.readdirSync(path.join(here, 'results')).filter(f => f.endsWith('.json')).sort()
 const file = process.argv[2] || path.join(here, 'results', files.at(-1))
-const other = process.argv[4] || (!process.argv[2] && files.length > 1 && path.join(here, 'results', files.at(-2)))
+// Different runs can cover different scenes. Compare only when asked.
+const other = process.argv[4]
 const report = JSON.parse(fs.readFileSync(file))
 const { ticks, repeats, budgetMs, apps } = report.config
-const names = { ultralensing: 'UltraLensing', ultraflux: 'UltraFlux' }
+const names = {
+  ultradrift: 'UltraDrift', ultradusk: 'UltraDusk', ultrasilk: 'UltraSilk',
+  ultralensing: 'UltraLensing', ultraflux: 'UltraFlux'
+}
 const ms = x => x.toFixed(1)
 function stats(values) {
   const sorted = [...values].sort((a, b) => a - b)
