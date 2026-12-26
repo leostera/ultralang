@@ -12,8 +12,8 @@ Reply ONLY with code inside \`\`\`ultra ... \`\`\`.
 # 1. \`fn\` functions
 Header: \`fn name (a:i64, b:i64) effects(pure)\` (64-bit ints, no \`->\`).
 Vars/ops: \`x = 0\`, \`x += 1\`, \`+ - * / % == != < <= > >= && ||\`.
-Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i 0 n\`..\`end\`, \`break\`, \`continue\`, \`return e\`.
-Space-separated calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII decimal, \`'0'\`=48), \`bytes_len b\`, \`bytes_get b i\`.
+Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i in 0..n\`..\`end\`, \`break\`, \`continue\`, \`return e\`.
+Space-separated calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII decimal, \`'0'\`=48), \`b.len\`, \`b[i]\`.
 \`\`\`ultra
 fn fib_len (n:i64) effects(read,write,alloc,trap)
   a = 0
@@ -27,7 +27,7 @@ fn fib_len (n:i64) effects(read,write,alloc,trap)
   end
   buf = bytes_new 32
   bytes_push_i64 buf a
-  return (bytes_len buf)
+  return buf.len
 \`\`\`
 
 # 2. \`state\` machines
@@ -58,8 +58,8 @@ Reply ONLY with code inside \`\`\`ultra ... \`\`\`.
 # 1. \`fn\` functions
 Header: \`fn name (a:i64, b:i64) effects(pure)\` (64-bit ints, bools are \`1\`/\`0\`, no \`->\`).
 Vars/ops: \`x = 0\`, \`x += 1\`, \`+ - * / % == != < <= > >= && ||\`.
-Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i s e\`..\`end\` (\`s <= i < e\`, exclusive \`e\`), \`break\`, \`continue\`, \`return e\`.
-Space calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII \`'0'\`=48), \`bytes_len b\`, \`bytes_get b i\`.
+Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i in s..e\`..\`end\` (\`s <= i < e\`, exclusive \`e\`), \`break\`, \`continue\`, \`return e\`.
+Space calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII \`'0'\`=48), \`b.len\`, \`b[i]\`.
 \`\`\`ultra
 fn fib_len (n:i64) effects(read,write,alloc,trap)
   a = 0
@@ -73,7 +73,7 @@ fn fib_len (n:i64) effects(read,write,alloc,trap)
   end
   buf = bytes_new 32
   bytes_push_i64 buf a
-  return (bytes_len buf)
+  return buf.len
 \`\`\`
 
 # 2. \`state\` machines
@@ -189,7 +189,7 @@ Return ONLY the full fixed UltraLang code inside \`\`\`ultra ... \`\`\`.`,
     hiddenCases: [[["7"], "7"], [["1005"], "6"], [["1234567890"], "45"], [["99999"], "45"]],
     prompt: `Write an UltraLang \`fn sum_digits (n:i64) effects(read,write,alloc,trap)\` function that:
 1. Formats non-negative integer \`n\` into a bytes buffer using \`b = bytes_new 32\` and \`bytes_push_i64 b n\`.
-2. Loops over the bytes using \`bytes_len b\` and \`bytes_get b i\` (ASCII '0' is 48, '9' is 57) and returns the sum of its decimal digits.
+2. Loops over the bytes using \`b.len\` and \`b[i]\` (ASCII '0' is 48, '9' is 57) and returns the sum of its decimal digits.
 Expected examples: sum_digits(987654321) == 45, sum_digits(0) == 0.
 Return ONLY valid UltraLang code inside \`\`\`ultra ... \`\`\`.`,
   },
@@ -217,7 +217,7 @@ function classifyFailure(code: string, err: string, stage: string): string {
   if (/[{}]/.test(code)) return "syntax_braces";
   if (/^\s*(io|def|function|func|int|pub\s+fn)\s+/m.test(code)) return "syntax_fn_keyword";
   if (/^\s*fn\s+\w+\s*\([^)]*\)\s*->/m.test(code)) return "syntax_return_arrow";
-  if (/\b(bytes_new|bytes_push_i64|bytes_len|bytes_get|bytes_push_u8)\s*\(/m.test(code)) return "syntax_call_parens";
+  if (/\b(bytes_new|bytes_push_i64|bytes_push_u8)\s*\(/m.test(code)) return "syntax_call_parens";
   if (/undefined variable `(true|false)`/i.test(err)) return "syntax_bool_literal";
   if (/missing.*end|unclosed|expected.*end/i.test(err)) return "syntax_missing_end";
   return "syntax_other";
@@ -226,9 +226,9 @@ function classifyFailure(code: string, err: string, stage: string): string {
 function genericHint(err: string, mode: string | null): string {
   if (/undefined variable `(true|false)`/i.test(err)) return "Hint: UltraLang has NO `true`/`false` keywords — use `1` and `0`.";
   if (/unclosed block|missing `end`/i.test(err)) return "Hint: Every `if`, `while`, and `for` block needs its own `end` right after that block (do NOT put `end` at the end of `fn` or `tx`).";
-  if (/for_range expects/i.test(err)) return "Hint: In `for i s e`, wrap compound bounds in parens like `for i 2 (limit + 1)` or `for i 0 (bytes_len b)` (or use a `while` loop).";
+  if (/`for i in a\.\.b`/i.test(err)) return "Hint: Write counting loops as `for i in 2..limit + 1` or `for i in 0..b.len` (or use a `while` loop).";
   if (mode === "spock_inv_violation") return "Hint: The Spock trace shows the exact transition sequence that reached an illegal state. Tighten the `guard` on the final (or offending) transition so that illegal state is unreachable, while keeping valid paths reachable.";
-  if (mode === "wrong_answer") return "Hint: Your code compiled to valid WASM! Check loop bounds (`for i s e` is exclusive of `e`, so use `e + 1` or `while`), `if`/`else` `end` placement, and ASCII digit math (`'0'` = 48).";
+  if (mode === "wrong_answer") return "Hint: Your code compiled to valid WASM! Check loop bounds (`for i in s..e` is exclusive of `e`, so use `e + 1` or `while`), `if`/`else` `end` placement, and ASCII digit math (`'0'` = 48).";
   if (mode === "wasm_runtime_timeout") return "Hint: Infinite loop detected — ensure your loop variable advances toward termination.";
   return "Hint: Check UltraLang syntax (no `{}`, no `f(x)` call parens, `fn name (...) effects(...)`, `end` closes `if`/`while`/`for`, `guard` before writes in `tx`).";
 }
@@ -283,7 +283,7 @@ function verifyTask(
       return {
         passed: false,
         failureMode: "missing_bytes_req",
-        feedback: "Requirement: format `n` using `bytes_new` and `bytes_push_i64`, then iterate with `bytes_len` and `bytes_get`.",
+        feedback: "Requirement: format `n` using `bytes_new` and `bytes_push_i64`, then iterate with `b.len` and `b[i]`.",
         verifyMs: chkMs,
         wasmBytes: 0,
       };

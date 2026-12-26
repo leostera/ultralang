@@ -14,7 +14,7 @@ export const MODULES_SPEC = `UltraLang Hierarchical Module Spec (zero-ceremony m
   - Diamond imports (two modules importing the same shared module) deduplicate automatically.
 - 0-token file-private visibility: ANY symbol starting with \`_\` (\`const _K = [7]\`, \`fn _f (x) effects(pure)\`, \`struct _Box\`) is file-private and mangled per file — two files can define identical \`_FACTOR\` / \`_scale\` names with different values without colliding, and external callers (\`a._scale\`) are rejected at compile time.
 - Optional explicit \`export sym1\` lines restrict a file's public API exclusively to listed symbols (non-listed symbols become private to external callers, while inline \`test\` blocks in the same file can still call them).
-- Syntax rules: NO \`{}\` braces; NO \`f(x)\` call parens (space-separated calls; parens only to group nested expressions like \`(run_a x) + (run_b x)\`); \`const C = [10]\` read via \`const_get C 0\`; \`test name\` blocks end with \`end\` (do NOT put \`end\` at the end of \`fn\`); \`assert_eq a b\`; \`bytes_new 32\`, \`bytes_push_i64 out v\`, \`bytes_push_u8 out '\\n'\`, \`io_write 1 (bytes_ptr out) (bytes_len out)\`, \`exit 0\`.
+- Syntax rules: NO \`{}\` braces; NO \`f(x)\` call parens (space-separated calls; parens only to group nested expressions like \`(run_a x) + (run_b x)\`); \`const C = [10]\` read via \`const_get C 0\`; \`test name\` blocks end with \`end\` (do NOT put \`end\` at the end of \`fn\`); \`assert_eq a b\`; \`bytes_new 32\`, \`bytes_push_i64 out v\`, \`bytes_push_u8 out '\\n'\`, \`io_write 1 out\`, \`exit 0\`.
 
 Output format: Return EACH file in its own fenced block with \`path=<relative/path.ultra>\`:
 \`\`\`ultra path=pkg/alpha.ultra
