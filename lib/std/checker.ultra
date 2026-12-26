@@ -1,27 +1,42 @@
-// UltraLang Pure Standard Library: std/checker
-// 100% pure UltraLang (`ext:0`, zero C runtime additions) Self-Hosted Exhaustive BFS Model Checker
-// for UltraLang `state` / `tbl` / `rel` / `queue` / `fn` / `tx` / `inv` specifications.
+// The model checker behind `ultra check`: explores every state that the transactions of a program can
+// reach and checks its invariants in each. A model that it cannot follow exactly is an error.
 //
-// Matches Rust `ultra-check` (`crates/ultra-check/src/modelcheck.rs`) semantics 1:1:
-//   - Two-pass parser supporting single-file and multi-file concatenated projects in any order
-//   - Static discharge of structurally guaranteed `reg_bound` and `count_bound` invariants
-//   - Exact Cone-of-Influence (COI) backward SSA slicing with column-level table slicing & group merging
-//   - Bounded tables (`tbl`), relations (`rel`), FIFO queues (`queue`), and pure scalar/array helper `fn`s
-//   - Bounded parameter enumeration (`max_param_domain`, default 6, cap 256 combos/tx) & `max_cap` (default 8)
-//   - Honest `exhaustive` reporting: post-COI cap shrink, parameter/combo truncation, or incomplete `fn` => `exhaustive:false`
-//   - Atomic transaction execution with `guard`/`when` rollback & `reg_range_safety`
-//   - Exact exhaustive BFS over canonical packed state vectors in `UltraMap`
-//   - Shortest counterexample trace reconstruction (`init -> tx1 -> tx2 ...`)
-//
-// Supports BOTH native UltraLang schema syntax (`reg`, `tbl`, `rel`, `queue`, `inv name expr|reg_bound|
-// count_bound|count_eq|no_dangling|col_implies_no_rel`, `guard`, `reg_set`, `reg_get`, `tbl_*`, `rel_*`,
-// `q_*`, `call`, `id`, `min`, `max`, `sel`) AND ergonomic syntax (`enum Light = RED | YELLOW | GREEN`,
-// `x: 0..5 = 0`, `flag: bool = false`, `light: Light = RED`, inline field enums `mode: A | B = A`,
-// `when ...`, `+=`, `-=`, `if ... then ... else ...`, `=>` implies).
+//   - Two passes over the source, so declarations may come in any order and from several files
+//   - Tables (`tbl`), relations (`rel`), queues (`queue`), registers, and pure `fn`s that work on integers
+//   - Only the state that an invariant depends on is explored for it (cone of influence)
+//   - Tables and parameter ranges may be cut short (`max_cap`, `max_param_domain`); the result then says
+//     `exhaustive:false`
+//   - A violated invariant comes with a shortest trace (`init -> tx1 -> tx2`)
 
 use fmt
 use ./checker_live
 use ./removed_words
+
+// An open `if` or `match` in the body being parsed.
+struct ChkBlk
+  kind:i64          // 1 `if`, 2 `match`
+  used:i64          // who takes the value: 0 nobody or the end of the body, 1 the variable `name`, 2 `return`
+  name:i64
+  name_len:i64
+  subject:i64       // slot of the value being matched
+  line:i64
+  depth:i64         // parts of the condition before the block
+  log:i64           // assignments before the block
+  gone:i64          // `gone`, `partly` and `wrote` before the block
+  partly:i64
+  wrote:i64
+  wrote_in:i64      // an arm that reaches its end wrote state
+  arm:i64           // condition slot of the current arm: -1 for `else`, -2 for none yet
+  lead:i64          // arms at the start that all return
+  conds:vec         // per finished arm: condition slot or -1, whether it reaches its end, value or -1
+  ends:vec
+  vals:vec
+  left:vec          // slots that are 1 when another arm returned
+  set_name:vec      // variables assigned in finished arms: name, length, arm, slot
+  set_len:vec
+  set_arm:vec
+  set_slot:vec
+end
 
 struct UltraChecker
   // Status & results: -1=parse_err, 0=fail(counterexample), 1=ok, 2=parsed_not_run
@@ -161,9 +176,6 @@ struct UltraChecker
   cur_param_map:i64
   cur_op_start:i64
   cur_param_cnt:i64
-  cur_cond_slot:i64
-  if_old_cond:i64
-  if_cslot:i64
   cur_line:i64
   // Actual successfully parsed model declaration kind by one-based source line:
   // 1=state, 2=reg, 3=table, 4=rel, 5=queue, 6=tx, 7=inv. Zero is not coverage.
@@ -176,16 +188,28 @@ struct UltraChecker
   const_arr_off:i64
   const_arr_len:i64
   const_arr_cnt:i64
-  fn_blk_kind:i64
-  fn_blk_scrut:i64
-  fn_blk_has_tvar:i64
-  fn_blk_tvar:i64
-  fn_blk_conds:i64
-  fn_blk_vals:i64
-  fn_blk_def_val:i64
-  fn_blk_in_else:i64
-  fn_blk_arm_val:i64
-  fn_blk_arm_cond:i64
+  // The condition to reach the operation being emitted: its parts, outermost first
+  cond_slot:vec
+  cond_neg:vec      // 1: this part is the slot's negation
+  cond_ret:vec      // 1: this part says that an earlier `return` did not run
+  cond_all:vec      // slot of the parts up to this one joined, -1 until an operation needs it
+  // The body being parsed
+  body:i64          // 0 none, 1 `fn`, 2 `tx`
+  body_id:i64
+  blks:vec          // open blocks, innermost last
+  set_name:vec      // assignments in the open arms: the variable, its length, its slot before or -1
+  set_len:vec
+  set_old:vec
+  widths:i64        // variables declared with a narrow integer type
+  ret_width:i64
+  ret_cond:vec      // each `return` of a function: when it runs given that no earlier one did, and its value
+  ret_val:vec
+  gone:i64          // the current arm has returned: 1, and 2 once a statement followed
+  partly:i64        // the current arm has returned on some paths
+  wrote:i64         // a transaction has written state on this path
+  val:i64           // slot of the last statement's value, or -1
+  val_from:i64      // operations val_from..val_to only select the value of the last block
+  val_to:i64
   // Soundness & lint state (div/rem/mod/overflow traps, incomplete fn tracking,
   // dead_tx bitset, vacuous inv lint, deadlock detection)
   eval_trap:i64
@@ -297,16 +321,26 @@ fn __chk_new () effects(write,alloc)
   ch.const_arr_off = vec_new 8
   ch.const_arr_len = vec_new 8
   ch.const_arr_cnt = 0
-  ch.fn_blk_kind = 0
-  ch.fn_blk_scrut = 0
-  ch.fn_blk_has_tvar = 0
-  ch.fn_blk_tvar = bytes_new 32
-  ch.fn_blk_conds = vec_new 8
-  ch.fn_blk_vals = vec_new 8
-  ch.fn_blk_def_val = -1
-  ch.fn_blk_in_else = 0
-  ch.fn_blk_arm_val = -1
-  ch.fn_blk_arm_cond = -1
+  ch.cond_slot = vec_new 8
+  ch.cond_neg = vec_new 8
+  ch.cond_ret = vec_new 8
+  ch.cond_all = vec_new 8
+  ch.body = 0
+  ch.body_id = -1
+  ch.blks = vec_new 8
+  ch.set_name = vec_new 8
+  ch.set_len = vec_new 8
+  ch.set_old = vec_new 8
+  ch.widths = map_new
+  ch.ret_width = 0
+  ch.ret_cond = vec_new 8
+  ch.ret_val = vec_new 8
+  ch.gone = 0
+  ch.partly = 0
+  ch.wrote = 0
+  ch.val = -1
+  ch.val_from = 0
+  ch.val_to = 0
 
   ch.reg_count = 0
   ch.reg_map = map_new
@@ -382,9 +416,6 @@ fn __chk_new () effects(write,alloc)
   ch.cur_param_map = map_new
   ch.cur_op_start = 0
   ch.cur_param_cnt = 0
-  ch.cur_cond_slot = 0
-  ch.if_old_cond = vec_new 8
-  ch.if_cslot = vec_new 8
   ch.cur_line = 0
   ch.model_line_kind = vec_new 32
   ch.has_state = 0
@@ -536,6 +567,35 @@ fn __chk_tok_eq (ch:UltraChecker, idx, lit_p, lit_l) effects(read)
   p = (bytes_as_ptr ch.src_buf) + (vec_get ch.tok_off idx)
   return mem_eq p lit_p lit_l
 
+// The character literal at p, `'a'`, `'\n'`, `'\x41'`, `'\u{e9}'` or `'é'`: its value * 256 + its length, or -1.
+fn __chk_char_lit (p:ptr u8, n) effects(read)
+  if n < 3; return -1; end
+  c = p[1]
+  i = 2
+  if c == '\\'
+    c = p[2]
+    i = 3
+    if c == 'n'; c = 10
+    elif c == 'r'; c = 13
+    elif c == 't'; c = 9
+    elif c == '0'; c = 0
+    elif c == 'x' || c == 'u'
+      c = 0
+      while i < n && i < 12 && p[i] != 39
+        d = p[i] | 32
+        if d >= '0' && d <= '9'; c = c * 16 + d - '0'; end
+        if d >= 'a' && d <= 'f'; c = c * 16 + d - 'a' + 10; end
+        i += 1
+      end
+    end
+  elif c >= 0xC0
+    more = if c >= 0xF0 then 3 elif c >= 0xE0 then 2 else 1 end
+    c = c & (63 >> more)
+    while i < n && i < more + 2; c = (c << 6) | (p[i] & 63); i += 1; end
+  end
+  return if i < n && p[i] == 39 then c * 256 + i + 1 else -1 end
+end
+
 fn __chk_tokenize_slice (ch:UltraChecker, start_off, end_off) effects(read,write,alloc)
   vec_clear ch.tok_off
   vec_clear ch.tok_len
@@ -590,6 +650,17 @@ fn __chk_tokenize_slice (ch:UltraChecker, start_off, end_off) effects(read,write
       vec_push ch.tok_val 0
       continue
     end
+    if c == 39
+      lit = __chk_char_lit (sp + i) (end_off - i)
+      if lit >= 0
+        vec_push ch.tok_off i
+        vec_push ch.tok_len (lit & 255)
+        vec_push ch.tok_kind 2
+        vec_push ch.tok_val (lit >> 8)
+        i += lit & 255
+        continue
+      end
+    end
     if c >= '0' && c <= '9'
       st = i
       val = 0
@@ -603,7 +674,7 @@ fn __chk_tokenize_slice (ch:UltraChecker, start_off, end_off) effects(read,write
             val = (val << 4) | (d - 'a' + 10)
           elif d >= 'A' && d <= 'F'
             val = (val << 4) | (d - 'A' + 10)
-          else
+          elif d != '_'
             break
           end
           i += 1
@@ -613,10 +684,10 @@ fn __chk_tokenize_slice (ch:UltraChecker, start_off, end_off) effects(read,write
           d = sp[i]
           if d >= '0' && d <= '9'
             val = val * 10 + (d - '0')
-            i += 1
-          else
+          elif d != '_'
             break
           end
+          i += 1
         end
       end
       vec_push ch.tok_off st
@@ -685,19 +756,14 @@ fn __chk_emit (ch:UltraChecker, kind, a, b, c) effects(read,write,alloc)
     elif kind == 22; kind = 59
     end
   end
-  idx = vec_len ch.op_kind
-  vec_push ch.op_kind kind
-  vec_push ch.op_a a
-  vec_push ch.op_b b
-  vec_push ch.op_c c
+  // Operations that can trap, or call a function that can, run only on their own path.
   d = 0
-  if kind == 7 || kind == 8 || kind == 24
-    d = ch.cur_cond_slot
-  end
-  vec_push ch.op_d d
-  return ch.cur_param_cnt + (idx - ch.cur_op_start)
+  if kind == 24 || (kind == 7 && a <= 2) || (kind == 8 && (a <= 5 || a == 18 || a == 19 || a == 23 || a == 28)); d = __chk_cond ch; end
+  return __chk_emit4 ch kind a b c d
+end
 
 fn __chk_emit4 (ch:UltraChecker, kind, a, b, c, d) effects(read,write,alloc)
+  if kind == 4 || kind == 11 || kind == 12 || (kind >= 15 && kind <= 17) || kind == 21 || kind == 23; ch.wrote = 1; end
   idx = vec_len ch.op_kind
   vec_push ch.op_kind kind
   vec_push ch.op_a a
@@ -862,7 +928,7 @@ fn __chk_emit_tbl_set (ch:UltraChecker, tid, id_slot, col_idx, val_slot) effects
   for c in 0..ncols
     vec_push ch.op_args (vec_get tmp_slots c)
   end
-  return __chk_emit4 ch 11 tid id_slot ast ch.cur_cond_slot
+  return __chk_emit4 ch 11 tid id_slot ast (__chk_cond ch)
 
 // Phase B: Detect paren-call syntax `(e0, e1, ...)` for `argc` arguments in checker expressions.
 // Returns closing `)` index if `( ... )` matches `argc` comma-separated arguments, else -1.
@@ -944,19 +1010,46 @@ fn __chk_parse_primary (ch:UltraChecker) effects(read,write,alloc,trap)
   ch.expr_depth = ch.expr_depth - 1
   return r
 
-fn __chk_push_cond (ch:UltraChecker, old_c, cond_slot) effects(read,write,alloc)
-  if old_c == 0
-    ch.cur_cond_slot = cond_slot + 1
-  else
-    ch.cur_cond_slot = old_c
-    comb = __chk_emit ch 8 20 (old_c - 1) cond_slot
-    ch.cur_cond_slot = comb + 1
-  end
+// ---- Conditions ----
+//
+// Every operation is evaluated, so the ones that write, abandon the transaction or can trap name the
+// condition under which the program reaches them.
+
+fn __chk_cond_push (ch:UltraChecker, slot, neg, ret) effects(read,write,alloc)
+  vec_push ch.cond_slot slot
+  vec_push ch.cond_neg neg
+  vec_push ch.cond_ret ret
+  vec_push ch.cond_all -1
   return 0
+end
+
+fn __chk_cond_cut (ch:UltraChecker, n) effects(read,write)
+  vec_trunc ch.cond_slot n
+  vec_trunc ch.cond_neg n
+  vec_trunc ch.cond_ret n
+  vec_trunc ch.cond_all n
+  return 0
+end
+
+// Slot + 1 of the condition in force, or 0 when there is none.
+fn __chk_cond (ch:UltraChecker) effects(read,write,alloc)
+  n = vec_len ch.cond_slot
+  i = n
+  while i > 0 && (vec_get ch.cond_all (i - 1)) < 0; i -= 1; end
+  acc = if i > 0 then (vec_get ch.cond_all (i - 1)) else -1 end
+  while i < n
+    s = vec_get ch.cond_slot i
+    if (vec_get ch.cond_neg i) != 0; s = __chk_emit4 ch 7 3 s 0 0; end
+    acc = if acc < 0 then s else (__chk_emit4 ch 8 20 acc s 0) end
+    vec_set ch.cond_all i acc
+    i += 1
+  end
+  return acc + 1
+end
 
 // `if c then a elif d then b else e end`, from the `if` or `elif` at p.
 fn __chk_parse_if (ch:UltraChecker, p) effects(read,write,alloc,trap)
-  old_c = ch.cur_cond_slot
+  n = vec_len ch.cond_slot
   ch.tok_pos = p + 1
   cs = __chk_parse_expr ch 1
   if ch.status == -1; return -1; end
@@ -964,30 +1057,30 @@ fn __chk_parse_if (ch:UltraChecker, p) effects(read,write,alloc,trap)
     return __chk_err ch "expected 'then' in if-expression" 32
   end
   ch.tok_pos += 1
-  __chk_push_cond ch old_c cs
+  __chk_cond_push ch cs 0 0
   ts = __chk_parse_expr ch 1
-  ch.cur_cond_slot = old_c
+  __chk_cond_cut ch n
   if ch.status == -1; return -1; end
   q = ch.tok_pos
   if q >= ch.tok_end || ((__chk_tok_eq ch q "else" 4) == 0 && (__chk_tok_eq ch q "elif" 4) == 0)
     return __chk_err ch "expected 'else' in if-expression" 32
   end
-  not_cs = __chk_emit ch 7 3 cs 0
-  __chk_push_cond ch old_c not_cs
+  __chk_cond_push ch cs 1 0
   if (__chk_tok_eq ch q "elif" 4) != 0
     // The nested part takes the one `end`.
     fs = __chk_parse_if ch q
-    ch.cur_cond_slot = old_c
+    __chk_cond_cut ch n
     if ch.status == -1; return -1; end
     return __chk_emit ch 6 cs ts fs
   end
   ch.tok_pos = q + 1
   fs = __chk_parse_expr ch 1
-  ch.cur_cond_slot = old_c
+  __chk_cond_cut ch n
   if ch.status == -1; return -1; end
-  if ch.tok_pos < ch.tok_end && (__chk_tok_eq ch ch.tok_pos "end" 3) != 0
-    ch.tok_pos += 1
+  if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos "end" 3) == 0
+    return __chk_err ch "expected 'end' in if-expression" 31
   end
+  ch.tok_pos += 1
   return __chk_emit ch 6 cs ts fs
 end
 
@@ -1243,7 +1336,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       for c in 0..ncols
         vec_push ch.op_args (vec_get tmp_c c)
       end
-      return __chk_emit4 ch 11 tid id_s ast ch.cur_cond_slot
+      return __chk_emit4 ch 11 tid id_s ast (__chk_cond ch)
     end
 
     // `tbl_del <tbl> <id>`
@@ -1258,7 +1351,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       ch.tok_pos = p + 2
       id_s = __chk_parse_primary ch
       if ch.status == -1; return -1; end
-      return __chk_emit ch 12 tid id_s ch.cur_cond_slot
+      return __chk_emit ch 12 tid id_s (__chk_cond ch)
     end
 
     // `rel_has <rel> <v0...>`
@@ -1306,7 +1399,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       for j in 0..ar
         vec_push ch.op_args (vec_get tmp_v j)
       end
-      return __chk_emit ch 15 rid ast ch.cur_cond_slot
+      return __chk_emit ch 15 rid ast (__chk_cond ch)
     end
 
     // `rel_del <rel> <v0...>`
@@ -1330,7 +1423,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       for j in 0..ar
         vec_push ch.op_args (vec_get tmp_v j)
       end
-      return __chk_emit ch 16 rid ast ch.cur_cond_slot
+      return __chk_emit ch 16 rid ast (__chk_cond ch)
     end
 
     // `rel_del_where <rel> <col> <val>`
@@ -1349,7 +1442,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       ch.tok_pos = p + 3
       vs = __chk_parse_primary ch
       if ch.status == -1; return -1; end
-      return __chk_emit4 ch 17 rid rcol vs ch.cur_cond_slot
+      return __chk_emit4 ch 17 rid rcol vs (__chk_cond ch)
     end
 
     // `rel_count <rel>`
@@ -1378,7 +1471,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       if (__chk_tok_eq ch p "q_len" 5) != 0; return __chk_emit ch 19 qid 0 0; end
       if (__chk_tok_eq ch p "q_full" 6) != 0; return __chk_emit ch 20 qid 0 0; end
       if (__chk_tok_eq ch p "q_peek" 6) != 0; return __chk_emit ch 22 qid 0 0; end
-      return __chk_emit ch 23 qid ch.cur_cond_slot 0
+      return __chk_emit ch 23 qid (__chk_cond ch) 0
     end
 
     if (__chk_tok_eq ch p "q_push" 6) != 0
@@ -1392,7 +1485,7 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       ch.tok_pos = p + 2
       vs = __chk_parse_primary ch
       if ch.status == -1; return -1; end
-      return __chk_emit ch 21 qid vs ch.cur_cond_slot
+      return __chk_emit ch 21 qid vs (__chk_cond ch)
     end
 
     if (__chk_tok_eq ch p "emit" 4) != 0
@@ -1767,15 +1860,14 @@ fn __chk_parse_expr (ch:UltraChecker, min_prec) effects(read,write,alloc,trap)
       // `=>` is right-associative
       next_prec = prec
     end
-    old_c = ch.cur_cond_slot
+    n = vec_len ch.cond_slot
     if bop == 20 || bop == 22
-      __chk_push_cond ch old_c lhs
+      __chk_cond_push ch lhs 0 0
     elif bop == 21
-      not_lhs = __chk_emit ch 7 3 lhs 0
-      __chk_push_cond ch old_c not_lhs
+      __chk_cond_push ch lhs 1 0
     end
     rhs = __chk_parse_expr ch next_prec
-    ch.cur_cond_slot = old_c
+    __chk_cond_cut ch n
     if ch.status == -1
       return -1
     end
@@ -1839,6 +1931,13 @@ fn __chk_parse_range (ch:UltraChecker, out_pair) effects(read,write,alloc)
   vec_set out_pair 1 hi
   return 1
 
+// 1 when the line ends at token `at`; anything left over is an error.
+fn __chk_line_ends (ch:UltraChecker, at) effects(read,write,alloc,trap)
+  if at >= ch.tok_end; return 1; end
+  __chk_err_tok ch "unexpected token" at
+  return 0
+end
+
 fn __chk_mark_model_line (ch:UltraChecker, kind) effects(read,write,alloc)
   if ch.cur_line < 1; return 0; end
   while (vec_len ch.model_line_kind) <= ch.cur_line
@@ -1849,6 +1948,7 @@ fn __chk_mark_model_line (ch:UltraChecker, kind) effects(read,write,alloc)
 end
 
 fn __chk_add_reg (ch:UltraChecker, np, nl, lo, hi, init_v) effects(read,write,alloc,trap)
+  if (__chk_line_ends ch ch.tok_pos) == 0; return -1; end
   if init_v < lo || init_v > hi
     return __chk_err ch "register init value outside declared range" 42
   end
@@ -1887,6 +1987,7 @@ fn __chk_parse_tbl_decl (ch:UltraChecker) effects(read,write,alloc,trap)
       return __chk_err ch "invalid tbl cols count" 22
     end
     ncols = vec_get ch.tok_val 5
+    if (__chk_line_ends ch 6) == 0; return -1; end
   elif (__chk_tok_eq ch 4 "(" 1) != 0
     p = 5
     while p < ch.tok_end && (__chk_tok_eq ch p ")" 1) == 0
@@ -1912,6 +2013,7 @@ fn __chk_parse_tbl_decl (ch:UltraChecker) effects(read,write,alloc,trap)
         p += 1
       end
     end
+    if (__chk_line_ends ch (p + 1)) == 0; return -1; end
   else
     return __chk_err ch "expected 'cols' or '(' in tbl" 29
   end
@@ -1932,6 +2034,7 @@ fn __chk_parse_rel_decl (ch:UltraChecker) effects(read,write,alloc,trap)
   if ch.tok_end < 6 || (__chk_tok_kind ch 1) != 1 || (__chk_tok_eq ch 2 "cap" 3) == 0 || (__chk_tok_kind ch 3) != 2 || (__chk_tok_eq ch 4 "arity" 5) == 0 || (__chk_tok_kind ch 5) != 2
     return __chk_err ch "invalid rel declaration" 23
   end
+  if (__chk_line_ends ch 6) == 0; return -1; end
   np = __chk_tok_ptr ch 1
   nl = __chk_tok_len ch 1
   cap_v = vec_get ch.tok_val 3
@@ -1955,6 +2058,7 @@ fn __chk_parse_q_decl (ch:UltraChecker) effects(read,write,alloc,trap)
   if ch.tok_end < 4 || (__chk_tok_kind ch 1) != 1 || (__chk_tok_eq ch 2 "cap" 3) == 0 || (__chk_tok_kind ch 3) != 2
     return __chk_err ch "invalid queue declaration" 25
   end
+  if (__chk_line_ends ch 4) == 0; return -1; end
   np = __chk_tok_ptr ch 1
   nl = __chk_tok_len ch 1
   cap_v = vec_get ch.tok_val 3
@@ -2304,6 +2408,7 @@ fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
     if tid < 0
       return __chk_err ch "unknown tbl in no_dangling" 26
     end
+    if (__chk_line_ends ch (kpos + 4)) == 0; return -1; end
     return __chk_push_inv ch noff nl 4 rid rcol tid 0 0 0 0
   end
 
@@ -2337,6 +2442,7 @@ fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
       return __chk_err ch "invalid rel_col in col_implies_no_rel" 37
     end
     rcol = vec_get ch.tok_val (rp + 1)
+    if (__chk_line_ends ch (rp + 2)) == 0; return -1; end
     return __chk_push_inv ch noff nl 5 tid tcol eq_v rid rcol 0 0
   end
 
@@ -2352,6 +2458,7 @@ fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
     if ridx < 0
       return __chk_err ch "unknown reg in count_eq" 23
     end
+    if (__chk_line_ends ch (kpos + 4)) == 0; return -1; end
     return __chk_push_inv ch noff nl 6 ridx (vec_get tpair 0) (vec_get tpair 1) 0 0 0 0
   end
 
@@ -2371,6 +2478,7 @@ fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
     if (__chk_try_const ch cval) == 0
       return __chk_err ch "invalid bound in count_bound" 28
     end
+    if (__chk_line_ends ch ch.tok_pos) == 0; return -1; end
     return __chk_push_inv ch noff nl 7 (vec_get tpair 1) cmp (vec_get cval 0) (vec_get tpair 0) 0 0 0
   end
 
@@ -2400,7 +2508,9 @@ fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
       end
       ik = 2
       rhs = r2
+      ch.tok_pos = kpos + 4
     end
+    if (__chk_line_ends ch ch.tok_pos) == 0; return -1; end
     return __chk_push_inv ch noff nl ik ridx cmp rhs 0 0 0 0
   end
 
@@ -2412,7 +2522,7 @@ fn __chk_parse_inv (ch:UltraChecker) effects(read,write,alloc,trap)
   map_clear ch.cur_param_map
   ch.cur_param_cnt = 0
   ch.in_fn_mode = 0
-  ch.cur_cond_slot = 0
+  __chk_cond_cut ch 0
   ch.cur_op_start = vec_len ch.op_kind
   res = __chk_parse_expr ch 1
   if ch.status == -1
@@ -2455,7 +2565,7 @@ fn __chk_parse_step_inv (ch:UltraChecker) effects(read,write,alloc,trap)
   map_clear ch.cur_param_map
   ch.cur_param_cnt = 0
   ch.in_fn_mode = 0
-  ch.cur_cond_slot = 0
+  __chk_cond_cut ch 0
   ch.in_step_inv = 1
   ch.in_old_expr = 0
   ch.cur_op_start = vec_len ch.op_kind
@@ -2492,7 +2602,7 @@ fn __chk_parse_terminal (ch:UltraChecker) effects(read,write,alloc,trap)
   map_clear ch.cur_param_map
   ch.cur_param_cnt = 0
   ch.in_fn_mode = 0
-  ch.cur_cond_slot = 0
+  __chk_cond_cut ch 0
   ch.cur_op_start = vec_len ch.op_kind
   res = __chk_parse_expr ch 1
   if ch.status == -1; return -1; end
@@ -2536,7 +2646,7 @@ fn __chk_parse_goal (ch:UltraChecker) effects(read,write,alloc,trap)
   map_clear ch.cur_param_map
   ch.cur_param_cnt = 0
   ch.in_fn_mode = 0
-  ch.cur_cond_slot = 0
+  __chk_cond_cut ch 0
   ch.cur_op_start = vec_len ch.op_kind
   res = __chk_parse_expr ch 1
   if ch.status == -1; return -1; end
@@ -2667,7 +2777,7 @@ fn __chk_parse_live_prop (ch:UltraChecker, lkind) effects(read,write,alloc,trap)
     map_clear ch.cur_param_map
     ch.cur_param_cnt = 0
     ch.in_fn_mode = 0
-    ch.cur_cond_slot = 0
+    __chk_cond_cut ch 0
     p_st = vec_len ch.op_kind
     ch.cur_op_start = p_st
     pres = __chk_parse_expr ch 1
@@ -2727,7 +2837,7 @@ fn __chk_parse_live_prop (ch:UltraChecker, lkind) effects(read,write,alloc,trap)
   map_clear ch.cur_param_map
   ch.cur_param_cnt = 0
   ch.in_fn_mode = 0
-  ch.cur_cond_slot = 0
+  __chk_cond_cut ch 0
   p_st = vec_len ch.op_kind
   ch.cur_op_start = p_st
   pres = __chk_parse_expr ch 1
@@ -2803,7 +2913,6 @@ fn __chk_mark_fn_invalid (ch:UltraChecker, cur_fn) effects(read,write,alloc)
   end
   ch.status = 2
   bytes_clear ch.err_buf
-  ch.fn_blk_kind = 0
   return 0
 
 fn __chk_set_incomplete_fn_err (ch:UltraChecker, fid) effects(read,write,alloc,trap)
@@ -2831,434 +2940,591 @@ fn __chk_set_incomplete_fn_err (ch:UltraChecker, fid) effects(read,write,alloc,t
   end
   return -1
 
-fn __chk_begin_fn_body (ch:UltraChecker) effects(read,write,alloc)
-  if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1
-    return -1
-  end
-  fid = map_get_i64 ch.fn_map (__chk_tok_ptr ch 1) (__chk_tok_len ch 1) -1
-  if fid < 0
-    return -1
-  end
-  map_clear ch.cur_param_map
-  pcnt = 0
-  p = 3
-  while p < ch.tok_end && (__chk_tok_eq ch p ")" 1) == 0
-    if (__chk_tok_kind ch p) == 1
-      map_set_i64 ch.cur_param_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) pcnt
-      pcnt += 1
-      p += 1
-      while p < ch.tok_end && (__chk_tok_eq ch p "," 1) == 0 && (__chk_tok_eq ch p ")" 1) == 0
-        p += 1
-      end
-      if p < ch.tok_end && (__chk_tok_eq ch p "," 1) != 0
-        p += 1
-      end
-    else
-      p += 1
+// ---- Statements of `fn` and `tx` bodies ----
+//
+// A body becomes a straight line of operations. Each arm of a block is parsed under its own
+// condition; where the arms meet again, variables and values are selected by those conditions.
+// A statement that cannot be followed exactly is an error, never a guess.
+
+fn __chk_start_body (ch:UltraChecker, kind, id) effects(read,write)
+  ch.body = kind
+  ch.body_id = id
+  ch.in_fn_mode = if kind == 1 then 1 else 0 end
+  ch.cur_op_start = vec_len ch.op_kind
+  __chk_cond_cut ch 0
+  vec_clear ch.blks
+  vec_clear ch.set_name
+  vec_clear ch.set_len
+  vec_clear ch.set_old
+  vec_clear ch.ret_cond
+  vec_clear ch.ret_val
+  map_clear ch.widths
+  ch.ret_width = 0
+  ch.gone = 0
+  ch.partly = 0
+  ch.wrote = 0
+  ch.val = -1
+  ch.val_from = 0
+  ch.val_to = 0
+  return 0
+end
+
+// The expression that fills tokens from..to.
+fn __chk_whole_expr (ch:UltraChecker, from, to) effects(read,write,alloc,trap)
+  if ch.status == -1; return -1; end
+  saved = ch.tok_end
+  ch.tok_end = to
+  ch.tok_pos = from
+  s = __chk_parse_expr ch 1
+  if ch.status != -1 && ch.tok_pos < to; s = __chk_err_tok ch "unexpected token" ch.tok_pos; end
+  ch.tok_end = saved
+  return s
+end
+
+// Index of the token `p[0..l]` in from..to outside brackets, or -1.
+fn __chk_find_tok (ch:UltraChecker, from, to, p, l) effects(read)
+  depth = 0
+  for i in from..to
+    if (__chk_tok_eq ch i "(" 1) != 0 || (__chk_tok_eq ch i "[" 1) != 0; depth += 1
+    elif (__chk_tok_eq ch i ")" 1) != 0 || (__chk_tok_eq ch i "]" 1) != 0; depth -= 1
+    elif depth == 0 && (__chk_tok_eq ch i p l) != 0; return i
     end
   end
-  op_st = vec_len ch.op_kind
-  vec_set ch.fn_op_start fid op_st
+  return -1
+end
+
+// The integer type in tokens from..to: 0 for 64 bits, a range or an enum, the bits of a narrower
+// type (negative when signed), and 1 for a type that is not modelled.
+fn __chk_type_width (ch:UltraChecker, from, to) effects(read)
+  if to - from != 1; return if (__chk_find_tok ch from to ".." 2) > from then 0 else 1 end; end
+  if (__chk_tok_eq ch from "i64" 3) != 0 || (__chk_tok_eq ch from "u64" 3) != 0 || (__chk_tok_eq ch from "bool" 4) != 0; return 0; end
+  if (__chk_tok_eq ch from "u8" 2) != 0; return 8; end
+  if (__chk_tok_eq ch from "i8" 2) != 0; return -8; end
+  if (__chk_tok_eq ch from "u16" 3) != 0; return 16; end
+  if (__chk_tok_eq ch from "i16" 3) != 0; return -16; end
+  if (__chk_tok_eq ch from "u32" 3) != 0; return 32; end
+  if (__chk_tok_eq ch from "i32" 3) != 0; return -32; end
+  return if (map_has ch.enum_hi_map (__chk_tok_ptr ch from) (__chk_tok_len ch from)) != 0 then 0 else 1 end
+end
+
+// The value cut to `width`, as `__chk_type_width` gives it.
+fn __chk_narrow (ch:UltraChecker, slot, width) effects(read,write,alloc)
+  if width == 0; return slot; end
+  if width > 0
+    mask = __chk_emit4 ch 1 ((1 << width) - 1) 0 0 0
+    return __chk_emit4 ch 8 15 slot mask 0
+  end
+  by = __chk_emit4 ch 1 (64 + width) 0 0 0
+  up = __chk_emit4 ch 8 18 slot by 0
+  return __chk_emit4 ch 8 19 up by 0
+end
+
+fn __chk_set_var (ch:UltraChecker, np, nl, slot) effects(read,write,alloc)
+  if (vec_len ch.blks) > 0
+    vec_push ch.set_name np
+    vec_push ch.set_len nl
+    vec_push ch.set_old (map_get_i64 ch.cur_param_map np nl -1)
+  end
+  map_set_i64 ch.cur_param_map np nl slot
+  return 0
+end
+
+fn __chk_assign (ch:UltraChecker, np, nl, slot) effects(read,write,alloc)
+  if ch.status == -1; return 0; end
+  ridx = -1
+  if ch.in_fn_mode == 0 && (map_has ch.cur_param_map np nl) == 0; ridx = map_get_i64 ch.reg_map np nl -1; end
+  ch.val = slot
+  if ridx >= 0
+    __chk_emit ch 4 ridx slot (__chk_cond ch)
+  else
+    ch.val = __chk_narrow ch slot (map_get_i64 ch.widths np nl 0)
+    __chk_set_var ch np nl ch.val
+  end
+  return 0
+end
+
+// Slot of the condition to be here when no earlier `return` ran, or -1 when that is certain.
+fn __chk_ret_cond (ch:UltraChecker) effects(read,write,alloc)
+  acc = -1
+  for i in 0..(vec_len ch.cond_slot)
+    if (vec_get ch.cond_ret i) != 0; continue; end
+    s = vec_get ch.cond_slot i
+    if (vec_get ch.cond_neg i) != 0; s = __chk_emit4 ch 7 3 s 0 0; end
+    acc = if acc < 0 then s else (__chk_emit4 ch 8 20 acc s 0) end
+  end
+  return acc
+end
+
+fn __chk_return (ch:UltraChecker, slot) effects(read,write,alloc)
+  if ch.gone != 0 || ch.status == -1; return 0; end
+  if ch.in_fn_mode != 0
+    vec_push ch.ret_cond (__chk_ret_cond ch)
+    vec_push ch.ret_val slot
+  end
+  ch.gone = 1
+  return 0
+end
+
+// `guard c`: a transaction is abandoned when c is false, and a function returns 0.
+fn __chk_guard (ch:UltraChecker, c, at) effects(read,write,alloc,trap)
+  ch.val = -1
+  if ch.status == -1; return 0; end
+  if ch.in_fn_mode == 0
+    if ch.wrote != 0; return __chk_err_tok ch "a failed guard keeps the writes above it, so guards come before the first write" at; end
+    __chk_emit ch 5 c (__chk_cond ch) 0
+    return 0
+  end
+  if ch.gone != 0; return 0; end
+  n = vec_len ch.cond_slot
+  __chk_cond_push ch c 1 0
+  vec_push ch.ret_cond (__chk_ret_cond ch)
+  vec_push ch.ret_val (__chk_emit4 ch 1 0 0 0 0)
+  __chk_cond_cut ch n
+  __chk_cond_push ch c 0 1
+  ch.partly = 1
+  return 0
+end
+
+// Opens the block whose condition or subject is in tokens from..to.
+fn __chk_open_block (ch:UltraChecker, kind, from, to, use_kind, np, nl) effects(read,write,alloc,trap)
+  // `match x Color` names the type of x.
+  if kind == 2 && to >= from + 2 && (__chk_tok_kind ch (to - 1)) == 1 && (map_has ch.enum_hi_map (__chk_tok_ptr ch (to - 1)) (__chk_tok_len ch (to - 1))) != 0
+    to -= 1
+  end
+  s = __chk_whole_expr ch from to
+  if ch.status == -1; return 0; end
+  b = alloc ChkBlk
+  b.kind = kind
+  b.used = use_kind
+  b.name = np
+  b.name_len = nl
+  b.subject = s
+  b.line = ch.cur_line
+  b.depth = vec_len ch.cond_slot
+  b.log = vec_len ch.set_name
+  b.gone = ch.gone
+  b.partly = ch.partly
+  b.wrote = ch.wrote
+  b.arm = -2
+  b.lead = 0
+  b.wrote_in = 0
+  b.conds = vec_new 4
+  b.ends = vec_new 4
+  b.vals = vec_new 4
+  b.left = vec_new 2
+  b.set_name = vec_new 4
+  b.set_len = vec_new 4
+  b.set_arm = vec_new 4
+  b.set_slot = vec_new 4
+  vec_push ch.blks b
+  ch.partly = 0
+  ch.val = -1
+  if kind == 1
+    b.arm = s
+    __chk_cond_push ch s 0 0
+  end
+  return 0
+end
+
+// The value that arm `i` leaves in a variable, or -1 when it does not assign it.
+fn __chk_arm_sets (b:ChkBlk, i, np, nl) effects(read)
+  for j in 0..(vec_len b.set_name)
+    if (vec_get b.set_arm j) == i && (vec_get b.set_len j) == nl && (mem_eq (vec_get b.set_name j) np nl) != 0; return vec_get b.set_slot j; end
+  end
+  return -1
+end
+
+// Ends the current arm. The conditions left in force are those of reaching the next arm.
+fn __chk_end_arm (ch:UltraChecker, b:ChkBlk) effects(read,write,alloc,trap)
+  if ch.status == -1 || b.arm == -2; return 0; end
+  if b.used != 0 && ch.gone == 0
+    if ch.val < 0; return __chk_err ch "this arm needs a value" 22; end
+    if b.used == 1
+      __chk_assign ch b.name b.name_len ch.val
+    else
+      __chk_return ch ch.val
+    end
+  end
+  arm = vec_len b.conds
+  ends = if ch.gone == 0 then 1 else 0 end
+  // Variables go back to what they were before the arm, 0 when they are new; the block keeps their new values.
+  j = b.log
+  n = vec_len ch.set_name
+  while ends != 0 && j < n
+    np = vec_get ch.set_name j
+    nl = vec_get ch.set_len j
+    if (__chk_arm_sets b arm np nl) < 0
+      vec_push b.set_name np
+      vec_push b.set_len nl
+      vec_push b.set_arm arm
+      vec_push b.set_slot (map_get_i64 ch.cur_param_map np nl -1)
+    end
+    j += 1
+  end
+  while n > b.log
+    n -= 1
+    old = vec_get ch.set_old n
+    if old < 0; old = __chk_emit4 ch 1 0 0 0 0; end
+    map_set_i64 ch.cur_param_map (vec_get ch.set_name n) (vec_get ch.set_len n) old
+  end
+  vec_trunc ch.set_name n
+  vec_trunc ch.set_len n
+  vec_trunc ch.set_old n
+  // What follows the block is only reached when the arm did not return.
+  if ends == 0 && b.lead == arm
+    b.lead = arm + 1
+  elif b.gone == 0 && (ends == 0 || ch.partly != 0)
+    here = if ends != 0 then (__chk_cond ch) - 1 else -1 end
+    __chk_cond_cut ch (b.depth + arm + (if b.arm >= 0 then 1 else 0 end))
+    top = (__chk_cond ch) - 1
+    if ends != 0
+      not_here = __chk_emit4 ch 7 3 here 0 0
+      top = if top < 0 then not_here else (__chk_emit4 ch 8 20 top not_here 0) end
+    end
+    vec_push b.left top
+  end
+  __chk_cond_cut ch (b.depth + arm)
+  if b.arm >= 0; __chk_cond_push ch b.arm 1 (1 - ends); end
+  vec_push b.conds b.arm
+  vec_push b.ends ends
+  vec_push b.vals (if ends != 0 then ch.val else -1 end)
+  if ends != 0 && ch.wrote != 0; b.wrote_in = 1; end
+  b.arm = -2
+  ch.gone = b.gone
+  ch.partly = 0
+  ch.wrote = b.wrote
+  ch.val = -1
+  return 0
+end
+
+// Selects what each arm that reaches its end leaves: the variable np[0..nl], or the arm's value when nl is 0.
+fn __chk_join (ch:UltraChecker, b:ChkBlk, has_else, np, nl) effects(read,write,alloc)
+  acc = -1
+  old = if nl > 0 then (map_get_i64 ch.cur_param_map np nl -1) else -1 end
+  if has_else == 0
+    if old < 0; old = __chk_emit4 ch 1 0 0 0 0; end
+    acc = old
+  end
+  i = vec_len b.conds
+  while i > 0
+    i -= 1
+    if (vec_get b.ends i) == 0; continue; end
+    v = if nl > 0 then (__chk_arm_sets b i np nl) else (vec_get b.vals i) end
+    if v < 0
+      if nl == 0; return -1; end
+      if old < 0; old = __chk_emit4 ch 1 0 0 0 0; end
+      v = old
+    end
+    if acc < 0
+      acc = v
+    elif acc != v
+      acc = __chk_emit4 ch 6 (vec_get b.conds i) v acc 0
+    end
+  end
+  return acc
+end
+
+fn __chk_close_block (ch:UltraChecker, b:ChkBlk) effects(read,write,alloc,trap)
+  if b.arm == -2; return __chk_err ch "a match needs at least one arm" 30; end
+  has_else = if b.arm == -1 then 1 else 0 end
+  __chk_end_arm ch b
+  if ch.status == -1; return 0; end
+  if has_else == 0 && b.used == 2
+    // `return if c` without `else` returns 0 when no arm runs.
+    b.arm = -1
+    has_else = 1
+    ch.val = __chk_emit4 ch 1 0 0 0 0
+    __chk_end_arm ch b
+  end
+  vec_pop ch.blks
+  ch.val = -1
+  ch.partly = b.partly
+  ch.wrote = if b.wrote != 0 || b.wrote_in != 0 then 1 else 0 end
+  arms = vec_len b.conds
+  if ch.gone != 0 || (has_else != 0 && b.lead == arms)
+    __chk_cond_cut ch b.depth
+    if ch.gone == 0; ch.gone = 1; end
+    return 0
+  end
+  __chk_cond_cut ch (b.depth + b.lead)
+  for i in 0..(vec_len b.left); __chk_cond_push ch (vec_get b.left i) 1 1; end
+  if b.lead > 0 || (vec_len b.left) > 0; ch.partly = 1; end
+  for j in 0..(vec_len b.set_name)
+    np = vec_get b.set_name j
+    nl = vec_get b.set_len j
+    seen = 0
+    for k in 0..j
+      if (vec_get b.set_len k) == nl && (mem_eq (vec_get b.set_name k) np nl) != 0; seen = 1; break; end
+    end
+    if seen == 0; __chk_set_var ch np nl (__chk_join ch b has_else np nl); end
+  end
+  needed = ch.in_fn_mode
+  for i in 0..(vec_len ch.blks)
+    outer:ChkBlk = vec_get ch.blks i
+    if outer.used != 0; needed = 1; end
+  end
+  if b.used == 1
+    ch.val = map_get_i64 ch.cur_param_map b.name b.name_len -1
+  elif needed != 0
+    // Dropped again when another statement follows the block.
+    from = vec_len ch.op_kind
+    ch.val = __chk_join ch b has_else 0 0
+    ch.val_from = from
+    ch.val_to = vec_len ch.op_kind
+  end
+  return 0
+end
+
+fn __chk_ops_cut (ch:UltraChecker, n) effects(read,write)
+  vec_trunc ch.op_kind n
+  vec_trunc ch.op_a n
+  vec_trunc ch.op_b n
+  vec_trunc ch.op_c n
+  vec_trunc ch.op_d n
+  return 0
+end
+
+// `pattern =>` in tokens st..arrow starts the next arm of a match.
+fn __chk_match_arm (ch:UltraChecker, b:ChkBlk, st, arrow) effects(read,write,alloc,trap)
+  if (vec_len b.conds) > 0 && (vec_get b.conds ((vec_len b.conds) - 1)) == -1; return __chk_err_tok ch "this arm comes after `_`" st; end
+  g = __chk_find_tok ch st arrow "if" 2
+  if g < 0; g = arrow; end
+  c = -1
+  if g > st + 1 || (__chk_tok_eq ch st "_" 1) == 0
+    saved = ch.tok_end
+    ch.tok_end = g
+    ch.tok_pos = st
+    c = __chk_parse_alts ch b.subject
+    if ch.status != -1 && ch.tok_pos < g; __chk_err_tok ch "unexpected token in pattern" ch.tok_pos; end
+    ch.tok_end = saved
+  end
+  if g < arrow && ch.status != -1
+    n = vec_len ch.cond_slot
+    if c >= 0; __chk_cond_push ch c 0 0; end
+    e = __chk_whole_expr ch (g + 1) arrow
+    __chk_cond_cut ch n
+    c = if c < 0 then e else (__chk_emit4 ch 8 20 c e 0) end
+  end
+  if ch.status == -1; return 0; end
+  b.arm = c
+  if c >= 0; __chk_cond_push ch c 0 0; end
+  return 0
+end
+
+// The value of tokens from..to goes to `used`: nothing, the variable np[0..nl], or `return`.
+fn __chk_value (ch:UltraChecker, from, to, used, np, nl) effects(read,write,alloc,trap)
+  if to > from + 1 && (__chk_tok_eq ch from "match" 5) != 0; return __chk_open_block ch 2 (from + 1) to used np nl; end
+  if to > from + 1 && (__chk_tok_eq ch from "if" 2) != 0 && (__chk_find_tok ch from to "then" 4) < 0; return __chk_open_block ch 1 (from + 1) to used np nl; end
+  s = __chk_whole_expr ch from to
+  if used == 1
+    __chk_assign ch np nl s
+  elif used == 2
+    __chk_return ch s
+  else
+    ch.val = s
+  end
+  return 0
+end
+
+// Adds the statement in tokens st..en. Returns 1 for the `end` of the body itself.
+fn __chk_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
+  nb = vec_len ch.blks
+  b:ChkBlk = if nb > 0 then (vec_get ch.blks (nb - 1)) else 0 end
+  next = st + 1
+  if (__chk_tok_eq ch st "end" 3) != 0
+    if en > next; return __chk_err_tok ch "unexpected token after `end`" next; end
+    if nb == 0; return 1; end
+    __chk_close_block ch b
+    return 0
+  end
+  if nb > 0 && b.kind == 1 && ((__chk_tok_eq ch st "elif" 4) != 0 || (__chk_tok_eq ch st "else" 4) != 0)
+    if b.arm == -1; return __chk_err_tok ch "this arm comes after `else`" st; end
+    __chk_end_arm ch b
+    from = 0
+    if (__chk_tok_eq ch st "elif" 4) != 0
+      from = next
+    elif en > next && (__chk_tok_eq ch next "if" 2) != 0 && (__chk_find_tok ch next en "then" 4) < 0
+      from = next + 1
+    end
+    if from > 0
+      c = __chk_whole_expr ch from en
+      if ch.status == -1; return 0; end
+      b.arm = c
+      __chk_cond_push ch c 0 0
+      return 0
+    end
+    if ch.status == -1; return 0; end
+    b.arm = -1
+    if en > next; return __chk_stmt ch next en; end
+    return 0
+  end
+  if nb > 0 && b.kind == 2
+    arrow = __chk_find_tok ch st en "=>" 2
+    if arrow > st
+      __chk_end_arm ch b
+      if ch.status != -1; __chk_match_arm ch b st arrow; end
+      if ch.status == -1; return 0; end
+      if en > arrow + 1; return __chk_stmt ch (arrow + 1) en; end
+      return 0
+    end
+    if b.arm == -2; return __chk_err_tok ch "expected a match arm, `pattern => value`" st; end
+  end
+
+  // The value of the block before this statement is not used.
+  if ch.val_to > ch.val_from && (vec_len ch.op_kind) == ch.val_to; __chk_ops_cut ch ch.val_from; end
+  ch.val_to = 0
+  if ch.gone == 1
+    // Statements after a `return` never run.
+    __chk_cond_push ch (__chk_emit4 ch 1 0 0 0 0) 0 0
+    ch.gone = 2
+  end
+
+  if (__chk_tok_eq ch st "return" 6) != 0
+    if en == next; return __chk_return ch (__chk_emit4 ch 1 0 0 0 0); end
+    return __chk_value ch next en 2 0 0
+  end
+  if (__chk_tok_eq ch st "guard" 5) != 0 && en > next; return __chk_guard ch (__chk_whole_expr ch next en) st; end
+  if (__chk_tok_eq ch st "while" 5) != 0 || (__chk_tok_eq ch st "for" 3) != 0; return __chk_err_tok ch "the model checker does not follow loops" st; end
+  if (__chk_tok_eq ch st "reg_set" 7) != 0 && ch.in_fn_mode == 0
+    if en < st + 3; return __chk_err ch "incomplete reg_set" 18; end
+    ridx = map_get_i64 ch.reg_map (__chk_tok_ptr ch next) (__chk_tok_len ch next) -1
+    if ridx < 0; return __chk_err ch "unknown register in reg_set" 27; end
+    v = __chk_whole_expr ch (st + 2) en
+    if ch.status != -1; __chk_emit ch 4 ridx v (__chk_cond ch); end
+    ch.val = v
+    return 0
+  end
+  if (__chk_tok_kind ch st) != 1 || en < st + 3; return __chk_value ch st en 0 0 0; end
+
+  np = __chk_tok_ptr ch st
+  nl = __chk_tok_len ch st
+  if (__chk_tok_eq ch next "=" 1) != 0; return __chk_value ch (st + 2) en 1 np nl; end
+  if (__chk_tok_eq ch next ":" 1) != 0
+    eq = __chk_find_tok ch next en "=" 1
+    if eq < 0 || eq + 1 >= en; return __chk_err_tok ch "expected `name: type = value`" st; end
+    w = __chk_type_width ch (st + 2) eq
+    if w == 1; return __chk_err_tok ch "the model checker does not follow values of this type" (st + 2); end
+    map_set_i64 ch.widths np nl w
+    return __chk_value ch (eq + 1) en 1 np nl
+  end
+  // `x += e`: `+=` and `-=` are one token, `*=` and the others two.
+  bop = 0
+  from = st + 2
+  if (__chk_tok_eq ch next "+=" 2) != 0
+    bop = 1
+  elif (__chk_tok_eq ch next "-=" 2) != 0
+    bop = 2
+  elif (__chk_tok_eq ch from "=" 1) != 0 && (vec_get ch.tok_off from) == (vec_get ch.tok_off next) + (vec_get ch.tok_len next)
+    bop = (__chk_infix_op ch next) & 255
+    if bop < 3 || (bop > 5 && bop < 15) || bop > 19; bop = 0; end
+    from += 1
+  end
+  if bop == 0; return __chk_value ch st en 0 0 0; end
+  cur = map_get_i64 ch.cur_param_map np nl -1
+  if cur < 0
+    ridx = if ch.in_fn_mode == 0 then (map_get_i64 ch.reg_map np nl -1) else -1 end
+    if ridx < 0; return __chk_err_tok ch "compound assignment to unknown name" st; end
+    cur = __chk_emit ch 3 ridx 0 0
+  end
+  rhs = __chk_whole_expr ch from en
+  if ch.status != -1; __chk_assign ch np nl (__chk_emit ch 8 bop cur rhs); end
+  return 0
+end
+
+// Adds the statements in tokens from.. of the current line. Returns 1 when they end the body.
+fn __chk_body_line (ch:UltraChecker, from) effects(read,write,alloc,trap)
+  n = ch.tok_end
+  st = from
+  while st < n && ch.status != -1
+    en = __chk_find_tok ch st n ";" 1
+    if en < 0; en = n; end
+    if en > st && (__chk_stmt ch st en) == 1; return 1; end
+    st = en + 1
+  end
+  return 0
+end
+
+// Makes the function's value its last operation.
+fn __chk_fn_value (ch:UltraChecker) effects(read,write,alloc,trap)
+  n = vec_len ch.ret_val
+  v = ch.val
+  if ch.gone != 0
+    n -= 1
+    v = vec_get ch.ret_val n
+  elif v < 0
+    if (vec_len ch.op_kind) > ch.cur_op_start; return __chk_err ch "the last statement has no value" 31; end
+    v = __chk_emit4 ch 1 0 0 0 0
+  end
+  while n > 0
+    n -= 1
+    v = __chk_emit4 ch 6 (vec_get ch.ret_cond n) (vec_get ch.ret_val n) v 0
+  end
+  v = __chk_narrow ch v ch.ret_width
+  made = (vec_len ch.op_kind) - ch.cur_op_start
+  if made == 0 || v != ch.cur_param_cnt + made - 1; __chk_emit4 ch 2 v 0 0 0; end
+  return 0
+end
+
+// Finishes the open body, if any. A function that cannot be followed is only an error when the model uses it.
+fn __chk_close_body (ch:UltraChecker) effects(read,write,alloc,trap)
+  kind = ch.body
+  id = ch.body_id
+  if kind == 0; return 0; end
+  line = ch.cur_line
+  if (vec_len ch.blks) > 0
+    b:ChkBlk = vec_get ch.blks ((vec_len ch.blks) - 1)
+    ch.cur_line = b.line
+    __chk_err ch "this block has no `end`" 23
+  end
+  if kind == 1 && ch.status != -1; __chk_fn_value ch; end
+  ch.cur_line = line
+  if kind == 1
+    if ch.status == -1
+      __chk_mark_fn_invalid ch id
+    else
+      vec_set ch.fn_op_count id ((vec_len ch.op_kind) - ch.cur_op_start)
+    end
+  else
+    vec_set ch.tx_op_count id ((vec_len ch.op_kind) - ch.cur_op_start)
+  end
+  __chk_start_body ch 0 -1
+  return 0
+end
+
+// Starts the body of the function declared on this line, whose header ends at token `stop`.
+fn __chk_begin_fn (ch:UltraChecker, stop) effects(read,write,alloc,trap)
+  fid = map_get_i64 ch.fn_map (__chk_tok_ptr ch 1) (__chk_tok_len ch 1) -1
+  if fid < 0; return 0; end
+  map_clear ch.cur_param_map
+  ch.cur_param_cnt = vec_get ch.fn_param_cnt fid
+  __chk_start_body ch 1 fid
+  vec_set ch.fn_op_start fid ch.cur_op_start
   vec_set ch.fn_op_count fid 0
   vec_set ch.fn_valid fid 1
-  ch.cur_op_start = op_st
-  ch.cur_param_cnt = pcnt
-  ch.cur_cond_slot = 0
-  ch.in_fn_mode = 1
-  ch.fn_blk_kind = 0
-  ch.fn_blk_has_tvar = 0
-  ch.fn_blk_def_val = -1
-  ch.fn_blk_in_else = 0
-  ch.fn_blk_arm_val = -1
-  ch.fn_blk_arm_cond = -1
-  vec_clear ch.fn_blk_conds
-  vec_clear ch.fn_blk_vals
-  return fid
-
-fn __chk_finish_cur_fn (ch:UltraChecker, cur_fn) effects(read,write)
-  ch.in_fn_mode = 0
-  ch.fn_blk_kind = 0
-  if cur_fn < 0
-    return 0
-  end
-  op_st = vec_get ch.fn_op_start cur_fn
-  vec_set ch.fn_op_count cur_fn ((vec_len ch.op_kind) - op_st)
-  return 0
-
-fn __chk_fn_has_then (ch:UltraChecker, start_i) effects(read)
-  pdep = 0
-  ti = start_i
-  while ti < ch.tok_end
-    if (__chk_tok_eq ch ti "(" 1) != 0; pdep += 1
-    elif (__chk_tok_eq ch ti ")" 1) != 0; pdep -= 1
-    elif pdep == 0 && (__chk_tok_eq ch ti "then" 4) != 0; return 1
-    end
-    ti += 1
-  end
-  return 0
-
-fn __chk_fn_open_match (ch:UltraChecker, start_i, has_tv, tvp, tvl) effects(read,write,alloc,trap)
-  end_i = ch.tok_end
-  // Optional trailing enum type name: `match x MyEnum`
-  if end_i >= start_i + 2 && (__chk_tok_kind ch (end_i - 1)) == 1
-    if (map_has ch.enum_hi_map (__chk_tok_ptr ch (end_i - 1)) (__chk_tok_len ch (end_i - 1))) != 0
-      end_i -= 1
-    end
-  end
-  old_end = ch.tok_end
-  ch.tok_end = end_i
-  ch.tok_pos = start_i
-  sc = __chk_parse_expr ch 1
-  ch.tok_end = old_end
-  if ch.status == -1; return -1; end
-  ch.fn_blk_kind = 2
-  ch.fn_blk_scrut = sc
-  ch.fn_blk_has_tvar = has_tv
-  bytes_clear ch.fn_blk_tvar
-  if has_tv != 0; bytes_push ch.fn_blk_tvar tvp tvl; end
-  vec_clear ch.fn_blk_conds
-  vec_clear ch.fn_blk_vals
-  ch.fn_blk_def_val = -1
-  ch.fn_blk_in_else = 0
-  ch.fn_blk_arm_val = -1
-  ch.fn_blk_arm_cond = -1
-  return 0
-
-fn __chk_fn_open_if (ch:UltraChecker, start_i, has_tv, tvp, tvl) effects(read,write,alloc,trap)
-  ch.tok_pos = start_i
-  cs = __chk_parse_expr ch 1
-  if ch.status == -1; return -1; end
-  ch.fn_blk_kind = 1
-  ch.fn_blk_scrut = cs
-  ch.fn_blk_has_tvar = has_tv
-  bytes_clear ch.fn_blk_tvar
-  if has_tv != 0; bytes_push ch.fn_blk_tvar tvp tvl; end
-  vec_clear ch.fn_blk_conds
-  vec_clear ch.fn_blk_vals
-  ch.fn_blk_def_val = -1
-  ch.fn_blk_in_else = 0
-  ch.fn_blk_arm_val = -1
-  ch.fn_blk_arm_cond = cs
-  return 0
-
-fn __chk_fn_flush_arm (ch:UltraChecker) effects(read,write,alloc)
-  if ch.fn_blk_arm_val < 0; return 0; end
-  if ch.fn_blk_in_else != 0
-    ch.fn_blk_def_val = ch.fn_blk_arm_val
-  elif ch.fn_blk_arm_cond >= 0
-    vec_push ch.fn_blk_conds ch.fn_blk_arm_cond
-    vec_push ch.fn_blk_vals ch.fn_blk_arm_val
-  end
-  ch.fn_blk_arm_val = -1
-  ch.fn_blk_arm_cond = -1
-  return 0
-
-fn __chk_fn_close_blk (ch:UltraChecker) effects(read,write,alloc)
-  __chk_fn_flush_arm ch
-  acc = ch.fn_blk_def_val
-  if acc < 0
-    acc = __chk_emit ch 1 0 0 0
-  end
-  n = vec_len ch.fn_blk_conds
-  i = n - 1
-  while i >= 0
-    acc = __chk_emit ch 6 (vec_get ch.fn_blk_conds i) (vec_get ch.fn_blk_vals i) acc
-    i -= 1
-  end
-  if ch.fn_blk_has_tvar != 0
-    map_set_i64 ch.cur_param_map (bytes_as_ptr ch.fn_blk_tvar) (bytes_len ch.fn_blk_tvar) acc
-  else
-    __chk_emit ch 2 acc 0 0
-  end
-  ch.fn_blk_kind = 0
-  ch.fn_blk_has_tvar = 0
-  return 0
-
-fn __chk_fn_arm_gate (ch:UltraChecker) effects(read,write,alloc)
-  ch.cur_cond_slot = 0
-  if ch.fn_blk_arm_cond >= 0
-    ch.cur_cond_slot = ch.fn_blk_arm_cond + 1
-    return 0
-  end
-  if ch.fn_blk_in_else != 0
-    nc = vec_len ch.fn_blk_conds
-    acc = -1
-    for i in 0..nc
-      ni = __chk_emit ch 7 3 (vec_get ch.fn_blk_conds i) 0
-      if acc < 0
-        acc = ni
-      else
-        acc = __chk_emit ch 8 20 acc ni
-      end
-    end
-    if acc >= 0
-      ch.cur_cond_slot = acc + 1
-    end
-  end
-  return 0
-
-fn __chk_parse_fn_stmt_inner (ch:UltraChecker, cur_fn, st, en) effects(read,write,alloc,trap)
-  n = en - st
-  if cur_fn < 0 || (vec_get ch.fn_valid cur_fn) == 0 || n <= 0
-    return 0
-  end
-  // Active multi-line or semicolon-separated `if` / `match` block inside pure `fn`
-  if ch.fn_blk_kind != 0
-    if n == 1 && (__chk_tok_eq ch st "end" 3) != 0
-      __chk_fn_close_blk ch
-      return 0
-    end
-    if ch.fn_blk_kind == 1
-      if (__chk_tok_eq ch st "elif" 4) != 0
-        __chk_fn_flush_arm ch
-        ch.tok_pos = st + 1
-        cs = __chk_parse_expr ch 1
-        if ch.status == -1
-          __chk_mark_fn_invalid ch cur_fn; return 0
-        end
-        ch.fn_blk_arm_cond = cs
-        ch.fn_blk_in_else = 0
-        return 0
-      end
-      if (__chk_tok_eq ch st "else" 4) != 0
-        __chk_fn_flush_arm ch
-        ch.fn_blk_in_else = 1
-        ch.fn_blk_arm_cond = -1
-        if n == 1
-          return 0
-        end
-        // Inline `else <stmt>` (e.g. `if c; return 1; else return 2; end`)
-        ch.tok_pos = if (__chk_tok_eq ch (st + 1) "return" 6) != 0 && n > 2 then (st + 2) else (st + 1) end
-        __chk_fn_arm_gate ch
-        ebv = __chk_parse_expr ch 1
-        ch.cur_cond_slot = 0
-        if ch.status == -1
-          __chk_mark_fn_invalid ch cur_fn; return 0
-        end
-        ch.fn_blk_arm_val = ebv
-        return 0
-      end
-      // Branch body line (optional `return ` prefix)
-      ch.tok_pos = if (__chk_tok_eq ch st "return" 6) != 0 && n > 1 then (st + 1) else st end
-      __chk_fn_arm_gate ch
-      bv = __chk_parse_expr ch 1
-      ch.cur_cond_slot = 0
-      if ch.status == -1
-        __chk_mark_fn_invalid ch cur_fn; return 0
-      end
-      ch.fn_blk_arm_val = bv
-      return 0
-    end
-    if ch.fn_blk_kind == 2
-      // Look for `=>` on arm header line
-      arrow = -1
-      ti = st
-      while ti < en
-        if (__chk_tok_eq ch ti "=>" 2) != 0; arrow = ti; break; end
-        ti += 1
-      end
-      if arrow >= st + 1
-        __chk_fn_flush_arm ch
-        g_at = arrow
-        for gi in (st + 1)..arrow
-          if (__chk_tok_eq ch gi "if" 2) != 0; g_at = gi; break; end
-        end
-        wild = if g_at == st + 1 && (__chk_tok_eq ch st "_" 1) != 0 then 1 else 0 end
-        if wild != 0 && g_at == arrow
-          ch.fn_blk_in_else = 1
-          ch.fn_blk_arm_cond = -1
-        else
-          ch.fn_blk_in_else = 0
-          ch.tok_end = g_at
-          ch.tok_pos = st
-          acc_c = if wild != 0 then (__chk_emit ch 1 1 0 0) else (__chk_parse_alts ch ch.fn_blk_scrut) end
-          if ch.status == -1 || (wild == 0 && ch.tok_pos != g_at)
-            ch.tok_end = en; __chk_mark_fn_invalid ch cur_fn; return 0
-          end
-          if g_at < arrow
-            ch.tok_end = arrow
-            ch.tok_pos = g_at + 1
-            old_gc = ch.cur_cond_slot
-            __chk_push_cond ch old_gc acc_c
-            g_s = __chk_parse_expr ch 1
-            ch.cur_cond_slot = old_gc
-            if ch.status == -1 || ch.tok_pos != arrow
-              ch.tok_end = en; __chk_mark_fn_invalid ch cur_fn; return 0
-            end
-            acc_c = __chk_emit ch 8 20 acc_c g_s
-          end
-          ch.tok_end = en
-          ch.fn_blk_arm_cond = acc_c
-        end
-        if arrow + 1 < en
-          ch.tok_pos = arrow + 1
-          if (__chk_tok_eq ch ch.tok_pos "return" 6) != 0 && ch.tok_pos + 1 < en
-            ch.tok_pos += 1
-          end
-          __chk_fn_arm_gate ch
-          av = __chk_parse_expr ch 1
-          ch.cur_cond_slot = 0
-          if ch.status == -1
-            __chk_mark_fn_invalid ch cur_fn; return 0
-          end
-          ch.fn_blk_arm_val = av
-          __chk_fn_flush_arm ch
-        end
-        return 0
-      end
-      // Multi-line arm body
-      ch.tok_pos = if (__chk_tok_eq ch st "return" 6) != 0 && n > 1 then (st + 1) else st end
-      __chk_fn_arm_gate ch
-      av2 = __chk_parse_expr ch 1
-      ch.cur_cond_slot = 0
-      if ch.status == -1
-        __chk_mark_fn_invalid ch cur_fn; return 0
-      end
-      ch.fn_blk_arm_val = av2
-      return 0
-    end
-  end
-
-  if n == 1 && (__chk_tok_eq ch st "end" 3) != 0
-    return 1
-  end
-
-  before_ops = vec_len ch.op_kind
-  // `match <scrut> [Enum]`
-  if (__chk_tok_eq ch st "match" 5) != 0 && n >= 2
-    if (__chk_fn_open_match ch (st + 1) 0 0 0) < 0
-      __chk_mark_fn_invalid ch cur_fn
-    end
-    return 0
-  end
-  // Multi-line or semicolon-separated `if <cond>` (without `then`)
-  if (__chk_tok_eq ch st "if" 2) != 0 && n >= 2 && (__chk_fn_has_then ch (st + 1)) == 0
-    if (__chk_fn_open_if ch (st + 1) 0 0 0) < 0
-      __chk_mark_fn_invalid ch cur_fn
-    end
-    return 0
-  end
-  // `return ...` / `return match ...` / `return if ...`
-  if (__chk_tok_eq ch st "return" 6) != 0 && n >= 2
-    if (__chk_tok_eq ch (st + 1) "match" 5) != 0
-      if (__chk_fn_open_match ch (st + 2) 0 0 0) < 0
-        __chk_mark_fn_invalid ch cur_fn
-      end
-      return 0
-    end
-    if (__chk_tok_eq ch (st + 1) "if" 2) != 0 && (__chk_fn_has_then ch (st + 2)) == 0
-      if (__chk_fn_open_if ch (st + 2) 0 0 0) < 0
-        __chk_mark_fn_invalid ch cur_fn
-      end
-      return 0
-    end
-    ch.tok_pos = st + 1
-    rres = __chk_parse_expr ch 1
-    if ch.status == -1
-      __chk_mark_fn_invalid ch cur_fn; return 0
-    end
-    if (vec_len ch.op_kind) == before_ops
-      __chk_emit ch 2 rres 0 0
-    end
-    return 0
-  end
-  // Optional `<lhs> [: Type] = <expr | match | if>`
-  eq_p = -1
-  if n >= 3 && (__chk_tok_kind ch st) == 1 && (__chk_tok_eq ch (st + 1) "=" 1) != 0
-    eq_p = st + 1
-  elif n >= 5 && (__chk_tok_kind ch st) == 1 && (__chk_tok_eq ch (st + 1) ":" 1) != 0 && (__chk_tok_eq ch (st + 3) "=" 1) != 0
-    eq_p = st + 3
-  end
-  if eq_p >= st + 1
-    lp = __chk_tok_ptr ch st
-    ll = __chk_tok_len ch st
-    if (__chk_tok_eq ch (eq_p + 1) "match" 5) != 0
-      if (__chk_fn_open_match ch (eq_p + 2) 1 lp ll) < 0
-        __chk_mark_fn_invalid ch cur_fn
-      end
-      return 0
-    end
-    if (__chk_tok_eq ch (eq_p + 1) "if" 2) != 0 && (__chk_fn_has_then ch (eq_p + 2)) == 0
-      if (__chk_fn_open_if ch (eq_p + 2) 1 lp ll) < 0
-        __chk_mark_fn_invalid ch cur_fn
-      end
-      return 0
-    end
-    ch.tok_pos = eq_p + 1
-    if (__chk_tok_eq ch ch.tok_pos "id" 2) != 0 && ch.tok_pos + 1 < en && (__chk_infix_op ch (ch.tok_pos + 1)) == 0
-      ch.tok_pos += 1
-    end
-    vs = __chk_parse_expr ch 1
-    if ch.status == -1
-      // Record parse error on fn so any model tx/inv calling it surfaces the error
-      __chk_mark_fn_invalid ch cur_fn
-      return 0
-    end
-    map_set_i64 ch.cur_param_map lp ll vs
-    return 0
-  end
-  ch.tok_pos = st
-  if (__chk_tok_eq ch st "id" 2) != 0 && st + 1 < en && (__chk_infix_op ch (st + 1)) == 0
-    ch.tok_pos = st + 1
-  end
-  res = __chk_parse_expr ch 1
-  if ch.status == -1
-    __chk_mark_fn_invalid ch cur_fn
-    return 0
-  end
-  if (vec_len ch.op_kind) == before_ops
-    __chk_emit ch 2 res 0 0
-  end
-  return 0
-
-fn __chk_parse_fn_stmt (ch:UltraChecker, cur_fn, st, en) effects(read,write,alloc,trap)
-  saved_end = ch.tok_end
-  ch.tok_end = en
-  rc = __chk_parse_fn_stmt_inner ch cur_fn st en
-  ch.tok_end = saved_end
-  return rc
-
-fn __chk_parse_fn_line (ch:UltraChecker, cur_fn) effects(read,write,alloc,trap)
-  if cur_fn < 0 || (vec_get ch.fn_valid cur_fn) == 0
-    return 0
-  end
-  n = ch.tok_end
-  st = 0
-  depth = 0
   i = 0
-  while i < n
-    if (__chk_tok_eq ch i "(" 1) != 0
-      depth += 1
-    elif (__chk_tok_eq ch i ")" 1) != 0
-      depth -= 1
-    elif depth == 0 && (__chk_tok_ch1 ch i ';') != 0
-      if i > st
-        if (__chk_parse_fn_stmt ch cur_fn st i) != 0
-          return 1
-        end
-        if (vec_get ch.fn_valid cur_fn) == 0; return 0; end
-      end
-      st = i + 1
-    end
+  p = 3
+  while p < stop && (__chk_tok_eq ch p ")" 1) == 0
+    if (__chk_tok_kind ch p) != 1; p += 1; continue; end
+    q = p + 1
+    while q < stop && (__chk_tok_eq ch q "," 1) == 0 && (__chk_tok_eq ch q ")" 1) == 0; q += 1; end
+    w = if (__chk_tok_eq ch (p + 1) ":" 1) != 0 then (__chk_type_width ch (p + 2) q) else 0 end
+    if w == 1; return __chk_err_tok ch "the model checker does not follow values of this type" (p + 2); end
+    np = __chk_tok_ptr ch p
+    nl = __chk_tok_len ch p
+    map_set_i64 ch.widths np nl w
+    map_set_i64 ch.cur_param_map np nl (__chk_narrow ch i w)
     i += 1
+    p = if (__chk_tok_eq ch q "," 1) != 0 then q + 1 else q end
   end
-  if st < n
-    return __chk_parse_fn_stmt ch cur_fn st n
+  if (__chk_tok_eq ch (p + 1) "->" 2) != 0
+    e = __chk_find_tok ch (p + 2) stop "effects" 7
+    ch.ret_width = __chk_type_width ch (p + 2) (if e < 0 then stop else e end)
+    if ch.ret_width == 1; return __chk_err_tok ch "the model checker does not follow values of this type" (p + 2); end
   end
   return 0
+end
 
 // ---- Transaction header & body parser ----
-
-fn __chk_finish_cur_tx (ch:UltraChecker, cur_tx) effects(read,write)
-  if cur_tx < 0
-    return 0
-  end
-  op_st = vec_get ch.tx_op_start cur_tx
-  vec_set ch.tx_op_count cur_tx ((vec_len ch.op_kind) - op_st)
-  vec_clear ch.if_old_cond
-  vec_clear ch.if_cslot
-  ch.cur_cond_slot = 0
-  return 0
 
 fn __chk_parse_tx_header (ch:UltraChecker) effects(read,write,alloc,trap)
   if ch.tok_end < 2 || (__chk_tok_kind ch 1) != 1
@@ -3320,266 +3586,9 @@ fn __chk_parse_tx_header (ch:UltraChecker) effects(read,write,alloc,trap)
   vec_push ch.tx_op_start op_st
   vec_push ch.tx_op_count 0
 
-  ch.cur_op_start = op_st
   ch.cur_param_cnt = pcnt
-  ch.cur_cond_slot = 0
-  ch.in_fn_mode = 0
-  vec_clear ch.if_old_cond
-  vec_clear ch.if_cslot
+  __chk_start_body ch 2 tx_idx
   return tx_idx
-
-fn __chk_parse_tx_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
-  if ch.status == -1 || st >= en
-    return 0
-  end
-  saved_end = ch.tok_end
-  ch.tok_end = en
-  ch.tok_pos = st
-
-  // Multi-line `else` / `end` inside `tx`
-  if en - st == 1 && (__chk_tok_eq ch st "else" 4) != 0
-    n_if = vec_len ch.if_old_cond
-    if n_if <= 0
-      ch.tok_end = saved_end
-      return __chk_err ch "unexpected 'else' without 'if'" 30
-    end
-    old_c = vec_get ch.if_old_cond (n_if - 1)
-    cs = vec_get ch.if_cslot (n_if - 1)
-    ch.cur_cond_slot = old_c
-    not_c = __chk_emit ch 7 3 cs 0
-    if old_c == 0
-      ch.cur_cond_slot = not_c + 1
-    else
-      comb = __chk_emit ch 8 20 (old_c - 1) not_c
-      ch.cur_cond_slot = comb + 1
-    end
-    ch.tok_end = saved_end
-    return 0
-  end
-
-  if en - st == 1 && (__chk_tok_eq ch st "end" 3) != 0
-    n_if = vec_len ch.if_old_cond
-    if n_if > 0
-      old_c = vec_get ch.if_old_cond (n_if - 1)
-      vec_trunc ch.if_old_cond (n_if - 1)
-      vec_trunc ch.if_cslot (n_if - 1)
-      ch.cur_cond_slot = old_c
-    end
-    ch.tok_end = saved_end
-    return 0
-  end
-
-  // `guard <expr>` or `when <expr>`
-  if (__chk_tok_eq ch st "guard" 5) != 0 || (__chk_tok_eq ch st "when" 4) != 0
-    ch.tok_pos = st + 1
-    cs = __chk_parse_expr ch 1
-    if ch.status != -1
-      __chk_emit ch 5 cs ch.cur_cond_slot 0
-    end
-    ch.tok_end = saved_end
-    return 0
-  end
-
-  // `reg_set <reg> <expr>`
-  if (__chk_tok_eq ch st "reg_set" 7) != 0
-    if st + 2 >= en
-      ch.tok_end = saved_end
-      return __chk_err ch "incomplete reg_set" 18
-    end
-    ridx = map_get_i64 ch.reg_map (__chk_tok_ptr ch (st + 1)) (__chk_tok_len ch (st + 1)) -1
-    if ridx < 0
-      ch.tok_end = saved_end
-      return __chk_err ch "unknown register in reg_set" 27
-    end
-    ch.tok_pos = st + 2
-    vs = __chk_parse_expr ch 1
-    if ch.status != -1
-      __chk_emit ch 4 ridx vs ch.cur_cond_slot
-    end
-    ch.tok_end = saved_end
-    return 0
-  end
-
-  // `id <expr>` statement (disambiguated from `id = ...` or `id += ...`!)
-  if (__chk_tok_eq ch st "id" 2) != 0 && st + 1 < en
-    is_assign = 0
-    if (__chk_tok_eq ch (st + 1) "=" 1) != 0 || (__chk_tok_eq ch (st + 1) "+=" 2) != 0 || (__chk_tok_eq ch (st + 1) "-=" 2) != 0
-      is_assign = 1
-    end
-    if is_assign == 0 && (__chk_infix_op ch (st + 1)) == 0
-      ch.tok_pos = st + 1
-      vs = __chk_parse_expr ch 1
-      if ch.status != -1
-        __chk_emit ch 2 vs 0 0
-      end
-      ch.tok_end = saved_end
-      return 0
-    end
-  end
-
-  // `if <cond> then <then_stmt> [else <else_stmt>]` OR multi-line `if <cond>`
-  if (__chk_tok_eq ch st "if" 2) != 0
-    then_idx = -1
-    depth = 0
-    j = st + 1
-    while j < en
-      if (__chk_tok_eq ch j "(" 1) != 0
-        depth += 1
-      elif (__chk_tok_eq ch j ")" 1) != 0
-        depth -= 1
-      elif depth == 0 && (__chk_tok_eq ch j "then" 4) != 0
-        then_idx = j
-        break
-      end
-      j += 1
-    end
-    if then_idx < 0
-      ch.tok_pos = st + 1
-      cs = __chk_parse_expr ch 1
-      if ch.status != -1
-        old_c = ch.cur_cond_slot
-        vec_push ch.if_old_cond old_c
-        vec_push ch.if_cslot cs
-        if old_c == 0
-          ch.cur_cond_slot = cs + 1
-        else
-          comb = __chk_emit ch 8 20 (old_c - 1) cs
-          ch.cur_cond_slot = comb + 1
-        end
-      end
-      ch.tok_end = saved_end
-      return 0
-    end
-    ch.tok_end = then_idx
-    ch.tok_pos = st + 1
-    cs = __chk_parse_expr ch 1
-    ch.tok_end = en
-    if ch.status == -1
-      ch.tok_end = saved_end
-      return -1
-    end
-    else_idx = -1
-    depth = 0
-    nested_if = 0
-    j = then_idx + 1
-    while j < en
-      if (__chk_tok_eq ch j "(" 1) != 0
-        depth += 1
-      elif (__chk_tok_eq ch j ")" 1) != 0
-        depth -= 1
-      elif depth == 0
-        if (__chk_tok_eq ch j "if" 2) != 0
-          nested_if += 1
-        elif (__chk_tok_eq ch j "else" 4) != 0
-          if nested_if == 0
-            else_idx = j
-            break
-          else
-            nested_if -= 1
-          end
-        end
-      end
-      j += 1
-    end
-    old_c = ch.cur_cond_slot
-    if old_c == 0
-      ch.cur_cond_slot = cs + 1
-    else
-      comb = __chk_emit ch 8 20 (old_c - 1) cs
-      ch.cur_cond_slot = comb + 1
-    end
-    then_end = en
-    if else_idx >= 0
-      then_end = else_idx
-    end
-    ch.tok_end = saved_end
-    __chk_parse_tx_stmt ch (then_idx + 1) then_end
-    if ch.status != -1 && else_idx >= 0
-      ch.cur_cond_slot = old_c
-      not_c = __chk_emit ch 7 3 cs 0
-      if old_c == 0
-        ch.cur_cond_slot = not_c + 1
-      else
-        comb2 = __chk_emit ch 8 20 (old_c - 1) not_c
-        ch.cur_cond_slot = comb2 + 1
-      end
-      __chk_parse_tx_stmt ch (else_idx + 1) en
-    end
-    ch.cur_cond_slot = old_c
-    return 0
-  end
-
-  // `<lhs> = <expr>`, `<lhs> += <expr>`, `<lhs> -= <expr>`
-  if st + 2 < en && (__chk_tok_kind ch st) == 1
-    lp = __chk_tok_ptr ch st
-    ll = __chk_tok_len ch st
-    if (__chk_tok_eq ch (st + 1) "=" 1) != 0
-      ch.tok_pos = st + 2
-      if (__chk_tok_eq ch (st + 2) "id" 2) != 0 && st + 3 < en && (__chk_infix_op ch (st + 3)) == 0
-        ch.tok_pos = st + 3
-      end
-      vs = __chk_parse_expr ch 1
-      if ch.status != -1
-        ridx = map_get_i64 ch.reg_map lp ll -1
-        if ridx >= 0
-          __chk_emit ch 4 ridx vs ch.cur_cond_slot
-        else
-          map_set_i64 ch.cur_param_map lp ll vs
-        end
-      end
-      ch.tok_end = saved_end
-      return 0
-    end
-    if (__chk_tok_eq ch (st + 1) "+=" 2) != 0 || (__chk_tok_eq ch (st + 1) "-=" 2) != 0
-      is_sub = __chk_tok_eq ch (st + 1) "-=" 2
-      ridx = map_get_i64 ch.reg_map lp ll -1
-      if ridx < 0
-        ch.tok_end = saved_end
-        return __chk_err ch "unknown register in compound assignment" 39
-      end
-      cur_v = __chk_emit ch 3 ridx 0 0
-      ch.tok_pos = st + 2
-      rhs = __chk_parse_expr ch 1
-      if ch.status != -1
-        bop = 1
-        if is_sub != 0; bop = 2; end
-        nv = __chk_emit ch 8 bop cur_v rhs
-        __chk_emit ch 4 ridx nv ch.cur_cond_slot
-      end
-      ch.tok_end = saved_end
-      return 0
-    end
-  end
-
-  // Bare expression (e.g. `tbl_put ...`, `rel_add ...`, `rel_del_where ...`, final return value)
-  ch.tok_pos = st
-  __chk_parse_expr ch 1
-  ch.tok_end = saved_end
-  return 0
-
-fn __chk_parse_tx_line (ch:UltraChecker) effects(read,write,alloc,trap)
-  n = ch.tok_end
-  st = 0
-  depth = 0
-  i = 0
-  while i < n
-    if (__chk_tok_eq ch i "(" 1) != 0
-      depth += 1
-    elif (__chk_tok_eq ch i ")" 1) != 0
-      depth -= 1
-    elif depth == 0 && (__chk_tok_ch1 ch i ';') != 0
-      if i > st
-        __chk_parse_tx_stmt ch st i
-        if ch.status == -1; return -1; end
-      end
-      st = i + 1
-    end
-    i += 1
-  end
-  if st < n
-    __chk_parse_tx_stmt ch st n
-  end
-  return 0
 
 // ---- Top-level declaration classifiers (disambiguated from local var assignments!) ----
 
@@ -3657,6 +3666,12 @@ fn __chk_is_tx_decl (ch:UltraChecker) effects(read)
   end
   return 0
 
+// Where the header on this line ends: at the `;` before a body on the same line, or at the end.
+fn __chk_header_end (ch:UltraChecker) effects(read)
+  semi = __chk_find_tok ch 0 ch.tok_end ";" 1
+  return if semi < 0 then ch.tok_end else semi end
+end
+
 fn __chk_fn_effects_eligible (ch:UltraChecker) effects(read)
   // Locate matching ')' for parameter list starting at token 2.
   rp = -1
@@ -3675,20 +3690,21 @@ fn __chk_fn_effects_eligible (ch:UltraChecker) effects(read)
   if rp < 0
     return 0
   end
+  stop = __chk_header_end ch
   // Look for first-class trailing `effects(...)` clause after parameter list.
   eff_i = -1
-  for i in (rp + 1)..ch.tok_end
+  for i in (rp + 1)..stop
     if (__chk_tok_eq ch i "effects" 7) != 0 && i + 2 < ch.tok_end && (__chk_tok_eq ch (i + 1) "(" 1) != 0
       eff_i = i
       break
     end
   end
   if eff_i >= 0
-    if (__chk_tok_eq ch (ch.tok_end - 1) ")" 1) == 0
+    if (__chk_tok_eq ch (stop - 1) ")" 1) == 0
       return 0
     end
     seen = 0
-    for k in (eff_i + 2)..(ch.tok_end - 1)
+    for k in (eff_i + 2)..(stop - 1)
       if (__chk_tok_eq ch k "," 1) != 0
         continue
       end
@@ -3734,6 +3750,38 @@ fn __chk_is_skip_decl (ch:UltraChecker) effects(read)
   if (__chk_tok_eq ch 0 "patch" 5) != 0; return 1; end
   if (__chk_tok_eq ch 0 "export" 6) != 0; return 1; end
   return 0
+
+// The declaration on this line: 1 state, 2 enum, 3 inv, 4 step_inv, 5 terminal, 6 goal, 7 wf, 8 sf,
+// 9 live, 10 eventually, 11 always_eventually, 12 tx, 13 pure fn, 14 one that models nothing, 0 none.
+fn __chk_decl_kind (ch:UltraChecker) effects(read)
+  if (__chk_is_state_decl ch) != 0; return 1; end
+  if (__chk_is_enum_decl ch) != 0; return 2; end
+  if (__chk_is_inv_decl ch) != 0; return 3; end
+  if (__chk_is_step_inv_decl ch) != 0; return 4; end
+  if (__chk_is_terminal_decl ch) != 0; return 5; end
+  if (__chk_is_goal_decl ch) != 0; return 6; end
+  if (__chk_is_wf_decl ch) != 0; return 7; end
+  if (__chk_is_sf_decl ch) != 0; return 8; end
+  if (__chk_is_live_decl ch) != 0; return 9; end
+  if (__chk_is_eventually_decl ch) != 0; return 10; end
+  if (__chk_is_always_eventually_decl ch) != 0; return 11; end
+  if (__chk_is_tx_decl ch) != 0; return 12; end
+  if (__chk_is_fn_decl ch) != 0; return 13; end
+  if (__chk_is_skip_decl ch) != 0; return 14; end
+  return 0
+end
+
+fn __chk_parse_property (ch:UltraChecker, decl) effects(read,write,alloc,trap)
+  if decl == 3; return __chk_parse_inv ch; end
+  if decl == 4; return __chk_parse_step_inv ch; end
+  if decl == 5; return __chk_parse_terminal ch; end
+  if decl == 6; return __chk_parse_goal ch; end
+  if decl == 7; return __chk_parse_fair ch 0; end
+  if decl == 8; return __chk_parse_fair ch 1; end
+  if decl == 9; return __chk_parse_live_prop ch 2; end
+  if decl == 10; return __chk_parse_live_prop ch 1; end
+  return __chk_parse_live_prop ch 3
+end
 
 fn __chk_maybe_top_kw (c) effects(pure)
   if c == 's' || c == 'e' || c == 'i' || c == 't' || c == 'f' || c == 'c' || c == 'l' || c == 'u' || c == 'p' || c == 'r' || c == 'q' || c == 'k' || c == 'g' || c == 'w' || c == 'a'
@@ -3940,10 +3988,8 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
   end
 
   // ---- PASS 2: `fn` bodies, `inv` declarations, `tx` declarations & bodies ----
-  // section: 0=TOP, 1=STATE(skip), 2=TX, 3=SKIP, 4=FN
+  // section: 0=TOP, 1=STATE(skip), 2=BODY, 3=SKIP
   section = 0
-  cur_tx = -1
-  cur_fn = -1
   pos = 0
   line_no = 0
   while pos < n
@@ -3983,192 +4029,52 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
       continue
     end
 
-    can_switch = 0
-    if indent == 0 || section != 3
-      can_switch = 1
-    end
-    if can_switch != 0
-      if (__chk_is_state_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
+    decl = if indent == 0 || section != 3 then (__chk_decl_kind ch) else 0 end
+    from = 0
+    if decl != 0
+      __chk_close_body ch
+      if ch.status == -1; return ch; end
+      if decl == 1
         section = 1
-        continue
-      end
-      if (__chk_is_enum_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        if section == 3; section = 0; end
-        continue
-      end
-      if (__chk_is_inv_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_inv ch
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_step_inv_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_step_inv ch
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_terminal_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_terminal ch
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_goal_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_goal ch
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_wf_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_fair ch 0
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_sf_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_fair ch 1
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_live_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_live_prop ch 2
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_eventually_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_live_prop ch 1
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_always_eventually_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-        __chk_parse_live_prop ch 3
-        if ch.status == -1; return ch; end
-        continue
-      end
-      if (__chk_is_tx_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        cur_tx = __chk_parse_tx_header ch
-        if ch.status == -1; return ch; end
-        section = 2
-        continue
-      end
-      if (__chk_is_fn_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = __chk_begin_fn_body ch
-        section = 4
-        continue
-      end
-      if (__chk_is_skip_decl ch) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
+      elif decl == 2
+        if section != 1; section = 0; end
+      elif decl == 14
         section = 3
-        continue
-      end
-      if ntok == 1 && (__chk_tok_eq ch 0 "end" 3) != 0
-        if section == 3
-          // Stay inside SKIP (`io` bodies can have indent-0 `if`/`while` ... `end`)
-          continue
-        end
-        if section == 2 && (vec_len ch.if_old_cond) > 0
-          __chk_parse_tx_line ch
-          if ch.status == -1; return ch; end
-          continue
-        end
-        if section == 4 && (indent > 0 || ch.fn_blk_kind != 0)
-          if (__chk_parse_fn_line ch cur_fn) != 0
-            __chk_finish_cur_fn ch cur_fn
-            cur_fn = -1
-            section = 0
-          end
-          continue
-        end
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
+      elif decl < 12
         section = 0
-        continue
+        __chk_parse_property ch decl
+        if ch.status == -1; return ch; end
+      else
+        section = 2
+        stop = __chk_header_end ch
+        if decl == 12; __chk_parse_tx_header ch; else; __chk_begin_fn ch stop; end
+        from = stop + 1
       end
+      if section != 2 || (from >= ntok && ch.status != -1); continue; end
     end
 
-    if section == 3 || section == 1
-      continue
-    elif section == 2
-      __chk_parse_tx_line ch
+    if section == 2
+      done = __chk_body_line ch from
+      failed = if ch.status == -1 then 1 else 0 end
+      if failed != 0 && ch.body != 1; return ch; end
+      if done == 1 || failed != 0; __chk_close_body ch; end
       if ch.status == -1; return ch; end
-    elif section == 4
-      if (__chk_parse_fn_line ch cur_fn) != 0
-        __chk_finish_cur_fn ch cur_fn
-        cur_fn = -1
-        section = 0
-      end
-    else
-      if (__chk_tok_eq ch 0 "reg" 3) != 0 || (__chk_tok_eq ch 0 "tbl" 3) != 0 || (__chk_tok_eq ch 0 "rel" 3) != 0 || (__chk_tok_eq ch 0 "queue" 5) != 0
-        continue
-      else
-        __chk_err ch "unexpected top-level statement" 30
-        return ch
-      end
+      // The rest of a function that cannot be followed is skipped.
+      if failed != 0; section = 3; elif done == 1; section = 0; end
+      continue
     end
+    if section == 3 || section == 1
+      if section == 1 && ntok == 1 && (__chk_tok_eq ch 0 "end" 3) != 0; section = 0; end
+      continue
+    end
+    if ntok == 1 && (__chk_tok_eq ch 0 "end" 3) != 0; continue; end
+    if (__chk_tok_eq ch 0 "reg" 3) != 0 || (__chk_tok_eq ch 0 "tbl" 3) != 0 || (__chk_tok_eq ch 0 "rel" 3) != 0 || (__chk_tok_eq ch 0 "queue" 5) != 0; continue; end
+    __chk_err ch "unexpected top-level statement" 30
+    return ch
   end
 
-  __chk_finish_cur_tx ch cur_tx
-  __chk_finish_cur_fn ch cur_fn
+  __chk_close_body ch
+  if ch.status == -1; return ch; end
   __chk_resolve_fair_txs ch
   if ch.status == -1; return ch; end
   __chk_validate_model_fns ch
@@ -8621,19 +8527,19 @@ test checker_valid_traffic_light
   bytes_push spec "  ped_walk: bool = false\n"
   bytes_push spec "inv safe_walk light != RED => !ped_walk\n"
   bytes_push spec "tx GO_GREEN ()\n"
-  bytes_push spec "  when light == RED && !ped_walk\n"
+  bytes_push spec "  guard light == RED && !ped_walk\n"
   bytes_push spec "  light = GREEN\n"
   bytes_push spec "tx GO_YELLOW ()\n"
-  bytes_push spec "  when light == GREEN\n"
+  bytes_push spec "  guard light == GREEN\n"
   bytes_push spec "  light = YELLOW\n"
   bytes_push spec "tx GO_RED ()\n"
-  bytes_push spec "  when light == YELLOW\n"
+  bytes_push spec "  guard light == YELLOW\n"
   bytes_push spec "  light = RED\n"
   bytes_push spec "tx WALK_ON ()\n"
-  bytes_push spec "  when light == RED\n"
+  bytes_push spec "  guard light == RED\n"
   bytes_push spec "  ped_walk = true\n"
   bytes_push spec "tx WALK_OFF ()\n"
-  bytes_push spec "  when ped_walk\n"
+  bytes_push spec "  guard ped_walk\n"
   bytes_push spec "  ped_walk = false\n"
 
   ch = checker_parse (bytes_as_ptr spec) (bytes_len spec)
@@ -8655,17 +8561,17 @@ test checker_inline_enum_and_implies_and_if_stmt
   bytes_push spec "inv alarm_on_hot temp >= 3 => alarm\n"
   bytes_push spec "inv idle_cool mode == IDLE => temp == 0\n"
   bytes_push spec "tx START ()\n"
-  bytes_push spec "  when mode == IDLE\n"
+  bytes_push spec "  guard mode == IDLE\n"
   bytes_push spec "  mode = ACTIVE\n"
   bytes_push spec "tx HEAT ()\n"
-  bytes_push spec "  when mode == ACTIVE && temp < 3\n"
+  bytes_push spec "  guard mode == ACTIVE && temp < 3\n"
   bytes_push spec "  temp += 1\n"
-  bytes_push spec "  if temp >= 3 then alarm = true else alarm = alarm\n"
+  bytes_push spec "  alarm = if temp >= 3 then true else alarm end\n"
   bytes_push spec "tx COOL ()\n"
-  bytes_push spec "  when mode != IDLE && temp > 0\n"
+  bytes_push spec "  guard mode != IDLE && temp > 0\n"
   bytes_push spec "  temp -= 1\n"
-  bytes_push spec "  if temp == 0 then mode = IDLE else mode = COOLDOWN\n"
-  bytes_push spec "  if temp < 3 then alarm = false\n"
+  bytes_push spec "  mode = if temp == 0 then IDLE else COOLDOWN end\n"
+  bytes_push spec "  if temp < 3; alarm = false; end\n"
 
   ch = checker_parse (bytes_as_ptr spec) (bytes_len spec)
   assert_eq (checker_run ch 4096) 1
@@ -9039,7 +8945,7 @@ test checker_soundness_div_rem_mod_overflow_traps
 
   // 3. Guarded short-circuit / inline-if / else branches do NOT false-positive trap
   s_safe = bytes_new 512
-  bytes_push s_safe "state SafeDiv\nreg x 0..10 4\nreg d 0..2 0\ninv ok expr d != 0 => (x / d) <= 10\ntx SET (v:0..2)\n  d = v\n  if d != 0 then x = x / d else x = 4\ntx STEP ()\n  if d == 0\n    x = 2\n  else\n    x = x / d\n  end\ntx INLINE ()\n  x = if d != 0 then x / d else 0\n"
+  bytes_push s_safe "state SafeDiv\nreg x 0..10 4\nreg d 0..2 0\ninv ok expr d != 0 => (x / d) <= 10\ntx SET (v:0..2)\n  d = v\n  x = if d != 0 then x / d else 4 end\ntx STEP ()\n  if d == 0\n    x = 2\n  else\n    x = x / d\n  end\ntx INLINE ()\n  x = if d != 0 then x / d else 0 end\n"
   c5 = checker_parse (bytes_as_ptr s_safe) (bytes_len s_safe)
   assert_eq (checker_run c5 4096) 1
   assert_eq (checker_exhaustive c5) 1
@@ -9199,7 +9105,7 @@ test checker_bitpacked_state_keys_roundtrip_and_edges
   bytes_push s1 "tx INC_NEG ()\n  guard neg < 2\n  neg += 1\n"
   bytes_push s1 "tx DEC_NEG ()\n  guard neg > -3\n  neg -= 1\n"
   bytes_push s1 "tx FLIP ()\n  b0 = 1 - b0\n  b1 = 1 - b1\n"
-  bytes_push s1 "tx WIDE_SET (m:0..2)\n  if m == 0 then wide = 0 else if m == 1 then wide = -1000000000000 else wide = 1000000000000\n"
+  bytes_push s1 "tx WIDE_SET (m:0..2)\n  wide = if m == 0 then 0 elif m == 1 then -1000000000000 else 1000000000000 end\n"
   c1 = checker_parse (bytes_as_ptr s1) (bytes_len s1)
   // Expect 6 (neg) * 2 (b0==b1) * 3 (wide) = 36 exact states!
   assert_eq (checker_run c1 4096) 1
