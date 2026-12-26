@@ -2,7 +2,7 @@
 
 A courier banks past a ringed planet, crosses a broken orbital gate and accelerates into the light. Drag to scrub the ten-second film. Release to resume. The three camera shots sample one flight path, with cuts on frames 180 and 360.
 
-The default 960 × 540 view favors responsive playback. Choose **4K** for a 3840 × 2160 rendering of the current shot. A software render at this size can take several simulation ticks. The player advances the clock in fixed 1/60 second steps and draws the most recent pose. **Save PNG** always renders the current shot at 4K without advancing time.
+The default 960 × 540 view favors responsive playback. Choose **4K** to play or scrub the current shot at 3840 × 2160 with the [WebGL2 camera](../../docs/rfds/RFD0046-live-flight-rendering.md). **Watch 4K60** opens a separate recording. If the GPU camera is unavailable, the software fallback can take several ticks per draw. The player advances the clock in fixed 1/60 second steps and draws the most recent pose. **Save PNG** always renders the current shot at 4K without advancing time.
 
 Ultra builds the ringed planet, dust lanes, rotating gate, fractured rocks and courier procedurally. Each hull section carries its center and taper in the material tag. The lighting pass uses that shape to recover a smooth surface normal for each visible pixel. It shades the canopy, painted metal and turbine housings separately.
 

@@ -1,7 +1,7 @@
 import {bindFullscreen} from './fullscreen.js'
 
-// Ultra owns simulation, input response and the RGBA image. This bridge
-// delivers fixed ticks, DOM input and an unmodified framebuffer to Canvas.
+// Ultra owns the simulation and rendering. Keep one visible canvas so
+// switching cameras preserves focus, pointer capture and fullscreen.
 async function surface(canvas, slug) {
   const response = await fetch('/wasm/examples/' + slug + '.wasm')
   if (!response.ok) throw new Error('Wasm download failed: ' + response.status)
@@ -10,9 +10,13 @@ async function surface(canvas, slug) {
   let pixels = sim.web_start()
   let width = canvas.width = Number(sim.web_width())
   let height = canvas.height = Number(sim.web_height())
-  const context = canvas.getContext('2d', {alpha: false})
+  const context = canvas.getContext('2d', {alpha: false, willReadFrequently: false})
   let view
-  function present() {
+  function present(source) {
+    if (source) {
+      context.drawImage(source, 0, 0)
+      return
+    }
     if (!view || view.data.buffer !== sim.memory.buffer) {
       const bytes = new Uint8ClampedArray(sim.memory.buffer, Number(pixels), width * height * 4)
       view = new ImageData(bytes, width, height)
@@ -138,6 +142,7 @@ export async function mount(root, slug) {
   const {sim, present} = player
   const deferred = sim.web_step && sim.web_draw
   let uhd = false
+  let flightGPU, gpu, target
   const button = key => root.querySelector('[data-' + key + ']')
   const toggle = button('play')
   const reset = button('reset')
@@ -151,6 +156,16 @@ export async function mount(root, slug) {
   let x = -1n, y = -1n, down = 0n
   let stop
   let audio
+  // Resolve the optional bridge before enabling the 4K button. No GPU
+  // context or high-resolution buffers are created until the first click.
+  if (sim.web_gpu_draw) {
+    try {
+      const bridge = await import('./flight-gpu.js')
+      flightGPU = bridge.flightGPU
+    } catch (error) {
+      console.warn('4K GPU bridge unavailable. Using software.', error)
+    }
+  }
   if (sim.web_input || sim.web_sheet || sim.web_trace || sim.web_audio) {
     const {connect} = await import('./simulation-io.js')
     audio = connect(root, sim, reset, () => {
@@ -167,13 +182,57 @@ export async function mount(root, slug) {
   function tick() {
     const edge = edges.shift()
     const input = edge || [x, y, down]
-    if (deferred) sim.web_step(...input)
+    if (gpu) {
+      // GPU mode keeps the simulation at its normal input resolution.
+      // Convert only at delivery so a context loss preserves queued edges.
+      const [px, py, pressed] = input
+      const scale = sim.web_4k_scale()
+      sim.web_step(px < 0n ? px : px / scale, py < 0n ? py : py / scale, pressed)
+    } else if (deferred) sim.web_step(...input)
     else sim.web_frame(player.pixels, ...input)
     audio?.()
+  }
+  function software() {
+    if (gpu) {
+      target.removeEventListener('webglcontextlost', software)
+      try { gpu.dispose() } catch (error) { console.warn('GPU cleanup failed.', error) }
+      gpu = target = null
+      // The preview buffer hasn't been drawn since entering GPU mode.
+      if (!uhd) sim.web_draw()
+    }
+    canvas.dataset.renderer = 'software'
+    player.resize(uhd ? sim.web_4k_scale() : 1n)
+  }
+  function selectCamera() {
+    if (uhd && flightGPU) {
+      try {
+        const source = document.createElement('canvas')
+        gpu = flightGPU(sim, source)
+        if (gpu) {
+          target = source
+          target.addEventListener('webglcontextlost', software)
+          canvas.width = source.width
+          canvas.height = source.height
+          canvas.dataset.renderer = 'gpu'
+        }
+      } catch (error) {
+        console.warn('4K GPU initialization failed. Using software.', error)
+      }
+      if (gpu) return draw()
+    }
+    software()
   }
   // Keep flight and film time on the 60 Hz clock. A slow 4K camera
   // only needs to shade the final pose from each animation callback.
   function draw() {
+    if (gpu) {
+      try {
+        if (gpu.draw()) return present(target)
+      } catch (error) {
+        console.warn('4K GPU presentation failed. Using software.', error)
+      }
+      return software()
+    }
     if (deferred) sim.web_draw()
     present()
   }
@@ -252,8 +311,13 @@ export async function mount(root, slug) {
     poster = false
     sim.web_reset()
     if (sim.web_keys) canvas.focus({preventScroll:true})
-    sim.web_frame(player.pixels, x, y, down)
-    present()
+    if (deferred) {
+      tick()
+      draw()
+    } else {
+      sim.web_frame(player.pixels, x, y, down)
+      present()
+    }
     schedule()
   })
   const screen = document.createElement('div')
@@ -263,15 +327,16 @@ export async function mount(root, slug) {
   bindFullscreen(root, full, {focus: sim.web_keys ? canvas : full, game: !!sim.web_keys})
   const save = button('save')
   if (sim.web_resize && sim.web_4k_scale) {
+    canvas.dataset.renderer = 'software'
     const quality = document.createElement('button')
     quality.type = 'button'
     quality.textContent = '4K'
-    quality.title = 'Render at 3840 × 2160. Switch off for faster playback.'
+    quality.title = 'Live 3840 × 2160. Uses GPU acceleration where available.'
     quality.setAttribute('aria-pressed', 'false')
     quality.addEventListener('click', () => {
       clearInput()
       uhd = !uhd
-      player.resize(uhd ? sim.web_4k_scale() : 1n)
+      selectCamera()
       quality.setAttribute('aria-pressed', String(uhd))
       schedule()
       if (playing && sim.web_keys) canvas.focus({preventScroll:true})

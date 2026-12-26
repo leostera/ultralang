@@ -1,7 +1,9 @@
 // UltraAfterlight. Ten seconds in three shots, evaluated at 60 frames/s.
 use UltraEngine/core
+use UltraEngine/render/stream/webgl
 use UltraEngine/animation
 use UltraEngine/world
+use UltraEngine/render/scene
 use UltraEngine/render/scene/lighting
 use UltraEngine/render/surface/effects
 use UltraEngine/render/surface/bloom
@@ -20,11 +22,14 @@ struct Sensor
 end
 
 struct Film
+  programs: vec
   view: Scene3D
   sky: ptr u32
   fast: Sensor
   master: Sensor
   sensor: Sensor
+  stream_view: Scene3D
+  stream_dust: ptr u8
   sun: Lighting
   ship: Pose
   mount: Pose
@@ -184,6 +189,14 @@ fn _sky (s:Film, yaw, pitch) effects(write,trap)
   sky = s.sky
   dx = v.croll * 4 / (3*s.scale)
   dy = v.sroll * 4 / (3*s.scale)
+  if v.stream != 0
+    uniforms = v.stream.params
+    uniforms[31] = dx
+    uniforms[32] = dy
+    uniforms[33] = 1088+yaw
+    uniforms[34] = 560-pitch
+    return 1
+  end
   for y in (54*s.scale)..(v.height-54*s.scale)
     x0 = (1088+yaw)*1024 - v.cx*dx + (y-v.cy)*dy
     y0 = (560-pitch)*1024 + v.cx*dy + (y-v.cy)*dx
@@ -243,6 +256,9 @@ fn _flare (s:Film, pose:Pose, x, y, z, size, color) effects(write,trap)
   p = v.pixels
   cx = v.sx
   cy = v.sy
+  if v.stream != 0
+    return stream_light v.stream cx cy r r color (SCENE_INVERSE/v.sz) 1 320
+  end
   rr = r*r
   for j in (max 0 (cy-r))..(min v.height (cy+r+1))
     row = j*v.width
@@ -512,11 +528,16 @@ fn _streaks (s:Film, t) effects(write,trap)
     if !(scene_visible v x y (z+v.z)); continue; end
     u = v.sx
     w = v.sy
+    source_z = v.sz
     scene_point v x y (z+v.z+length)
     dx = u-v.sx
     dy = w-v.sy
     n = max 1 (max (abs dx) (abs dy))
     intensity = min 220 ((length*(phase&255))>>7)
+    if v.stream != 0
+      if intensity; stream_light v.stream u w (-dx) (-dy) 0xffffd7ad (SCENE_INVERSE/source_z) 3 intensity; end
+      continue
+    end
     for j in 0..n
       px = u-dx*j/n
       py = w-dy*j/n
@@ -773,9 +794,14 @@ fn _plume (s:Film, x, t) effects(write,trap)
     heat = (26-j)*(26-j)
     threshold = (4095+heat)/heat
     if threshold > 256; break; end
-    limit = rr*(256-threshold)/(256+4*threshold)
     hot = max 0 (6-j)
     tint = fx_rgb (20+hot*31) (104+hot*25) 255
+    if v.stream != 0
+      // At the core the falloff is 256, so heat / 16 is the peak gain.
+      stream_light v.stream cx cy r r tint zi 2 (heat>>4)
+      continue
+    end
+    limit = rr*(256-threshold)/(256+4*threshold)
     for row in (max 0 (cy-r))..(min v.height (cy+r+1))
       h = (row-cy)*(row-cy)
       if h > limit; continue; end
@@ -995,6 +1021,32 @@ fn _finish (s:Film) effects(write,trap)
   end
   return 1
 
+// The camera and ship poses are sampled by Ultra once per frame. Sky
+// sampling fills words 31..34 in _sky, using the same roll as the CPU.
+fn _stream_exposure (s:Film, fade, bars) effects(write)
+  v = s.view
+  u = v.stream.params
+  u[0] = 2
+  u[1] = s.play.frame
+  u[2] = bars
+  u[3] = fade
+  u[4] = 191
+  u[5] = s.scale
+  u[6] = v.focal
+  u[35] = LAMP
+  u[7] = s.eye.x
+  u[8] = s.eye.y
+  u[9] = s.eye.z
+  u[10] = s.ship.x
+  u[11] = s.ship.y
+  u[12] = s.ship.z
+  for i in 0..9
+    u[13+i] = s.ship.basis[i]
+    u[22+i] = s.eye.basis[i]
+  end
+  stream_images v.stream s.sky SKY_WIDTH SKY_HEIGHT s.stream_dust 256 (ptr_cast(u32, 0)) 0 0
+  return s.play.frame
+
 fn _expose (s:Film) effects(write,trap)
   t = s.play.frame
   shot = track_sample s.cameras t
@@ -1039,14 +1091,15 @@ fn _expose (s:Film) effects(write,trap)
   _drift s t
   v.tag = 3
   _courier s t
-  _finish s
+  if v.stream == 0; _finish s; end
   _drive s t
   _beacons s t
   _streaks s t
   // A short dissolve to black joins the last shot to the first.
   fade = game_clamp (min (t*16) ((599-t)*8)) 0 256
-  pixels = v.pixels
   bars = 54*s.scale
+  if v.stream != 0; return _stream_exposure s fade bars; end
+  pixels = v.pixels
   aa_apply s.sensor.aa pixels bars
   bloom_apply s.sensor.bloom pixels 191 bars t
   for y in 0..v.height
@@ -1164,6 +1217,33 @@ fn web_draw () effects(write,state,trap)
   _expose s
   return s.tick
 
+// Record the same shot for a 4K GPU target. Borrow the CPU sensor only
+// for control state. The caller can immediately switch back or take a
+// photo without changing the playback frame or the live framebuffer.
+fn web_gpu_draw () -> ptr i32 effects(alloc,state,trap)
+  if (reg_get film) == 0; return ptr_cast(i32, 0); end
+  s:Film = reg_get film
+  if s.stream_view == 0
+    // The wide shot peaks at 33,005 triangles. Keep the geometry hidden
+    // by the bars because it can still occlude a nearby beacon.
+    v = scene_stream_create (web_photo_width) (web_photo_height) 40960
+    if v == 0; return ptr_cast(i32, 0); end
+    map = ptr_cast(u8,buf_alloc (256*256))
+    for i in 0..(256*256)
+      map[i] = game_clamp (s.texture[i]+128) 0 255
+    end
+    s.stream_dust = map
+    s.stream_view = v
+  end
+  live = s.view
+  scale = s.scale
+  s.view = s.stream_view
+  s.scale = web_4k_scale
+  _expose s
+  s.view = live
+  s.scale = scale
+  return stream_finish s.stream_view.stream
+
 fn web_frame (pixels:ptr u32, x, y, down) effects(write,state,trap)
   if pixels == 0; return 0; end
   web_step x y down
@@ -1238,6 +1318,59 @@ test afterlight_deferred_draw
   assert_eq (web_photo_height) 2160
 end
 
+test afterlight_gpu_keeps_live_sensor
+  pixels = web_start
+  s:Film = reg_get film
+  live = s.view
+  sensor = s.sensor
+  web_seek 179
+  before = web_checksum
+  web_step (-1) (-1) 0
+  packet = web_gpu_draw
+  assert_ne packet 0
+  assert_eq s.view live
+  assert_eq s.sensor sensor
+  assert_eq s.view.pixels pixels
+  assert_eq s.scale 1
+  assert_eq s.tick 1
+  assert_eq s.play.frame 180
+  assert_eq (web_checksum) before
+  assert_eq s.stream_view.width 3840
+  assert_eq s.stream_view.height 2160
+  u = s.stream_view.stream.params
+  assert_eq u[0] 2
+  assert_eq u[1] 180
+  assert_eq u[2] 216
+  assert_eq u[3] 256
+  assert_eq u[5] 4
+  assert_eq u[6] (546*6)
+  assert_eq (web_gpu_draw) packet
+  assert_eq (web_draw) 1
+  assert_ne (web_checksum) before
+  web_seek 599
+  assert_eq (web_gpu_draw) packet
+  assert_eq u[1] 599
+  assert_eq u[3] 0
+  assert_eq (web_step (-1) (-1) 0) 2
+  assert_eq (web_gpu_draw) packet
+  assert_eq u[1] 0
+  // Scrub directly to the busiest geometry and particle frames.
+  for j in 0..2
+    target = if j then 393 else 75 end
+    x = (target*(WIDTH-1)+FRAMES-2)/(FRAMES-1)
+    web_step x 0 1
+    assert_eq (web_gpu_draw) packet
+    assert_eq u[1] target
+    assert (packet[4] > 0)
+    assert (packet[6] > 0)
+    assert_eq packet[8] SKY_WIDTH
+    assert_eq packet[9] SKY_HEIGHT
+    assert_eq packet[11] 256
+  end
+  assert_eq s.view live
+  assert_eq s.scale 1
+end
+
 test afterlight_projected_clipping
   // The same four corners cross the camera's near plane in the second
   // pass. Both paths must agree with regular model-space rendering.
@@ -1264,5 +1397,185 @@ test afterlight_projected_clipping
     assert (count > 0)
     assert (mem_eq pixels reference (64*64*4))
     assert (mem_eq v.depth ref.depth (64*64*4))
+  end
+end
+
+fn web_gpu_shader (index) -> ptr u8 effects(alloc,state)
+  if (reg_get film) == 0 || index < 0 || index >= STREAM_PROGRAMS; return ptr_cast(u8,0); end
+  s:Film = reg_get film
+  if s.programs == 0; s.programs = stream_programs (_flight_surface) 0; end
+  return stream_program s.programs index
+
+fn web_gpu_length (index) effects(read,state)
+  if (reg_get film) == 0; return 0; end
+  s:Film = reg_get film
+  return stream_program_length s.programs index
+
+fn _material_is (g:Shading, kind, material) effects(alloc)
+  return shade_eq g kind (shade_number g material)
+
+fn _vector (g:Shading, x, y, z) effects(alloc)
+  return shade_triple g (shade_number g x) (shade_number g y) (shade_number g z)
+
+// Each rib carries a signed slope and center height. A mirrored pair
+// of engine housings sits 65 units to either side of the fuselage.
+fn _shell_material (g:Shading, local, engine, glass) effects(alloc)
+  x = shade_at g local 0
+  y = shade_sub g (shade_at g local 1) (shade_symbol g 1 "axisY")
+  offset = shade_mul g (shade_sign g x) (shade_number g 65)
+  rx = shade_select g engine (shade_sub g x offset) x
+  ry = shade_select g engine y (shade_mul g y (shade_fixed g 1500))
+  radius = shade_sqrt g (shade_add g (shade_mul g rx rx) (shade_mul g ry ry))
+  rz = shade_mul g radius (shade_symbol g 1 "slope")
+  n = shade_unit g (shade_world g (shade_triple g rx ry rz))
+  eye = shade_unit g (shade_mul g (shade_symbol g 3 "worldRay") (shade_number g (-1)))
+  sun = shade_ratio g (_vector g (-736) 426 570) 1024
+  face = shade_sat g (shade_dot g n eye)
+  edge = shade_sub g (shade_number g 1) face
+  rim = shade_mul g edge edge
+  bounce = shade_sub g (shade_mul g n (shade_mul g (shade_number g 2) face)) eye
+  sunlight = shade_sat g (shade_dot g sun n)
+  glint = shade_sat g (shade_dot g sun bounce)
+  for i in 0..4; glint = shade_mul g glint glint; end
+  height = shade_at g bounce 1
+  zero = shade_number g 0
+  horizon = shade_abs g (shade_sub g height (shade_fixed g 126))
+  sky = shade_max g zero (shade_sub g (shade_ratio g (shade_number g 2803) 10000) horizon)
+  fill = shade_add g (shade_mul g (shade_mul g sky sky) (shade_number g 2)) (shade_ratio g (shade_max g zero height) 8)
+  highlight = shade_mul g glint glint
+
+  shade_when g glass
+  pane = shade_mix g (shade_rgb g 4 10 22) (shade_rgb g 36 65 89) (shade_sat g height)
+  reflected = shade_ratio g (_vector g 679 859 973) 1000
+  pane = shade_add g pane (shade_mul g reflected (shade_add g fill (shade_ratio g rim 2)))
+  flash = shade_mul g (shade_ratio g (_vector g 1000 929 824) 1000) (shade_mul g highlight (shade_number g 4))
+  shade_store g "c" 3 (shade_sat g (shade_add g pane flash))
+  shade_else g
+  up = shade_ratio g (shade_at g n 1) 8
+  key = shade_mul g sunlight (shade_ratio g (_vector g 1000 800 667) 1000)
+  ambient = shade_add g up (shade_ratio g (_vector g 57 69 89) 256)
+  paint = shade_mul g (shade_symbol g 3 "c") (shade_add g key ambient)
+  lit = shade_add g (shade_ratio g fill 2) (shade_ratio g rim 3)
+  paint = shade_add g paint (shade_mul g (shade_ratio g (_vector g 47 74 100) 100) lit)
+  sunspot = shade_add g (shade_ratio g glint 2) (shade_add g highlight (shade_mul g rim sunlight))
+  shine = shade_mul g (shade_ratio g (_vector g 100 89 75) 100) sunspot
+  shade_store g "c" 3 (shade_sat g (shade_add g paint shine))
+  return shade_end g
+
+// Stagger panel joints in ship space so scratches and rivets stay on
+// the same surfaces as the ship rolls through the three camera cuts.
+fn _panel_material (g:Shading, kind, local, base, hull) effects(alloc)
+  wing = _material_is g kind WING
+  fin = _material_is g kind FIN
+  plate = _material_is g kind PLATE
+  zero = shade_number g 0
+  x = shade_abs g (shade_at g local 0)
+  y = shade_at g local 1
+  z = shade_at g local 2
+  panel = shade_pair g (shade_add g x (shade_ratio g y 2)) (shade_add g z (shade_ratio g x 4))
+  panel = shade_select g wing (shade_pair g x (shade_add g z (shade_ratio g x 3))) panel
+  panel = shade_select g fin (shade_pair g y (shade_add g z (shade_ratio g y 4))) panel
+  panel = shade_select g plate (shade_pair g (shade_sub g x y) z) panel
+  stripe = shade_mul g (shade_gt g x (shade_number g 146)) (shade_lt g x (shade_fixed g 149500))
+  c = shade_symbol g 3 "c"
+  color = shade_mix g c (shade_rgb g 236 222 201) (shade_mul g (shade_mul g wing stripe) (shade_fixed g 410))
+  heat = shade_max g zero (shade_sub g (shade_number g (-89)) z)
+  exhaust = shade_mul g (shade_ratio g (_vector g 176 557 1000) 1000) (shade_ratio g (shade_mul g plate heat) 128)
+  shade_store g "c" 3 (shade_add g color exhaust)
+
+  u = shade_at g panel 0
+  v = shade_at g panel 1
+  stride = shade_number g 16
+  stagger = shade_mul g (shade_floor g (shade_div g u stride)) (shade_ratio g (shade_number g 323) 32)
+  row = shade_pair g u (shade_add g v stagger)
+  across = shade_mod g u stride
+  seam = shade_min g across (shade_mod g (shade_at g row 1) (shade_number g 32))
+  grain = shade_dust g (shade_mul g panel (shade_number g 4))
+  grit = shade_dust g (shade_floor g (shade_div g row (shade_pair g stride (shade_number g 32))))
+  bolt = shade_mod g (shade_add g v (shade_fixed g 180)) (shade_number g 8)
+  rivet = shade_mul g (shade_lt g across (shade_fixed g 2880)) (shade_lt g bolt (shade_fixed g 1100))
+  emboss = shade_select g rivet (shade_number g (-47)) zero
+  emboss = shade_select g (shade_lt g seam (shade_fixed g 1310)) (shade_number g 52) emboss
+  emboss = shade_select g (shade_lt g seam (shade_fixed g 780)) (shade_number g (-109)) emboss
+  texture = shade_add g (shade_ratio g grain 4) (shade_ratio g grit 5)
+  value = shade_add g (shade_add g (shade_add g base (shade_number g 5)) texture) emboss
+
+  wing_root = shade_add g (shade_fixed g 210) (shade_ratio g (shade_sub g x (shade_fixed g 73440)) 56)
+  root_shade = shade_clamp g wing_root (shade_fixed g 297) (shade_fixed g 793)
+  tail = shade_ratio g (shade_add g (shade_number g 121) y) 256
+  tail_shade = shade_clamp g tail (shade_fixed g 350) (shade_fixed g 816)
+  shape = shade_select g (shade_max g fin plate) tail_shade (shade_number g 1)
+  shape = shade_select g wing root_shade shape
+  side = shade_mul g hull (shade_gt g x (shade_number g 27))
+  shade = shade_add g (shade_mul g side (shade_number g 51)) (shade_mul g (shade_lt g y zero) (shade_number g 26))
+  return shade_store g "gain" 1 (shade_sub g (shade_mul g value shape) shade)
+
+// Rock and gate surfaces share the same tileable dust in world space.
+fn _drift_material (g:Shading, kind, q, base, above, rim) effects(alloc)
+  pos = shade_symbol g 3 "pos"
+  x = shade_at g pos 0
+  y = shade_at g pos 1
+  z = shade_at g pos 2
+  uv = shade_pair g (shade_add g x (shade_ratio g z 2)) (shade_add g y (shade_ratio g z 4))
+  dust = shade_add g (shade_dust g uv) (shade_dust g (shade_ratio g uv 4))
+  color = shade_symbol g 3 "c"
+  shade_when g (_material_is g kind 2)
+  change = shade_mul g dust (shade_min g (shade_fixed g 891) (shade_ratio g q 16384))
+  shade_store g "gain" 1 (shade_sub g (shade_add g base change) (shade_number g 38))
+  haze = shade_sat g (shade_ratio g (shade_sub g (shade_number g 24600) q) 32768)
+  shade_store g "c" 3 (shade_mix g color (shade_rgb g 23 32 52) haze)
+  shade_else g
+  amber = shade_gt g (shade_at g color 0) (shade_fixed g 867)
+  blue = shade_gt g (shade_at g color 2) (shade_fixed g 660)
+  lamp = shade_select g (shade_max g amber blue) (shade_number g 71) (shade_number g (-23))
+  gain = shade_add g (shade_add g base lamp) (shade_ratio g dust 4)
+  gradient = shade_add g (shade_sub g (shade_number g 216) (shade_ratio g x 14)) (shade_ratio g y 16)
+  gain = shade_mul g gain (shade_clamp g (shade_ratio g gradient 256) (shade_fixed g 500) (shade_fixed g 1098))
+  east = shade_lt g (shade_symbol g 1 "east") (shade_sub g q (shade_ratio g q 64))
+  top = shade_lt g above (shade_sub g q (shade_ratio g q 128))
+  shade_store g "gain" 1 (shade_sub g gain (shade_mul g east (shade_number g 51)))
+  shade_store g "edge" 1 (shade_add g rim (shade_mul g top (shade_number g 23)))
+  return shade_end g
+
+fn _flight_surface () -> Shading effects(alloc)
+  g = stream_skin 0
+  kind = shade_symbol g 1 "kind"
+  q = shade_symbol g 1 "q"
+  above = shade_symbol g 1 "above"
+  base = shade_sub g (shade_number g 247) (shade_symbol g 1 "contacts")
+  near = shade_min g above (shade_symbol g 1 "west")
+  rim = shade_mul g (shade_lt g near (shade_ratio g q 2)) (shade_number g 33)
+  shade_store g "gain" 1 base
+  shade_store g "edge" 1 rim
+
+  shade_when g (shade_gt g kind (shade_number g 2))
+  local = shade_symbol g 3 "local"
+  hull = _material_is g kind HULL
+  glass = _material_is g kind GLASS
+  engine = shade_max g (_material_is g kind NACELLE) (_material_is g kind NOZZLE)
+  shade_when g (shade_max g (shade_max g hull glass) engine)
+  _shell_material g local engine glass
+  shade_end g
+  shade_when g (shade_lt g glass (shade_number g 1))
+  _panel_material g kind local base hull
+  shade_end g
+  shade_else g
+  _drift_material g kind q base above rim
+  shade_end g
+
+  edge = shade_mul g (shade_symbol g 1 "edge") (shade_ratio g (_vector g 4 3 2) 1020)
+  color = shade_mul g (shade_symbol g 3 "c") (shade_ratio g (shade_symbol g 1 "gain") 256)
+  shade_store g "c" 3 (shade_add g color edge)
+  return g
+
+test afterlight_device_programs
+  web_start
+  assert_eq (web_gpu_shader (-1)) 0
+  assert_eq (web_gpu_length STREAM_PROGRAMS) 0
+  for i in 0..STREAM_PROGRAMS
+    p = web_gpu_shader i
+    assert_ne p 0
+    assert_eq (web_gpu_shader i) p
+    assert ((web_gpu_length i) > 100)
   end
 end

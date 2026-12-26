@@ -1,6 +1,6 @@
 # UltraEngine
 
-Build a fixed-step game or sample a short film at a specific frame. Ultra handles simulation and sampling. The optional native film renderer supplies Metal shading code to the host. Each example owns the simulation, artwork and framebuffer. The browser sends controls, requests frames and presents pixels.
+Build a fixed-step game or sample a short film at a specific frame. Ultra handles simulation and sampling. The optional native film renderer supplies Metal shading code to the host. Browser examples can present a software framebuffer or send projected triangles and Ultra-generated shaders to WebGL2.
 
 ## Create a film or game
 
@@ -11,6 +11,7 @@ Build a fixed-step game or sample a short film at a specific frame. Ultra handle
 | Evaluate an animation between authored frames | [Document motion](runtime/editor/document/motion.ultra) |
 | Encode a camera move and shutter samples | [Shot](runtime/editor/shot/) and [optics](render/optics/) |
 | Build the native film shader | [Metal](render/metal/) and [shot rendering](../../docs/rfds/RFD0045-shot-rendering.md) |
+| Draw the flight examples at 3840 × 2160 in a browser | [Draw stream](render/stream/) and [live 4K cameras](../../docs/rfds/RFD0046-live-flight-rendering.md) |
 | Keep nearby parts of a level resident | [Streaming](world/stream/) |
 | Choose separate camera and shadow lists | [Filtered device](render/device/) and [district benchmark](../../bench/engine/city/) |
 | Switch and blend skeletal clips | [Animation controller](animation/controller/) |

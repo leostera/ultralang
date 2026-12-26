@@ -34,7 +34,21 @@ The table measures the simulation and Canvas submission. It excludes startup, de
 
 UltraAfterlight samples the first two seconds in idle mode and scrubs through multiple shots in drag mode. UltraPutt shows the aiming preview while the pointer is held. The separate [playthrough tests](../../sites/ultra.leostera.dev/src/graphics/tests/arcade.mjs) exercise release, impact, finishing and restart. Run `node bench/showcases/check-layers.mjs` to verify the library dependency graph.
 
-## 4K cameras
+## Live 4K
+
+Run from the repository root with Playwright and a hardware-accelerated Chromium. For the interaction test, serve `sites/ultra.leostera.dev` on port 8764 or supply its URL in `ORIGIN`.
+
+```sh
+node bench/showcases/realtime.mjs > realtime.json
+FRAMES=36 SOFTWARE=1 node bench/showcases/realtime.mjs > software.json
+GPU=1 ORIGIN=http://127.0.0.1:8764 node sites/ultra.leostera.dev/src/graphics/tests/resolution.mjs
+```
+
+The [live replay](realtime.mjs) uses the shipped Wasm and bridge. It checks the hardware renderer and 3840 × 2160 drawing buffer, warms up for 30 frames, then advances exactly one autonomous tick per callback for 600 frames. It checks frame identity and stable Wasm memory. The software diagnostic uses four warmups. Use the same `FRAMES` value in both runs to compare the same poses.
+
+Read `intervalStatsUs` and `missedSlots` for browser cadence, and `submitStatsUs` for simulation through Canvas submission. A second hardware replay waits for WebGL completion after each draw. Its `fenceStatsUs` includes submission, flush and polling. These are separate measurements. Neither measures physical display latency. See [RFD 0046](../../docs/rfds/RFD0046-live-flight-rendering.md) for render target sizes and fallback behavior.
+
+## Software 4K cameras
 
 The [4K run](uhd-763157f1.json) sampled 36 frames of each flight at 3840 × 2160. Each measurement includes 16 fixed ticks, the final draw and the Canvas upload. The player can advance simulation without drawing intermediate frames. These software renders suit shot inspection. The 4K60 recordings use every tick and are encoded offline.
 

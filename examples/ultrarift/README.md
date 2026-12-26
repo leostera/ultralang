@@ -52,13 +52,15 @@ The host calls `web_start()` to allocate the 640 × 360 RGBA framebuffer and get
 
 Start a fresh flight with `web_open(1n)` at 640 × 360 or `web_open(6n)` at 3840 × 2160. To switch during a flight, use `web_resize(scale)`. Both calls return the active buffer address. Use the new address for subsequent frames. Each camera retains its display buffer across switches. Read the current physical dimensions with `web_width()` and `web_height()`, and pass pointer coordinates in those pixels. `web_4k_scale()` returns the supported high-resolution scale.
 
-Both modes rasterize the 3D scene at the selected resolution. The 4K view uses a shared depth buffer with the still camera and keeps the instruments on their original logical grid. For slower displays, call `web_step(x, y, down)` once per elapsed simulation tick and `web_draw()` once per presentation. Both return the current tick count. Rendering at 4K requires more memory and takes substantially longer per frame. The default camera is intended for responsive play.
+On the website, choose **4K** to steer live at 3840 × 2160. The [GPU camera](../../docs/rfds/RFD0046-live-flight-rendering.md) records the current pose with `web_gpu_draw()`. It keeps the instruments and input on the original logical grid. **Watch 4K60** plays a separate recording.
+
+If WebGL2 is unavailable or the context is lost, the browser switches to the slower 4K software view. It shares a depth buffer with the still camera. Call `web_step(x, y, down)` once per elapsed simulation tick and `web_draw()` once per software presentation. Both return the current tick count.
 
 ### Capture a frame
 
 After starting the game, call `web_photo()` to render the same instant at 3840 × 2160 without instruments. It returns the address of a separate, reusable RGBA buffer. Use `web_photo_width()` and `web_photo_height()` for its dimensions. Capturing leaves live pixels, steering and flight time unchanged.
 
-The first 4K request allocates camera resources. The first photo and first live 4K frame each allocate their own pixel buffer. Reacquire the typed array from the current Wasm memory buffer after any of those calls.
+The first photo and the first software 4K frame each allocate a separate pixel buffer. Reacquire the typed array from the current Wasm memory buffer after any of those calls.
 
 To export ten seconds of the demo without instruments, build the Wasm file above and pipe all 600 frames to an encoder.
 

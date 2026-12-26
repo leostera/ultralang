@@ -4,6 +4,8 @@
 struct Shading
   text: bytes
   shapes: ptr u8
+  marks: ptr i32
+  depth: i64
   nodes: i64
   failed: i64
 end
@@ -11,13 +13,15 @@ end
 fn shading_create () -> Shading effects(alloc)
   s = alloc Shading
   s.text = bytes_new 8192
+  s.marks = ptr_cast(i32,buf_alloc (32*4))
+  s.depth = 0
   s.shapes = ptr_cast(u8, buf_alloc 513)
   s.nodes = 0
   s.failed = 0
   return s
 
 fn _valid (s:Shading, a) effects(read)
-  return a >= 9 && (a >> 3) <= s.nodes && (a & 7) == s.shapes[a >> 3]
+  return a >= 9 && (a&7) != 0 && (a >> 3) <= s.nodes && (a & 7) == s.shapes[a >> 3]
 
 fn _new (s:Shading, size) effects(alloc)
   if s.failed || size < 1 || size > 4 || s.nodes == 512
@@ -147,4 +151,195 @@ test shade_reject_incompatible_terms
   fresh = shading_create
   assert_eq (shade_dot fresh a a) 0
   assert_eq fresh.failed 1
+end
+
+// Store a computed expression in a previously declared scalar or vector.
+// The destination is supplied by the device interface, never by an asset.
+fn shade_store (s:Shading, dest:ptr u8, size, term) effects(alloc)
+  if s.failed || !(_valid s term) || (term & 7) != size
+    s.failed = 1
+    return 0
+  end
+  bytes_push s.text dest (str_len dest)
+  bytes_push_u8 s.text '='
+  _ref s.text term
+  bytes_push s.text ";\n"
+  return 1
+
+fn shade_number (s:Shading, value) effects(alloc)
+  id = _new s 1
+  if !id; return 0; end
+  bytes_push_i64 s.text value
+  bytes_push s.text ".0"
+  return _end_term s id
+
+fn shade_sat (s:Shading, a) effects(alloc)
+  return shade_clamp s a (shade_number s 0) (shade_number s 1)
+
+fn shade_ratio (s:Shading, a, denominator) effects(alloc)
+  return shade_div s a (shade_number s denominator)
+
+test shade_store_checks_dimensions
+  s = shading_create
+  v = shade_symbol s 3 "color"
+  scalar = shade_number s 2
+  assert (shade_store s "color" 3 (shade_sat s (shade_mul s v scalar)))
+  assert_eq (shade_store s "color" 3 scalar) 0
+  assert_eq s.failed 1
+end
+
+// Fractional literals use thousandths. Decimal points and leading zeros
+// are explicit so host formatting and locale never affect the source.
+fn shade_fixed (s:Shading, milli) effects(alloc)
+  if milli < -2147483647 || milli > 2147483647; s.failed = 1; return 0; end
+  id = _new s 1
+  if !id; return 0; end
+  if milli < 0; bytes_push_u8 s.text '-'; end
+  n = abs milli
+  bytes_push_i64 s.text (n/1000)
+  bytes_push_u8 s.text '.'
+  bytes_push_u8 s.text (48+n/100%10)
+  bytes_push_u8 s.text (48+n/10%10)
+  bytes_push_u8 s.text (48+n%10)
+  return _end_term s id
+
+fn shade_at (s:Shading, a, index) effects(alloc)
+  if !(_valid s a) || (a&7) < 2 || index < 0 || index >= (a&7); s.failed = 1; return 0; end
+  id = _new s 1
+  if !id; return 0; end
+  _ref s.text a
+  bytes_push_u8 s.text '.'
+  bytes_push_u8 s.text (if index == 3 then 'w' else 'x'+index end)
+  return _end_term s id
+
+fn shade_pair (s:Shading, a, b) effects(alloc)
+  if (a&7) != 1 || (b&7) != 1; s.failed = 1; return 0; end
+  return _call s "vec2" 2 a b 0
+
+fn shade_triple (s:Shading, a, b, c) effects(alloc)
+  if (a&7) != 1 || (b&7) != 1 || (c&7) != 1; s.failed = 1; return 0; end
+  return _call s "vec3" 3 a b c
+
+fn shade_rgb (s:Shading, r, g, b) effects(alloc)
+  c = shade_triple s (shade_number s r) (shade_number s g) (shade_number s b)
+  return shade_ratio s c 255
+
+fn shade_abs (s:Shading, a) effects(alloc)
+  return _call s "abs" (a&7) a 0 0
+
+fn shade_sign (s:Shading, a) effects(alloc)
+  return _call s "sign" (a&7) a 0 0
+
+fn shade_floor (s:Shading, a) effects(alloc)
+  return _call s "floor" (a&7) a 0 0
+
+fn _pair_call (s:Shading, op:ptr u8, a, b) effects(alloc)
+  if b == 0 || ((b&7) != 1 && (b&7) != (a&7)); s.failed = 1; return 0; end
+  return _call s op (a&7) a b 0
+
+fn shade_mod (s:Shading, a, b) effects(alloc)
+  return _pair_call s "mod" a b
+
+fn shade_min (s:Shading, a, b) effects(alloc)
+  return _pair_call s "min" a b
+
+fn shade_max (s:Shading, a, b) effects(alloc)
+  return _pair_call s "max" a b
+
+fn _compare (s:Shading, a, op:ptr u8, b) effects(alloc)
+  if !(_valid s a) || !(_valid s b) || (a&7) != 1 || (b&7) != 1
+    s.failed = 1
+    return 0
+  end
+  id = _new s 1
+  if !id; return 0; end
+  bytes_push s.text "float("
+  _ref s.text a
+  bytes_push s.text op (str_len op)
+  _ref s.text b
+  bytes_push_u8 s.text ')'
+  return _end_term s id
+
+fn shade_lt (s:Shading, a, b) effects(alloc)
+  return _compare s a "<" b
+
+fn shade_gt (s:Shading, a, b) effects(alloc)
+  return _compare s a ">" b
+
+fn shade_eq (s:Shading, a, b) effects(alloc)
+  return _compare s a "==" b
+
+fn shade_select (s:Shading, mask, yes, no) effects(alloc)
+  if !(_valid s mask) || !(_valid s yes) || !(_valid s no) || (mask&7) != 1 || (yes&7) != (no&7)
+    s.failed = 1
+    return 0
+  end
+  id = _new s (yes&7)
+  if !id; return 0; end
+  _ref s.text mask
+  bytes_push s.text "!=0.0?"
+  _ref s.text yes
+  bytes_push_u8 s.text ':'
+  _ref s.text no
+  return _end_term s id
+
+// A temporary defined in one arm must never escape into the other
+// arm or its parent. Keep IDs unique, invalidating shapes on block exit.
+fn shade_when (s:Shading, mask) effects(alloc)
+  if s.failed || !(_valid s mask) || (mask&7) != 1 || s.depth == 32
+    s.failed = 1
+    return 0
+  end
+  s.marks[s.depth] = s.nodes+1
+  s.depth += 1
+  bytes_push s.text "if("
+  _ref s.text mask
+  bytes_push s.text "!=0.0){\n"
+  return 1
+
+fn _close_scope (s:Shading, alternate) effects(write)
+  if s.failed || !s.depth; s.failed = 1; return 0; end
+  at = s.depth-1
+  first = s.marks[at]
+  if alternate && first < 0; s.failed = 1; return 0; end
+  for i in (abs first)..(s.nodes+1); s.shapes[i] = 0; end
+  if alternate; s.marks[at] = -s.nodes-1; else s.depth -= 1; end
+  return 1
+
+fn shade_else (s:Shading) effects(alloc)
+  if !(_close_scope s 1); return 0; end
+  bytes_push s.text "}else{\n"
+  return 1
+
+fn shade_end (s:Shading) effects(alloc)
+  if !(_close_scope s 0); return 0; end
+  bytes_push s.text "}\n"
+  return 1
+
+// Per-surface intrinsics. The WebGL interface binds the local frame
+// and a repeating single-channel texture to these operations.
+fn shade_world (s:Shading, v) effects(alloc)
+  if (v&7) != 3; s.failed = 1; return 0; end
+  return _call s "toWorld" 3 v 0 0
+
+fn shade_dust (s:Shading, uv) effects(alloc)
+  if (uv&7) != 2; s.failed = 1; return 0; end
+  return _call s "sampleGrain" 1 uv 0 0
+
+test shade_block_lifetimes
+  g = shading_create
+  a = shade_number g 1
+  shade_when g a
+  local = shade_fixed g (-35)
+  shade_else g
+  assert_eq (shade_add g local a) 0
+  assert_eq g.failed 1
+  s = shading_create
+  shade_when s (shade_number s 1)
+  shade_when s (shade_fixed s 1)
+  shade_end s
+  shade_else s
+  assert (shade_end s)
+  assert_eq (shade_end s) 0
+  assert_eq s.failed 1
 end
