@@ -120,3 +120,25 @@ export async function openArena(canvas, slug, onLost, width=3840, height=2160) {
     throw e
   }
 }
+
+// The scheduler rounds elapsed time to the nearest 60 Hz tick. Browsers
+// quantize timestamps, so a 16.6 ms interval must not skip a presentation
+// merely because the next one is 16.7 ms. Start with tick zero immediately.
+export function arenaClock() {
+  let last, fraction
+  return {
+    reset() { last = undefined },
+    advance(now) {
+      if (last===undefined) {
+        last = now
+        fraction = 0.5
+        return 1
+      }
+      fraction += Math.min(6,Math.max(0,now-last)*0.06)
+      last = now
+      const count = Math.floor(fraction)
+      fraction -= count
+      return count
+    }
+  }
+}

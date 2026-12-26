@@ -2,6 +2,7 @@
 // Count both physics ticks and distinct presentations. Aggregate tick counts
 // alone would miss a skipped paint followed by two ticks on the next frame.
 import assert from 'node:assert/strict'
+import {arenaClock} from '../../../assets/arena-gpu.js'
 import {mount} from '../../../assets/simulation.js'
 
 let ticks = 0, paints = 0, frame, observer
@@ -64,3 +65,22 @@ assert.equal(cancels,beforeHide + 1)
 observer([{isIntersecting:true}])
 frame(200)
 assert.deepEqual(sample, [-1n,-1n,0n])
+
+for (const hz of [30,60,90,120,144]) {
+  const clock = arenaClock()
+  for (const start of [0, 0.07, 127.53, 965.2]) {
+    clock.reset()
+    assert.equal(clock.advance(start),1)
+    let ticks = 0, draws = 0
+    for (let i=1; i<=5*hz; i++) {
+      const steps = clock.advance(Math.round((start+i*1000/hz)*10)/10)
+      if (hz===60) assert.equal(steps,1)
+      ticks += steps
+      if (steps) draws++
+    }
+    assert.equal(ticks,300)
+    assert.equal(draws,5*Math.min(hz,60))
+    assert.equal(clock.advance(start+20000),6)
+  }
+  console.log('WebGPU clock passed at',hz,'Hz')
+}

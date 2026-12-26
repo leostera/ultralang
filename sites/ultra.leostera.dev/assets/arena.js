@@ -1,4 +1,4 @@
-import {openArena} from './arena-gpu.js'
+import {arenaClock, openArena} from './arena-gpu.js'
 import {bindFullscreen} from './fullscreen.js'
 
 const live = document.querySelector('#ex-live')
@@ -40,7 +40,8 @@ find('.arena-touch').innerHTML = shooter
   ? '<div class="arena-stick" aria-label="Move"><i></i></div>'
   : '<button type="button" data-action="nova">Nova</button><button type="button" data-action="heal">Heal</button>'
 
-let arena, visible = true, last, elapsed = 0, pending = 0
+const clock = arenaClock()
+let arena, visible = true, pending = 0
 let held = 0, pressed = 0, stick = 0, x = 0, y = 0, click = 0, aiming = null
 const state = () => root.dataset.state
 const active = () => state()==='playing' || state()==='replay'
@@ -54,7 +55,7 @@ function show(mode, message) {
   action('play').textContent = mode==='paused' ? 'Resume' : mode==='ended' ? 'Play again' : 'Play'
   prompt.querySelector('strong').textContent = mode==='replay' ? name : message
   prompt.querySelector('span').textContent = coarse.matches ? touch : hints
-  last = undefined
+  clock.reset()
 }
 
 function clearInput() {
@@ -67,7 +68,6 @@ function clearInput() {
 function start(replay) {
   clearInput()
   arena.restart(replay)
-  elapsed = 0
   show(replay?'replay':'playing', replay?'Live 4K replay · Select Play to take control.':'Playing in 4K')
   if (!replay || focused() || root.classList.contains('ex-full')) canvas.focus({preventScroll:true})
 }
@@ -108,14 +108,12 @@ function render(now) {
   if (state()==='recording') return
   if (visible && !document.hidden && active() && pending<2) {
     try {
-      elapsed += last===undefined ? 1 : Math.min(6,(now-last)*0.06)
-      last = now
-      if (elapsed>=1) {
+      const ticks = clock.advance(now)
+      if (ticks>0) {
         let result = 1
-        while (elapsed>=1 && result===1) {
+        for (let i=0; i<ticks && result===1; i++) {
           result = arena.step(held|stick,pressed,x,y,Number(aiming!==null),click)
           click = pressed = 0
-          elapsed--
         }
         arena.draw()
         pending++
@@ -199,10 +197,10 @@ bindFullscreen(root,find('[data-full]'),{game:true,focus:canvas,onChange(){
 }})
 new IntersectionObserver(([entry])=>{
   visible = entry.isIntersecting
-  if (!visible) {pause();last=undefined}
+  if (!visible) {pause();clock.reset()}
 }).observe(root)
 window.addEventListener('blur',pause)
-document.addEventListener('visibilitychange',()=>{if (document.hidden) {pause();last=undefined}})
+document.addEventListener('visibilitychange',()=>{if (document.hidden) {pause();clock.reset()}})
 window.addEventListener('pagehide',e=>{if (!e.persisted && state()!=='recording') arena?.close()})
 try {
   arena = await openArena(canvas,game,recording)
