@@ -438,6 +438,14 @@ struct __UComp
   last_is_err_ctor: i64
   expected_kind: i64
   in_fmt_callee: i64
+  fn_fiber: vec         // per function up to the last fiber: see __u_is_fiber
+  fiber_defer: vec      // fibers with a `defer` around a yield
+  fiber_step: i64       // the function behind fiber_step, or -1
+  fiber_use: i64        // what the call being compiled is for: 1 a loop, 2 fiber_new
+  fiber_fid: i64        // the fiber of the loop being opened, or -1, and its arguments
+  fiber_args: vec
+  in_fiber: i64         // 1 in the body of a fiber
+  item_kind: i64        // type of the values that the current fiber yields
 end
 
 fn ultra_new () -> UltraEnv effects(write,alloc)
@@ -1104,7 +1112,7 @@ fn __u_emit (c:__UComp, op, dst, a, b) effects(read,write,alloc)
       if a != 62 && a != 63 && ((__u_builtin_effects a) & 10) != 0
         __u_nn_kill_all_fields c
       end
-    elif op == 29 || op == 46 || op == 64 || op == 38 || op == 40 || op == 42 || op == 54 || op == 55 || op == 56 || op == 58 || op == 61
+    elif op == 29 || op == 46 || op == 64 || op == 38 || op == 40 || op == 42 || op == 54 || op == 55 || op == 56 || op == 58 || op == 61 || op == 101
       __u_nn_kill_all_fields c
     end
   end
@@ -1912,6 +1920,7 @@ fn __u_err_removed_word (c:__UComp, ti) effects(read,write,alloc)
 
 fn __u_atom_kw1_maybe (p, l) effects(read)
   _p_u8 = ptr_cast(u8, p)
+  if l >= 5 && _p_u8[0] == 'y' && _p_u8[1] == 'i'; return 1; end
   if l < 2 || l > 14; return 0; end
   c0 = _p_u8[0]
   c1 = _p_u8[1]
@@ -5284,7 +5293,7 @@ fn __u_check_undeclared_return (c:__UComp, kind) effects(read,write,alloc)
   k = if kind == 20 then 19 else kind end
   if c.cur_fn_ret_kind != 0 || ((__u_is_float_kind k) == 0 && (__u_is_object_kind k) == 0); return 0; end
   em = bytes_new 96
-  if c.cur_fn_id >= 0 && (vec_get c.fn_ret_i64 c.cur_fn_id) != 0
+  if c.in_fiber != 0 || (c.cur_fn_id >= 0 && (vec_get c.fn_ret_i64 c.cur_fn_id) != 0)
     bytes_push em "return type mismatch: expected i64, got "
     __u_append_kind_name c em k
   else
@@ -6230,6 +6239,21 @@ fn __u_parse_paren_args (c:__UComp, lp_pos, end_pos, out_s:vec, out_k:vec, out_s
 fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_kind) effects(read,write,alloc,trap)
   np = __u_tok_ptr c callee_pos
   nl = __u_tok_len c callee_pos
+  fiber = 0; how = c.fiber_use
+  if c.fn_fiber.len > 0
+    c.fiber_use = 0
+    fiber = __u_is_fiber c fid
+    if fiber != 0 && how == 0
+      em = bytes_new 96
+      bytes_push em "`"
+      bytes_push em np nl
+      bytes_push em "` is a fiber: loop over it with `for x in "
+      bytes_push em np nl
+      bytes_push em "(..)`, or start it with fiber_new"
+      __u_err_bytes c em
+      return 0
+    end
+  end
   fip:vec = c.fn_is_pure
   fik_ce:vec = c.fn_is_kernel
   callee_is_kernel = if fid < fik_ce.len && fik_ce[fid] != 0 then 1 else 0 end
@@ -6357,6 +6381,17 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   end
   for ai in 0..arity
     exp_k = fpk[poff + ai]
+    if fiber != 0 && exp_k == 19
+      got_t = __u_eff_kind akinds[ai] asids[ai]
+      if got_t == 0 || got_t == 1 || got_t == 19 || got_t == 20
+        // A fiber gets the address and the length of a text.
+        pair_t = array i64 2
+        __u_expand_slice c args[ai] (__u_text_sid c args[ai] (if got_t == 0 then 19 else akinds[ai] end) asids[ai]) pair_t
+        args[ai] = pair_t[0]
+        vec_push args pair_t[1]
+        continue
+      end
+    end
     args[ai] = __u_fit_text c args[ai] akinds[ai] asids[ai] exp_k
     got_ak = __u_eff_kind c.last_expr_kind asids[ai]
     // Only text still passes for a parameter declared i64; one without a type takes anything.
@@ -6406,12 +6441,26 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
     rng = if (poff + ai) < c.fn_param_rng.len then (vec_get c.fn_param_rng (poff + ai)) else -1 end
     if rng >= 0 && a_ts[ai] >= 0 && (__u_check_const_range c fid ai a_ts[ai] a_te[ai] rng) == 0; return 0; end
   end
-  for ai in 0..arity
+  if fiber != 0 && how == 1
+    if c.tpos != c.tcnt
+      __u_err c "a fiber stands alone after `in`: for x in f(..)" 47
+      return 0
+    end
+    c.fiber_fid = fid
+    c.fiber_args = args
+    return 0
+  end
+  for ai in 0..args.len
     __u_emit c 28 ai args[ai] 0
   end
   dst = __u_alloc_tmp c
-  __u_emit c 29 dst fid arity
+  __u_emit c 29 dst fid args.len
   c.last_var_ptr = 0; c.last_var_len = 0; c.last_is_err_ctor = 0
+  if fiber != 0
+    vec_set c.fn_fiber fid 2
+    c.last_expr_kind = 0; c.last_str_id = -1
+    return dst
+  end
   return __u_apply_postfix c dst frk[fid] -1 end_pos 1
 
 fn __u_parse_fn_call (c:__UComp, end_pos, fid, callee_pos) effects(read,write,alloc,trap)
@@ -7390,44 +7439,40 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         __u_err c "fiber_new expects: fiber_new <name> <args...>" 45
         return 0
       end
-      fnp = __u_tok_ptr c c.tpos
-      fnl = __u_tok_len c c.tpos
-      c.tpos = c.tpos + 1
-      fn_key = bytes_new (8 + fnl)
-      bytes_push fn_key "__finit_" 8
-      bytes_push fn_key fnp fnl
-      fid = map_get_i64 c.fn_map (bytes_as_ptr fn_key) fn_key.len -1
-      if fid < 0
+      si_fb = array i64 2
+      __u_resolve_sym_tok c c.fn_map c.tpos end_pos si_fb
+      if c.had_err != 0; return 0; end
+      if (__u_is_fiber c si_fb[0]) == 0
         __u_err c "unknown fiber in fiber_new" 26
         return 0
       end
-      fa:vec = c.fn_arity
-      arity = fa[fid]
-      fargs = vec_new 8
-      for ai in 0..arity
-        if c.tpos >= end_pos
-          __u_err c "wrong number of arguments in fiber_new" 38
-          return 0
-        end
-        aslot = __u_parse_atom c end_pos
-        if c.had_err != 0; return 0; end
-        vec_push fargs aslot
+      if (vec_get c.fn_ret_kind si_fb[0]) == 19
+        __u_err c "a fiber that yields text can only be used in `for`" 50
+        return 0
       end
-      for ai in 0..arity
-        __u_emit c 28 ai fargs[ai] 0
-      end
-      dst = __u_alloc_tmp c
-      __u_emit c 29 dst fid arity
-      c.last_expr_kind = 0; c.last_str_id = -1
-      return dst
+      c.fiber_use = 2
+      return __u_parse_fn_call c end_pos si_fb[0] (si_fb[1] - 1)
+    end
+    if (__u_tok_eq c pos "yield" 5) != 0 && (map_has c.loc_map np nl) == 0
+      return __u_parse_yield c pos end_pos 1
+    end
+    if (__u_tok_eq c pos "yield_wait_read" 15) != 0 && (map_has c.loc_map np nl) == 0
+      return __u_parse_yield c pos end_pos 2
+    end
+    if (__u_tok_eq c pos "yield_wait_write" 16) != 0 && (map_has c.loc_map np nl) == 0
+      return __u_parse_yield c pos end_pos 3
+    end
+    if (__u_tok_eq c pos "yield_sleep" 11) != 0 && (map_has c.loc_map np nl) == 0
+      return __u_parse_yield c pos end_pos 4
     end
     if (__u_tok_eq c pos "fiber_step" 10) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
-      fid = map_get_i64 c.fn_map "__fiber_dispatch" 16 -1
-      if fid < 0
-        __u_err c "fiber_step requires a fiber definition" 38
-        return 0
+      if c.fiber_step < 0
+        step_nm = bytes_new 16
+        bytes_push step_nm "fiber_step"
+        c.fiber_step = __u_new_fn c step_nm 2 0 0
       end
+      fid = c.fiber_step
       if c.tpos >= end_pos
         __u_err c "fiber_step expects: fiber_step <frame> [resume_val]" 51
         return 0
@@ -13997,12 +14042,17 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       c.tpos = if is_cp_idx != 0 then 5 else 3 end
       tab = __u_const_table_at c c.tpos
       if tab != 0; return __u_open_each c (tab >> 2) (0 - (tab & 3)) 1 (if is_cp_idx != 0 then 3 else -1 end); end
+      c.fiber_use = 1
+      c.fiber_fid = -1
+      __u_skip_outer_parens c
       src_s = __u_parse_expr c c.tcnt 1
+      c.fiber_use = 0
       if c.had_err != 0; return 0; end
       if c.tpos != c.tcnt
         __u_err c "unexpected tokens in for .. in header" 37
         return 0
       end
+      if c.fiber_fid >= 0; return __u_open_fiber_loop c 1 (if is_cp_idx != 0 then 3 else -1 end); end
       src_k = c.last_expr_kind
       src_sid = c.last_str_id
       p_s = 0
@@ -14755,6 +14805,7 @@ fn __u_parse_fn_hdr (c:__UComp, fill_locals) effects(read,write,alloc,trap)
       if fill_locals != 0
         pk = __u_parse_type c ts ti
         if c.had_err != 0; return -1; end
+        if pk == 19 && c.in_fiber != 0; pk = 20; end
         map_set_i64 c.loc_kind pp pl pk
       end
     end
@@ -14843,6 +14894,7 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
   fpc_v:vec = c.fn_param_consume
   frk:vec = c.fn_ret_kind
   fpo[fid] = fpk.len
+  texts = 0
   rp = __u_find_matching c 2 c.tcnt 3 4
   if rp < 0
     return 0
@@ -14893,6 +14945,10 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
     vec_push fpk pk
     vec_push fpc_v p_cons
     vec_push c.fn_param_rng rng
+    if pk == 19; texts += 1; end
+  end
+  if (__u_is_fiber c fid) != 0
+    for i in 0..texts; vec_push fpk 0; vec_push fpc_v 0; vec_push c.fn_param_rng -1; end
   end
   eff_i = __u_find_effects_tok c rp
   if rp + 1 < eff_i
@@ -16653,7 +16709,7 @@ fn __u_top_kw_maybe (tl, c0) effects(pure)
   elif tl == 4
     return if c0 == 'e' || c0 == 't' || c0 == 'g' || c0 == 'l' then 1 else 0 end
   elif tl == 5
-    return if c0 == 's' || c0 == 't' || c0 == 'u' || c0 == 'c' then 1 else 0 end
+    return if c0 == 's' || c0 == 't' || c0 == 'u' || c0 == 'c' || c0 == 'f' then 1 else 0 end
   elif tl == 6
     return if c0 == 'e' || c0 == 's' || c0 == 'k' then 1 else 0 end
   elif tl == 8
@@ -16714,7 +16770,7 @@ fn __u_is_top_decl (c:__UComp) effects(read,write,alloc,trap)
   if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 3 && (__u_tok_eq c 1 "assert" 6) != 0; return 1; end
   if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
   if (__u_tok_eq c 0 "test" 4) != 0 && c.tcnt == 2 && (__u_tok_kind c 1) == 1; return 1; end
-  if (__u_tok_eq c 0 "fn" 2) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_kind c 2) == 3; return 1; end
+  if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "fiber" 5) != 0) && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_kind c 2) == 3; return 1; end
   if (__u_tok_eq c 0 "kernel" 6) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "fn" 2) != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_kind c 3) == 3; return 1; end
   return 0
 
@@ -16769,7 +16825,6 @@ fn __u_src_has_float_lit (p, l) effects(read)
 fn __u_src_scan_rt_flags (p, l) effects(read)
   if p == 0 || l <= 0; return 0; end
   flags = 0
-  if (__u_src_has_ident p l "fiber" 5) != 0; flags = flags | 1; end
   if (__u_src_has_ident p l "__ure_compile" 13) != 0; flags = flags | 2; end
   if (__u_src_has_ident p l "re_compile" 10) != 0 || (__u_src_has_ident p l "re_find" 7) != 0 || (__u_src_has_ident p l "re_match" 8) != 0
     flags = flags | 4
@@ -17123,1398 +17178,578 @@ fn __u_append_z_rt (out:bytes) effects(read,write,alloc)
   bytes_push out "  __uz_deflate_raw ptr len eff_lvl out\n  return out\nend\n"
   return 0
 
-struct __UFiberHeader (offset, owner)
+// Fibers: functions that give several values, one per `yield`.
+//
+// A fiber's body is compiled like a function's. Two operations stand for what only the whole
+// program can settle; __u_lower_fibers replaces them when every body is compiled and checked:
+//   100 item, fiber, args  the top of `for x in f(..)`: the next item, for text with its length in
+//                          the slot after it. The arguments are in the slots from args on. The
+//                          operation after it leaves the loop.
+//   101 sent, item, info   `yield item`: sent is the slot for the value that fiber_step passes in,
+//                          info is 8 * (1 + the slot of the text's length, or 0) + the status.
+// A loop gets a copy of the fiber's code with the loop's body in place of the yield, so it calls
+// and allocates nothing. A fiber that fiber_new starts becomes the function that runs it up to its
+// next yield, and `__finit_NAME` makes the frame (lib/fiber/sched) that keeps its variables.
 
-fn __uf_mark_header (headers:vec, out:bytes, owner) effects(read,write,alloc)
-  h = alloc __UFiberHeader
-  h.offset = out.len
-  h.owner = owner
-  vec_push headers h
+// 0 for a function, 1 for a fiber, 2 for one that fiber_new starts.
+fn __u_is_fiber (c:__UComp, f) -> i64 effects(read)
+  return if f >= 0 && f < c.fn_fiber.len then (vec_get c.fn_fiber f) else 0 end
 
-struct __UFiberCfg
-  owner: i64
-  effect_clause: i64
-  pool: i64
-  st_off: i64
-  st_len: i64
-  st_kind: i64
-  st_match: i64
-  st_has_y: i64
-  st_has_c: i64
-  st_cnt: i64
-  bb_yid: i64
-  bb_ydst_o: i64
-  bb_ydst_l: i64
-  bs_head: i64
-  bs_tail: i64
-  bs_next: i64
-  bs_off: i64
-  bs_len: i64
-  bb_tkind: i64
-  bb_t1: i64
-  bb_t2: i64
-  bb_yst: i64
-  bb_tyid: i64
-  bb_eo: i64
-  bb_el: i64
-  bb_cnt: i64
-  cur_bb: i64
-  cur_term: i64
-  yield_cnt: i64
-  tmp_cnt: i64
-  var_map: i64
-  var_off: i64
-  var_len: i64
-  var_ty_o: i64
-  var_ty_l: i64
-  var_is_p: i64
-  var_cnt: i64
-  had_err: i64
-  err_buf: i64
+// How many slots hold the arguments of fiber f: one per parameter, then a length for each text.
+fn __u_fiber_params (c:__UComp, f) -> i64 effects(read)
+  kinds:vec = c.fn_param_kind
+  off = vec_get c.fn_param_off f
+  n = vec_get c.fn_arity f
+  np = n
+  for i in 0..n
+    if kinds[off + i] == 19; np += 1; end
+  end
+  return np
+
+// What a use of function f needs: operation 100 runs the fiber f, a call of a fiber only makes its
+// frame, and fiber_step runs any fiber that was started.
+fn __u_use_effects (c:__UComp, op, f) -> i64 effects(read)
+  if op != 100 && (__u_is_fiber c f) != 0; return 7; end
+  if f != c.fiber_step; return (vec_get c.effect_bounds f) - 1; end
+  need = 3
+  for g in 0..c.fn_fiber.len
+    if (vec_get c.fn_fiber g) == 2; need |= (vec_get c.effect_bounds g) - 1; end
+  end
+  return need
+
+// Adds a function that the source does not contain to the function tables.
+fn __u_new_fn (c:__UComp, name:bytes, arity, mod, line) -> i64 effects(read,write,alloc)
+  f = c.fn_count
+  names:bytes = c.fn_names
+  vec_push c.fn_name_off names.len
+  bytes_push names (bytes_as_ptr name) name.len
+  vec_push c.fn_name_len name.len
+  vec_push c.fn_pc 0; vec_push c.fn_end_pc 0; vec_push c.fn_arity arity; vec_push c.fn_locals arity
+  vec_push c.fn_hdr_off 0; vec_push c.fn_hdr_len 0; vec_push c.fn_hdr_line line
+  kinds:vec = c.fn_param_kind
+  vec_push c.fn_param_off kinds.len
+  for i in 0..arity; vec_push c.fn_param_kind 0; vec_push c.fn_param_consume 0; vec_push c.fn_param_rng -1; end
+  vec_push c.fn_ret_kind 0; vec_push c.fn_ret_i64 0; vec_push c.fn_mod mod; vec_push c.fn_is_pure 0
+  vec_push c.fn_is_kernel 0; vec_push c.fn_isr_vec -1; vec_push c.fn_reclaim_attr 0
+  vec_push c.effect_bounds 0
+  c.fn_count = f + 1
+  return f
+
+// `yield v` with the word at pos. Its value is the one that fiber_step passes in.
+fn __u_parse_yield (c:__UComp, pos, end_pos, status) effects(read,write,alloc,trap)
+  if c.in_fiber == 0
+    __u_err c "yield belongs in a fiber: `fiber name (params) effects(..)`" 59
+    return 0
+  end
+  c.tpos = pos + 1
+  want = if status == 1 then c.item_kind else 0 end
+  len_s = -1
+  if c.tpos >= end_pos
+    v = __u_alloc_tmp c
+    __u_emit c 1 v 0 0
+  else
+    c.expected_kind = want
+    v = __u_parse_expr c end_pos 1
+    c.expected_kind = 0
+    if c.had_err != 0; return 0; end
+    got = __u_eff_kind c.last_expr_kind c.last_str_id
+    if want == 0 && ((__u_is_float_kind got) != 0 || (__u_is_object_kind got) != 0)
+      if got == 20; got = 19; end
+      em = bytes_new 96
+      if status == 1 && (vec_get c.fn_ret_i64 c.cur_fn_id) == 0
+        bytes_push em "this fiber yields "
+        __u_append_kind_name c em got
+        bytes_push em ": add '-> "
+        __u_append_kind_name c em got
+        bytes_push em "' to its header"
+      else
+        bytes_push em "yield type mismatch: expected i64, got "
+        __u_append_kind_name c em got
+      end
+      __u_err_bytes c em
+      return 0
+    end
+    if want == 19 && (got == 0 || got == 1 || got == 19 || got == 20)
+      pair = array i64 2
+      sid = __u_text_sid c v (if got == 0 then 19 else c.last_expr_kind end) c.last_str_id
+      __u_expand_slice c v sid pair
+      v = pair[0]; len_s = pair[1]
+    else
+      v = __u_fit_text c v c.last_expr_kind c.last_str_id want
+      got = c.last_expr_kind
+      if want != 0 && (((__u_is_payload_enum_kind c got) != 0 && got != want) || (__u_kinds_compat c want got) == 0)
+        em = bytes_new 96
+        bytes_push em "yield type mismatch: expected "
+        __u_append_kind_name c em want
+        bytes_push em ", got "
+        __u_append_kind_name c em got
+        __u_err_bytes c em
+        return 0
+      end
+      if (__u_tbaa_arr_bit want) != 0 && got != want; c.tbaa_global_unsafe = 1; end
+      v = __u_emit_narrow c v want
+    end
+  end
+  if (__u_defer_has_any c 0) != 0; vec_push c.fiber_defer c.cur_fn_id; end
+  sent = __u_alloc_tmp c
+  __u_emit c 101 sent v (((len_s + 1) << 3) | status)
+  c.last_expr_kind = 0; c.last_str_id = -1
+  return sent
+
+// Leaves out parentheses around all that is left of the statement.
+fn __u_skip_outer_parens (c:__UComp) effects(read,write)
+  while c.tpos < c.tcnt && (__u_tok_kind c c.tpos) == 3 && (__u_tok_kind c (c.tcnt - 1)) == 4
+    depth = 0
+    for ti in c.tpos..(c.tcnt - 1)
+      k = __u_tok_kind c ti
+      if k == 3; depth += 1; elif k == 4; depth -= 1; end
+      if depth == 0; return 0; end
+    end
+    c.tpos += 1
+    c.tcnt -= 1
+  end
+  return 0
+
+// Opens `for x in f(..)` or `for i, x in f(..)` over the fiber call that was just parsed: a loop
+// whose condition is operation 100. a_tok and b_tok are as for __u_open_each.
+fn __u_open_fiber_loop (c:__UComp, a_tok, b_tok) effects(read,write,alloc)
+  cv:vec = c.code
+  args:vec = c.fiber_args
+  k = vec_get c.fn_ret_kind c.fiber_fid
+  n_s = __u_alloc_tmp c
+  __u_emit c 1 n_s 0 0
+  item = c.next_slot
+  base = item + 2
+  c.next_slot = base + args.len
+  for i in 0..args.len; __u_emit c 2 (base + i) args[i] 0; end
+  top = __u_emit c 100 item c.fiber_fid base
+  jz = __u_emit c 27 item 0 0
+  __u_nn_kill_all_fields c
+  if b_tok >= 0
+    __u_emit c 2 (__u_bind_loop_var c (__u_tok_ptr c a_tok) (__u_tok_len c a_tok) 0) n_s 0
+    one = __u_alloc_tmp c
+    __u_emit c 1 one 1 0
+    __u_emit c 3 n_s n_s one
+  else
+    b_tok = a_tok
+  end
+  np = __u_tok_ptr c b_tok; nl = __u_tok_len c b_tok
+  x = __u_bind_loop_var c np nl (if k == 19 then 20 else k end)
+  if k == 19
+    map_set_i64 c.loc_kind np nl 0
+    __u_emit c 2 x (__u_bind_text c np nl x item 0 (0 - 1001 - item)) 0
+  else
+    __u_emit c 2 x item 0
+    __u_set_slot_narrow c x k
+  end
+  vec_push c.cf_kind 2; vec_push c.cf_jpc jz; vec_push c.cf_lpc top; vec_push c.cf_var 0; vec_push c.cf_aux 0
+  return 0
+
+// Which operands of an operation are slots: 1 for dst, 2 for a, 4 for b.
+fn __u_slot_operands (op) -> i64 effects(pure)
+  if op == 0 || op == 26 || op == 59; return 0; end
+  if op == 1 || op == 27 || (op >= 29 && op <= 31) || op == 33 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61; return 1; end
+  if op == 28 || op == 32; return 2; end
+  if op == 2 || (op >= 23 && op <= 25) || op == 43 || op == 63 || op == 64 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94); return 3; end
+  if op == 35 || op == 44; return 5; end
+  return if op == 47 then 6 else 7 end
+
+// The slots whose values are still needed before each of the n operations from st: a set of nl bits
+// per operation, in `words` numbers each.
+fn __u_live_slots (c:__UComp, st, n, nl) -> i64[] effects(read,write,alloc)
+  code:vec = c.code
+  words = (nl + 63) >> 6
+  live:i64[] = ptr_cast(i64, array i64 ((n + 1) * words))
+  again = 1
+  while again != 0
+    again = 0
+    i = n - 1
+    while i >= 0
+      pc = st + (i << 2)
+      op = code[pc]; dst = code[pc + 1]; a = code[pc + 2]; b = code[pc + 3]
+      row = i * words
+      next = if op == 26 then ((a - st) >> 2) * words elif op == 30 then n * words else row + words end
+      also = if op == 27 then ((a - st) >> 2) * words else next end
+      f = __u_slot_operands op
+      set = __u_insn_writes op dst
+      if op == 101
+        f = if b >= 8 then 6 else 2 end
+        set = dst; b = (b >> 3) - 1
+      end
+      if set >= 0; f = f & 6; end
+      for w in 0..words
+        v = live[next + w] | live[also + w]
+        if set >= 0 && (set >> 6) == w; v = v & ((1 << (set & 63)) ^ -1); end
+        if (f & 1) != 0 && (dst >> 6) == w; v = v | (1 << (dst & 63)); end
+        if (f & 2) != 0 && a >= 0 && (a >> 6) == w; v = v | (1 << (a & 63)); end
+        if (f & 4) != 0 && b >= 0 && (b >> 6) == w; v = v | (1 << (b & 63)); end
+        if v != live[row + w]; live[row + w] = v; again = 1; end
+      end
+      i -= 1
+    end
+  end
+  return live
+
+// A function being rewritten with its loops over fibers replaced.
+struct __UFiberCopy
+  c: __UComp
+  st: i64          // its first operation
+  at: ptr i64      // per operation: where its copy is
+  jumps: vec       // jumps in the copy that still have their old target
+  next: i64        // first free slot
 end
 
-fn __uf_new (err_buf) -> __UFiberCfg effects(write,alloc)
-  g = alloc __UFiberCfg
-  g.effect_clause = bytes_new 64
-  g.pool = bytes_new 1024
-  g.st_off = vec_new 64
-  g.st_len = vec_new 64
-  g.st_kind = vec_new 64
-  g.st_match = vec_new 64
-  g.st_has_y = vec_new 64
-  g.st_has_c = vec_new 64
-  g.st_cnt = 0
-  g.bb_yid = vec_new 32
-  g.bb_ydst_o = vec_new 32
-  g.bb_ydst_l = vec_new 32
-  g.bs_head = vec_new 32
-  g.bs_tail = vec_new 32
-  g.bs_next = vec_new 128
-  g.bs_off = vec_new 128
-  g.bs_len = vec_new 128
-  g.bb_tkind = vec_new 32
-  g.bb_t1 = vec_new 32
-  g.bb_t2 = vec_new 32
-  g.bb_yst = vec_new 32
-  g.bb_tyid = vec_new 32
-  g.bb_eo = vec_new 32
-  g.bb_el = vec_new 32
-  g.bb_cnt = 0
-  g.cur_bb = 0
-  g.cur_term = 0
-  g.yield_cnt = 0
-  g.tmp_cnt = 0
-  g.var_map = map_new
-  g.var_off = vec_new 32
-  g.var_len = vec_new 32
-  g.var_ty_o = vec_new 32
-  g.var_ty_l = vec_new 32
-  g.var_is_p = vec_new 32
-  g.var_cnt = 0
-  g.had_err = 0
-  g.err_buf = err_buf
-  return g
-
-fn __uf_err (g:__UFiberCfg, mp, ml) effects(read,write,alloc)
-  if g.had_err == 0
-    g.had_err = 1
-    eb:bytes = g.err_buf
-    bytes_clear eb
-    bytes_push eb "fiber lower error: " 19
-    bytes_push eb mp ml
-  end
-  return 0
-
-fn __uf_is_ws (ch) effects(pure)
-  return if ch == ' ' || ch == '\t' || ch == '\r' then 1 else 0 end
-
-fn __uf_trim_s (p, s, e) effects(read)
-  i = s
-  while i < e && (__uf_is_ws (ptr_cast(u8, p)[i])) != 0
-    i += 1
-  end
-  return i
-
-fn __uf_trim_e (p, s, e) effects(read)
-  j = e
-  while j > s && (__uf_is_ws (ptr_cast(u8, p)[j - 1])) != 0
-    j -= 1
-  end
-  return j
-
-fn __uf_strip_comment (p, l) effects(read)
-  _p_u8 = ptr_cast(u8, p)
-  i = 0
-  in_sq = 0
-  in_dq = 0
-  while i < l
-    ch = _p_u8[i]
-    if in_sq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '\''; in_sq = 0; end
-    elif in_dq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '"'; in_dq = 0; end
-    else
-      if ch == '\''; in_sq = 1; end
-      if ch == '"'; in_dq = 1; end
-      if ch == '/' && i + 1 < l && (_p_u8[i + 1]) == '/'
-        return i
-      end
-    end
-    i += 1
-  end
-  return l
-
-fn __uf_kw_starts (p, l, kw, kwl) effects(read)
-  if l < kwl || (mem_eq p kw kwl) == 0
-    return 0
-  end
-  if l == kwl
-    return 1
-  end
-  return if (__u_is_alnum (ptr_cast(u8, p)[kwl])) == 0 then 1 else 0 end
-
-fn __uf_is_assign_after (p, l, pos) effects(read)
-  _p_u8 = ptr_cast(u8, p)
-  i = __uf_trim_s p pos l
-  if i >= l; return 0; end
-  c0 = _p_u8[i]
-  if c0 == '='
-    if i + 1 < l
-      c1 = _p_u8[i + 1]
-      if c1 == '=' || c1 == '>'; return 0; end
-    end
-    return 1
-  end
-  if i + 1 < l && (_p_u8[i + 1]) == '='
-    if c0 == '+' || c0 == '-' || c0 == '*' || c0 == '/' || c0 == '%' || c0 == '&' || c0 == '|' || c0 == '^'
-      return 1
-    end
-  end
-  if i + 2 < l && (_p_u8[i + 2]) == '='
-    if (c0 == '<' && (_p_u8[i + 1]) == '<') || (c0 == '>' && (_p_u8[i + 1]) == '>')
-      return 1
-    end
-  end
-  return 0
-
-fn __uf_is_top_kw (p, l) effects(read)
-  i = 0
-  while i < l && (__u_is_alnum (ptr_cast(u8, p)[i])) != 0
-    i += 1
-  end
-  if i == 0 || (__uf_is_assign_after p l i) != 0
-    return 0
-  end
-  if i == 2 && ((mem_eq p "fn" 2) != 0 || (mem_eq p "tx" 2) != 0 || (mem_eq p "wf" 2) != 0 || (mem_eq p "sf" 2) != 0); return 1; end
-  if i == 3 && ((mem_eq p "end" 3) != 0 || (mem_eq p "use" 3) != 0 || (mem_eq p "inv" 3) != 0 || (mem_eq p "lut" 3) != 0 || (mem_eq p "reg" 3) != 0 || (mem_eq p "rel" 3) != 0 || (mem_eq p "tbl" 3) != 0 || (mem_eq p "ext" 3) != 0); return 1; end
-  if i == 4 && ((mem_eq p "test" 4) != 0 || (mem_eq p "enum" 4) != 0 || (mem_eq p "goal" 4) != 0 || (mem_eq p "live" 4) != 0); return 1; end
-  if i == 5 && ((mem_eq p "fiber" 5) != 0 || (mem_eq p "state" 5) != 0 || (mem_eq p "const" 5) != 0); return 1; end
-  if i == 6 && ((mem_eq p "struct" 6) != 0 || (mem_eq p "effect" 6) != 0 || (mem_eq p "export" 6) != 0 || (mem_eq p "extern" 6) != 0); return 1; end
-  if i == 8 && ((mem_eq p "protocol" 8) != 0 || (mem_eq p "comptime" 8) != 0 || (mem_eq p "step_inv" 8) != 0 || (mem_eq p "terminal" 8) != 0); return 1; end
-  if i == 10 && (mem_eq p "eventually" 10) != 0; return 1; end
-  if i == 17 && (mem_eq p "always_eventually" 17) != 0; return 1; end
-  return 0
-
-fn __uf_has_then_kw (p, l) effects(read)
-  _p_u8 = ptr_cast(u8, p)
-  i = 0
-  in_sq = 0
-  in_dq = 0
-  while i < l
-    ch = _p_u8[i]
-    if in_sq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '\''; in_sq = 0; end
-    elif in_dq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '"'; in_dq = 0; end
-    else
-      if ch == '\''; in_sq = 1; end
-      if ch == '"'; in_dq = 1; end
-      if i + 4 <= l && (mem_eq (p + i) "then" 4) != 0
-        ok_l = if i == 0 then 1 else (if (__u_is_alnum (_p_u8[i - 1])) == 0 then 1 else 0 end) end
-        ok_r = if i + 4 == l then 1 else (if (__u_is_alnum (_p_u8[i + 4])) == 0 then 1 else 0 end) end
-        if ok_l != 0 && ok_r != 0; return 1; end
-      end
-    end
-    i += 1
-  end
-  return 0
-
-fn __uf_pool_push (g:__UFiberCfg, p, l) effects(read,write,alloc)
-  pl:bytes = g.pool
-  off = pl.len
-  if l > 0
-    bytes_push pl p l
-  end
-  return off
-
-fn __uf_is_reserved_kw (p, l) effects(read)
-  if l == 2 && ((mem_eq p "if" 2) != 0 || (mem_eq p "in" 2) != 0); return 1; end
-  if l == 3 && ((mem_eq p "end" 3) != 0 || (mem_eq p "for" 3) != 0 || (mem_eq p "set" 3) != 0); return 1; end
-  if l == 4 && ((mem_eq p "elif" 4) != 0 || (mem_eq p "else" 4) != 0 || (mem_eq p "then" 4) != 0); return 1; end
-  if l == 5 && ((mem_eq p "while" 5) != 0 || (mem_eq p "break" 5) != 0 || (mem_eq p "yield" 5) != 0 || (mem_eq p "guard" 5) != 0 || (mem_eq p "alloc" 5) != 0 || (mem_eq p "array" 5) != 0 || (mem_eq p "match" 5) != 0 || (mem_eq p "psend" 5) != 0 || (mem_eq p "pcall" 5) != 0 || (mem_eq p "probe" 5) != 0); return 1; end
-  if l == 6 && ((mem_eq p "return" 6) != 0 || (mem_eq p "assert" 6) != 0 || (mem_eq p "pmatch" 6) != 0 || (mem_eq p "fn_ref" 6) != 0 || (mem_eq p "dl_sym" 6) != 0); return 1; end
-  if l == 7 && ((mem_eq p "reg_get" 7) != 0 || (mem_eq p "reg_set" 7) != 0 || (mem_eq p "dl_open" 7) != 0); return 1; end
-  if l == 8 && ((mem_eq p "continue" 8) != 0 || (mem_eq p "for_runs" 8) != 0 || (mem_eq p "actor_id" 8) != 0 || (mem_eq p "call_ind" 8) != 0 || (mem_eq p "dl_close" 8) != 0 || (mem_eq p "ffi_call" 8) != 0); return 1; end
-  if l == 9 && ((mem_eq p "for_lines" 9) != 0 || (mem_eq p "for_split" 9) != 0 || (mem_eq p "assert_eq" 9) != 0 || (mem_eq p "const_get" 9) != 0 || (mem_eq p "const_len" 9) != 0 || (mem_eq p "fiber_new" 9) != 0 || (mem_eq p "actor_ref" 9) != 0 || (mem_eq p "cpu_count" 9) != 0 || (mem_eq p "gpu_tid_x" 9) != 0 || (mem_eq p "gpu_gid_x" 9) != 0); return 1; end
-  if l == 10 && ((mem_eq p "fiber_step" 10) != 0 || (mem_eq p "pmatch_env" 10) != 0 || (mem_eq p "gpu_grid_x" 10) != 0); return 1; end
-  if l == 11 && ((mem_eq p "yield_sleep" 11) != 0 || (mem_eq p "thread_join" 11) != 0 || (mem_eq p "gpu_gsize_x" 11) != 0 || (mem_eq p "ffi_call_fp" 11) != 0); return 1; end
-  if l == 12 && ((mem_eq p "fiber_result" 12) != 0 || (mem_eq p "atomic_fence" 12) != 0 || (mem_eq p "thread_spawn" 12) != 0); return 1; end
-  if l == 13 && (mem_eq p "gpu_embed_ptr" 13) != 0; return 1; end
-  if l == 14 && (mem_eq p "atomic_cas_i64" 14) != 0; return 1; end
-  if l == 15 && ((mem_eq p "yield_wait_read" 15) != 0 || (mem_eq p "atomic_load_i64" 15) != 0 || (mem_eq p "atomic_load_u32" 15) != 0 || (mem_eq p "gpu_global_id_x" 15) != 0); return 1; end
-  if l == 16 && ((mem_eq p "yield_wait_write" 16) != 0 || (mem_eq p "atomic_store_i64" 16) != 0 || (mem_eq p "atomic_store_u32" 16) != 0 || (mem_eq p "ffi_callback_ref" 16) != 0); return 1; end
-  if l == 20 && (mem_eq p "atomic_fetch_add_i64" 20) != 0; return 1; end
-  return 0
-
-fn __uf_intern_var (g:__UFiberCfg, p, l, ty_p, ty_l, is_p) effects(read,write,alloc)
-  if l <= 0 || (__uf_is_reserved_kw p l) != 0
-    return -1
-  end
-  vm = g.var_map
-  vid = map_get_i64 vm p l -1
-  vto:vec = g.var_ty_o
-  vtl:vec = g.var_ty_l
-  if vid >= 0
-    if ty_l > 0 && vtl[vid] == 0
-      tb = bytes_new ty_l
-      bytes_push tb ty_p ty_l
-      vto[vid] = __uf_pool_push g (bytes_as_ptr tb) ty_l
-      vtl[vid] = ty_l
-    end
-    return vid
-  end
-  nb = bytes_new l
-  bytes_push nb p l
-  tb = bytes_new (if ty_l > 0 then ty_l else 1 end)
-  if ty_l > 0; bytes_push tb ty_p ty_l; end
-  vid = g.var_cnt
-  map_set_i64 vm (bytes_as_ptr nb) l vid
-  vo:vec = g.var_off
-  vl:vec = g.var_len
-  vip:vec = g.var_is_p
-  vec_push vo (__uf_pool_push g (bytes_as_ptr nb) l)
-  vec_push vl l
-  if ty_l > 0
-    vec_push vto (__uf_pool_push g (bytes_as_ptr tb) ty_l)
-    vec_push vtl ty_l
-  else
-    vec_push vto (-1)
-    vec_push vtl 0
-  end
-  vec_push vip is_p
-  g.var_cnt = vid + 1
-  return vid
-
-fn __uf_extract_yield (p, l, info:i64[]) effects(read,write)
-  _p_u8 = ptr_cast(u8, p)
-  info[0] = 0; info[1] = 0; info[2] = 0; info[3] = 0
-  rhs_s = 0
-  if (__uf_kw_starts p l "set" 3) != 0 && l > 4
-    ds = __uf_trim_s p 3 l
-    de = ds
-    while de < l && (__u_is_alnum (_p_u8[de])) != 0; de += 1; end
-    if de > ds
-      rs = __uf_trim_s p de l
-      if rs < l && (mem_eq (p + rs) "yield" 5) != 0
-        info[0] = ds; info[1] = de - ds
-        rhs_s = rs
-      end
-    end
-  end
-  if rhs_s == 0 && l > 0 && (__u_is_alpha (_p_u8[0])) != 0
-    de = 0
-    while de < l && (__u_is_alnum (_p_u8[de])) != 0; de += 1; end
-    pos = __uf_trim_s p de l
-    if pos < l && (_p_u8[pos]) == ':'
-      pos += 1
-      while pos < l && (_p_u8[pos]) != '='; pos += 1; end
-    end
-    if pos < l && (_p_u8[pos]) == '=' && (pos + 1 >= l || ((_p_u8[pos + 1]) != '=' && (_p_u8[pos + 1]) != '>'))
-      rs = __uf_trim_s p (pos + 1) l
-      if rs < l && (mem_eq (p + rs) "yield" 5) != 0
-        info[0] = 0; info[1] = de
-        rhs_s = rs
-      end
-    end
-  end
-  rl = l - rhs_s
-  rp = p + rhs_s
-  st = 0
-  kwl = 0
-  if (__uf_kw_starts rp rl "yield_wait_write" 16) != 0; st = 3; kwl = 16
-  elif (__uf_kw_starts rp rl "yield_wait_read" 15) != 0; st = 2; kwl = 15
-  elif (__uf_kw_starts rp rl "yield_sleep" 11) != 0; st = 4; kwl = 11
-  elif (__uf_kw_starts rp rl "yield" 5) != 0; st = 1; kwl = 5
-  else
-    return 0
-  end
-  vs = __uf_trim_s p (rhs_s + kwl) l
-  ve = __uf_trim_e p vs l
-  info[2] = vs
-  info[3] = ve - vs
-  return st
-
-fn __uf_scan_def (g:__UFiberCfg, p, l, info:i64[]) effects(read,write,alloc)
-  _p_u8 = ptr_cast(u8, p)
-  info[0] = -1; info[1] = 0
-  if l <= 0 || (__u_is_alpha (_p_u8[0])) == 0
-    return 0
-  end
-  if (__uf_kw_starts p l "for" 3) != 0 && l > 4
-    vs = __uf_trim_s p 3 l
-    ve = vs
-    while ve < l && (__u_is_alnum (_p_u8[ve])) != 0; ve += 1; end
-    if ve > vs
-      __uf_intern_var g (p + vs) (ve - vs) 0 0 0
-    end
-    cm = __uf_trim_s p ve l
-    if cm < l && (_p_u8[cm]) == ','
-      vs2 = __uf_trim_s p (cm + 1) l
-      ve2 = vs2
-      while ve2 < l && (__u_is_alnum (_p_u8[ve2])) != 0; ve2 += 1; end
-      if ve2 > vs2
-        __uf_intern_var g (p + vs2) (ve2 - vs2) 0 0 0
-      end
-    end
-    return 0
-  end
-  if (__uf_kw_starts p l "for_lines" 9) != 0 || (__uf_kw_starts p l "for_split" 9) != 0 || (__uf_kw_starts p l "for_runs" 8) != 0
-    kwl = if (__uf_kw_starts p l "for_runs" 8) != 0 then 8 else 9 end
-    vs1 = __uf_trim_s p kwl l
-    ve1 = vs1
-    while ve1 < l && (__u_is_alnum (_p_u8[ve1])) != 0; ve1 += 1; end
-    if ve1 > vs1; __uf_intern_var g (p + vs1) (ve1 - vs1) 0 0 0; end
-    vs2 = __uf_trim_s p ve1 l
-    ve2 = vs2
-    while ve2 < l && (__u_is_alnum (_p_u8[ve2])) != 0; ve2 += 1; end
-    if ve2 > vs2; __uf_intern_var g (p + vs2) (ve2 - vs2) 0 0 0; end
-    return 0
-  end
-  de = 0
-  while de < l && (__u_is_alnum (_p_u8[de])) != 0; de += 1; end
-  if (__uf_is_reserved_kw p de) != 0; return 0; end
-  pos = __uf_trim_s p de l
-  ty_s = 0; ty_l = 0
-  if pos < l && (_p_u8[pos]) == ':'
-    ts = __uf_trim_s p (pos + 1) l
-    te = ts
-    while te < l && (_p_u8[te]) != '='; te += 1; end
-    te_t = __uf_trim_e p ts te
-    ty_s = ts; ty_l = te_t - ts
-    pos = te
-  end
-  if pos >= l; return 0; end
-  c0 = _p_u8[pos]
-  dk = 0
-  rhs_s = 0
-  if c0 == '=' && (pos + 1 >= l || ((_p_u8[pos + 1]) != '=' && (_p_u8[pos + 1]) != '>'))
-    dk = 1; rhs_s = __uf_trim_s p (pos + 1) l
-  elif ty_l == 0 && pos + 1 < l && (_p_u8[pos + 1]) == '=' && (c0 == '+' || c0 == '-' || c0 == '*' || c0 == '/' || c0 == '%' || c0 == '&' || c0 == '|' || c0 == '^')
-    dk = 2; rhs_s = __uf_trim_s p (pos + 2) l
-  elif ty_l == 0 && pos + 2 < l && (_p_u8[pos + 2]) == '=' && ((c0 == '<' && (_p_u8[pos + 1]) == '<') || (c0 == '>' && (_p_u8[pos + 1]) == '>'))
-    dk = 2; rhs_s = __uf_trim_s p (pos + 3) l
-  else
-    return 0
-  end
-  vid = -1
-  if ty_l > 0
-    vid = __uf_intern_var g p de (p + ty_s) ty_l 0
-  elif dk == 1 && rhs_s < l
-    rl = l - rhs_s
-    rp = p + rhs_s
-    if (__uf_kw_starts rp rl "bytes_new" 9) != 0 || (__uf_kw_starts rp rl "io_read_all" 11) != 0
-      vid = __uf_intern_var g p de "bytes" 5 0
-    elif (__uf_kw_starts rp rl "vec_new" 7) != 0
-      vid = __uf_intern_var g p de "vec" 3 0
-    elif (__uf_kw_starts rp rl "alloc" 5) != 0 && rl > 6
-      as0 = __uf_trim_s p (rhs_s + 5) l
-      ae0 = as0
-      while ae0 < l && (__u_is_alnum (_p_u8[ae0])) != 0; ae0 += 1; end
-      if ae0 > as0
-        vid = __uf_intern_var g p de (p + as0) (ae0 - as0) 0
-      else
-        vid = __uf_intern_var g p de 0 0 0
-      end
-    else
-      vid = __uf_intern_var g p de 0 0 0
-    end
-  else
-    vid = __uf_intern_var g p de 0 0 0
-  end
-  info[0] = vid
-  info[1] = rhs_s
-  return dk
-
-fn __uf_scan_uses (g:__UFiberCfg, p, l, use_b:i64[], def_b:i64[], bw, nw) effects(read,write)
-  _p_u8 = ptr_cast(u8, p)
-  vm = g.var_map
-  i = 0
-  in_sq = 0
-  in_dq = 0
-  prev_ch = 0
-  while i < l
-    ch = _p_u8[i]
-    if in_sq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '\''; in_sq = 0; end
-      prev_ch = ch; i += 1; continue
-    end
-    if in_dq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '"'; in_dq = 0; end
-      prev_ch = ch; i += 1; continue
-    end
-    if ch == '\''; in_sq = 1; prev_ch = ch; i += 1; continue; end
-    if ch == '"'; in_dq = 1; prev_ch = ch; i += 1; continue; end
-    if (__u_is_alpha ch) != 0
-      s = i
-      while i < l && (__u_is_alnum (_p_u8[i])) != 0; i += 1; end
-      if prev_ch != '.'
-        vid = map_get_i64 vm (p + s) (i - s) -1
-        if vid >= 0
-          wi = vid >> 6
-          if wi < nw
-            bit = 1 << (vid & 63)
-            if (def_b[bw + wi] & bit) == 0
-              use_b[bw + wi] = use_b[bw + wi] | bit
-            end
-          end
-        end
-      end
-      prev_ch = _p_u8[i - 1]
+// Copies the operations s..e of the function.
+fn __u_copy_ops (w:__UFiberCopy, s, e) effects(read,write,alloc)
+  c:__UComp = w.c
+  code:vec = c.code
+  at: ptr i64 = w.at
+  pc = s
+  while pc < e
+    at[(pc - w.st) >> 2] = code.len
+    op = code[pc]
+    if op == 100
+      pc = __u_copy_loop w pc
       continue
     end
-    if (__uf_is_ws ch) == 0; prev_ch = ch; end
-    i += 1
+    if op == 26 || op == 27; vec_push w.jumps code.len; end
+    __u_emit_quad code op code[pc + 1] code[pc + 2] code[pc + 3]
+    pc += 4
   end
   return 0
 
-fn __uf_new_bb (g:__UFiberCfg, yid, dst_o, dst_l) effects(read,write,alloc)
-  bb = g.bb_cnt
-  byid:vec = g.bb_yid; bydo:vec = g.bb_ydst_o; bydl:vec = g.bb_ydst_l
-  bsh:vec = g.bs_head; bst:vec = g.bs_tail
-  btk:vec = g.bb_tkind; bt1:vec = g.bb_t1; bt2:vec = g.bb_t2
-  byst:vec = g.bb_yst; btyid:vec = g.bb_tyid
-  beo:vec = g.bb_eo; bel:vec = g.bb_el
-  vec_push byid yid; vec_push bydo dst_o; vec_push bydl dst_l
-  vec_push bsh (-1); vec_push bst (-1)
-  vec_push btk 0; vec_push bt1 (-1); vec_push bt2 (-1)
-  vec_push byst 0; vec_push btyid 0
-  vec_push beo (-1); vec_push bel 0
-  g.bb_cnt = bb + 1
-  return bb
-
-fn __uf_bb_push (g:__UFiberCfg, bb, off, slen) effects(read,write,alloc)
-  if g.cur_term != 0; return 0; end
-  bsh:vec = g.bs_head; bst:vec = g.bs_tail
-  bsn:vec = g.bs_next; bso:vec = g.bs_off; bsl:vec = g.bs_len
-  nid = bso.len
-  vec_push bsn (-1); vec_push bso off; vec_push bsl slen
-  t = bst[bb]
-  if t < 0
-    bsh[bb] = nid
-  else
-    bsn[t] = nid
-  end
-  bst[bb] = nid
-  return 0
-
-fn __uf_term (g:__UFiberCfg, tk, t1, t2, yst, yid, eo, el) effects(read,write)
-  if g.cur_term != 0; return 0; end
-  bb = g.cur_bb
-  btk:vec = g.bb_tkind; bt1:vec = g.bb_t1; bt2:vec = g.bb_t2
-  byst:vec = g.bb_yst; btyid:vec = g.bb_tyid
-  beo:vec = g.bb_eo; bel:vec = g.bb_el
-  btk[bb] = tk; bt1[bb] = t1; bt2[bb] = t2
-  byst[bb] = yst; btyid[bb] = yid
-  beo[bb] = eo; bel[bb] = el
-  g.cur_term = 1
-  return 0
-
-fn __uf_classify_stmt (p, l) effects(read,write,alloc)
-  yinfo = array i64 4
-  if (__uf_extract_yield p l yinfo) != 0; return 1; end
-  if l == 3 && (mem_eq p "end" 3) != 0; return 8; end
-  if l == 4 && (mem_eq p "else" 4) != 0; return 4; end
-  if l == 5 && (mem_eq p "break" 5) != 0; return 9; end
-  if l == 8 && (mem_eq p "continue" 8) != 0; return 10; end
-  if (__uf_kw_starts p l "return" 6) != 0 && (__uf_is_assign_after p l 6) == 0; return 11; end
-  if (__uf_kw_starts p l "if" 2) != 0 && (__uf_is_assign_after p l 2) == 0 && (__uf_has_then_kw p l) == 0; return 2; end
-  if (__uf_kw_starts p l "elif" 4) != 0 && (__uf_is_assign_after p l 4) == 0; return 3; end
-  if (__uf_kw_starts p l "while" 5) != 0 && (__uf_is_assign_after p l 5) == 0; return 5; end
-  if (__uf_kw_starts p l "for" 3) != 0 && (__uf_is_assign_after p l 3) == 0; return 6; end
-  if ((__uf_kw_starts p l "for_lines" 9) != 0 || (__uf_kw_starts p l "for_split" 9) != 0 || (__uf_kw_starts p l "for_runs" 8) != 0 || (__uf_kw_starts p l "match" 5) != 0 || (__uf_kw_starts p l "pmatch" 6) != 0 || (__uf_kw_starts p l "pmatch_env" 10) != 0)
-    return 7
-  end
-  return 0
-
-fn __uf_match_blocks (g:__UFiberCfg) effects(read,write,alloc)
-  sk:vec = g.st_kind
-  sm:vec = g.st_match
-  shy:vec = g.st_has_y
-  shc:vec = g.st_has_c
-  n = g.st_cnt
-  blk_stk = vec_new 16
-  chn_stk = vec_new 16
+// Copies the loop over a fiber at pc: the fiber's code, where a yield runs the body of the loop and
+// a return leaves it. The body appears once; with several yields, `turn` says which one it goes
+// back to. Returns the operation after the loop.
+fn __u_copy_loop (w:__UFiberCopy, pc) effects(read,write,alloc)
+  c:__UComp = w.c
+  code:vec = c.code
+  at: ptr i64 = w.at
+  item = code[pc + 1]; f = code[pc + 2]; base = code[pc + 3]
+  after = code[pc + 6]
+  body = pc + 8; back = after - 4
+  st = vec_get c.fn_pc f
+  n = ((vec_get c.fn_end_pc f) - st) >> 2
+  nl = vec_get c.fn_locals f
+  np = __u_fiber_params c f
+  shift = w.next - np
+  w.next += nl - np
+  yields = 0
   for i in 0..n
-    k = sk[i]
-    if k == 2 || k == 5 || k == 6 || k == 7
-      vec_push blk_stk i
-      vec_push chn_stk i
-    elif k == 3 || k == 4
-      d = chn_stk.len
-      if d == 0
-        __uf_err g "unexpected elif/else in fiber" 29
-        return 0
-      end
-      sm[chn_stk[d - 1]] = i
-      chn_stk[d - 1] = i
-    elif k == 8
-      d = chn_stk.len
-      if d == 0
-        __uf_err g "unexpected end in fiber" 23
-        return 0
-      end
-      sm[chn_stk[d - 1]] = i
-      vec_pop blk_stk
-      vec_pop chn_stk
-    elif k == 1
-      d = blk_stk.len
-      for j in 0..d
-        shy[blk_stk[j]] = 1
-      end
-    elif k == 9 || k == 10
-      d = blk_stk.len
-      j = d - 1
-      while j >= 0
-        bi = blk_stk[j]
-        if sk[bi] == 2
-          shc[bi] = 1
-          j -= 1
-        else
-          break
-        end
-      end
+    if code[st + (i << 2)] == 101; yields += 1; end
+  end
+  turn = w.next; tmp = turn + 1
+  if yields > 1; w.next += 2; end
+  // A variable that the fiber may read before it sets it is 0, each time the loop starts.
+  live = __u_live_slots c st n nl
+  for s in np..nl
+    if (live[s >> 6] & (1 << (s & 63))) != 0; __u_emit_quad code 1 (shift + s) 0 0; end
+  end
+  fat: ptr i64 = ptr_cast(i64, array i64 (n + 1))
+  jumps = vec_new 16; to_body = vec_new 4; resumes = vec_new 4
+  for i in 0..n
+    p = st + (i << 2)
+    op = code[p]; dst = code[p + 1]; a = code[p + 2]; b = code[p + 3]
+    fat[i] = code.len
+    if op == 30
+      vec_push w.jumps (__u_emit_quad code 26 0 after 0)
+      continue
     end
-  end
-  if blk_stk.len != 0
-    __uf_err g "unclosed block in fiber" 23
-    return 0
-  end
-  return 1
-
-fn __uf_find_dotdot (p, s, e) effects(read)
-  _p_u8 = ptr_cast(u8, p)
-  i = s
-  pd = 0
-  while i + 1 < e
-    ch = _p_u8[i]
-    if ch == '('; pd += 1
-    elif ch == ')' && pd > 0; pd -= 1
-    elif pd == 0 && ch == '.' && (_p_u8[i + 1]) == '.'
-      return i
+    slots = if op == 101 then 3 else __u_slot_operands op end
+    if op == 101 && b >= 8; slots = 7; b = (b >> 3) - 1; end
+    if (slots & 1) != 0 && dst >= 0; dst += (if dst < np then base else shift end); end
+    if (slots & 2) != 0 && a >= 0; a += (if a < np then base else shift end); end
+    if (slots & 4) != 0 && b >= 0; b += (if b < np then base else shift end); end
+    if op != 101
+      if op == 26 || op == 27; vec_push jumps code.len; end
+      __u_emit_quad code op dst a b
+      continue
     end
-    i += 1
-  end
-  return -1
-
-fn __uf_lower_range (g:__UFiberCfg, s_idx, e_idx, brk_bb, cnt_bb, in_sl) effects(read,write,alloc)
-  so:vec = g.st_off; sl:vec = g.st_len; sk:vec = g.st_kind
-  sm:vec = g.st_match; shy:vec = g.st_has_y; shc:vec = g.st_has_c
-  yinfo = array i64 4
-  i = s_idx
-  while i < e_idx && g.had_err == 0 && g.cur_term == 0
-    k = sk[i]
-    off = so[i]
-    ln = sl[i]
-    if k == 1
-      pl:bytes = g.pool
-      sp = (bytes_as_ptr pl) + off
-      yst = __uf_extract_yield sp ln yinfo
-      ds = yinfo[0]; dl = yinfo[1]; vs = yinfo[2]; vl = yinfo[3]
-      dst_o = if dl > 0 then (off + ds) else (-1) end
-      val_o = if vl > 0 then (off + vs) else (-1) end
-      if dl > 0
-        __uf_intern_var g (sp + ds) dl 0 0 0
-      end
-      g.yield_cnt = g.yield_cnt + 1
-      yid = g.yield_cnt
-      res_bb = __uf_new_bb g yid dst_o dl
-      __uf_term g 3 res_bb (-1) yst yid val_o vl
-      g.cur_bb = res_bb
-      g.cur_term = 0
-      i += 1
-    elif k == 11
-      pl:bytes = g.pool
-      sp = (bytes_as_ptr pl) + off
-      es = __uf_trim_s sp 6 ln
-      ee = __uf_trim_e sp es ln
-      eo = if ee > es then (off + es) else (-1) end
-      __uf_term g 4 (-1) (-1) 0 0 eo (ee - es)
-      i += 1
-    elif k == 9
-      if brk_bb < 0; __uf_err g "break outside loop in fiber" 27; return 0; end
-      __uf_term g 1 brk_bb (-1) 0 0 (-1) 0
-      i += 1
-    elif k == 10
-      if cnt_bb < 0; __uf_err g "continue outside loop in fiber" 30; return 0; end
-      __uf_term g 1 cnt_bb (-1) 0 0 (-1) 0
-      i += 1
-    elif k == 2
-      end_i = sm[i]
-      while sk[end_i] != 8; end_i = sm[end_i]; end
-      if shy[i] == 0 && (in_sl == 0 || shc[i] == 0)
-        for j in i..(end_i + 1)
-          __uf_bb_push g g.cur_bb so[j] sl[j]
-        end
-        i = end_i + 1
-      else
-        join_bb = __uf_new_bb g 0 (-1) 0
-        cur_cl = i
-        while sk[cur_cl] != 8 && g.had_err == 0
-          nxt_cl = sm[cur_cl]
-          ck = sk[cur_cl]
-          if ck == 4
-            __uf_lower_range g (cur_cl + 1) nxt_cl brk_bb cnt_bb in_sl
-            if g.cur_term == 0; __uf_term g 1 join_bb (-1) 0 0 (-1) 0; end
-          else
-            kwl = if ck == 2 then 2 else 4 end
-            co_base = so[cur_cl]; cl_ln = sl[cur_cl]
-            pl:bytes = g.pool
-            cp = (bytes_as_ptr pl) + co_base
-            cs = __uf_trim_s cp kwl cl_ln
-            ce = __uf_trim_e cp cs cl_ln
-            then_bb = __uf_new_bb g 0 (-1) 0
-            else_bb = if sk[nxt_cl] == 8 then join_bb else (__uf_new_bb g 0 (-1) 0) end
-            __uf_term g 2 then_bb else_bb 0 0 (co_base + cs) (ce - cs)
-            g.cur_bb = then_bb; g.cur_term = 0
-            __uf_lower_range g (cur_cl + 1) nxt_cl brk_bb cnt_bb in_sl
-            if g.cur_term == 0; __uf_term g 1 join_bb (-1) 0 0 (-1) 0; end
-            if sk[nxt_cl] != 8; g.cur_bb = else_bb; g.cur_term = 0; end
-          end
-          cur_cl = nxt_cl
-        end
-        g.cur_bb = join_bb; g.cur_term = 0
-        i = end_i + 1
-      end
-    elif k == 5
-      end_i = sm[i]
-      if shy[i] == 0
-        for j in i..(end_i + 1)
-          __uf_bb_push g g.cur_bb so[j] sl[j]
-        end
-        i = end_i + 1
-      else
-        pl:bytes = g.pool
-        wp = (bytes_as_ptr pl) + off
-        cs = __uf_trim_s wp 5 ln
-        ce = __uf_trim_e wp cs ln
-        is_always = if (ce - cs) == 1 && (ptr_cast(u8, wp)[cs]) == '1' then 1 else 0 end
-        hdr_bb = __uf_new_bb g 0 (-1) 0
-        body_bb = __uf_new_bb g 0 (-1) 0
-        exit_bb = __uf_new_bb g 0 (-1) 0
-        __uf_term g 1 hdr_bb (-1) 0 0 (-1) 0
-        g.cur_bb = hdr_bb; g.cur_term = 0
-        if is_always != 0
-          __uf_term g 1 body_bb (-1) 0 0 (-1) 0
-        else
-          __uf_term g 2 body_bb exit_bb 0 0 (off + cs) (ce - cs)
-        end
-        g.cur_bb = body_bb; g.cur_term = 0
-        __uf_lower_range g (i + 1) end_i exit_bb hdr_bb 1
-        if g.cur_term == 0; __uf_term g 1 hdr_bb (-1) 0 0 (-1) 0; end
-        g.cur_bb = exit_bb; g.cur_term = 0
-        i = end_i + 1
-      end
-    elif k == 6
-      end_i = sm[i]
-      if shy[i] == 0
-        for j in i..(end_i + 1)
-          __uf_bb_push g g.cur_bb so[j] sl[j]
-        end
-        i = end_i + 1
-      else
-        fbuf = bytes_new ln
-        pl0:bytes = g.pool
-        bytes_push fbuf ((bytes_as_ptr pl0) + off) ln
-        fp = bytes_as_ptr fbuf
-        vs = __uf_trim_s fp 3 ln
-        ve = vs
-        while ve < ln && (__u_is_alnum (fp[ve])) != 0; ve += 1; end
-        in_p = __uf_trim_s fp ve ln
-        if in_p + 2 >= ln || (mem_eq (fp + in_p) "in" 2) == 0
-          __uf_err g "invalid for loop syntax in fiber" 32
-          return 0
-        end
-        rs = __uf_trim_s fp (in_p + 2) ln
-        dd = __uf_find_dotdot fp rs ln
-        if dd < 0
-          __uf_err g "for loop missing '..' in fiber" 30
-          return 0
-        end
-        ss = rs; se = __uf_trim_e fp rs dd
-        es = __uf_trim_s fp (dd + 2) ln; ee = __uf_trim_e fp es ln
-        __uf_intern_var g (fp + vs) (ve - vs) 0 0 0
-        ev_b = bytes_new 24
-        bytes_push ev_b "__ff_fend_" 10
-        bytes_push_i64 ev_b g.tmp_cnt
-        g.tmp_cnt = g.tmp_cnt + 1
-        __uf_intern_var g (bytes_as_ptr ev_b) ev_b.len 0 0 0
-        sb = bytes_new (ln + 32)
-        bytes_push sb (fp + vs) (ve - vs); bytes_push sb " = " 3; bytes_push sb (fp + ss) (se - ss)
-        o1 = __uf_pool_push g (bytes_as_ptr sb) sb.len
-        __uf_bb_push g g.cur_bb o1 sb.len
-        bytes_clear sb
-        bytes_push sb (bytes_as_ptr ev_b) ev_b.len; bytes_push sb " = " 3; bytes_push sb (fp + es) (ee - es)
-        o2 = __uf_pool_push g (bytes_as_ptr sb) sb.len
-        __uf_bb_push g g.cur_bb o2 sb.len
-        bytes_clear sb
-        bytes_push sb (fp + vs) (ve - vs); bytes_push sb " < " 3; bytes_push sb (bytes_as_ptr ev_b) ev_b.len
-        co_o = __uf_pool_push g (bytes_as_ptr sb) sb.len; co_l = sb.len
-        bytes_clear sb
-        bytes_push sb (fp + vs) (ve - vs); bytes_push sb " = " 3; bytes_push sb (fp + vs) (ve - vs); bytes_push sb " + 1" 4
-        inc_o = __uf_pool_push g (bytes_as_ptr sb) sb.len; inc_l = sb.len
-        hdr_bb = __uf_new_bb g 0 (-1) 0
-        body_bb = __uf_new_bb g 0 (-1) 0
-        step_bb = __uf_new_bb g 0 (-1) 0
-        exit_bb = __uf_new_bb g 0 (-1) 0
-        __uf_term g 1 hdr_bb (-1) 0 0 (-1) 0
-        g.cur_bb = hdr_bb; g.cur_term = 0
-        __uf_term g 2 body_bb exit_bb 0 0 co_o co_l
-        g.cur_bb = body_bb; g.cur_term = 0
-        __uf_lower_range g (i + 1) end_i exit_bb step_bb 1
-        if g.cur_term == 0; __uf_term g 1 step_bb (-1) 0 0 (-1) 0; end
-        g.cur_bb = step_bb; g.cur_term = 0
-        __uf_bb_push g step_bb inc_o inc_l
-        __uf_term g 1 hdr_bb (-1) 0 0 (-1) 0
-        g.cur_bb = exit_bb; g.cur_term = 0
-        i = end_i + 1
-      end
-    elif k == 7
-      end_i = sm[i]
-      for j in i..(end_i + 1)
-        __uf_bb_push g g.cur_bb so[j] sl[j]
-      end
-      i = end_i + 1
+    __u_emit_quad code 2 item a 0
+    if slots == 7; __u_emit_quad code 2 (item + 1) b 0; end
+    if yields == 1
+      __u_copy_ops w body back
+      at[(pc - w.st) >> 2] = code.len
+      at[(back - w.st) >> 2] = code.len
     else
-      __uf_bb_push g g.cur_bb off ln
-      i += 1
+      __u_emit_quad code 1 turn resumes.len 0
+      vec_push to_body (__u_emit_quad code 26 0 0 0)
+      vec_push resumes code.len
     end
+    __u_emit_quad code 1 dst 0 0
   end
+  for i in 0..jumps.len; j = jumps[i]; code[j + 2] = fat[(code[j + 2] - st) >> 2]; end
+  if yields > 1
+    for i in 0..to_body.len; code[to_body[i] + 2] = code.len; end
+    __u_copy_ops w body back
+    at[(pc - w.st) >> 2] = code.len
+    at[(back - w.st) >> 2] = code.len
+    for i in 0..(yields - 1)
+      __u_emit_quad code 1 tmp i 0
+      __u_emit_quad code 4 tmp turn tmp
+      __u_emit_quad code 27 tmp resumes[i] 0
+    end
+    __u_emit_quad code 26 0 resumes[yields - 1] 0
+  end
+  return after
+
+// Reports what is wrong with fiber f at its header.
+fn __u_err_fiber (c:__UComp, f, msg) effects(read,write,alloc)
+  c.cur_mod = vec_get c.fn_mod f
+  c.cur_line = vec_get c.fn_hdr_line f
+  em = bytes_new 128
+  bytes_push em "fiber `"
+  __u_append_fn_name c em f
+  bytes_push em "`"
+  bytes_push em msg (str_len msg)
+  __u_err_bytes c em
   return 0
 
-fn __uf_emit_done_ret (out:bytes, ep, el) effects(read,write,alloc)
-  bytes_push out "  __ff_ret = " 13
-  if el > 0
-    bytes_push out ep el
-  else
-    bytes_push_u8 out '0'
-  end
-  bytes_push out "\n  __ff_p[0] = -1\n  __ff_p[1] = 0\n  __ff_p[2] = __ff_ret\n  return 0\n"
+// Sets flag f of a list that grows as needed when flag g is set.
+fn __u_copy_flag (flags:vec, g, f) effects(read,write,alloc)
+  if g >= flags.len || flags[g] == 0; return 0; end
+  while flags.len <= f; vec_push flags 0; end
+  flags[f] = 1
   return 0
 
-fn __uf_emit_stmt_or_ret (out:bytes, sp, sl) effects(read,write,alloc)
-  if (__uf_kw_starts sp sl "return" 6) != 0 && (__uf_is_assign_after sp sl 6) == 0
-    es = __uf_trim_s sp 6 sl
-    ee = __uf_trim_e sp es sl
-    __uf_emit_done_ret out (sp + es) (ee - es)
-    return 0
-  end
-  bytes_push out "  " 2
-  bytes_push out sp sl
-  bytes_push_u8 out 10
-  return 0
-
-fn __uf_emit_bb (g:__UFiberCfg, out:bytes, cb, ob, o2n:i64[], live_in:i64[], nw, var_slot:i64[]) effects(read,write,alloc)
-  pl:bytes = g.pool
-  pp = bytes_as_ptr pl
-  vo:vec = g.var_off; vl:vec = g.var_len; vip:vec = g.var_is_p
-  byid:vec = g.bb_yid; bydo:vec = g.bb_ydst_o; bydl:vec = g.bb_ydst_l
-  bsh:vec = g.bs_head; bsn:vec = g.bs_next; bso:vec = g.bs_off; bsl:vec = g.bs_len
-  btk:vec = g.bb_tkind; bt1:vec = g.bb_t1; bt2:vec = g.bb_t2
-  byst:vec = g.bb_yst; btyid:vec = g.bb_tyid
-  beo:vec = g.bb_eo; bel:vec = g.bb_el
-  nv = g.var_cnt
-  if cb == 0
-    for v in 0..nv
-      if vip[v] != 0 && var_slot[v] >= 0
-        if (live_in[v >> 6] & (1 << (v & 63))) != 0
-          bytes_push out "  " 2
-          bytes_push out (pp + vo[v]) vl[v]
-          bytes_push out " = __ff_p[" 10
-          bytes_push_i64 out (5 + var_slot[v])
-          bytes_push out "]\n" 2
-        end
+// Replaces the loops over fibers in function f. state is 1 for the functions that this happens to
+// now and 2 for finished ones. Returns 0 after reporting an error.
+fn __u_expand_loops (c:__UComp, f, state:i64[]) effects(read,write,alloc)
+  if state[f] == 2; return 1; end
+  if state[f] == 1; return __u_err_fiber c f " loops over itself: keep the items still to visit in a vec instead"; end
+  code:vec = c.code
+  st = vec_get c.fn_pc f; en = vec_get c.fn_end_pc f
+  loops = 0
+  state[f] = 1
+  pc = st
+  while pc < en
+    if code[pc] == 100
+      loops += 1
+      g = code[pc + 2]
+      for i in 0..c.fiber_defer.len
+        if (vec_get c.fiber_defer i) == g; return __u_err_fiber c g " has a `defer` around a yield, so it cannot be used in `for` yet"; end
       end
+      if (__u_expand_loops c g state) == 0; return 0; end
     end
+    pc += 4
   end
-  if byid[ob] > 0
-    bw = cb * nw
-    for v in 0..nv
-      if var_slot[v] >= 0 && (live_in[bw + (v >> 6)] & (1 << (v & 63))) != 0
-        bytes_push out "  " 2
-        bytes_push out (pp + vo[v]) vl[v]
-        bytes_push out " = __ff_p[" 10
-        bytes_push_i64 out (5 + var_slot[v])
-        bytes_push out "]\n" 2
-      end
+  state[f] = 2
+  if loops == 0; return 1; end
+  w = alloc __UFiberCopy
+  w.c = c; w.st = st; w.next = vec_get c.fn_locals f
+  w.at = ptr_cast(i64, array i64 (((en - st) >> 2) + 1))
+  w.jumps = vec_new 32
+  new_st = code.len
+  __u_copy_ops w st en
+  jumps:vec = w.jumps; at: ptr i64 = w.at
+  for i in 0..jumps.len; j = jumps[i]; code[j + 2] = at[(code[j + 2] - st) >> 2]; end
+  // What is known about memory in a fiber holds for the function that contains its code.
+  pc = st
+  while pc < en
+    if code[pc] == 100
+      g = code[pc + 2]
+      __u_copy_flag c.fn_tbaa_unsafe g f
+      __u_copy_flag c.fn_tbaa_local g f
+      __u_copy_flag c.fn_tbaa_fstore g f
     end
-    bytes_push out "  __ff_p[3] = __ff_resume\n"
-    if bydl[ob] > 0
-      bytes_push out "  " 2
-      bytes_push out (pp + bydo[ob]) bydl[ob]
-      bytes_push out " = __ff_resume\n" 15
-    end
+    pc += 4
   end
-  cur = bsh[ob]
-  while cur >= 0
-    __uf_emit_stmt_or_ret out (pp + bso[cur]) bsl[cur]
-    cur = bsn[cur]
-  end
-  tk = btk[ob]
-  if tk == 1
-    bytes_push out "  __ff_st = " 12
-    bytes_push_i64 out o2n[bt1[ob]]
-    bytes_push_u8 out 10
-  elif tk == 2
-    bytes_push out "  if " 5
-    bytes_push out (pp + beo[ob]) bel[ob]
-    bytes_push out "\n    __ff_st = " 15
-    bytes_push_i64 out o2n[bt1[ob]]
-    bytes_push out "\n  else\n    __ff_st = " 22
-    bytes_push_i64 out o2n[bt2[ob]]
-    bytes_push out "\n  end\n" 7
-  elif tk == 3
-    res_cb = o2n[bt1[ob]]
-    rbw = res_cb * nw
-    bytes_push out "  __ff_out = " 13
-    if bel[ob] > 0
-      bytes_push out (pp + beo[ob]) bel[ob]
-    else
-      bytes_push_u8 out '0'
-    end
-    bytes_push_u8 out 10
-    for v in 0..nv
-      if var_slot[v] >= 0 && (live_in[rbw + (v >> 6)] & (1 << (v & 63))) != 0
-        bytes_push out "  __ff_p[" 9
-        bytes_push_i64 out (5 + var_slot[v])
-        bytes_push out "] = " 4
-        bytes_push out (pp + vo[v]) vl[v]
-        bytes_push_u8 out 10
-      end
-    end
-    bytes_push out "  __ff_p[0] = "
-    bytes_push_i64 out btyid[ob]
-    bytes_push out "\n  __ff_p[1] = "
-    bytes_push_i64 out byst[ob]
-    bytes_push out "\n  __ff_p[2] = __ff_out\n  return "
-    bytes_push_i64 out byst[ob]
-    bytes_push_u8 out 10
-  elif tk == 4
-    __uf_emit_done_ret out (if bel[ob] > 0 then (pp + beo[ob]) else 0 end) bel[ob]
-  else
-    __uf_emit_done_ret out 0 0
-  end
-  return 0
-
-fn __uf_emit_dispatch_bb (g:__UFiberCfg, out:bytes, lo, hi, n2o:i64[], o2n:i64[], live_in:i64[], nw, var_slot:i64[]) effects(read,write,alloc)
-  if lo == hi
-    __uf_emit_bb g out lo n2o[lo] o2n live_in nw var_slot
-    return 0
-  end
-  mid = (lo + hi) >> 1
-  bytes_push out "  if __ff_st <= " 16
-  bytes_push_i64 out mid
-  bytes_push_u8 out 10
-  __uf_emit_dispatch_bb g out lo mid n2o o2n live_in nw var_slot
-  bytes_push out "  else\n" 7
-  __uf_emit_dispatch_bb g out (mid + 1) hi n2o o2n live_in nw var_slot
-  bytes_push out "  end\n" 6
-  return 0
-
-fn __uf_emit_fiber (g:__UFiberCfg, fn_p, fn_l, fh_p, fh_l, kind_id, out:bytes, headers:vec) effects(read,write,alloc)
-  if (__uf_match_blocks g) == 0; return 0; end
-  entry_bb = __uf_new_bb g 0 (-1) 0
-  g.cur_bb = entry_bb
-  g.cur_term = 0
-  __uf_lower_range g 0 g.st_cnt (-1) (-1) 0
-  if g.had_err != 0; return 0; end
-  if g.cur_term == 0
-    __uf_term g 4 (-1) (-1) 0 0 (-1) 0
-  end
-  nb = g.bb_cnt
-  bsh:vec = g.bs_head; bsn:vec = g.bs_next; bso:vec = g.bs_off; bsl:vec = g.bs_len
-  dinfo = array i64 2
-  for b in 0..nb
-    cur = bsh[b]
-    while cur >= 0
-      pl_s:bytes = g.pool
-      __uf_scan_def g ((bytes_as_ptr pl_s) + bso[cur]) bsl[cur] dinfo
-      cur = bsn[cur]
-    end
-  end
-  byid:vec = g.bb_yid; bydo:vec = g.bb_ydst_o; bydl:vec = g.bb_ydst_l
-  btk:vec = g.bb_tkind; bt1:vec = g.bb_t1; bt2:vec = g.bb_t2
-  beo:vec = g.bb_eo; bel:vec = g.bb_el
-  o2n = array i64 nb
-  n2o = array i64 nb
-  o2n[0] = 0; n2o[0] = 0
-  for b in 1..nb
-    if byid[b] > 0
-      nid = byid[b]
-      o2n[b] = nid
-      n2o[nid] = b
-    end
-  end
-  nxt_b = g.yield_cnt + 1
-  for b in 1..nb
-    if byid[b] == 0
-      o2n[b] = nxt_b
-      n2o[nxt_b] = b
-      nxt_b += 1
-    end
-  end
-  nv = g.var_cnt
-  nw = if nv > 0 then ((nv + 63) >> 6) else 1 end
-  use_b = array i64 (nb * nw)
-  def_b = array i64 (nb * nw)
-  live_in = array i64 (nb * nw)
-  pl:bytes = g.pool
-  pp = bytes_as_ptr pl
-  vm = g.var_map
-  for cb in 0..nb
-    ob = n2o[cb]
-    bw = cb * nw
-    if bydl[ob] > 0
-      ydv = map_get_i64 vm (pp + bydo[ob]) bydl[ob] -1
-      if ydv >= 0
-        def_b[bw + (ydv >> 6)] = def_b[bw + (ydv >> 6)] | (1 << (ydv & 63))
-      end
-    end
-    ldepth = 0
-    cur = bsh[ob]
-    while cur >= 0
-      sp = pp + bso[cur]
-      sl = bsl[cur]
-      sk = __uf_classify_stmt sp sl
-      if sk == 2 || sk == 5 || sk == 6 || sk == 7
-        __uf_scan_uses g sp sl use_b def_b bw nw
-        ldepth += 1
-      elif sk == 8
-        if ldepth > 0; ldepth -= 1; end
-      elif sk == 3
-        __uf_scan_uses g sp sl use_b def_b bw nw
-      elif sk == 4
-      else
-        if ldepth == 0
-          dk = __uf_scan_def g sp sl dinfo
-          if dk == 1
-            rs = dinfo[1]
-            if rs < sl; __uf_scan_uses g (sp + rs) (sl - rs) use_b def_b bw nw; end
-            dv = dinfo[0]
-            if dv >= 0; def_b[bw + (dv >> 6)] = def_b[bw + (dv >> 6)] | (1 << (dv & 63)); end
-          elif dk == 2
-            __uf_scan_uses g sp sl use_b def_b bw nw
-            dv = dinfo[0]
-            if dv >= 0; def_b[bw + (dv >> 6)] = def_b[bw + (dv >> 6)] | (1 << (dv & 63)); end
-          else
-            __uf_scan_uses g sp sl use_b def_b bw nw
-          end
-        else
-          __uf_scan_uses g sp sl use_b def_b bw nw
-        end
-      end
-      cur = bsn[cur]
-    end
-    tk = btk[ob]
-    if (tk == 2 || tk == 3 || tk == 4) && bel[ob] > 0
-      __uf_scan_uses g (pp + beo[ob]) bel[ob] use_b def_b bw nw
-    end
-  end
-  changed = 1
-  while changed != 0
-    changed = 0
-    cb = nb - 1
-    while cb >= 0
-      ob = n2o[cb]
-      tk = btk[ob]
-      s1 = -1; s2 = -1
-      if tk == 1 || tk == 3
-        s1 = o2n[bt1[ob]]
-      elif tk == 2
-        s1 = o2n[bt1[ob]]
-        s2 = o2n[bt2[ob]]
-      end
-      bw = cb * nw
-      for w in 0..nw
-        lo_w = 0
-        if s1 >= 0; lo_w = lo_w | live_in[s1 * nw + w]; end
-        if s2 >= 0; lo_w = lo_w | live_in[s2 * nw + w]; end
-        li_w = use_b[bw + w] | (lo_w & (def_b[bw + w] ^ (-1)))
-        if li_w != live_in[bw + w]
-          live_in[bw + w] = li_w
-          changed = 1
-        end
-      end
-      cb -= 1
-    end
-  end
-  vo:vec = g.var_off; vl:vec = g.var_len; vto:vec = g.var_ty_o; vtl:vec = g.var_ty_l; vip:vec = g.var_is_p
-  vs_sz = if nv > 0 then nv else 1 end
-  var_slot = array i64 vs_sz
-  for v in 0..nv; var_slot[v] = -1; end
-  slot_cnt = 0
-  yc = g.yield_cnt
-  for v in 0..nv
-    need = 0
-    if vip[v] != 0 && (live_in[v >> 6] & (1 << (v & 63))) != 0; need = 1; end
-    for yk in 1..(yc + 1)
-      if (live_in[yk * nw + (v >> 6)] & (1 << (v & 63))) != 0; need = 1; break; end
-    end
-    if need != 0
-      var_slot[v] = slot_cnt
-      slot_cnt += 1
-    end
-  end
-  frame_bytes = ((40 + (slot_cnt << 3) + 15) >> 4) << 4
-  __uf_mark_header headers out g.owner
-  bytes_push out "fn __finit_" 11
-  bytes_push out fn_p fn_l
-  bytes_push_u8 out ' '
-  bytes_push out fh_p fh_l
-  bytes_push out " effects(write,alloc)"
-  bytes_push out "\n  __ff_frame = buf_alloc " 26
-  bytes_push_i64 out frame_bytes
-  bytes_push out "\n  __ff_p = ptr_cast(i64, __ff_frame)\n  __ff_p[0] = 0\n  __ff_p[1] = 1\n  __ff_p[2] = 0\n  __ff_p[3] = 0\n  __ff_p[4] = "
-  bytes_push_i64 out kind_id
-  bytes_push_u8 out 10
-  for v in 0..nv
-    if vip[v] != 0 && var_slot[v] >= 0
-      bytes_push out "  __ff_p[" 9
-      bytes_push_i64 out (5 + var_slot[v])
-      bytes_push out "] = " 4
-      bytes_push out (pp + vo[v]) vl[v]
-      bytes_push_u8 out 10
-    end
-  end
-  bytes_push out "  return __ff_frame\nend\n" 24
-  __uf_mark_header headers out g.owner
-  bytes_push out "fn __fstep_" 11
-  bytes_push out fn_p fn_l
-  bytes_push out " (__ff_frame, __ff_resume) "
-  ec:bytes = g.effect_clause
-  bytes_push out (bytes_as_ptr ec) ec.len
-  bytes_push out "\n  __ff_p = ptr_cast(i64, __ff_frame)\n  __ff_st = __ff_p[0]\n  if __ff_st < 0; return 0; end\n  if __ff_st > "
-  bytes_push_i64 out yc
-  bytes_push out "; return 0; end\n" 16
-  for v in 0..nv
-    bytes_push out "  " 2
-    bytes_push out (pp + vo[v]) vl[v]
-    if vtl[v] > 0
-      bytes_push_u8 out ':'
-      bytes_push out (pp + vto[v]) vtl[v]
-    end
-    bytes_push out " = 0\n" 5
-  end
-  if nb == 1
-    __uf_emit_bb g out 0 0 o2n live_in nw var_slot
-  else
-    bytes_push out "  while 1\n" 10
-    __uf_emit_dispatch_bb g out 0 (nb - 1) n2o o2n live_in nw var_slot
-    bytes_push out "  end\n  return 0\n" 17
-  end
-  bytes_push out "end\n" 4
+  vec_set c.fn_pc f new_st
+  vec_set c.fn_end_pc f code.len
+  vec_set c.fn_locals f w.next
   return 1
 
-fn __uf_emit_dispatch_fn (out:bytes, fn_buf:bytes, fno:vec, fnl:vec, lo, hi) effects(read,write,alloc)
-  if lo == hi
-    fnp = (bytes_as_ptr fn_buf) + fno[lo]
-    bytes_push out "  return __fstep_" 17
-    bytes_push out fnp fnl[lo]
-    bytes_push out " __ff_frame __ff_resume\n" 24
-    return 0
+// Emits frame[cell] = slot and slot = frame[cell]; t is a free slot.
+fn __u_emit_cell_set (code:vec, frame, t, cell, slot) effects(read,write,alloc)
+  __u_emit_quad code 1 t cell 0
+  return __u_emit_quad code 38 frame t slot
+
+fn __u_emit_cell_get (code:vec, frame, t, cell, slot) effects(read,write,alloc)
+  __u_emit_quad code 1 t cell 0
+  return __u_emit_quad code 37 slot frame t
+
+// Makes fiber f, the one with number kind, resumable. The frame holds, in 8 bytes each: the number of
+// the yield it stopped at (-1 when finished), status, item, value passed in, kind, and from cell 5
+// on the variables needed after a yield. Returns the function that makes the frame.
+fn __u_split_fiber (c:__UComp, f, kind) -> i64 effects(read,write,alloc)
+  code:vec = c.code
+  st = vec_get c.fn_pc f
+  n = ((vec_get c.fn_end_pc f) - st) >> 2
+  nl = vec_get c.fn_locals f
+  np = __u_fiber_params c f
+  words = (nl + 63) >> 6
+  live = __u_live_slots c st n nl
+  cell = array i64 (nl + 1)
+  cells = 5
+  for s in 0..np
+    if (live[s >> 6] & (1 << (s & 63))) != 0; cell[s] = cells; cells += 1; end
   end
-  mid = (lo + hi) >> 1
-  bytes_push out "  if __ff_kind <= " 18
-  bytes_push_i64 out mid
-  bytes_push_u8 out 10
-  __uf_emit_dispatch_fn out fn_buf fno fnl lo mid
-  bytes_push out "  else\n" 7
-  __uf_emit_dispatch_fn out fn_buf fno fnl (mid + 1) hi
-  bytes_push out "  end\n" 6
+  yields = 0
+  for i in 0..n
+    if code[st + (i << 2)] != 101; continue; end
+    yields += 1
+    sent = code[st + (i << 2) + 1]
+    for s in 0..nl
+      if cell[s] == 0 && s != sent && (live[(i + 1) * words + (s >> 6)] & (1 << (s & 63))) != 0; cell[s] = cells; cells += 1; end
+    end
+  end
+
+  // __finit_NAME: slots np = frame, np + 1 and np + 2 are free.
+  name = bytes_new 48
+  bytes_push name "__finit_"
+  bytes_push name ((bytes_as_ptr c.fn_names) + (vec_get c.fn_name_off f)) (vec_get c.fn_name_len f)
+  init = __u_new_fn c name np (vec_get c.fn_mod f) (vec_get c.fn_hdr_line f)
+  vec_set c.fn_param_off init (vec_get c.fn_param_off f)
+  vec_set c.effect_bounds init 8
+  vec_set c.fn_locals init (np + 3)
+  vec_set c.fn_pc init code.len
+  __u_emit_quad code 1 (np + 1) (((cells * 8 + 15) >> 4) << 4) 0
+  __u_emit_quad code 28 0 (np + 1) 0
+  __u_emit_quad code 45 np 37 1
+  for s in 0..np
+    if cell[s] != 0; __u_emit_cell_set code np (np + 1) cell[s] s; end
+  end
+  __u_emit_quad code 1 (np + 2) 0 0
+  __u_emit_cell_set code np (np + 1) 0 (np + 2)
+  __u_emit_cell_set code np (np + 1) 2 (np + 2)
+  __u_emit_cell_set code np (np + 1) 3 (np + 2)
+  __u_emit_quad code 1 (np + 2) 1 0
+  __u_emit_cell_set code np (np + 1) 1 (np + 2)
+  __u_emit_quad code 1 (np + 2) kind 0
+  __u_emit_cell_set code np (np + 1) 4 (np + 2)
+  __u_emit_quad code 30 np 0 0
+  vec_set c.fn_end_pc init code.len
+
+  // The step: slot 0 is the frame, 1 the value passed in, the fiber's slot s is s + 2.
+  t = nl + 2; u = nl + 3
+  start = code.len
+  __u_emit_cell_get code 0 t 0 u
+  first = __u_emit_quad code 27 u 0 0
+  goes = vec_new 8
+  for k in 1..(yields + 1)
+    __u_emit_quad code 1 t k 0
+    __u_emit_quad code 4 t u t
+    vec_push goes (__u_emit_quad code 27 t 0 0)
+  end
+  __u_emit_quad code 1 t 0 0
+  __u_emit_quad code 30 t 0 0
+  code[first + 2] = code.len
+  for s in 0..nl
+    if (live[s >> 6] & (1 << (s & 63))) == 0; continue; end
+    if s < np; __u_emit_cell_get code 0 t cell[s] (s + 2); else; __u_emit_quad code 1 (s + 2) 0 0; end
+  end
+  at = array i64 (n + 1)
+  jumps = vec_new 16
+  stop = 0
+  for i in 0..n
+    p = st + (i << 2)
+    op = code[p]; dst = code[p + 1]; a = code[p + 2]; b = code[p + 3]
+    at[i] = code.len
+    if op == 101 || op == 30
+      item = if op == 30 then dst else a end
+      status = if op == 30 then 0 else b & 7 end
+      if op == 101
+        stop += 1
+        for s in 0..nl
+          if s != dst && (live[(i + 1) * words + (s >> 6)] & (1 << (s & 63))) != 0; __u_emit_cell_set code 0 t cell[s] (s + 2); end
+        end
+      end
+      __u_emit_quad code 1 u (if op == 30 then -1 else stop end) 0
+      __u_emit_cell_set code 0 t 0 u
+      __u_emit_quad code 1 u status 0
+      __u_emit_cell_set code 0 t 1 u
+      __u_emit_cell_set code 0 t 2 (item + 2)
+      __u_emit_quad code 30 u 0 0
+      if op == 30; continue; end
+      code[goes[stop - 1] + 2] = code.len
+      __u_emit_cell_set code 0 t 3 1
+      for s in 0..nl
+        if s != dst && (live[(i + 1) * words + (s >> 6)] & (1 << (s & 63))) != 0; __u_emit_cell_get code 0 t cell[s] (s + 2); end
+      end
+      __u_emit_quad code 2 (dst + 2) 1 0
+      continue
+    end
+    slots = __u_slot_operands op
+    if (slots & 1) != 0 && dst >= 0; dst += 2; end
+    if (slots & 2) != 0 && a >= 0; a += 2; end
+    if (slots & 4) != 0 && b >= 0; b += 2; end
+    if op == 26 || op == 27; vec_push jumps code.len; end
+    __u_emit_quad code op dst a b
+  end
+  for i in 0..jumps.len; j = jumps[i]; code[j + 2] = at[(code[j + 2] - st) >> 2]; end
+  vec_set c.fn_pc f start
+  vec_set c.fn_end_pc f code.len
+  vec_set c.fn_locals f (nl + 4)
+  vec_set c.fn_arity f 2
+  kinds:vec = c.fn_param_kind
+  vec_set c.fn_param_off f kinds.len
+  for i in 0..2; vec_push c.fn_param_kind 0; vec_push c.fn_param_consume 0; vec_push c.fn_param_rng -1; end
+  vec_set c.fn_ret_kind f 0
+  vec_set c.fn_is_pure f 0
+  vec_set c.effect_bounds f ((((vec_get c.effect_bounds f) - 1) | 3) + 1)
+  return init
+
+// The function behind fiber_step: slot 0 is the frame, 1 the value passed in.
+fn __u_build_fiber_step (c:__UComp, started:vec) effects(read,write,alloc)
+  code:vec = c.code
+  vec_set c.effect_bounds c.fiber_step ((__u_use_effects c 29 c.fiber_step) + 1)
+  vec_set c.fn_pc c.fiber_step code.len
+  vec_set c.fn_locals c.fiber_step 4
+  none = __u_emit_quad code 27 0 0 0
+  __u_emit_cell_get code 0 3 4 2
+  goes = vec_new 8
+  for i in 0..started.len
+    __u_emit_quad code 1 3 i 0
+    __u_emit_quad code 4 3 2 3
+    vec_push goes (__u_emit_quad code 27 3 0 0)
+  end
+  code[none + 2] = code.len
+  __u_emit_quad code 1 3 0 0
+  __u_emit_quad code 30 3 0 0
+  for i in 0..started.len
+    code[goes[i] + 2] = code.len
+    __u_emit_quad code 28 0 0 0
+    __u_emit_quad code 28 1 1 0
+    __u_emit_quad code 29 3 started[i] 2
+    __u_emit_quad code 30 3 0 0
+  end
+  vec_set c.fn_end_pc c.fiber_step code.len
   return 0
 
-fn __uf_parse_params (g:__UFiberCfg, p, s, e) effects(read,write,alloc)
-  _p_u8 = ptr_cast(u8, p)
-  i = s
-  while i < e
-    j = i
-    bd = 0
-    while j < e
-      ch = _p_u8[j]
-      if ch == '['; bd += 1
-      elif ch == ']' && bd > 0; bd -= 1
-      elif ch == ',' && bd == 0; break
-      end
-      j += 1
-    end
-    ps = __uf_trim_s p i j
-    pe = __uf_trim_e p ps j
-    if pe > ps && (__u_is_alpha (_p_u8[ps])) != 0
-      pne = ps
-      while pne < pe && (__u_is_alnum (_p_u8[pne])) != 0; pne += 1; end
-      col = __uf_trim_s p pne pe
-      if col < pe && (_p_u8[col]) == ':'
-        ts = __uf_trim_s p (col + 1) pe
-        te = __uf_trim_e p ts pe
-        if te > ts && (__u_is_alpha (_p_u8[ts])) != 0
-          __uf_intern_var g (p + ps) (pne - ps) (p + ts) (te - ts) 1
-        else
-          __uf_intern_var g (p + ps) (pne - ps) 0 0 1
-        end
-      else
-        __uf_intern_var g (p + ps) (pne - ps) 0 0 1
-      end
-    end
-    i = j + 1
+// Replaces operations 100 and 101 in all functions. Fibers that nothing starts remain as empty
+// functions that nothing calls.
+fn __u_lower_fibers (c:__UComp) effects(read,write,alloc)
+  if c.fn_fiber.len == 0 || c.had_err != 0; return 0; end
+  code:vec = c.code
+  nf = c.fn_count
+  state = array i64 nf
+  for f in 0..nf
+    if (__u_expand_loops c f state) == 0; return 0; end
   end
+  inits = array i64 nf
+  started = vec_new 8
+  for f in 0..c.fn_fiber.len
+    how = vec_get c.fn_fiber f
+    if how == 1
+      vec_set c.fn_pc f code.len
+      if (vec_get c.fn_locals f) == 0; vec_set c.fn_locals f 1; end
+      __u_emit_quad code 1 0 0 0
+      __u_emit_quad code 30 0 0 0
+      vec_set c.fn_end_pc f code.len
+    elif how == 2
+      inits[f] = __u_split_fiber c f started.len
+      vec_push started f
+    end
+  end
+  if started.len > 0
+    pc = 0
+    while pc < code.len
+      if code[pc] == 29 && code[pc + 2] < nf && inits[code[pc + 2]] != 0; code[pc + 2] = inits[code[pc + 2]]; end
+      pc += 4
+    end
+  end
+  if c.fiber_step >= 0; __u_build_fiber_step c started; end
   return 0
-
-fn __uf_push_split_stmts (g:__UFiberCfg, p, l, depth_ref:i64[]) effects(read,write,alloc)
-  so:vec = g.st_off; sl:vec = g.st_len; sk:vec = g.st_kind
-  sm:vec = g.st_match; shy:vec = g.st_has_y; shc:vec = g.st_has_c
-  seg_s = 0
-  si = 0
-  in_sq = 0
-  in_dq = 0
-  while si <= l
-    is_sep = if si == l then 1 else 0 end
-    if is_sep == 0
-      ch = ptr_cast(u8, p)[si]
-      if in_sq != 0
-        if ch == '\\' && si + 1 < l; si += 2; continue; end
-        if ch == '\''; in_sq = 0; end
-      elif in_dq != 0
-        if ch == '\\' && si + 1 < l; si += 2; continue; end
-        if ch == '"'; in_dq = 0; end
-      else
-        if ch == '\''; in_sq = 1; end
-        if ch == '"'; in_dq = 1; end
-        if ch == ';'; is_sep = 1; end
-      end
-    end
-    if is_sep != 0
-      ts = __uf_trim_s p seg_s si
-      te = __uf_trim_e p ts si
-      if te > ts
-        tl = te - ts
-        tp = p + ts
-        d = depth_ref[0]
-        if d == 0 && tl == 3 && (mem_eq tp "end" 3) != 0
-          return 1
-        end
-        if tl > 4 && (__uf_kw_starts tp tl "else" 4) != 0
-          body = __uf_trim_s tp 4 tl
-          if (__uf_kw_starts (tp + body) (tl - body) "if" 2) != 0
-            cond = __uf_trim_s tp (body + 2) tl
-            if cond == tl
-              __uf_err g "else if expects a condition" 27
-              return 0
-            end
-            clause = bytes_new (tl + 1)
-            bytes_push clause "elif "
-            bytes_push clause (tp + cond) (tl - cond)
-            tp = bytes_as_ptr clause
-            tl = clause.len
-          else
-            __uf_push_split_stmts g tp 4 depth_ref
-            tp += body
-            tl -= body
-          end
-        end
-        k = __uf_classify_stmt tp tl
-        if k == 2 || k == 5 || k == 6 || k == 7
-          depth_ref[0] = d + 1
-        elif k == 8 && d > 0
-          depth_ref[0] = d - 1
-        end
-        off = __uf_pool_push g tp tl
-        vec_push so off
-        vec_push sl tl
-        vec_push sk k
-        vec_push sm (-1)
-        vec_push shy 0
-        vec_push shc 0
-        g.st_cnt = g.st_cnt + 1
-      end
-      seg_s = si + 1
-    end
-    si += 1
-  end
-  return 0
-
-fn __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf) effects(read,write,alloc)
-  return __uf_lower_scoped src_p src_l out err_buf (vec_new 8)
-
-fn __uf_lower_scoped (src_p, src_l, out:bytes, err_buf, headers:vec) effects(read,write,alloc)
-  scope = alloc __UComp
-  scope.cur_mod = 0
-  scope.err_buf = err_buf
-  scope.had_err = 0
-  scope.cur_line = 0
-  gen_buf = bytes_new 2048
-  f_names = bytes_new 256
-  f_no = vec_new 16
-  f_nl = vec_new 16
-  f_map = map_new
-  f_cnt = 0
-  in_fiber = 0
-  depth_ref = array i64 1
-  cur_g:__UFiberCfg = __uf_new err_buf
-  cur_fname = bytes_new 64
-  cur_fhdr = bytes_new 128
-
-  for_lines lp ll in src_p src_l
-    scope.cur_line += 1
-    mod_line = ll >= 7 && (mem_eq lp "#@mod " 6) != 0
-    eff_l = __uf_strip_comment lp ll
-    ts = __uf_trim_s lp 0 eff_l
-    te = __uf_trim_e lp ts eff_l
-    tl = te - ts
-    tp = lp + ts
-    if in_fiber != 0
-      if tl == 0 && mod_line == 0
-        continue
-      end
-      if mod_line != 0 || (depth_ref[0] == 0 && (__uf_is_top_kw tp tl) != 0)
-        if (__uf_emit_fiber cur_g (bytes_as_ptr cur_fname) cur_fname.len (bytes_as_ptr cur_fhdr) cur_fhdr.len (f_cnt - 1) gen_buf headers) == 0
-          return 0
-        end
-        in_fiber = 0
-        if tl == 3 && (mem_eq tp "end" 3) != 0
-          continue
-        end
-      else
-        closed = __uf_push_split_stmts cur_g tp tl depth_ref
-        if closed != 0
-          if (__uf_emit_fiber cur_g (bytes_as_ptr cur_fname) cur_fname.len (bytes_as_ptr cur_fhdr) cur_fhdr.len (f_cnt - 1) gen_buf headers) == 0
-            return 0
-          end
-          in_fiber = 0
-        end
-        continue
-      end
-    end
-    if mod_line != 0; __u_parse_mod_directive scope lp ll 0 0; end
-    if tl >= 9 && (__uf_kw_starts tp tl "fiber" 5) != 0 && (__uf_is_assign_after tp tl 5) == 0
-      ns = __uf_trim_s tp 5 tl
-      ne = ns
-      while ne < tl && (__u_is_alnum (ptr_cast(u8, tp)[ne])) != 0; ne += 1; end
-      lpi = __uf_trim_s tp ne tl
-      if ne > ns && lpi < tl && (ptr_cast(u8, tp)[lpi]) == '('
-        rpi = lpi + 1
-        f_pd = 1
-        while rpi < tl && f_pd > 0
-          f_ch = ptr_cast(u8, tp)[rpi]
-          if f_ch == '('; f_pd += 1
-          elif f_ch == ')'; f_pd -= 1
-          end
-          if f_pd > 0; rpi += 1; end
-        end
-        if rpi >= tl || f_pd != 0
-          eb:bytes = err_buf
-          bytes_clear eb
-          bytes_push eb "fiber lower error: unclosed '(' in fiber header" 47
-          return 0
-        end
-        if (map_has f_map (tp + ns) (ne - ns)) != 0
-          eb:bytes = err_buf
-          bytes_clear eb
-          bytes_push eb "fiber lower error: duplicate fiber definition" 45
-          return 0
-        end
-        map_set_i64 f_map (tp + ns) (ne - ns) f_cnt
-        vec_push f_no f_names.len
-        bytes_push f_names (tp + ns) (ne - ns)
-        vec_push f_nl (ne - ns)
-        f_cnt += 1
-        cur_g = __uf_new err_buf
-        cur_g.owner = scope.cur_mod
-        // Read `effects(...)` from the header now: Pass 1b resolves built-in and declared names.
-        f_semi = __u_find_semi tp tl
-        f_hdr_l = __uf_trim_e tp 0 f_semi
-        es = __uf_trim_s tp (rpi + 1) f_hdr_l
-        has_cmt_eff = if f_semi == tl then (__u_has_comment_effect lp ll) else -1 end
-        ec_f:bytes = cur_g.effect_clause
-        bytes_clear ec_f
-        if es < f_hdr_l
-          if has_cmt_eff >= 0
-            bytes_clear err_buf
-            bytes_push err_buf "duplicate effect declaration on fiber "
-            bytes_push err_buf (tp + ns) (ne - ns)
-            return 0
-          end
-          if f_hdr_l - es < 7 || (mem_eq (tp + es) "effects" 7) == 0
-            bytes_clear err_buf
-            bytes_push err_buf "invalid effects(...) declaration on fiber "
-            bytes_push err_buf (tp + ns) (ne - ns)
-            return 0
-          end
-          bytes_push ec_f (tp + es) (f_hdr_l - es)
-        elif has_cmt_eff >= 0
-          bytes_push ec_f (lp + eff_l) (ll - eff_l)
-        else
-          bytes_clear err_buf
-          bytes_push err_buf "missing effects(...) declaration on fiber "
-          bytes_push err_buf (tp + ns) (ne - ns)
-          return 0
-        end
-        bytes_clear cur_fname
-        bytes_push cur_fname (tp + ns) (ne - ns)
-        bytes_clear cur_fhdr
-        bytes_push cur_fhdr (tp + lpi) (rpi - lpi + 1)
-        __uf_parse_params cur_g tp (lpi + 1) rpi
-        depth_ref[0] = 0
-        in_fiber = 1
-        if f_semi < tl
-          if (__uf_push_split_stmts cur_g (tp + f_semi + 1) (tl - f_semi - 1) depth_ref) != 0
-            if (__uf_emit_fiber cur_g (bytes_as_ptr cur_fname) cur_fname.len (bytes_as_ptr cur_fhdr) cur_fhdr.len (f_cnt - 1) gen_buf headers) == 0
-              return 0
-            end
-            in_fiber = 0
-          end
-        end
-        continue
-      end
-    end
-    bytes_push out lp ll
-    bytes_push_u8 out 10
-  end
-
-  if in_fiber != 0 && (__uf_emit_fiber cur_g (bytes_as_ptr cur_fname) cur_fname.len (bytes_as_ptr cur_fhdr) cur_fhdr.len (f_cnt - 1) gen_buf headers) == 0
-    return 0
-  end
-
-  if f_cnt == 0
-    return 2
-  end
-
-  bytes_push_u8 out 10
-  for idx in 0..headers.len
-    h:__UFiberHeader = headers[idx]
-    h.offset += out.len
-  end
-  bytes_push out (bytes_as_ptr gen_buf) gen_buf.len
-  bytes_push out "fn __fiber_dispatch (__ff_frame, __ff_resume) effects(read,write,alloc,io,state,trap)\n  if __ff_frame == 0; return 0; end\n  __ff_kind = ptr_cast(i64, __ff_frame)[4]\n  if __ff_kind < 0 || __ff_kind >= "
-  bytes_push_i64 out f_cnt
-  bytes_push out "; return 0; end\n" 16
-  __uf_emit_dispatch_fn out f_names f_no f_nl 0 (f_cnt - 1)
-  bytes_push out "  return 0\nend\n" 15
-  return 1
 
 fn __u_finish_observed_tx (c:__UComp, stop) effects(read,write,alloc)
   status = c.tx_status
@@ -18576,7 +17811,7 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   __u_defer_reset c
   __u_lin_reset c
   val_k = __u_eff_kind c.val_k c.val_sid
-  if is_test != 0 || (c.in_main != 0 && (c.stmt_val == 0 || (__u_is_float_kind val_k) != 0 || (__u_is_object_kind val_k) != 0))
+  if is_test != 0 || c.in_fiber != 0 || (c.in_main != 0 && (c.stmt_val == 0 || (__u_is_float_kind val_k) != 0 || (__u_is_object_kind val_k) != 0))
     slot = __u_alloc_tmp c
     __u_emit c 1 slot 0 0
   else
@@ -19348,11 +18583,37 @@ fn __u_find_effects_tok (c:__UComp, rp) effects(read)
   end
   return c.tcnt
 
+// Where the comment that ends a line starts, or the length of the line.
+fn __u_comment_start (p, l) effects(read)
+  _p_u8 = ptr_cast(u8, p)
+  i = 0
+  in_sq = 0
+  in_dq = 0
+  while i < l
+    ch = _p_u8[i]
+    if in_sq != 0
+      if ch == '\\' && i + 1 < l; i += 2; continue; end
+      if ch == '\''; in_sq = 0; end
+    elif in_dq != 0
+      if ch == '\\' && i + 1 < l; i += 2; continue; end
+      if ch == '"'; in_dq = 0; end
+    else
+      if ch == '\''; in_sq = 1; end
+      if ch == '"'; in_dq = 1; end
+      if ch == '/' && i + 1 < l && (_p_u8[i + 1]) == '/'
+        return i
+      end
+    end
+    i += 1
+  end
+  return l
+
 fn __u_has_comment_effect (lp, ll) effects(read)
-  pos = __uf_strip_comment lp ll
+  pos = __u_comment_start lp ll
   if pos == ll; return -1; end
   if (ptr_cast(u8, lp)[pos]) == '/'; pos += 1; end
-  pos = __uf_trim_s lp (pos + 1) ll
+  pos += 1
+  while pos < ll && ((ptr_cast(u8, lp)[pos]) == ' ' || (ptr_cast(u8, lp)[pos]) == '\t' || (ptr_cast(u8, lp)[pos]) == '\r'); pos += 1; end
   if ll - pos < 7 || (mem_eq (lp + pos) "@effect" 7) == 0; return -1; end
   return pos
 
@@ -19568,6 +18829,7 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
   c_val = array i64 (if nl > 0 then nl else 1 end)
   bb_gen = 1
   total = 0
+  has_fibers = c.fn_fiber.len
   c.eff_need = 0
   pc = st
   while pc < en
@@ -19591,9 +18853,9 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
       else
         need = 32
       end
-    elif op == 29 || (op == 60 && b == 0)
+    elif op == 29 || op == 100 || (op == 60 && b == 0)
       callee = a
-      need = (bounds[a] - 1) | (if op == 60 then 8 else 0 end)
+      need = (if has_fibers != 0 then (__u_use_effects c op a) else bounds[a] - 1 end) | (if op == 60 then 8 else 0 end)
     elif op == 60 && b == 1
       if ((bounds[a] - 1) | 7) != 7
         msg = __u_effect_msg c f
@@ -19604,8 +18866,13 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
         __u_err_bytes c msg
         return total
       end
-    elif (op > 30 || op < 0) && op != 60
+    elif (op > 30 || op < 0) && op != 60 && op != 101
       need = __u_op_effects op a
+    end
+    if op == 60 && (__u_is_fiber c a) != 0
+      c.cur_mod = mods[f]; c.cur_line = lines[f]
+      __u_err c "a fiber runs only in `for x in f(..)` or after fiber_new" 56
+      return total
     end
     if (need & allowed) != need && c.eff_need == 0
       c.eff_need = need
@@ -19741,6 +19008,7 @@ fn __u_err_ct_call (c:__UComp, f) effects(read,write,alloc)
   ends:vec = c.fn_end_pc
   code:vec = c.code
   seen = array i64 c.fn_count
+  loops = 0
   todo = vec_new 8
   vec_push todo f
   while todo.len > 0
@@ -19759,8 +19027,22 @@ fn __u_err_ct_call (c:__UComp, f) effects(read,write,alloc)
     if c.had_err != 0; return 1; end
     pc = starts[g]
     while pc < ends[g]
-      if code[pc] == 29; vec_push todo code[pc + 2]; end
+      if code[pc] == 29 || code[pc] == 100; vec_push todo code[pc + 2]; end
+      if code[pc] == 100; loops = 1; end
       pc += 4
+    end
+  end
+  if loops != 0
+    // The new versions go to the end of the code, where a function may be in the making.
+    done = 0
+    for g in 0..c.fn_count; done = max done ends[g]; end
+    if code.len > done
+      __u_err c "only a constant can call a function that loops over a fiber at compile time" 75
+      return 1
+    end
+    state = array i64 c.fn_count
+    for g in 0..c.fn_count
+      if seen[g] != 0 && (__u_expand_loops c g state) == 0; return 1; end
     end
   end
   c.ct_ok_fn = f + 1
@@ -19779,7 +19061,7 @@ fn __u_find_writers (c:__UComp, status) effects(read,write,alloc)
       while writes[f] == 0 && pc < ends[f]
         op = code[pc]
         if op == 32 && code[pc + 1] != status; writes[f] = 1
-        elif op == 29 && code[pc + 2] >= 0 && code[pc + 2] < nf && writes[code[pc + 2]] != 0; writes[f] = 1
+        elif (op == 29 || op == 100) && code[pc + 2] >= 0 && code[pc + 2] < nf && writes[code[pc + 2]] != 0; writes[f] = 1
         end
         if writes[f] != 0; again = 1; end
         pc += 4
@@ -19808,7 +19090,7 @@ fn __u_check_tx_guards (c:__UComp, status) effects(read,write,alloc)
         op = code[pc]
         if op == 32 && code[pc + 1] != status
           vec_push todo (pc + 4)
-        elif op == 29 && code[pc + 2] >= 0 && code[pc + 2] < c.fn_count && writes[code[pc + 2]] != 0
+        elif (op == 29 || op == 100) && code[pc + 2] >= 0 && code[pc + 2] < c.fn_count && writes[code[pc + 2]] != 0
           from = pc + 4
           for k in 0..((gend - gi) >> 2)
             if pc >= g[gi + k * 4 + 1] && pc < g[gi + k * 4 + 2]; from = g[gi + k * 4 + 2]; end
@@ -19880,26 +19162,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) -> __UComp effec
   return __u_compile_mode_ex src_p src_l err_buf status_p status_l 0
 
 fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) -> __UComp effects(read,write,alloc,trap)
-  fib_src = 0
-  fiber_headers = vec_new 8
-  next_header = 0
   rt_flags = __u_src_scan_rt_flags src_p src_l
-  if (rt_flags & 1) != 0
-    fib_src = bytes_new (src_l + 4096)
-    f_res = __uf_lower_scoped src_p src_l fib_src err_buf fiber_headers
-    if f_res == 0
-      c_ferr = alloc __UComp
-      c_ferr.had_err = 1
-      c_ferr.model_only = 0
-      c_ferr.err_buf = err_buf
-      return c_ferr
-    end
-    if f_res == 1
-      src_p = bytes_as_ptr fib_src
-      src_l = fib_src.len
-      rt_flags = __u_src_scan_rt_flags src_p src_l
-    end
-  end
   aug_src = 0
   need_re = if (rt_flags & 2) == 0 && (rt_flags & 4) != 0 then 1 else 0 end
   need_z = if (rt_flags & 8) == 0 && (rt_flags & 16) != 0 then 1 else 0 end
@@ -20009,6 +19272,10 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.mod_key_tmp = bytes_new 64
   c.fn_mod = vec_new 32
   c.fn_is_pure = vec_new 32
+  c.fn_fiber = vec_new 8
+  c.fiber_defer = vec_new 8
+  c.fiber_step = -1
+  c.fiber_fid = -1
   c.cf_fj_pc = vec_new 16
   c.cf_fj_dep = vec_new 16
   c.struct_names = bytes_new 256
@@ -21117,7 +20384,8 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       __u_err c "deprecated `io` function keyword was removed; use `fn`" 54
       return c
     end
-    if (__u_tok_eq c 0 "fn" 2) != 0 && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
+    is_fiber_p1 = __u_tok_eq c 0 "fiber" 5
+    if ((__u_tok_eq c 0 "fn" 2) != 0 || is_fiber_p1 != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
       arity = __u_parse_fn_hdr c 0
       if c.had_err != 0 || arity < 0; return c; end
       fnp = __u_tok_ptr c 1
@@ -21140,15 +20408,11 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       if rec_a_fn != 0; c.reclaim_attr_count = c.reclaim_attr_count + 1; end
       __u_sym_set c c.fn_map fnp fnl fid
       fm_f:vec = c.fn_mod; fip_f:vec = c.fn_is_pure; fik_f:vec = c.fn_is_kernel; fisr_f:vec = c.fn_isr_vec; frec_f:vec = c.fn_reclaim_attr
-      body_mod = c.cur_mod
-      if next_header < fiber_headers.len
-        fh:__UFiberHeader = fiber_headers[next_header]
-        if fh.offset == lp - src_p
-          body_mod = fh.owner
-          next_header += 1
-        end
+      if is_fiber_p1 != 0
+        while c.fn_fiber.len < fid; vec_push c.fn_fiber 0; end
+        vec_push c.fn_fiber 1
       end
-      vec_push fm_f body_mod; vec_push fip_f 0; vec_push fik_f is_kfn_p1; vec_push fisr_f isr_v_fn; vec_push frec_f rec_a_fn
+      vec_push fm_f c.cur_mod; vec_push fip_f 0; vec_push fik_f is_kfn_p1; vec_push fisr_f isr_v_fn; vec_push frec_f rec_a_fn
       fb:bytes = c.fn_names
       fo:vec = c.fn_name_off
       fl:vec = c.fn_name_len
@@ -21234,21 +20498,12 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   fhln_1b:vec = c.fn_hdr_line
   fpo_1b:vec = c.fn_param_off
   fpk_1b:vec = c.fn_param_kind
-  if next_header != fiber_headers.len
-    __u_err c "missing lowered fiber header" 28
-    return c
-  end
   fm_1b:vec = c.fn_mod
   fip_1b:vec = c.fn_is_pure
   _lim_f1b = c.fn_count
   declared = vec_new (_lim_f1b + 1)
   for i in 0.._lim_f1b; vec_push declared 0; end
   c.effect_bounds = declared
-  fn_b_1b:bytes = c.fn_names
-  fno_1b:vec = c.fn_name_off
-  fnl_1b:vec = c.fn_name_len
-  dispatch_fid = -1
-  fiber_union = 0
   for f1b in 0.._lim_f1b
     hl1b = fhl_1b[f1b]
     if hl1b > 0
@@ -21262,13 +20517,6 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       is_tx_1b = __u_tok_eq c 0 "tx" 2
       // __u_check_effects reports a missing clause, when it knows what the body needs.
       declared[f1b] = if bound >= 0 then bound + 1 elif is_tx_1b != 0 then -17 else -1 end
-      fnp_1b = (bytes_as_ptr fn_b_1b) + fno_1b[f1b]
-      fnl_1b_i = fnl_1b[f1b]
-      if fnl_1b_i > 8 && (mem_eq fnp_1b "__fstep_" 8) != 0
-        if bound > 0; fiber_union |= bound; end
-      elif fnl_1b_i == 16 && (mem_eq fnp_1b "__fiber_dispatch" 16) != 0
-        dispatch_fid = f1b
-      end
       if is_tx_1b != 0 && (bound & 16) == 0
         c.eff_need = 16
         c.eff_callee = -1
@@ -21289,16 +20537,13 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       end
       if bound == 0 && is_tx_1b == 0 && (f1b >= fik_1b.len || fik_1b[f1b] == 0)
         fip_1b[f1b] = 1
-        __u_sym_set c c.pure_fn_map (__u_tok_ptr c 1) (__u_tok_len c 1) f1b
+        if (__u_is_fiber c f1b) == 0; __u_sym_set c c.pure_fn_map (__u_tok_ptr c 1) (__u_tok_len c 1) f1b; end
       end
       __u_parse_fn_sig c f1b
       if c.had_err != 0; return c; end
     else
       fpo_1b[f1b] = fpk_1b.len
     end
-  end
-  if dispatch_fid >= 0
-    declared[dispatch_fid] = (63 | fiber_union) + 1
   end
   c.cur_mod = 0
 
@@ -21615,6 +20860,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       c.expected_kind = 0
       c.cur_fn_bound = 63
       c.cur_fn_id = -1
+      c.in_fiber = 0
       c.next_slot = 0
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = cv.len
@@ -21634,7 +20880,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
         cur_fn = -1
       end
       continue
-    elif ((__u_tok_eq c 0 "kernel" 6) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "fn" 2) != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_kind c 3) == 3) || (((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3)
+    elif ((__u_tok_eq c 0 "kernel" 6) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "fn" 2) != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_kind c 3) == 3) || (((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0 || (__u_tok_eq c 0 "fiber" 5) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3)
       if (__u_tok_eq c 0 "kernel" 6) != 0
         k_off2 = 0
         while k_off2 < ll && ((ptr_cast(u8, lp)[k_off2]) == 32 || (ptr_cast(u8, lp)[k_off2]) == 9); k_off2 += 1; end
@@ -21695,6 +20941,8 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       __u_lin_reset c
       frk_p2:vec = c.fn_ret_kind
       c.cur_fn_ret_kind = frk_p2[cur_fn]
+      c.in_fiber = if (__u_is_fiber c cur_fn) != 0 then 1 else 0 end
+      if c.in_fiber != 0; c.item_kind = c.cur_fn_ret_kind; c.cur_fn_ret_kind = 0; end
       c.expected_kind = 0
       c.in_main = if cur_fn == main_fid_p2 then 1 else 0 end
       c.stmt_val = 0
@@ -21706,7 +20954,8 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       c.cur_fn_id = cur_fn
       ar = __u_parse_fn_hdr c 1
       if c.had_err != 0; return c; end
-      c.next_slot = ar
+      ar_len = ar
+      c.next_slot = if c.in_fiber != 0 then (__u_fiber_params c cur_fn) else ar end
       vec_trunc c.num_lits 0
       vec_trunc c.arm_slot 0
       vec_trunc c.shut_slot 0
@@ -21724,6 +20973,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       for pi_p2 in 0..ar
         pk_p2 = fpk_1b[poff_p2 + pi_p2]
         if pk_p2 != 0; __u_set_note c pi_p2 1; end
+        if pk_p2 == 19 && c.in_fiber != 0; ar_len += 1; __u_set_slot_len c pi_p2 (ar_len - 1); end
         if (__u_is_narrow_int_kind pk_p2) != 0
           __u_set_slot_narrow c pi_p2 pk_p2
           pn_s = __u_emit_narrow c pi_p2 pk_p2
@@ -21924,6 +21174,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
 
   __u_check_effects c
   __u_check_tx_guards c observed
+  __u_lower_fibers c
   c.tx_status = observed
   return c
 
