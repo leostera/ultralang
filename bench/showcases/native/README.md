@@ -21,6 +21,30 @@ With the site served locally and a WebGPU-capable Chrome plus Playwright install
 ORIGIN=http://127.0.0.1:8000 ARENA_STILLS="$project/browser" node bench/showcases/arena.mjs
 ```
 
+## Measure GPU time and compare images
+
+The [timing harness](../arena-timing.mjs) uses hardware WebGPU timestamps and real game assets. The [image comparison](../arena-compare.mjs) reads both 4K canvases after the display pass. Install Playwright and Chrome. Set `CHROME` to the executable and `PLAYWRIGHT_MODULE` to the Playwright package path if they are outside the default installation. Neither tool needs a running server. Use `ORIGIN` to fetch candidate assets from a deployment.
+
+```sh
+ref=$(mktemp -d)
+revision=b7487b7014d28ab47a44a2464f612788aaa05b2f
+base=sites/ultra.leostera.dev
+mkdir "$ref/arena"
+for asset in assets/arena-gpu.js assets/arena/{ultravesper,ashfall,display}.wgsl wasm/examples/{ultravesper,ashfall-3d}.wasm; do
+  dest=${asset#assets/}
+  git show "$revision:$base/$asset" > "$ref/${dest#wasm/examples/}"
+done
+
+BASELINE_DIR="$ref" REPEATS=2 node bench/showcases/arena-timing.mjs > before.json
+REPEATS=2 node bench/showcases/arena-timing.mjs > after.json
+SPLIT=1 node bench/showcases/arena-timing.mjs ultravesper > passes.json
+BASELINE_DIR="$ref" node bench/showcases/arena-compare.mjs > images.json
+```
+
+Run benchmarks sequentially on an idle GPU. Timing excludes 30 warm-up frames per game, then records 300 frames per repeat. Read `statsNs.total` for compute start through display pass end, excluding presentation. Splitting dispatches changes scheduling. Use that mode only to locate expensive passes.
+
+The image check defaults to exact equality and keeps its JSON on failure. It compares both the replay and an input sequence. Inspect differing frames before setting per-frame limits with `MAX_PIXELS` and `MAX_DELTA` (largest 8-bit channel difference). Use `FRAMES` to sample fewer frames and a game slug to select one encounter. See [RFD 0055](../../../docs/rfds/RFD0055-gpu-work.md).
+
 ## Build
 
 Run from the repository root. Set `ULTRAC` and `RUN_NATIVE` to the absolute paths of the [verified compiler and execution launchers](../../../tools/ultraboot/ci/README.md). Set `TMPDIR` to their writable scratch directory. Use fresh output paths.

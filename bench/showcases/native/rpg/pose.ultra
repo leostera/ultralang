@@ -1,9 +1,82 @@
+use UltraEngine/render/lighting/tiles
+
+// Four 8-bit lanes, one per brazier. Slots 0..6 are enemies. The hero is
+// tested directly. traceRig only consumes the low 512/32 bits of each
+// active word. Split the four lanes across the spare high halves of
+// summaries 0 and 1, sharing the existing clear and atomic bin writes.
+const ASH_ENEMY_SLOTS = 7
+const ASH_LAMP_BITS = 8
+const ASH_SHADOW_SHIFT = 16
+
+fn ashfall_shadow_tiles (out:bytes, web) effects(alloc)
+  bytes_push out "#if UE_SAMPLES == 1\n"
+  bytes_push out "constant uint bitsPerLamp="
+  bytes_push_i64 out ASH_LAMP_BITS
+  bytes_push out "u, shadowShift="
+  bytes_push_i64 out ASH_SHADOW_SHIFT
+  bytes_push out "u, shadowHigh=0xffff0000u;\n"
+  shadow_tile_source out
+  if web
+    bytes_push out "void shadowBins(Inputs p,uint id){\n"
+  else
+    bytes_push out "inline void shadowBins(constant int *p,device Stream *data,uint id){\n"
+  end
+  bytes_push out "    int count=clamp(p[18],0,enemySlots);\n"
+  bytes_push out "    if(count==0)return;\n"
+  bytes_push out "    uint cols=tileStride(p),rows=(uint(p[1])+binSide-1u)/binSide;\n"
+  bytes_push out "    float2 resolution=float2(p[0],p[1]);\n"
+  bytes_push out "    ChapelCamera camera=chapel_camera(p);\n"
+  bytes_push out "    // World-space half diagonal covers pixel jitter. Pad for float rounding.\n"
+  bytes_push out "    float2 span=(.5*float(binSide))/resolution;\n"
+  bytes_push out "    float extent=camera.zoom*length(span*float2(1.,.5625/camera.v.z))+.005;\n"
+  bytes_push out "    for(uint tile=id;tile<cols*rows;tile+=rigSlots*shapeSlots){\n"
+  bytes_push out "        float2 center=(float2(tile%cols,tile/cols)+.5)*float(binSide);\n"
+  bytes_push out "        float2 q=chapel_ground(camera,center/resolution-.5);\n"
+  bytes_push out "        uint masks=0u;\n"
+  bytes_push out "        for(int k=0;k<count;k++){\n"
+  bytes_push out "            int j=24+8*k;\n"
+  bytes_push out "            if(p[j+2]<=0)continue;\n"
+  bytes_push out "            float2 caster=float2(p[j],p[j+1])*.01;\n"
+  bytes_push out "            // Outer smoothstep edge of occlude: 1.33*r*(1+.6*t)+.42*t.\n"
+  bytes_push out "            float baseRadius=1.33*(p[j+4]==1?.213:.342);\n"
+  bytes_push out "            for(uint i=0u;i<4u;i++){\n"
+  bytes_push out "                if(ueShadowTile(q-caster,caster-lampRoots[i],extent,baseRadius,.6*baseRadius+.42,.002))\n"
+  bytes_push out "                    masks|=1u<<(bitsPerLamp*i+uint(k));\n"
+  bytes_push out "            }\n"
+  bytes_push out "        }\n"
+  if web
+    bytes_push out "        uint base=tile*rigSlots*(wordSlots+1u);\n"
+    bytes_push out "        bins[base].or(masks<<shadowShift);\n"
+    bytes_push out "        bins[base+wordSlots+1u].or(masks&shadowHigh);\n"
+    bytes_push out "    }\n"
+    bytes_push out "}\n"
+    bytes_push out "inline uint shadowCasters(uint tile){\n"
+    bytes_push out "    uint base=tile*rigSlots*(wordSlots+1u);\n"
+    bytes_push out "    return (bins[base].load()>>shadowShift)|(bins[base+wordSlots+1u].load()&shadowHigh);\n"
+  else
+    bytes_push out "        device Bin *b=tileBins(data)+tile*rigSlots;\n"
+    bytes_push out "        atomic_fetch_or_explicit(&b[0].active,masks<<shadowShift,memory_order_relaxed);\n"
+    bytes_push out "        atomic_fetch_or_explicit(&b[1].active,masks&shadowHigh,memory_order_relaxed);\n"
+    bytes_push out "    }\n"
+    bytes_push out "}\n"
+    bytes_push out "inline uint shadowCasters(uint tile,device uint *extra){\n"
+    bytes_push out "    device Bin *b=tileBins((device Stream*)extra)+tile*rigSlots;\n"
+    bytes_push out "    return (atomic_load_explicit(&b[0].active,memory_order_relaxed)>>shadowShift)\n"
+    bytes_push out "         | (atomic_load_explicit(&b[1].active,memory_order_relaxed)&shadowHigh);\n"
+  end
+  bytes_push out "}\n"
+  bytes_push out "#endif\n"
+end
+
 fn ashfall_pose (out:bytes) effects(alloc)
   ashfall_pose_source out 0
 
 fn ashfall_pose_source (out:bytes, web) effects(alloc)
   bytes_push out "// Orthographic world-space rays allow a conservative screen bounding\n"
   bytes_push out "// rectangle for each exact tapered segment, triangle or armour plate.\n"
+  bytes_push out "constant int enemySlots="
+  bytes_push_i64 out ASH_ENEMY_SLOTS
+  bytes_push out ";\n"
   bytes_push out "constant float2 lampRoots[]={float2(4,4),float2(8,4),float2(4,9),float2(8,9)};\n"
   if web
     bytes_push out "inline uint tileStride(Inputs p){return (p[0]+binSide-1)/binSide;}\n"
@@ -56,7 +129,8 @@ fn ashfall_pose_source (out:bytes, web) effects(alloc)
   else
     bytes_push out "kernel void ash_pose(constant int *p [[buffer(0)]],device Stream *data [[buffer(5)]],uint i [[thread_position_in_grid]]){\n"
   end
-  bytes_push out "    if(i>=8)return;\n"
+  bytes_push out "    if(i>uint(enemySlots))return;\n"
+  bytes_push out "    uint enemies=uint(clamp(p[18],0,enemySlots));\n"
   if web
     bytes_push out "    Pose dst=(Pose)0;\n"
   else
@@ -70,13 +144,13 @@ fn ashfall_pose_source (out:bytes, web) effects(alloc)
   end
   bytes_push out "    uint j=24+8*i;\n"
   if web
-    bytes_push out "    if(i>p[18]||(i<p[18]&&p[j+2]==0)){writePose(i,dst);return;}\n"
+    bytes_push out "    if(i>enemies||(i<enemies&&p[j+2]==0)){writePose(i,dst);return;}\n"
   else
-    bytes_push out "    if(i>p[18]||(i<p[18]&&p[j+2]==0))return;\n"
+    bytes_push out "    if(i>enemies||(i<enemies&&p[j+2]==0))return;\n"
   end
   bytes_push out "    float t=float(p[2])/60.;\n"
   bytes_push out "    float2 hero=float2(p[3],p[4])*.01;\n"
-  bytes_push out "    if(i==p[18]){\n"
+  bytes_push out "    if(i==enemies){\n"
   bytes_push out "        dst.size=1.02;\n"
   bytes_push out "        dst.root=hero;\n"
   bytes_push out "        dst.face=normalize(float2(p[19],p[20])+.0001);\n"
@@ -103,6 +177,7 @@ fn ashfall_pose_source (out:bytes, web) effects(alloc)
   bytes_push out "    float2 plane=root+size*(xy-camera.v.xy*(point.z/camera.v.z));\n"
   bytes_push out "    return chapel_screen(camera,plane)+.5;\n"
   bytes_push out "}\n"
+  ashfall_shadow_tiles out web
   if web
     bytes_push out "[shader(\"compute\")][numthreads(64,1,1)]\n"
     bytes_push out "void ash_bin(uint3 gid:SV_DispatchThreadID){\n"
@@ -113,6 +188,13 @@ fn ashfall_pose_source (out:bytes, web) effects(alloc)
   end
   bytes_push out "    uint rig=id/shapeSlots,index=id%shapeSlots;\n"
   bytes_push out "    if(rig>=rigSlots)return;\n"
+  bytes_push out "#if UE_SAMPLES == 1\n"
+  if web
+    bytes_push out "    shadowBins(p,id);\n"
+  else
+    bytes_push out "    shadowBins(p,data,id);\n"
+  end
+  bytes_push out "#endif\n"
   if web
     bytes_push out "    Pose pose=readPose(rig);\n"
   else
