@@ -119,8 +119,9 @@ echo "==> [5/6] Generating /examples & all subpages via pure-UltraLang src/examp
 mkdir -p "$SITE_DIR/examples"
 labs=(
   ultraswarm ultrabreach ultraburrow ultrasiege ultraorbit ultrafoundry ultravault ultrapulse ultracolony
+  ultrarift ultraputt
   ultrascope ultrapixel ultramesh ultrareplay
-  ultraglass ultraember ultraocean ultracity
+  ultraafterlight ultraglass ultraember ultraocean ultracity
   ultradrift ultradusk ultrasilk ultralensing ultraflux
 )
 for slug in \
@@ -235,7 +236,7 @@ for runtime in bun node; do
       const fs = require("node:fs");
       const directory = process.argv[1] + "/../examples";
       const examples = fs.readdirSync(directory, {withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>"examples/"+d.name+".wasm");
-      if (examples.length !== 53) throw Error("Expected a module per example page");
+      if (examples.length !== 56) throw Error("Expected a module per example page");
       // Keep the browser boundary auditable. Standalone examples need no
       // host functions. CLI modules can only ask for the WASI calls we serve.
       const wasi = new Set([
@@ -264,7 +265,10 @@ for runtime in bun node; do
         if (html.includes("class=\"ex-mount sim\"")) {
           const folder = name.slice(0, -5);
           const input = folder + "/main.ultra";
-          if (!fs.readFileSync(input).equals(fs.readFileSync(site + "/" + input))) throw Error("Stale source " + input);
+          const program = fs.readFileSync(input);
+          if (!program.equals(fs.readFileSync(site + "/" + input))) throw Error("Stale source " + input);
+          const shared = /^use UltraEngine(?:\/|$)/m.test(program.toString());
+          if (shared !== source?.includes("https://github.com/leostera/ultralang/tree/main/lib/UltraEngine")) throw Error("Incorrect engine source link on " + label);
           if (!fs.statSync(site + "/" + folder + "/preview.jpg").size) throw Error("Missing preview " + label);
         }
         if (!source?.includes(".ultra\"")) throw Error("Missing Ultra source for " + page);
@@ -300,6 +304,7 @@ done
 if command -v node >/dev/null 2>&1; then
   node "$SITE_DIR/src/graphics/tests/simulations.mjs"
   node "$SITE_DIR/src/graphics/tests/studio.mjs"
+  node "$SITE_DIR/src/graphics/tests/arcade.mjs"
   node "$SITE_DIR/src/graphics/tests/frame-clock.mjs"
 fi
 
