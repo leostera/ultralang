@@ -1,6 +1,7 @@
 // Can one 60 Hz tick plus Canvas submission fit in 16.67 ms at p95?
 // The autonomous scene is the baseline. Drag changes the input every tick.
 // Only Ultra performs simulation, drawing and checksumming.
+import { names } from './names.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -18,27 +19,6 @@ const { chromium } = createRequire(import.meta.url)(PLAYWRIGHT_MODULE)
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
 const sha = data => createHash('sha256').update(data).digest('hex')
 const out = process.argv[2] || path.join(here, 'results')
-const names = {
-  ultraswarm: 'UltraSwarm',
-  ultrabreach: 'UltraBreach',
-  ultraburrow: 'UltraBurrow',
-  ultrasiege: 'UltraSiege',
-  ultraorbit: 'UltraOrbit',
-  ultrafoundry: 'UltraFoundry',
-  ultravault: 'UltraVault',
-  ultrapulse: 'UltraPulse',
-  ultracolony: 'UltraColony',
-  ultraglass: 'UltraGlass',
-  ultraember: 'UltraEmber',
-  ultraocean: 'UltraOcean',
-  ultracity: 'UltraCity',
-  ultrascope: 'UltraScope',
-  ultrapixel: 'UltraPixel',
-  ultramesh: 'UltraMesh',
-  ultrareplay: 'UltraReplay',
-  ultradrift: 'UltraDrift', ultradusk: 'UltraDusk', ultrasilk: 'UltraSilk',
-  ultralensing: 'UltraLensing', ultraflux: 'UltraFlux'
-}
 const apps = process.argv.slice(3)
 if (!apps.length) apps.push(...Object.keys(names))
 for (const app of apps) assert(Object.hasOwn(names, app))

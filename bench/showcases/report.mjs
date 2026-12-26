@@ -1,4 +1,5 @@
 // The chart and console summaries consume the same persisted measurements.
+import { names } from './names.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,10 +11,6 @@ const file = process.argv[2] || path.join(here, 'results', files.at(-1))
 const other = process.argv[4]
 const report = JSON.parse(fs.readFileSync(file))
 const { ticks, repeats, budgetMs, apps } = report.config
-const names = {
-  ultradrift: 'UltraDrift', ultradusk: 'UltraDusk', ultrasilk: 'UltraSilk',
-  ultralensing: 'UltraLensing', ultraflux: 'UltraFlux'
-}
 const ms = x => x.toFixed(1)
 function stats(values) {
   const sorted = [...values].sort((a, b) => a - b)
