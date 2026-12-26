@@ -7,15 +7,22 @@ struct GameDisplay
   layer: i64
   strip: i64
   tx: i64
-  pipeline: i64
-  grid: MetalSize
-  group: MetalSize
+  raster: MetalRaster
+  submitted: ptr i32
   next: i64
   texture: i64
-  bind: i64
   present: i64
   cb: i64
   completed: i64
+  gpu_start: i64
+  gpu_end: i64
+  gpu_us: i64
+  gpu_samples: i64
+  gpu_max: i64
+  gpu_late: i64
+  timing: ptr i64
+  capacity: i64
+  retired: i64
   host: StudioHost
   offset_ns: i64
   presented_time: i64
@@ -36,19 +43,10 @@ fn game_display_open (c:CombatCapture) -> GameDisplay effects(io)
   h = c.host
   v = c.view
   mc = v.ctx
-  // On Intel the dispatch sizes have a different stack ABI.
-  if (native_image_target) == 1 || h.window == 0 || !h.window.layer; return 0; end
-  src = bytes_new 512
-  bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
-  bytes_push src "kernel void arenaBlit(device const uchar4* src [[buffer(0)]], texture2d<half,access::write> dst [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
-  bytes_push src " if(p.x<dst.get_width() && p.y<dst.get_height()) dst.write(half4(src[p.y*dst.get_width()+p.x])*(1.h/255.h), p);\n}\n"
-  code = metal_compile_library mc src
-  bytes_free src
-  if !code; return 0; end
+  if h.window == 0 || !h.window.layer; return 0; end
   d = alloc GameDisplay
-  d.pipeline = metal_pipeline mc code "arenaBlit" 9
-  metal_release mc code
-  if !d.pipeline; return 0; end
+  d.raster = metal_scene_display mc
+  if d.raster == 0; return 0; end
   ms = mc.fn_msg_send
   rs = mc.fn_reg_sel
   layer = ffi_call(rs, "layer")
@@ -56,17 +54,16 @@ fn game_display_open (c:CombatCapture) -> GameDisplay effects(io)
   d.strip = ffi_call(ms, ffi_call(mc.fn_get_class, "CALayer"), layer)
   d.tx = ffi_call(mc.fn_get_class, "CATransaction")
   if !d.layer || !d.strip || !d.tx
-    metal_release mc d.pipeline
+    raster_close d.raster
     return 0
   end
   ffi_call(ms, d.layer, ffi_call(rs, "setDevice:"), mc.dev)
   ffi_call(ms, d.layer, ffi_call(rs, "setPixelFormat:"), 80) // BGRA8Unorm
-  ffi_call(ms, d.layer, ffi_call(rs, "setFramebufferOnly:"), 0)
+  ffi_call(ms, d.layer, ffi_call(rs, "setFramebufferOnly:"), 1)
   black = ffi_call(ms, ffi_call(mc.fn_get_class, "NSColor"), ffi_call(rs, "blackColor"))
   ffi_call(ms, h.window.ns_window, ffi_call(rs, "setBackgroundColor:"), black)
   d.next = ffi_call(rs, "nextDrawable")
   d.texture = ffi_call(rs, "texture")
-  d.bind = ffi_call(rs, "setTexture:atIndex:")
   d.host = h
   // Convert our monotonic deadlines to QuartzCore media time once.
   // No assumption that the host and display clocks share an epoch.
@@ -80,10 +77,12 @@ fn game_display_open (c:CombatCapture) -> GameDisplay effects(io)
   end
   if quartz; dl_close quartz; end
   if !d.present
-    metal_release mc d.pipeline
+    raster_close d.raster
     return 0
   end
   d.presented_time = ffi_call(rs, "presentedTime")
+  d.gpu_start = ffi_call(rs, "GPUStartTime")
+  d.gpu_end = ffi_call(rs, "GPUEndTime")
   ffi_call(ms, d.layer, ffi_call(rs, "setMaximumDrawableCount:"), 3)
   ffi_call(ms, d.tx, ffi_call(rs, "begin"))
   ffi_call(ms, d.tx, ffi_call(rs, "setDisableActions:"), 1)
@@ -91,14 +90,12 @@ fn game_display_open (c:CombatCapture) -> GameDisplay effects(io)
   ffi_call(ms, h.window.layer, add, d.layer)
   ffi_call(ms, h.window.layer, add, d.strip)
   ffi_call(ms, d.tx, ffi_call(rs, "commit"))
-  d.grid = alloc MetalSize
-  d.grid.width = (v.width+7)/8
-  d.grid.height = (v.height+7)/8
-  d.grid.depth = 1
-  d.group = alloc MetalSize
-  d.group.width = 8
-  d.group.height = 8
-  d.group.depth = 1
+  // Separate the editable simulation record from the submitted GPU copy.
+  // The CPU may now prepare tick N+1 while the GPU renders tick N.
+  d.submitted = v.params
+  v.params = ptr_cast(i32,buf_alloc (METAL_SCENE_WORDS*8))
+  mem_copy v.params d.submitted (METAL_SCENE_WORDS*8)
+  d.submitted[0] = 0
   return d
 
 fn _display_frame (p:UiMacPlatform, layer, x, y, w, h) effects(io)
@@ -155,17 +152,19 @@ fn game_display_layout (d:GameDisplay, c:CombatCapture, x, y, width, height, str
 
 // In a timed run, read each timestamp just before its slot is needed.
 // Zero means dropped or still pending, never count that as presented.
-fn _display_stamp (d:GameDisplay, mc:MetalCtx, drawable) effects(io)
+fn _display_time (d:GameDisplay, mc:MetalCtx, object, selector) effects(io)
   p = d.host.platform
   ia = p.iargs
-  ia[0] = drawable
-  ia[1] = d.presented_time
+  ia[0] = object
+  ia[1] = selector
   ffi_call_fp(mc.fn_msg_send, ia, 2, 0, 0, p.fout)
   return i64_from_f64 ((f64_from_bits p.fout[0])*1000000.0)
 
 fn _display_retire (d:GameDisplay, mc:MetalCtx, drawable) effects(io)
   if !drawable; return 0; end
-  stamp = _display_stamp d mc drawable
+  stamp = _display_time d mc drawable d.presented_time
+  if d.retired < d.capacity; d.timing[3*d.retired+2] = stamp; end
+  d.retired += 1
   if stamp > 0
     if !d.observed
       d.first_us = stamp
@@ -178,12 +177,27 @@ fn _display_retire (d:GameDisplay, mc:MetalCtx, drawable) effects(io)
   metal_release mc drawable
   return 1
 
-// Drain the last presentation only after the next game draw, so it can
-// overlap CPU simulation. A committed command need not have succeeded.
+// Wait only at the next submission, before reusing the parameter buffer.
+// This leaves the simulation free to advance during rendering. A committed command need not have succeeded.
 fn _display_drain (d:GameDisplay, mc:MetalCtx) effects(io)
   if !d.cb; return 1; end
   ffi_call(mc.fn_msg_send, d.cb, mc.sel_wait)
   status = ffi_call(mc.fn_msg_send, d.cb, mc.sel_status)
+  if status == 4 && d.presented_time
+    start = _display_time d mc d.cb d.gpu_start
+    finish = _display_time d mc d.cb d.gpu_end
+    if d.completed < d.capacity
+      d.timing[3*d.completed] = start
+      d.timing[3*d.completed+1] = finish
+    end
+    if finish > start && start > 0
+      elapsed = finish-start
+      d.gpu_samples += 1
+      d.gpu_us += elapsed
+      d.gpu_max = max d.gpu_max elapsed
+      if elapsed*60 > 1000000; d.gpu_late += 1; end
+    end
+  end
   metal_release mc d.cb
   d.cb = 0
   if status != 4
@@ -193,7 +207,8 @@ fn _display_drain (d:GameDisplay, mc:MetalCtx) effects(io)
   d.completed += 1
   return 1
 
-fn game_display_draw (d:GameDisplay, v:StudioViewport, deadline_ns) effects(io)
+fn game_display_draw (d:GameDisplay, c:CombatCapture, deadline_ns) effects(io)
+  v = c.view
   mc = v.ctx
   if !(_display_drain d mc); return 0; end
   _display_retire d mc d.oldest
@@ -202,35 +217,21 @@ fn game_display_draw (d:GameDisplay, v:StudioViewport, deadline_ns) effects(io)
   pool = ffi_call(mc.fn_pool_push)
   drawable = ffi_call(ms, d.layer, d.next)
   tex = ffi_call(ms, drawable, d.texture)
-  if !tex || ffi_call(ms, tex, ffi_call(mc.fn_reg_sel, "width")) != v.width || ffi_call(ms, tex, ffi_call(mc.fn_reg_sel, "height")) != v.height
-    ffi_call(mc.fn_pool_pop, pool)
-    println "Metal drawable unavailable or wrong size"
-    return 0
-  end
   cb = ffi_call(ms, mc.queue, mc.sel_cmd_buf)
-  if !deadline_ns
-    // The first drawable initializes the compositor before gameplay.
-    // Clear in GPU memory so unrendered source pixels are never shown.
-    blit = ffi_call(ms, cb, ffi_call(mc.fn_reg_sel, "blitCommandEncoder"))
-    if !blit
-      ffi_call(mc.fn_pool_pop, pool)
-      return 0
-    end
-    fill = ffi_call(mc.fn_reg_sel, "fillBuffer:range:value:")
-    ffi_call(ms, blit, fill, v.buffers[1], 0, v.width*v.height*4, 0)
-    ffi_call(ms, blit, mc.sel_end_enc)
+  if deadline_ns
+    mem_copy d.submitted v.params (METAL_SCENE_WORDS*8)
+    ok = metal_scene_encode c.scene d.raster cb tex
+  else
+    // The initial presentation uses an empty parameter block and clears
+    // the drawable without advancing the simulation.
     deadline_ns = clock_ns
+    ok = raster_drawable d.raster cb tex 0 v.buffers
   end
-  enc = ffi_call(ms, cb, mc.sel_comp_enc)
-  if !enc
+  if !ok
     ffi_call(mc.fn_pool_pop, pool)
+    println "Metal drawable or frame encoder unavailable"
     return 0
   end
-  ffi_call(ms, enc, mc.sel_set_pso, d.pipeline)
-  ffi_call(ms, enc, mc.sel_set_buf, v.buffers[1], 0, 0)
-  ffi_call(ms, enc, d.bind, tex, 0)
-  ffi_call(ms, enc, mc.sel_dispatch, d.grid, d.group)
-  ffi_call(ms, enc, mc.sel_end_enc)
   ia = d.host.platform.iargs
   fa = d.host.platform.fargs
   ia[0] = cb
@@ -251,17 +252,30 @@ fn game_display_draw (d:GameDisplay, v:StudioViewport, deadline_ns) effects(io)
 
 fn _display_wait (d:GameDisplay, mc:MetalCtx, timeout_ms) effects(io)
   stop = (studio_now)+timeout_ms
-  while (studio_now) < stop && !(_display_stamp d mc d.latest)
+  while (studio_now) < stop && !(_display_time d mc d.latest d.presented_time)
     studio_poll d.host 2
   end
 
 fn game_display_start (d:GameDisplay, c:CombatCapture) effects(io)
   mc = c.view.ctx
-  if !(game_display_draw d c.view 0) || !(_display_drain d mc); return 0; end
-  _display_wait d mc 120
-  metal_release mc d.latest
-  d.latest = 0
+  // A newly attached layer can show its first drawable before the window
+  // has settled. Finish layout and establish a regular refresh cadence
+  // before clocking the first game tick. This phase never uses game frames.
+  for i in 0..3
+    if !(game_display_draw d c 0) || !(_display_drain d mc); return 0; end
+    _display_wait d mc 60
+    metal_release mc d.latest
+    d.latest = 0
+  end
   d.completed = 0
+  if c.trace
+    d.capacity = 1+c.limit_ms*60/1000
+    d.timing = ptr_cast(i64,buf_alloc (d.capacity*24))
+  end
+  d.gpu_samples = 0
+  d.gpu_us = 0
+  d.gpu_max = 0
+  d.gpu_late = 0
   if !c.limit_ms; d.presented_time = 0; end
   return 1
 
@@ -276,5 +290,22 @@ fn game_display_close (d:GameDisplay, mc:MetalCtx) effects(io)
   remove = ffi_call(mc.fn_reg_sel, "removeFromSuperlayer")
   ffi_call(mc.fn_msg_send, d.layer, remove)
   ffi_call(mc.fn_msg_send, d.strip, remove)
-  metal_release mc d.pipeline
+  raster_close d.raster
   return ok
+
+// Preserve missing timestamps as zero. Dump after the last frame has drained,
+// keeping console I/O out of both CPU scheduling and GPU timing.
+fn game_display_trace (d:GameDisplay, started_ns) effects(io)
+  if d.capacity == 0; return 0; end
+  base = (started_ns+d.offset_ns)/1000
+  println "frame,gpuStartUs,gpuEndUs,presentedUs"
+  for i in 0..(min d.capacity d.completed)
+    a = d.timing[3*i]
+    b = d.timing[3*i+1]
+    t = d.timing[3*i+2]
+    if a; a -= base; end
+    if b; b -= base; end
+    if t; t -= base; end
+    println "{i},{a},{b},{t}"
+  end
+  return 1

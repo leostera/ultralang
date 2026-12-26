@@ -34,6 +34,10 @@ function resolve(from, spec) {
   return dest
 }
 
+// Native Metal encoders depend on the host runtime. Keep them opt-in so
+// importing the portable engine cannot pull native FFI into browser builds.
+const metalHosts = ['render/metal/commands.ultra', 'render/metal/raster/lib.ultra']
+
 function visit(file) {
   if (complete.has(file)) return
   assert(!active.has(file), 'Import cycle: ' + [...active, file].join(' -> '))
@@ -41,6 +45,7 @@ function visit(file) {
   const source = readFileSync(join(root, file), 'utf8')
   const [layer, group] = file.split('/')
   for (const [, spec] of source.matchAll(/^\s*use\s+([^\s]+)/gm)) {
+    if (spec === 'std/gpu/metal' && metalHosts.includes(file)) continue
     const dest = resolve(file, spec)
     const target = dest.split('/')[0]
     if (file !== 'lib.ultra') {
@@ -63,5 +68,9 @@ function visit(file) {
 }
 
 visit('lib.ultra')
+for (const entry of metalHosts) {
+  assert(!complete.has(entry), 'Portable engine imports native Metal module ' + entry)
+}
+visit('render/metal/native.ultra')
 assert.deepEqual([...complete].sort(), files.sort(), 'An engine module is missing from the package')
 console.log('Verified dependencies of ' + complete.size + ' UltraEngine modules')

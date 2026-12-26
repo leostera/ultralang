@@ -1,0 +1,119 @@
+use std/gpu/metal
+use UltraEngine/render/metal/plan
+
+// The native entry point is separate from the portable shader generators.
+// Prepare the pipeline states and grid sizes once, then encode an ordered
+// sequence on one Metal queue. Only a CPU reader needs to wait.
+struct MetalDispatch
+  pipeline: i64
+  grid: MetalSize
+  block: MetalSize
+  stack: ptr i64
+  once: i64
+end
+
+struct MetalCommands
+  ctx: MetalCtx
+  steps: vec
+  setup: i64
+end
+
+fn metal_commands_close (batch:MetalCommands) effects(io)
+  if batch == 0 || batch.ctx == 0; return 0; end
+  for i in 0..batch.steps.len
+    step:MetalDispatch = vec_get batch.steps i
+    metal_release batch.ctx step.pipeline
+  end
+  batch.ctx = 0
+  return 1
+
+fn _metal_extent (x, y) -> MetalSize effects(alloc)
+  size = alloc MetalSize
+  size.width = x
+  size.height = y
+  size.depth = 1
+  return size
+
+fn metal_commands (ctx:MetalCtx, library, plan:MetalPlan) -> MetalCommands effects(io)
+  if ctx == 0 || !library || plan == 0 || !plan.passes.len; return 0; end
+  batch = alloc MetalCommands
+  batch.ctx = ctx
+  batch.steps = vec_new plan.passes.len
+  for i in 0..plan.passes.len
+    pass:MetalPass = vec_get plan.passes i
+    name = pass.entry
+    step = alloc MetalDispatch
+    step.pipeline = metal_pipeline ctx library name name.len
+    vec_push batch.steps step
+    if !step.pipeline || pass.block_x*pass.block_y > (metal_pipeline_max_threads ctx step.pipeline)
+      metal_commands_close batch
+      return 0
+    end
+    step.once = pass.once
+    if step.once; batch.setup += 1; end
+    gx = (pass.width+pass.block_x-1)/pass.block_x
+    gy = (pass.height+pass.block_y-1)/pass.block_y
+    step.grid = _metal_extent gx gy
+    step.block = _metal_extent pass.block_x pass.block_y
+    if (native_image_target) == 1
+      // macOS Intel passes both 24-byte MTLSize structures on the stack.
+      step.stack = ptr_cast(i64,buf_alloc 48)
+      step.stack[0] = gx
+      step.stack[1] = gy
+      step.stack[2] = 1
+      step.stack[3] = pass.block_x
+      step.stack[4] = pass.block_y
+      step.stack[5] = 1
+    end
+  end
+  return batch
+
+fn metal_commands_encode (batch:MetalCommands, cb, buffers:vec, setup) effects(io)
+  if batch == 0; return 0; end
+  return metal_commands_prefix batch cb buffers setup batch.steps.len
+
+// A drawable may fold a compute postprocess into its final fragment shader.
+// In that case encode the common prefix without a second fullscreen copy.
+fn metal_commands_prefix (batch:MetalCommands, cb, buffers:vec, setup, limit) effects(io)
+  if batch == 0 || batch.ctx == 0 || !cb || buffers == 0 || buffers.len > 31; return 0; end
+  if limit < 0 || limit > batch.steps.len; return 0; end
+  if setup != 0 && setup != 1; return 0; end
+  ctx = batch.ctx
+  send = ctx.fn_msg_send
+  enc = ffi_call(send, cb, ctx.sel_comp_enc)
+  if !enc; return 0; end
+  for j in 0..buffers.len
+    ffi_call(send, enc, ctx.sel_set_buf, buffers[j], 0, j)
+  end
+  // A serial compute encoder preserves tracked buffer dependencies between
+  // dispatches, including reads following a work-list or skinning pass.
+  for i in 0..limit
+    step:MetalDispatch = vec_get batch.steps i
+    if step.once != setup; continue; end
+    ffi_call(send, enc, ctx.sel_set_pso, step.pipeline)
+    if (native_image_target) == 1
+      ia = array i64 2
+      ia[0] = enc
+      ia[1] = ctx.sel_dispatch
+      ffi_call_fp(send, ia, 2, step.stack, (6 << 8), 0)
+    else
+      ffi_call(send, enc, ctx.sel_dispatch, step.grid, step.block)
+    end
+  end
+  ffi_call(send, enc, ctx.sel_end_enc)
+  return 1
+
+fn metal_commands_run (batch:MetalCommands, buffers:vec, setup) effects(io)
+  if batch == 0 || batch.ctx == 0; return 0; end
+  if setup == 1 && !batch.setup; return 1; end
+  ctx = batch.ctx
+  if metal_sync ctx; return 0; end
+  pool = ffi_call(ctx.fn_pool_push)
+  cb = ffi_call(ctx.fn_msg_send, ctx.queue, ctx.sel_cmd_buf)
+  ok = metal_commands_encode batch cb buffers setup
+  if ok
+    ctx.last_cb = ffi_call(ctx.fn_msg_send, cb, ctx.sel_retain)
+    ffi_call(ctx.fn_msg_send, cb, ctx.sel_commit)
+  end
+  ffi_call(ctx.fn_pool_pop, pool)
+  return ok && !(metal_sync ctx)

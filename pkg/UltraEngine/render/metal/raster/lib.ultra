@@ -1,0 +1,353 @@
+use std/gpu/metal
+
+// Pixel format values from Metal/MTLPixelFormat.h. Color and depth targets
+// are private GPU textures, readable by subsequent compute/render encoders.
+const RASTER_RGBA8 = 70
+const RASTER_BGRA8 = 80
+const RASTER_RG32_UINT = 103
+const RASTER_RGBA16_FLOAT = 115
+const _RASTER_DEPTH32_FLOAT = 252
+
+// One pipeline and its reusable attachments. There is no queue ownership
+// here. The caller controls the command buffer and its submission lifetime.
+struct MetalRaster
+  ctx: MetalCtx
+  pipeline: i64
+  depth_state: i64
+  color: i64
+  depth: i64
+  descriptor: i64
+  attachment: i64
+  set_texture: i64
+  pixel_format: i64
+  length: i64
+  encoder: i64
+  set_pipeline: i64
+  set_depth: i64
+  set_vertex: i64
+  set_fragment: i64
+  triangles: i64
+  indexed: i64
+end
+
+fn raster_close (r:MetalRaster) effects(io)
+  if r == 0 || r.ctx == 0; return 0; end
+  ctx = r.ctx
+  metal_release ctx r.descriptor
+  metal_release ctx r.color
+  metal_release ctx r.depth
+  metal_release ctx r.depth_state
+  metal_release ctx r.pipeline
+  r.descriptor = 0
+  r.attachment = 0
+  r.color = 0
+  r.depth = 0
+  r.depth_state = 0
+  r.pipeline = 0
+  r.ctx = 0
+  return 1
+
+fn _raster_error (ctx:MetalCtx, message:str) effects(alloc)
+  text = metal_last_error ctx
+  bytes_clear text
+  bytes_push text message
+  return 0
+
+fn _raster_function (ctx:MetalCtx, library, name:str) effects(io)
+  // A str may be a slice, so ensure the temporary name is NUL terminated.
+  nt = bytes_new (name.len+1)
+  bytes_push nt name
+  bytes_push_u8 nt 0
+  text = ffi_call(ctx.fn_msg_send, ctx.cls_nsstring, ctx.sel_str_utf8, (bytes_as_ptr nt))
+  bytes_free nt
+  if !text; return 0; end
+  return ffi_call(ctx.fn_msg_send, library, ctx.sel_new_fn, text)
+
+fn _raster_slot (ctx:MetalCtx, descriptor) effects(io)
+  ms = ctx.fn_msg_send
+  rs = ctx.fn_reg_sel
+  list = ffi_call(ms, descriptor, ffi_call(rs, "colorAttachments"))
+  return ffi_call(ms, list, ffi_call(rs, "objectAtIndexedSubscript:"), 0)
+
+fn _raster_pipeline (ctx:MetalCtx, library, vertex:str, fragment:str, format, depth) effects(io)
+  rs = ctx.fn_reg_sel
+  ms = ctx.fn_msg_send
+  desc = ffi_call(ms, ffi_call(ctx.fn_get_class, "MTLRenderPipelineDescriptor"), ffi_call(rs, "new"))
+  vert = _raster_function ctx library vertex
+  frag = _raster_function ctx library fragment
+  target = _raster_slot ctx desc
+  pipeline = 0
+  if vert && frag && target
+    ffi_call(ms, desc, ffi_call(rs, "setVertexFunction:"), vert)
+    ffi_call(ms, desc, ffi_call(rs, "setFragmentFunction:"), frag)
+    ffi_call(ms, target, ffi_call(rs, "setPixelFormat:"), format)
+    if depth
+      ffi_call(ms, desc, ffi_call(rs, "setDepthAttachmentPixelFormat:"), _RASTER_DEPTH32_FLOAT)
+    end
+    error = array i64 1
+    pipeline = ffi_call(ms, ctx.dev, ffi_call(rs, "newRenderPipelineStateWithDescriptor:error:"), desc, error)
+    if !pipeline
+      _raster_error ctx "raster: render pipeline creation failed"
+      if error[0]
+        text = ffi_call(ms, error[0], ctx.sel_loc_desc)
+        cstr = ffi_call(ms, text, ctx.sel_utf8)
+        if cstr
+          msg = metal_last_error ctx
+          bytes_push msg " - "
+          bytes_push msg cstr (min 4096 (str_len cstr))
+        end
+      end
+    end
+  else
+    _raster_error ctx "raster: missing render descriptor or shader function"
+  end
+  metal_release ctx vert
+  metal_release ctx frag
+  metal_release ctx desc
+  return pipeline
+
+fn _raster_texture (ctx:MetalCtx, format, width, height) effects(io)
+  ms = ctx.fn_msg_send
+  rs = ctx.fn_reg_sel
+  cls = ffi_call(ctx.fn_get_class, "MTLTextureDescriptor")
+  make = ffi_call(rs, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+  desc = ffi_call(ms, cls, make, format, width, height, 0)
+  if !desc; return 0; end
+  ffi_call(ms, desc, ffi_call(rs, "setStorageMode:"), 2) // Private
+  ffi_call(ms, desc, ffi_call(rs, "setUsage:"), 5) // ShaderRead | RenderTarget
+  return ffi_call(ms, ctx.dev, ffi_call(rs, "newTextureWithDescriptor:"), desc)
+
+fn _raster_depth_state (ctx:MetalCtx) effects(io)
+  ms = ctx.fn_msg_send
+  rs = ctx.fn_reg_sel
+  desc = ffi_call(ms, ffi_call(ctx.fn_get_class, "MTLDepthStencilDescriptor"), ffi_call(rs, "new"))
+  if !desc; return 0; end
+  ffi_call(ms, desc, ffi_call(rs, "setDepthCompareFunction:"), 1) // Less
+  ffi_call(ms, desc, ffi_call(rs, "setDepthWriteEnabled:"), 1)
+  state = ffi_call(ms, ctx.dev, ffi_call(rs, "newDepthStencilStateWithDescriptor:"), desc)
+  metal_release ctx desc
+  return state
+
+fn _raster_targets (r:MetalRaster, format, width, height) effects(io)
+  ctx = r.ctx
+  ms = ctx.fn_msg_send
+  rs = ctx.fn_reg_sel
+  r.color = _raster_texture ctx format width height
+  r.depth = _raster_texture ctx _RASTER_DEPTH32_FLOAT width height
+  r.depth_state = _raster_depth_state ctx
+  depth = ffi_call(ms, r.descriptor, ffi_call(rs, "depthAttachment"))
+  if !r.color || !r.depth || !r.depth_state || !depth
+    return _raster_error ctx "raster: offscreen target allocation failed"
+  end
+  ffi_call(ms, r.attachment, r.set_texture, r.color)
+  ffi_call(ms, depth, r.set_texture, r.depth)
+  ffi_call(ms, depth, ffi_call(rs, "setLoadAction:"), 2) // Clear
+  ffi_call(ms, depth, ffi_call(rs, "setStoreAction:"), 1) // Store
+  // MTLClearColor has four doubles. Intel passes it on the stack and
+  // Apple silicon passes it in floating-point registers.
+  args = array i64 2
+  clear = array i64 4
+  args[0] = r.attachment
+  args[1] = ffi_call(rs, "setClearColor:")
+  mode = if (native_image_target) == 1 then 4 << 8 else 4 end
+  ffi_call_fp(ms, args, 2, clear, mode, 0)
+  args[0] = depth
+  args[1] = ffi_call(rs, "setClearDepth:")
+  clear[0] = f64_bits 1.0
+  ffi_call_fp(ms, args, 2, clear, 1, 0)
+  return 1
+
+fn _raster_open (ctx:MetalCtx, library, vertex:str, fragment:str, width, height, format) -> MetalRaster effects(io)
+  if ctx == 0 || !ctx.dev || !library || !vertex.len || !fragment.len; return 0; end
+  bytes_clear (metal_last_error ctx)
+  pool = ffi_call(ctx.fn_pool_push)
+  ms = ctx.fn_msg_send
+  rs = ctx.fn_reg_sel
+  r = alloc MetalRaster
+  r.ctx = ctx
+  r.descriptor = ffi_call(ms, ffi_call(ctx.fn_get_class, "MTLRenderPassDescriptor"), ffi_call(rs, "new"))
+  r.attachment = _raster_slot ctx r.descriptor
+  r.pipeline = _raster_pipeline ctx library vertex fragment format (width > 0)
+  r.set_texture = ffi_call(rs, "setTexture:")
+  ok = r.attachment && r.pipeline
+  if ok
+    // A presentation pass covers its whole target. Offscreen geometry
+    // must start from transparent black and depth one each frame.
+    load = if width then 2 else 0 end
+    ffi_call(ms, r.attachment, ffi_call(rs, "setLoadAction:"), load)
+    ffi_call(ms, r.attachment, ffi_call(rs, "setStoreAction:"), 1)
+    if width; ok = _raster_targets r format width height; end
+  end
+  ffi_call(ctx.fn_pool_pop, pool)
+  if !ok
+    raster_close r
+    return 0
+  end
+  r.pixel_format = ffi_call(rs, "pixelFormat")
+  r.length = ffi_call(rs, "length")
+  r.encoder = ffi_call(rs, "renderCommandEncoderWithDescriptor:")
+  r.set_pipeline = ffi_call(rs, "setRenderPipelineState:")
+  r.set_depth = ffi_call(rs, "setDepthStencilState:")
+  r.set_vertex = ffi_call(rs, "setVertexBuffer:offset:atIndex:")
+  r.set_fragment = ffi_call(rs, "setFragmentBuffer:offset:atIndex:")
+  r.triangles = ffi_call(rs, "drawPrimitives:vertexStart:vertexCount:instanceCount:")
+  r.indexed = ffi_call(rs, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:")
+  return r
+
+fn raster_open (ctx:MetalCtx, library, vertex:str, fragment:str, width, height, format) -> MetalRaster effects(io)
+  if width < 1 || height < 1 || width > 16384 || height > 16384; return 0; end
+  if format != RASTER_RGBA8 && format != RASTER_BGRA8 && format != RASTER_RG32_UINT && format != RASTER_RGBA16_FLOAT; return 0; end
+  return _raster_open ctx library vertex fragment width height format
+
+fn raster_open_drawable (ctx:MetalCtx, library, vertex:str, fragment:str) -> MetalRaster effects(io)
+  return _raster_open ctx library vertex fragment 0 0 RASTER_BGRA8
+
+// Slots refer directly to Metal buffer indices. A zero slot is left
+// unbound. Unlike metal_launch, render encoders never wait for the GPU.
+fn _raster_bind (ms, enc, selector, buffers:vec) effects(io)
+  if buffers != 0
+    for i in 0..buffers.len
+      if buffers[i]; ffi_call(ms, enc, selector, buffers[i], 0, i); end
+    end
+  end
+  return 1
+
+fn _raster_draw (r:MetalRaster, cb, texture, vertices:vec, fragments:vec, indices, count, instances) effects(io)
+  if !cb || (vertices != 0 && vertices.len > 31) || (fragments != 0 && fragments.len > 31); return 0; end
+  ctx = r.ctx
+  ms = ctx.fn_msg_send
+  if texture; ffi_call(ms, r.attachment, r.set_texture, texture); end
+  enc = ffi_call(ms, cb, r.encoder, r.descriptor)
+  // The encoder has captured its attachments. Keep the descriptor from
+  // holding an additional reference to a scarce drawable texture.
+  if texture; ffi_call(ms, r.attachment, r.set_texture, 0); end
+  if !enc; return _raster_error ctx "raster: render encoder creation failed"; end
+  ffi_call(ms, enc, r.set_pipeline, r.pipeline)
+  if r.depth_state; ffi_call(ms, enc, r.set_depth, r.depth_state); end
+  _raster_bind ms enc r.set_vertex vertices
+  _raster_bind ms enc r.set_fragment fragments
+  if indices
+    ffi_call(ms, enc, r.indexed, 3, count, 1, indices, 0, instances)
+  else
+    ffi_call(ms, enc, r.triangles, 3, 0, count, instances)
+  end
+  ffi_call(ms, enc, ctx.sel_end_enc)
+  return 1
+
+// Triangle list, UInt32 indices or implicit vertex IDs. The caller supplies
+// an open command buffer and an autorelease pool around the frame.
+fn raster_encode (r:MetalRaster, cb, vertices:vec, fragments:vec, indices, count, instances) effects(io)
+  if r == 0 || !r.color || count <= 0 || count%3 || instances <= 0; return 0; end
+  if count > 0xffffffff || instances > 0xffffffff; return 0; end
+  if indices && count*4 > ffi_call(r.ctx.fn_msg_send, indices, r.length); return 0; end
+  return _raster_draw r cb 0 vertices fragments indices count instances
+
+// One full-screen triangle into the BGRA8 drawable, with no intermediate
+// depth attachment or shader-write requirement on the layer.
+fn raster_drawable (r:MetalRaster, cb, texture, vertices:vec, fragments:vec) effects(io)
+  if r == 0 || !r.pipeline || r.color || !texture; return 0; end
+  if ffi_call(r.ctx.fn_msg_send, texture, r.pixel_format) != RASTER_BGRA8; return 0; end
+  return _raster_draw r cb texture vertices fragments 0 3 1
+
+test raster_indexed_instances_depth_and_drawable
+  if !metal_available; return 0; end
+  ctx = metal_open
+  assert ctx != 0
+  src = bytes_new 2304
+  bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
+  bytes_push src "struct V { float4 pos [[position]]; uint index [[flat]]; };\n"
+  bytes_push src "vertex V mesh(uint i [[vertex_id]], uint k [[instance_id]], constant uint* shift [[buffer(1)]]){\n"
+  bytes_push src "  float2 v[4]={float2(-1,-1),float2(-1,-1),float2(.5,-1),float2(-1,1)};\n"
+  bytes_push src "  return {float4(v[i]+float2(.5*shift[k],0),.25+.5*k,1),k};\n"
+  bytes_push src "}\n"
+  bytes_push src "fragment float4 shade(V v [[stage_in]], constant uint* red [[buffer(2)]]){\n"
+  bytes_push src "  return float4(red[v.index],0,1-red[v.index],1);\n"
+  bytes_push src "}\n"
+  bytes_push src "vertex float4 cover(uint i [[vertex_id]]){ return float4(i==1?3:-1,i==2?3:-1,0,1); }\n"
+  bytes_push src "fragment float4 amber(){ return float4(1,.5,0,1); }\n"
+  bytes_push src "kernel void probe(texture2d<float,access::read> c [[texture(0)]], depth2d<float,access::read> d [[texture(1)]],\n"
+  bytes_push src " texture2d<float,access::read> view [[texture(2)]], device uint* result [[buffer(0)]]){\n"
+  bytes_push src "  result[0]=all(c.read(uint2(2,6))==float4(1,0,0,1)) && d.read(uint2(2,6))==.25f;\n"
+  bytes_push src "  result[1]=all(c.read(uint2(6,6))==float4(0,0,1,1)) && d.read(uint2(6,6))==.75f;\n"
+  bytes_push src "  result[2]=all(c.read(uint2(6,0))==float4(0)) && d.read(uint2(6,0))==1.f;\n"
+  bytes_push src "  result[3]=all(abs(view.read(uint2(7,7))-float4(1,.5,0,1))<.004f);\n"
+  bytes_push src "}\n"
+  library = metal_compile_library ctx src
+  bytes_free src
+  if !library; println (metal_last_error ctx); end
+  assert library != 0
+  assert (raster_open ctx library "absent" "shade" 8 8 RASTER_RGBA8) == 0
+  assert (metal_last_error ctx).len > 0
+  assert (raster_open ctx library "mesh" "shade" 8 0 RASTER_RGBA8) == 0
+  r = raster_open ctx library "mesh" "shade" 8 8 RASTER_RGBA16_FLOAT
+  if r == 0; println (metal_last_error ctx); end
+  assert r != 0
+  screen = raster_open_drawable ctx library "cover" "amber"
+  assert screen != 0
+  probe = metal_pipeline ctx library "probe" 5
+  assert probe != 0
+  metal_release ctx library
+  ms = ctx.fn_msg_send
+  pool = ffi_call(ctx.fn_pool_push)
+  output = _raster_texture ctx RASTER_BGRA8 8 8
+  assert output != 0
+  indices = metal_buffer_new ctx 12
+  positions = metal_buffer_new ctx 8
+  palette = metal_buffer_new ctx 8
+  result = metal_buffer_new ctx 16
+  assert indices && positions && palette && result
+  ids = ptr_cast(u32,metal_buffer_ptr ctx indices)
+  ids[0] = 1; ids[1] = 2; ids[2] = 3
+  shift = ptr_cast(u32,metal_buffer_ptr ctx positions)
+  shift[0] = 0; shift[1] = 1
+  red = ptr_cast(u32,metal_buffer_ptr ctx palette)
+  red[0] = 1; red[1] = 0
+  vertices = vec_new 2
+  vec_push vertices 0
+  vec_push vertices positions
+  fragments = vec_new 3
+  vec_push fragments 0
+  vec_push fragments 0
+  vec_push fragments palette
+  cb = ffi_call(ms, ctx.queue, ctx.sel_cmd_buf)
+  assert !(raster_encode r cb vertices fragments indices 6 2)
+  assert !(raster_drawable screen cb r.color 0 0)
+  assert raster_encode r cb vertices fragments indices 3 2
+  assert raster_drawable screen cb output 0 0
+  enc = ffi_call(ms, cb, ctx.sel_comp_enc)
+  assert enc
+  ffi_call(ms, enc, ctx.sel_set_pso, probe)
+  bind = ffi_call(ctx.fn_reg_sel, "setTexture:atIndex:")
+  ffi_call(ms, enc, bind, r.color, 0)
+  ffi_call(ms, enc, bind, r.depth, 1)
+  ffi_call(ms, enc, bind, output, 2)
+  ffi_call(ms, enc, ctx.sel_set_buf, result, 0, 0)
+  if (native_image_target) == 1
+    ia = array i64 2
+    ia[0] = enc; ia[1] = ctx.sel_dispatch
+    sa = array i64 6
+    for i in 0..6; sa[i] = 1; end
+    ffi_call_fp(ms, ia, 2, sa, (6 << 8), 0)
+  else
+    one = alloc MetalSize
+    one.width = 1; one.height = 1; one.depth = 1
+    ffi_call(ms, enc, ctx.sel_dispatch, one, one)
+  end
+  ffi_call(ms, enc, ctx.sel_end_enc)
+  ffi_call(ms, cb, ctx.sel_commit)
+  ffi_call(ms, cb, ctx.sel_wait)
+  assert_eq (ffi_call(ms, cb, ctx.sel_status)) 4
+  checks = ptr_cast(u32,metal_buffer_ptr ctx result)
+  for i in 0..4; assert_eq checks[i] 1; end
+  metal_release ctx result
+  metal_release ctx palette
+  metal_release ctx positions
+  metal_release ctx indices
+  metal_release ctx output
+  metal_release ctx probe
+  ffi_call(ctx.fn_pool_pop, pool)
+  assert raster_close screen
+  assert raster_close r
+  assert !(raster_close r)
+  metal_close ctx
+end

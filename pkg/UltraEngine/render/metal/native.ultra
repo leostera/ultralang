@@ -1,0 +1,258 @@
+use UltraEngine/render/metal/commands
+use UltraEngine/render/metal/raster
+use UltraEngine/render/metal/reconstruction
+use UltraEngine/render/metal/sampling
+
+// Scene ABI. A pair of 512-word snapshots shares one parameter buffer.
+// The host may rotate the output buffer (slot 1) while encoding a movie.
+// The remaining buffers are owned by the scene until metal_scene_close.
+const METAL_SCENE_WORDS = 512
+struct MetalScene
+  ctx: MetalCtx
+  commands: MetalCommands
+  buffers: vec
+  params: ptr i32
+  width: i64
+  height: i64
+  native_pixels: i64
+end
+
+fn metal_scene_close (scene:MetalScene) effects(io)
+  if scene == 0 || scene.ctx == 0; return 0; end
+  metal_commands_close scene.commands
+  for i in 0..scene.buffers.len
+    metal_release scene.ctx scene.buffers[i]
+  end
+  scene.params = ptr_cast(i32,0)
+  scene.ctx = 0
+  return 1
+
+// Build a private ordered list so clients can reuse the same description.
+fn _scene_passes (plan:MetalPlan, w, h) -> MetalPlan effects(alloc)
+  order = metal_plan plan.width plan.height plan.samples
+  if order == 0; return 0; end
+  for i in 0..plan.passes.len
+    vec_push order.passes plan.passes[i]
+  end
+  if !(metal_plan_dispatch order "ue_scene" plan.width plan.height 8 8 0); return 0; end
+  if !(metal_plan_dispatch order "exposure" w h 16 8 0); return 0; end
+  return order
+
+fn _scene_compile (ctx:MetalCtx, plan:MetalPlan, source:bytes, color:str, motion:str, w, h) -> MetalCommands effects(io)
+  if !motion.len || !color.len || source == 0; return 0; end
+  order = _scene_passes plan w h
+  if order == 0; return 0; end
+  shader = bytes_new (source.len+8192)
+  bytes_push shader "#define UE_SAMPLES "
+  bytes_push_i64 shader plan.samples
+  bytes_push_u8 shader 10
+  bytes_push shader (bytes_as_ptr source) source.len
+  bytes_push_u8 shader 10
+  metal_reconstruction shader
+  if !(metal_scene_kernel shader "ue_scene" color motion plan.samples plan.sizes.len)
+    bytes_free shader
+    return 0
+  end
+  library = metal_compile_library ctx shader
+  bytes_free shader
+  if !library; return 0; end
+  commands = metal_commands ctx library order
+  metal_release ctx library
+  return commands
+
+fn _scene_buffers (scene:MetalScene, plan:MetalPlan) effects(io)
+  w = scene.width
+  h = scene.height
+  for i in 0..(5+plan.sizes.len)
+    size = match i
+      0 => METAL_SCENE_WORDS*8
+      1 => w*h*4
+      2 => plan.width*plan.height*8
+      3 => if scene.native_pixels then 4 else w*h*4 end
+      4 => if scene.native_pixels then 4 else w*h*4 end
+      _ => plan.sizes[i-5]
+    end
+    buffer = metal_buffer_new scene.ctx size
+    if !buffer; return 0; end
+    vec_push scene.buffers buffer
+  end
+  p = ptr_cast(i32,metal_buffer_ptr scene.ctx scene.buffers[0])
+  if p == 0; return 0; end
+  scene.params = p
+  p[0] = plan.width
+  p[1] = plan.height
+  p[504] = w
+  p[505] = h
+  p[508] = 1
+  p[509] = w >= 1280
+  return metal_commands_run scene.commands scene.buffers 1
+
+// Caller owns the device. Specify the final output extent separately from
+// the scene size. Only the reduced raster path allocates temporal history.
+fn metal_scene_open (ctx:MetalCtx, plan:MetalPlan, source:bytes, color:str, motion:str, w, h) -> MetalScene effects(io)
+  if ctx == 0 || plan == 0 || w > 16384 || h > 16384; return 0; end
+  if w < plan.width || h < plan.height || w*plan.height != h*plan.width; return 0; end
+  if w != plan.width && plan.samples != 1; return 0; end
+  scene = alloc MetalScene
+  scene.commands = _scene_compile ctx plan source color motion w h
+  if scene.commands == 0; return 0; end
+  scene.ctx = ctx
+  scene.width = w
+  scene.height = h
+  scene.native_pixels = w == plan.width
+  scene.buffers = vec_new (5+plan.sizes.len)
+  if !(_scene_buffers scene plan)
+    metal_scene_close scene
+    return 0
+  end
+  return scene
+
+fn metal_scene_render (scene:MetalScene) effects(io)
+  if scene == 0 || scene.ctx == 0; return 0; end
+  return metal_commands_run scene.commands scene.buffers 0
+
+fn metal_scene_display (ctx:MetalCtx) -> MetalRaster effects(io)
+  if ctx == 0; return 0; end
+  source = metal_display_source
+  library = metal_compile_library ctx source
+  bytes_free source
+  if !library; return 0; end
+  screen = raster_open_drawable ctx library "displayCover" "displayColor"
+  metal_release ctx library
+  return screen
+
+// The native fragment evaluates the same shutter as the offline resolve.
+// The reconstructed path must produce sharp history first, even in play.
+fn metal_scene_encode (scene:MetalScene, screen:MetalRaster, cb, texture) effects(io)
+  if scene == 0 || scene.ctx == 0 || screen == 0 || screen.ctx != scene.ctx || !texture; return 0; end
+  ctx = scene.ctx
+  if ffi_call(ctx.fn_msg_send, texture, ffi_call(ctx.fn_reg_sel, "width")) != scene.width; return 0; end
+  if ffi_call(ctx.fn_msg_send, texture, ffi_call(ctx.fn_reg_sel, "height")) != scene.height; return 0; end
+  count = scene.commands.steps.len-scene.native_pixels
+  if !(metal_commands_prefix scene.commands cb scene.buffers 0 count); return 0; end
+  return raster_drawable screen cb texture 0 scene.buffers
+
+// Advance only after successful encoding. Previous snapshots are kept
+// separate from the submitted buffer during asynchronous display.
+fn metal_scene_advance (scene:MetalScene, p:ptr i32) effects(write)
+  if scene == 0 || scene.ctx == 0 || p == 0; return 0; end
+  buffers = scene.buffers
+  old = buffers[3]
+  buffers[3] = buffers[4]
+  buffers[4] = old
+  for i in 0..METAL_SCENE_WORDS
+    p[METAL_SCENE_WORDS+i] = p[i]
+  end
+  return 1
+
+test metal_scene_prepares_shared_data_in_order
+  if !metal_available; return 0; end
+  ctx = metal_open
+  assert ctx != 0
+  src = bytes_new 1500
+  bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
+  bytes_push src "kernel void initialize(device uint* a [[buffer(5)]]) { a[0]=41; }\n"
+  bytes_push src "kernel void pose(device uint* a [[buffer(5)]],device uint* b [[buffer(6)]]) { b[0]=++a[0]; }\n"
+  bytes_push src "inline float3 shade(constant int* p,uint2 xy,float2 uv,device uint* a,device uint* b) {\n"
+  bytes_push src "  return float3(b[0],xy.x,xy.y)/255.f; }\n"
+  bytes_push src "inline float2 motion(constant int* p,constant int* old,float2 uv){return 0.f;}\n"
+  plan = metal_plan 31 13 1
+  assert metal_plan_buffer plan 4
+  assert metal_plan_buffer plan 4
+  assert metal_plan_dispatch plan "initialize" 1 1 1 1 1
+  assert metal_plan_dispatch plan "pose" 1 1 1 1 0
+  assert (metal_scene_open ctx plan src "shade" "motion" 32 13) == 0
+  for i in 0..2
+    scene = metal_scene_open ctx plan src "shade" "motion" 31 13
+    assert scene != 0
+    assert_eq plan.passes.len 2
+    assert scene.native_pixels
+    pixels = ptr_cast(u32,metal_buffer_ptr ctx scene.buffers[1])
+    for frame in 0..3
+      scene.params[2] = frame
+      assert metal_scene_render scene
+      for y in 0..13
+        for x in 0..31
+          assert_eq pixels[y*31+x] (0xff000000|(y<<16)|(x<<8)|(42+frame))
+        end
+      end
+      assert metal_scene_advance scene scene.params
+      assert_eq scene.params[METAL_SCENE_WORDS+2] frame
+    end
+    assert metal_scene_close scene
+    assert !(metal_scene_render scene)
+  end
+  bytes_free src
+  metal_close ctx
+end
+
+test metal_display_matches_offscreen_shutter
+  if !metal_available; return 0; end
+  ctx = metal_open
+  assert ctx != 0
+  src = bytes_new 1024
+  bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
+  bytes_push src "inline float3 edges(constant int* p,uint2 xy,float2 j){return float3(xy.x>15 ? 1.f : 0.f,xy.y/16.f,.37f);}\n"
+  bytes_push src "inline float2 velocity(constant int* p,constant int* old,float2 uv){return float2(.65f,.08f);}\n"
+  scene = metal_scene_open ctx (metal_plan 32 16 1) src "edges" "velocity" 32 16
+  if scene == 0; println (metal_last_error ctx); end
+  assert scene != 0
+  bytes_free src
+  scene.params[506] = 1
+  scene.params[509] = 1
+  assert metal_scene_render scene
+  screen = metal_scene_display ctx
+  assert screen != 0
+  probe = metal_display_source
+  bytes_push probe "kernel void compare(texture2d<float,access::read> image [[texture(0)]],device const uint *pixels [[buffer(0)]],device uint *result [[buffer(1)]]){\n"
+  bytes_push probe "  uint same=0; for(uint i=0;i<512;i++){uint2 xy=uint2(i%32,i/32);\n"
+  bytes_push probe "    uint packed=as_type<uint>(uchar4(round(image.read(xy)*255.f)));same+=(packed==pixels[i]);}\n"
+  bytes_push probe "  result[0]=same; }\n"
+  lib = metal_compile_library ctx probe
+  assert lib
+  bytes_free probe
+  target = raster_open ctx lib "displayCover" "displayColor" 32 16 RASTER_BGRA8
+  assert target != 0
+  pipe = metal_pipeline ctx lib "compare" 7
+  assert pipe
+  metal_release ctx lib
+  result = metal_buffer_new ctx 4
+  assert result
+  ms = ctx.fn_msg_send
+  pool = ffi_call(ctx.fn_pool_push)
+  cb = ffi_call(ms, ctx.queue, ctx.sel_cmd_buf)
+  assert metal_scene_encode scene screen cb target.color
+  enc = ffi_call(ms, cb, ctx.sel_comp_enc)
+  assert enc
+  ffi_call(ms, enc, ctx.sel_set_pso, pipe)
+  ffi_call(ms, enc, ffi_call(ctx.fn_reg_sel,"setTexture:atIndex:"), target.color, 0)
+  ffi_call(ms, enc, ctx.sel_set_buf, scene.buffers[1], 0, 0)
+  ffi_call(ms, enc, ctx.sel_set_buf, result, 0, 1)
+  if (native_image_target) == 1
+    ia = array i64 2
+    ia[0] = enc
+    ia[1] = ctx.sel_dispatch
+    sa = array i64 6
+    for i in 0..6; sa[i] = 1; end
+    ffi_call_fp(ms, ia, 2, sa, (6 << 8), 0)
+  else
+    one = alloc MetalSize
+    one.width = 1
+    one.height = 1
+    one.depth = 1
+    ffi_call(ms, enc, ctx.sel_dispatch, one, one)
+  end
+  ffi_call(ms, enc, ctx.sel_end_enc)
+  ffi_call(ms, cb, ctx.sel_commit)
+  ffi_call(ms, cb, ctx.sel_wait)
+  assert_eq (ffi_call(ms, cb, ctx.sel_status)) 4
+  hits = ptr_cast(u32,metal_buffer_ptr ctx result)
+  assert_eq hits[0] 512
+  ffi_call(ctx.fn_pool_pop, pool)
+  metal_release ctx result
+  metal_release ctx pipe
+  assert raster_close screen
+  assert raster_close target
+  assert metal_scene_close scene
+  metal_close ctx
+end

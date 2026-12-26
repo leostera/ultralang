@@ -14,8 +14,7 @@ struct Arena
   setup_us: i64
   ticks: i64
   frames: i64
-  draw_ns: i64
-  present_ns: i64
+  submit_ns: i64
   left: i64
   top: i64
   width: i64
@@ -67,6 +66,7 @@ fn arena_open (c:CombatCapture, title:str, hint:str) -> Arena effects(io)
   ffi_call(p.fn_msg_send, h.window.ns_window, p.sel_set_title, name)
   ffi_call(p.fn_pool_pop, pool)
   if a.display == 0
+    if c.trace; println "A presentation trace requires a Metal drawable"; return 0; end
     println "Using bitmap presentation"
     a.bitmap = ffi_call(p.fn_cg_bmp_create, v.pixels, v.width, v.height, 8, 4*v.width, p.cg_colorspace, 0x4001)
     if !a.bitmap; return 0; end
@@ -113,6 +113,13 @@ fn arena_close (a:Arena) effects(io)
       rw = a.capture.view.params[0]
       rh = a.capture.view.params[1]
       println "Metal raster {rw}x{rh}, drawable {w}x{h}, completed {completed}, observed presented {observed}, presentation span us {span}"
+      if d.gpu_samples
+        samples = d.gpu_samples
+        mean = d.gpu_us/samples
+        worst = d.gpu_max
+        late = d.gpu_late
+        println "GPU samples {samples}, mean us {mean}, max us {worst}, over budget {late}"
+      end
       if observed
         first = d.first_us-(a.started+d.offset_ns)/1000
         gap = d.longest_us
@@ -120,11 +127,11 @@ fn arena_close (a:Arena) effects(io)
       end
     end
     if a.frames
-      draw = a.draw_ns/a.frames/1000
-      submit = a.present_ns/a.frames/1000
-      println "Mean draw us {draw}, submit us {submit}"
+      submit = a.submit_ns/a.frames/1000
+      println "Mean CPU encode, submit and wait us {submit}"
     end
   end
+  if a.display != 0 && a.capture.trace; game_display_trace a.display a.started; end
   a.display = 0
   return ok
 
@@ -214,10 +221,10 @@ fn _present (a:Arena) effects(io)
   if a.display == 0 && !(_present_bitmap a); return 0; end
   if !(_arena_controls a); return 0; end
   if a.display == 0; return studio_present a.capture.host; end
-  // Present each frame 20 ms after its ideal simulation time. Pointing
+  // Present each frame 25 ms after its ideal simulation time. Pointing
   // at a time, not a vsync count, works at any host display refresh rate.
-  deadline = a.last*1000000-a.debt*1000000/60+20000000
-  return game_display_draw a.display a.capture.view deadline
+  deadline = a.last*1000000-a.debt*1000000/60+25000000
+  return game_display_draw a.display a.capture deadline
 
 // A tick costs 1000 units and each millisecond accrues 60. Retain the
 // fraction across frames but never replay more than five stale inputs.
@@ -275,6 +282,18 @@ fn arena_submit (a:Arena) effects(io,state,trap)
   t = a.tick
   a.tick += 1
   if !c.live; return combat_draw c t; end
+  if !a.ticks && a.display != 0
+    // Pay for first-use GPU residency at startup. The warm-up uses the
+    // initial pose offscreen and neither consumes input nor presents a tick.
+    copy = c.scene.params
+    mem_copy copy c.view.params (METAL_SCENE_WORDS*8)
+    if !(metal_scene_render c.scene); return 0; end
+    ready = clock_ns
+    a.setup_us += (ready-a.started)/1000
+    a.started = ready
+    a.last = ready/1000000
+    if c.limit_ms; a.until = a.last+c.limit_ms; end
+  end
   a.ticks += 1
   if c.replay && a.tick == COMBAT_TICKS && !a.finished; a.tick = 0; end
   a.dirty = 0
@@ -283,11 +302,14 @@ fn arena_submit (a:Arena) effects(io,state,trap)
   a.debt -= 1000
   if a.debt >= 1000 && !a.finished; return 1; end
   start = clock_ns
-  if !(combat_draw c t); return 0; end
-  drawn = clock_ns
+  if a.display != 0
+    c.view.params[506] = combat_history c.valid c.prior_tick t
+  elif !(combat_draw c t)
+    return 0
+  end
   if !(_present a); return 0; end
-  a.draw_ns += drawn-start
-  a.present_ns += (clock_ns)-drawn
+  if a.display != 0; combat_advance c t; end
+  a.submit_ns += (clock_ns)-start
   a.frames += 1
   return 1
 

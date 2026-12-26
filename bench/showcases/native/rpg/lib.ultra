@@ -1,3 +1,7 @@
+use ./geometry
+use ./pose
+use ./camera
+use UltraEngine/render/metal/plan
 use ./base
 use ./chapel
 use ./knight
@@ -135,11 +139,42 @@ fn ashfall_step (t, p:ptr i32, dx, dy, action) effects(alloc,state,trap)
   end
   return (web_tick) == t+1
 
+// Seven enemy slots and the hero share an ordered stream with four
+// braziers and the apse. Every tile stores an active-word mask and
+// sixteen 32-bit primitive masks per rig. Static assertions in Metal
+// verify the byte strides before rendering.
+const ASH_RIGS = 13
+const ASH_POSE_BYTES = 41008
+const ASH_TILE_WORDS = 17
+const ASH_SURFACE_BYTES = 32
+
+fn game_passes (plan:MetalPlan) effects(alloc)
+  if plan == 0; return 0; end
+  bins = ASH_RIGS*((plan.width+15)/16)*((plan.height+15)/16)
+  stripes = (bins*ASH_TILE_WORDS+3)/4
+  bytes_used = ASH_RIGS*ASH_POSE_BYTES + stripes*16
+  if plan.samples == 1
+    bytes_used += ASH_SURFACE_BYTES*plan.width*plan.height
+  end
+  if !(metal_plan_buffer plan bytes_used); return 0; end
+  if !(metal_plan_dispatch plan "ash_chapel" 5 1 1 1 1); return 0; end
+  if !(metal_plan_dispatch plan "ash_clear" stripes 1 128 1 0); return 0; end
+  if !(metal_plan_dispatch plan "ash_pose" 8 1 1 1 0); return 0; end
+  if !(metal_plan_dispatch plan "ash_bin" (ASH_RIGS*512) 1 64 1 0); return 0; end
+  // Supersampled captures evaluate the same stages at every subpixel.
+  // In live play each stage can store its result in the surface cache.
+  if plan.samples != 1; return 1; end
+  if !(metal_plan_dispatch plan "ash_static" plan.width plan.height 8 8 0); return 0; end
+  return metal_plan_dispatch plan "ash_base" plan.width plan.height 8 8 0
+
 fn game_metal () -> bytes effects(alloc)
   out = bytes_new 49152
   ashfall_base out
+  ashfall_geometry out
   ashfall_chapel out
   ashfall_knight out
+  ashfall_camera out
+  ashfall_pose out
   ashfall_encounter out
   return out
 
@@ -187,4 +222,40 @@ test ashfall_native_controls
   assert ashfall_step 638 p 0 0 2
   assert_eq p[26] 10
   assert_eq p[500] 1
+end
+
+test ashfall_geometry_plan
+  // 240 by 135 full tiles, 13 poses and one full-resolution G-buffer.
+  plan = metal_plan 3840 2160 1
+  assert game_passes plan
+  assert_eq plan.sizes.len 1
+  assert_eq plan.sizes[0] 294595504
+  assert_eq plan.passes.len 6
+  chapel:MetalPass = vec_get plan.passes 0
+  assert_eq chapel.once 1
+  assert_eq chapel.width 5
+  pose:MetalPass = vec_get plan.passes 2
+  assert_eq pose.once 0
+  assert_eq pose.width 8
+  bin:MetalPass = vec_get plan.passes 3
+  assert_eq bin.width 6656
+  for i in 4..6
+    draw:MetalPass = vec_get plan.passes i
+    assert_eq draw.width 3840
+    assert_eq draw.height 2160
+  end
+  // The last partial tile is included and all bins are stripe-aligned.
+  edge = metal_plan 35 29 1
+  assert game_passes edge
+  clear:MetalPass = vec_get edge.passes 1
+  assert_eq clear.width 332
+  assert_eq edge.sizes[0] 570896
+  // Supersampling evaluates each hit directly without the deferred record.
+  for i in 2..5
+    capture = metal_plan 3840 2160 (1 << i)
+    assert game_passes capture
+    assert_eq capture.passes.len 4
+    assert_eq capture.sizes[0] 29174704
+  end
+  assert !(game_passes 0)
 end
