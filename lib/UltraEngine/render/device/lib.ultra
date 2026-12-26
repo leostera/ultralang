@@ -5,6 +5,7 @@ use UltraEngine/world/scene
 // Per-view instance storage, borrowed meshes and a zero-attachment camera.
 // Resources persist. A frame rewrites only transforms and draw ranges.
 struct Device
+  filter: DeviceFilter
   camera: Scene3D
   sun: Pose
   slots: i64
@@ -91,7 +92,7 @@ fn device_air (d:Device, rgb, start, stop, density, ambient, specular) effects(w
   p[47] = device_float (_unit specular)
   return 1
 
-fn device_create (slots, capacity) -> Device effects(alloc)
+fn _create_device (slots, capacity, split) -> Device effects(alloc)
   empty:Device = 0
   if slots < 1 || slots > 65536 || capacity < 1 || capacity > 65535; return empty; end
   d = alloc Device
@@ -99,7 +100,9 @@ fn device_create (slots, capacity) -> Device effects(alloc)
   d.capacity = capacity
   d.meshes = ptr_cast(i64, buf_alloc (slots*8))
   d.table = ptr_cast(u32, buf_alloc (slots*48))
-  d.instances = ptr_cast(u32, buf_alloc (capacity*64))
+  d.filter = 0
+  if split; d.filter = device_filter slots capacity; end
+  d.instances = ptr_cast(u32, buf_alloc (capacity*64*(1+split)))
   d.view = ptr_cast(u32, buf_alloc 192)
   d.order = ptr_cast(i32, buf_alloc (capacity*4))
   d.sun = pose_create
@@ -126,6 +129,21 @@ fn device_create (slots, capacity) -> Device effects(alloc)
   device_air d 0 0 4096 0 1024 1024
   device_sun d 0 0 0 4096 512 (-512) 4096 1024
   return d
+
+fn device_create (slots, capacity) -> Device effects(alloc)
+  return _create_device slots capacity 0
+
+// Reserve capacity independently for each pass. A light-only object can
+// consume shadow capacity even when the camera list is completely full.
+fn device_create_filtered (slots, capacity) -> Device effects(alloc)
+  return _create_device slots capacity 1
+
+fn device_split (d:Device) effects(read)
+  return d.filter != 0 && d.filter.enabled
+
+fn device_records (d:Device) effects(read)
+  if device_split d; return d.count+d.filter.count; end
+  return d.count
 
 fn device_bind (d:Device, key, resource:DeviceMesh) effects(write)
   if key < 0 || key >= d.slots || resource == 0; return 0; end
@@ -169,11 +187,10 @@ fn _instance_row (out:ptr u32, k, m:ptr i64, i, pos) effects(write)
   out[k+3] = device_scalar pos
   return 1
 
-fn _record (d:Device, p:Pose, id, key) effects(write)
+fn _record (d:Device, p:Pose, id, key, ranges:ptr u32, slot) effects(write)
   r:DeviceMesh = d.meshes[key]
-  slot = key*12+11
-  k = (d.table[slot-1]+d.table[slot])*16
-  d.table[slot] += 1
+  k = (ranges[slot-1]+ranges[slot])*16
+  ranges[slot] += 1
   out = d.instances
   _instance_row out k p.basis 0 p.x
   _instance_row out (k+4) p.basis 1 p.y
@@ -189,13 +206,21 @@ fn _abort_frame (d:Device, reason) effects(write)
   d.faces = 0
   d.calls = 0
   d.error = reason
+  if d.filter != 0
+    d.filter.count = 0
+    d.filter.faces = 0
+    for i in 0..d.slots
+      d.filter.ranges[i*2+1] = 0
+    end
+  end
   for i in 0..d.slots
     d.table[12*i+11] = 0
   end
   return -1
 
-// Stable counting sort by resource. Include off-camera casters so a
-// shadow survives when the object casting it leaves the picture.
+// Stable counting sort by resource and pass. A shared submission uses
+// one list. A filtered submission stores the light list directly after
+// the camera list so both can use one contiguous upload.
 fn device_frame (d:Device, w:World, width, height) effects(write)
   if width < 1 || height < 1 || width > 16384 || height > 16384
     return _abort_frame d DEVICE_VIEWPORT
@@ -209,30 +234,67 @@ fn device_frame (d:Device, w:World, width, height) effects(write)
   for i in 0..d.slots
     d.table[i*12+11] = 0
   end
+  f = d.filter
+  split = device_split d
+  if split
+    f.count = 0
+    f.faces = 0
+    device_planes f d.view
+    for i in 0..d.slots
+      f.ranges[2*i+1] = 0
+    end
+  end
   for i in 0..w.count
     id = world_at w i
     key = world_mesh w id
     if key < 0; continue; end
     r = device_resource d key
     if r == 0; return _abort_frame d DEVICE_BINDING; end
+    if split
+      mask = device_visibility f (world_pose w id) r.bounds r.casts
+      if mask & 2
+        if f.count >= d.capacity; return _abort_frame d DEVICE_BUDGET; end
+        f.order[f.count] = id
+        f.count += 1
+        f.ranges[2*key+1] += 1
+      end
+      if !(mask & 1); continue; end
+    end
     if d.count >= d.capacity; return _abort_frame d DEVICE_BUDGET; end
     d.order[d.count] = id
     d.count += 1
     d.table[key*12+11] += 1
   end
   cursor = 0
+  shadow = d.count
   for i in 0..d.slots
     n = d.table[i*12+11]
-    if n == 0; continue; end
+    casters = 0
+    if split; casters = f.ranges[2*i+1]; end
+    if n == 0 && casters == 0; continue; end
     _describe d i cursor
-    d.calls += 1
+    if split
+      f.ranges[2*i] = shadow
+      f.ranges[2*i+1] = 0
+      f.faces += casters*d.table[i*12+3]/3
+      shadow += casters
+    end
+    if n; d.calls += 1; end
     d.faces += n*d.table[i*12+3]/3
     d.table[i*12+11] = 0
     cursor += n
   end
   for i in 0..d.count
     id = d.order[i]
-    _record d (world_pose w id) id (world_mesh w id)
+    key = world_mesh w id
+    _record d (world_pose w id) id key d.table (key*12+11)
+  end
+  if split
+    for i in 0..f.count
+      id = f.order[i]
+      key = world_mesh w id
+      _record d (world_pose w id) id key f.ranges (key*2+1)
+    end
   end
   return d.count
 
@@ -279,4 +341,70 @@ test device_ranges_and_recovery
   world_despawn w c
   assert_eq (device_frame d w 640 360) 3
   assert_eq d.error 0
+end
+
+test device_caster_outside_camera_and_overflow
+  d = device_create_filtered 2 1
+  m = mesh_create 8 12
+  mesh_box m 0 0 0 4 4 4 0xff4422 0
+  r = device_mesh m 0 0
+  device_bind d 0 r
+  device_bind d 1 r
+  w = world_create 4
+  front = world_spawn w 0
+  back = world_spawn w 0
+  world_set_mesh w front 1
+  world_set_mesh w back 0
+  world_set w front 0 0 100 0 0 0
+  world_set w back 0 0 (-100) 0 0 0
+  device_sun d 0 0 (-100) 32 0 0 6100 1024
+  assert_eq (device_frame d w 640 360) 1
+  assert_eq (device_records d) 2
+  assert_eq d.faces 12
+  assert_eq d.filter.faces 12
+  assert_eq d.table[11] 0
+  assert_eq d.table[23] 1
+  assert_eq d.filter.ranges[0] 1
+  assert_eq d.filter.ranges[1] 1
+  assert_eq d.filter.ranges[3] 0
+  assert_eq d.instances[15] front
+  assert_eq d.instances[31] back
+  device_sun d 0 0 0 120 0 0 6100 1024
+  assert_eq (device_frame d w 640 360) (-1)
+  assert_eq d.error DEVICE_BUDGET
+  assert_eq (device_records d) 0
+  assert_eq d.filter.ranges[1] 0
+  r.casts = 0
+  assert_eq (device_frame d w 640 360) 1
+  assert_eq (device_records d) 1
+  d.filter.enabled = 0
+  assert_eq (device_frame d w 640 360) (-1)
+end
+
+test device_clip_contacts_and_revision
+  d = device_create_filtered 1 2
+  m = mesh_create 8 12
+  mesh_box m 32 0 0 4 4 4 0x00ff33 0
+  r = device_mesh m 0 0
+  r.casts = 0
+  device_bind d 0 r
+  w = world_create 2
+  id = world_spawn w 0
+  world_set_mesh w id 0
+  world_set w id (-32) 0 12 0 0 0
+  assert_eq (device_frame d w 512 512) 1
+  world_set_position w id (-32) 0 11
+  assert_eq (device_frame d w 512 512) 0
+  world_set_position w id 24 0 100
+  assert_eq (device_frame d w 512 512) 1
+  world_set_position w id 25 0 100
+  assert_eq (device_frame d w 512 512) 0
+  world_set w id 25 0 100 1024 0 0
+  assert_eq (device_frame d w 512 512) 1
+  for i in 0..m.vertices
+    m.xyz[i*3] += 700
+  end
+  assert_eq (device_frame d w 512 512) 1
+  assert_eq (device_refresh r) 1
+  assert_eq (device_frame d w 512 512) 0
 end

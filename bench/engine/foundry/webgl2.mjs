@@ -110,13 +110,13 @@ export function createDevice(gl, api, shadowSize = 2048) {
     for (let i = 4; i < 9; i++) gl.vertexAttribDivisor(i, 1)
     return { vao, points, indices, map: null, first: -1 }
   }
-  function prepare(table, count) {
+  function prepare(table, count, light) {
     gl.bindBuffer(gl.ARRAY_BUFFER, instances)
     gl.bufferData(gl.ARRAY_BUFFER, bytes(address(1), count * 64), gl.STREAM_DRAW)
     stats.bytes += count * 64
     for (let i = 0; i < slots.length; i++) {
       const at = i * 12
-      if (!table[at + 11]) continue
+      if (!table[at + 11] && !light?.[i * 2 + 1]) continue
       const slot = slots[i] ??= createSlot()
       gl.bindVertexArray(slot.vao)
       if (slot.id !== table[at + 8] || slot.revision !== table[at + 7]) {
@@ -139,23 +139,24 @@ export function createDevice(gl, api, shadowSize = 2048) {
         slot.revision = table[at + 7]
         stats.uploads++
       }
-      if (slot.first !== table[at + 10]) {
-        slot.first = table[at + 10]
+    }
+  }
+  function submit(table, shadows, light) {
+    for (let i = 0; i < slots.length; i++) {
+      const at = i * 12, n = light ? light[i * 2 + 1] : table[at + 11]
+      if (!n || (shadows && table[at + 9] !== 1)) continue
+      const slot = slots[i]
+      if (!shadows) gl.bindTexture(texture, slot.map ?? white)
+      gl.bindVertexArray(slot.vao)
+      const first = light ? light[i * 2] : table[at + 10]
+      if (slot.first !== first) {
+        slot.first = first
         const offset = slot.first * 64
         gl.bindBuffer(gl.ARRAY_BUFFER, instances)
         for (let k = 0; k < 3; k++) gl.vertexAttribPointer(k + 4, 4, gl.FLOAT, false, 64, offset + k * 16)
         gl.vertexAttribPointer(7, 3, gl.FLOAT, false, 64, offset + 48)
         gl.vertexAttribIPointer(8, 1, gl.INT, 64, offset + 60)
       }
-    }
-  }
-  function submit(table, shadows) {
-    for (let i = 0; i < slots.length; i++) {
-      const at = i * 12, n = table[at + 11]
-      if (!n || (shadows && table[at + 9] !== 1)) continue
-      const slot = slots[i]
-      if (!shadows) gl.bindTexture(texture, slot.map ?? white)
-      gl.bindVertexArray(slot.vao)
       gl.drawElementsInstanced(gl.TRIANGLES, table[at + 3], gl.UNSIGNED_INT, 0, n)
       stats.calls++
     }
@@ -191,7 +192,11 @@ export function createDevice(gl, api, shadowSize = 2048) {
     gl.activeTexture(gl.TEXTURE1)
     gl.bindTexture(texture, null)
     gl.activeTexture(gl.TEXTURE0)
-    prepare(table, count)
+    // A filtered scene supplies distinct draw ranges for the light.
+    // The compact path uses the camera list for both passes.
+    const offset = Number(api.studio_light_ranges?.() ?? 0)
+    const light = offset ? new Uint32Array(api.memory.buffer, offset, slots.length * 2) : null
+    prepare(table, count, light)
     gl.bindFramebuffer(gl.FRAMEBUFFER, shadowTarget)
     gl.viewport(0, 0, shadowSize, shadowSize)
     gl.clear(gl.DEPTH_BUFFER_BIT)
@@ -199,7 +204,7 @@ export function createDevice(gl, api, shadowSize = 2048) {
     gl.polygonOffset(1.5, 2)
     gl.useProgram(shadow)
     gl.uniformMatrix4fv(uShadowLight, false, view, 16, 16)
-    submit(table, true)
+    submit(table, true, light)
     gl.disable(gl.POLYGON_OFFSET_FILL)
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, target)

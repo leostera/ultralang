@@ -1,0 +1,310 @@
+use UltraEngine/runtime/editor/document/model
+
+// .uestudio v1, little-endian i32 words. A fixed header precedes sorted
+// occupied slots, each with a fixed descriptor and sparse keyed rows.
+// Unanimated objects have one static row with a frame code of zero.
+const STUDIO_MAGIC = 0x44534555
+const STUDIO_HEADER = 13
+const STUDIO_OBJECT = 12
+
+fn _doc_label (dst:ptr u8, text:str) effects(write)
+  if text == 0 || !text.len || text.len > 31; return 0; end
+  for i in 0..text.len
+    if text[i] < 32 || text[i] > 126; return 0; end
+  end
+  mem_set dst 0 32
+  mem_copy dst text text.len
+  return 1
+
+fn _doc_valid_label (p:ptr u8, at) effects(read)
+  if !p[at] || p[at+31]; return 0; end
+  ended = 0
+  for i in at..(at+32)
+    if !p[i]; ended = 1
+    elif ended || p[i] < 32 || p[i] > 126; return 0
+    end
+  end
+  return 1
+
+fn _doc_valid_values (x, y, z, size, minor, rgb, metal, glow) effects(pure)
+  if x < -4096 || x > 4096 || y < -4096 || y > 4096 || z < -4096 || z > 4096; return 0; end
+  if size < 1 || size > 1024 || minor < 1 || minor > 1024; return 0; end
+  return rgb >= 0 && rgb <= 0xffffff && metal >= 0 && metal <= 255 && glow >= 0 && glow <= 255
+
+fn doc_valid_object (o:StudioObject) effects(read)
+  if o.kind < 1 || o.kind > 6 || o.role < 0 || o.role > STUDIO_GOAL; return 0; end
+  return _doc_valid_values o.x o.y o.z o.size o.minor o.rgb o.metal o.glow
+
+fn doc_angle (v) effects(pure)
+  if v < -32768 || v > 32767; return v & 4095; end
+  return v
+
+fn _doc_encode (d:StudioDocument, data:ptr u8) effects(write)
+  p = ptr_cast(i32, data)
+  p[0] = STUDIO_MAGIC
+  p[1] = 1
+  p[2] = d.count
+  p[3] = d.frame
+  p[4] = d.selected
+  if !(_doc_label (data+20) d.name); return 0; end
+  if d.frame < 0 || d.frame >= STUDIO_FRAMES; return 0; end
+  if d.selected != -1 && (document_object d d.selected) == 0; return 0; end
+  at = STUDIO_HEADER
+  count = 0
+  for id in 0..STUDIO_SLOTS
+    o = document_object d id
+    if o == 0; continue; end
+    if !(doc_valid_object o); return 0; end
+    if o.yaw != (doc_angle o.yaw) || o.pitch != (doc_angle o.pitch) || o.roll != (doc_angle o.roll); return 0; end
+    count += 1
+    p[at] = id
+    p[at+1] = o.kind
+    p[at+2] = o.keys
+    p[at+3] = o.role
+    if !(_doc_label (data+(at+4)*4) o.name); return 0; end
+    at += STUDIO_OBJECT
+    if !o.keys
+      p[at] = 0
+      doc_capture o p at
+      at += STUDIO_ROW
+    else
+      seen = 0
+      for frame in 0..STUDIO_FRAMES
+        row = frame*STUDIO_ROW
+        if !o.track[row]; continue; end
+        mem_copy (data+at*4) (o.track+row*4) (STUDIO_ROW*4)
+        seen += 1
+        at += STUDIO_ROW
+      end
+      if seen != o.keys; return 0; end
+    end
+  end
+  if count != d.count; return 0; end
+  return at*4
+
+fn document_save (d:StudioDocument) effects(write)
+  if d == 0 || d.editing; return 0; end
+  return _doc_encode d d.data
+
+// No reads from a record before its full size is checked. Validate all
+// references, numeric ranges and labels before displacing the live scene.
+fn _doc_valid_file (data:ptr u8, length) effects(read)
+  if length < STUDIO_HEADER*4 || (length & 3) != 0; return 0; end
+  words = length >> 2
+  p = ptr_cast(i32, data)
+  if p[0] != STUDIO_MAGIC || p[1] != 1 || p[2] < 0 || p[2] > STUDIO_SLOTS; return 0; end
+  if p[3] < 0 || p[3] >= STUDIO_FRAMES || !(_doc_valid_label data 20); return 0; end
+  selected = p[4] == -1
+  last = -1
+  at = STUDIO_HEADER
+  for i in 0..p[2]
+    if at+STUDIO_OBJECT > words; return 0; end
+    id = p[at]
+    if id <= last || id >= STUDIO_SLOTS || p[at+1] < 1 || p[at+1] > 6; return 0; end
+    if p[4] == id; selected = 1; end
+    last = id
+    if p[at+3] < 0 || p[at+3] > STUDIO_GOAL; return 0; end
+    keys = p[at+2]
+    if keys < 0 || keys > STUDIO_FRAMES || !(_doc_valid_label data ((at+4)*4)); return 0; end
+    at += STUDIO_OBJECT
+    rows = max 1 keys
+    if at+rows*STUDIO_ROW > words; return 0; end
+    prev = 0
+    for j in 0..rows
+      if keys
+        if p[at] <= prev || p[at] > STUDIO_FRAMES; return 0; end
+      elif p[at] != 0; return 0
+      end
+      prev = p[at]
+      for k in 4..7
+        if p[at+k] != (doc_angle p[at+k]); return 0; end
+      end
+      if !(_doc_valid_values p[at+1] p[at+2] p[at+3] p[at+7] p[at+8] p[at+9] p[at+10] p[at+11]); return 0; end
+      at += STUDIO_ROW
+    end
+  end
+  return selected && at == words
+
+fn _doc_restore (d:StudioDocument, data:ptr u8) effects(write,trap)
+  p = ptr_cast(i32, data)
+  d.count = p[2]
+  d.frame = p[3]
+  d.selected = p[4]
+  d.editing = 0
+  mem_copy d.label (data+20) 32
+  d.name = d.label
+  for i in 0..STUDIO_SLOTS
+    slot = doc_slot d i
+    slot.kind = 0
+  end
+  at = STUDIO_HEADER
+  for i in 0..d.count
+    o = doc_slot d p[at]
+    o.kind = p[at+1]
+    o.keys = p[at+2]
+    o.role = p[at+3]
+    mem_copy o.label (data+(at+4)*4) 32
+    o.name = o.label
+    at += STUDIO_OBJECT
+    mem_set o.track 0 (STUDIO_FRAMES*STUDIO_ROW*4)
+    if !o.keys
+      doc_present o p at
+      at += STUDIO_ROW
+    else
+      for j in 0..o.keys
+        row = (p[at]-1)*STUDIO_ROW
+        mem_copy (o.track+row*4) (data+at*4) (STUDIO_ROW*4)
+        at += STUDIO_ROW
+      end
+      doc_sample o d.frame
+    end
+  end
+  return 1
+
+fn doc_fresh (d:StudioDocument) effects(write)
+  d.sequence += 1
+  d.revision = d.sequence
+  d.cursor = 0
+  d.history_count = 0
+  return 1
+
+fn document_load (d:StudioDocument, length) effects(write,trap)
+  if d == 0 || d.editing || length > d.capacity || !(_doc_valid_file d.data length); return 0; end
+  _doc_restore d d.data
+  return doc_fresh d
+
+// Encode into the destination's buffer so even the author's external
+// file buffer is unchanged when a playtest starts.
+fn doc_transfer (src:StudioDocument, dst:StudioDocument) effects(write)
+  if src == 0 || dst == 0 || src == dst || src.editing || dst.capacity < src.capacity; return 0; end
+  return _doc_encode src dst.data
+
+fn document_new (d:StudioDocument) effects(write)
+  if d == 0 || d.editing; return 0; end
+  for i in 0..STUDIO_SLOTS
+    o = doc_slot d i
+    o.kind = 0
+  end
+  d.count = 0
+  d.selected = -1
+  d.frame = 0
+  d.name = "Untitled"
+  return doc_fresh d
+
+fn document_create () -> StudioDocument effects(alloc)
+  d = alloc StudioDocument
+  d.label = ptr_cast(u8, buf_alloc 32)
+  d.capacity = 4*(STUDIO_HEADER+STUDIO_SLOTS*(STUDIO_OBJECT+STUDIO_FRAMES*STUDIO_ROW))
+  d.data = ptr_cast(u8, buf_alloc d.capacity)
+  d.work = ptr_cast(u8, buf_alloc d.capacity)
+  d.slots = vec_new STUDIO_SLOTS
+  for i in 0..STUDIO_SLOTS
+    o = alloc StudioObject
+    o.track = ptr_cast(i32, buf_alloc (STUDIO_FRAMES*STUDIO_ROW*4))
+    o.sample = ptr_cast(i32, buf_alloc (STUDIO_ROW*4))
+    o.initial = ptr_cast(i32, buf_alloc (STUDIO_ROW*4))
+    o.label = ptr_cast(u8, buf_alloc 32)
+    vec_push d.slots o
+  end
+  d.history = vec_new (STUDIO_HISTORY+1)
+  for i in 0..(STUDIO_HISTORY+1)
+    h = alloc StudioCheckpoint
+    h.data = ptr_cast(u8, buf_alloc d.capacity)
+    vec_push d.history h
+  end
+  d.sequence = 0
+  d.editing = 0
+  document_new d
+  return d
+
+fn _checkpoint (d:StudioDocument) -> StudioCheckpoint effects(read)
+  h:StudioCheckpoint = vec_get d.history d.cursor
+  return h
+
+// Refresh the position in time and current selection alongside the
+// previous revision. A drag can modify any number of objects in place.
+fn document_begin (d:StudioDocument) effects(write)
+  if d == 0 || d.editing; return 0; end
+  h = _checkpoint d
+  h.length = _doc_encode d h.data
+  if !h.length; return 0; end
+  h.revision = d.revision
+  for id in 0..STUDIO_SLOTS
+    o = document_object d id
+    if o != 0; doc_capture o o.initial 0; end
+  end
+  d.editing = 1
+  return 1
+
+fn _revisit (d:StudioDocument) effects(write,trap)
+  h = _checkpoint d
+  d.revision = h.revision
+  return _doc_restore d h.data
+
+fn document_cancel (d:StudioDocument) effects(write,trap)
+  if d == 0 || !d.editing; return 0; end
+  return _revisit d
+
+fn document_undo (d:StudioDocument) effects(write,trap)
+  if d == 0 || d.editing || !d.cursor; return 0; end
+  d.cursor -= 1
+  return _revisit d
+
+fn document_redo (d:StudioDocument) effects(write,trap)
+  if d == 0 || d.editing || d.cursor >= d.history_count; return 0; end
+  d.cursor += 1
+  return _revisit d
+
+fn doc_normalize (o:StudioObject) effects(write)
+  if !(doc_valid_object o); return 0; end
+  o.yaw = doc_angle o.yaw
+  o.pitch = doc_angle o.pitch
+  o.roll = doc_angle o.roll
+  return 1
+
+fn document_commit (d:StudioDocument) effects(write,trap)
+  if d == 0 || !d.editing; return 0; end
+  for id in 0..STUDIO_SLOTS
+    o = document_object d id
+    if o == 0; continue; end
+    if !(doc_normalize o) || d.frame < 0 || d.frame >= STUDIO_FRAMES
+      document_cancel d
+      return 0
+    end
+    if o.keys
+      doc_capture o o.sample 0
+      if !(mem_eq (o.sample+4) (o.initial+4) ((STUDIO_ROW-1)*4))
+        doc_key o d.frame
+      end
+    end
+  end
+  n = _doc_encode d d.work
+  if !n
+    document_cancel d
+    return 0
+  end
+  // Own edited names even when the text came from a temporary UI buffer.
+  _doc_restore d d.work
+  prev = _checkpoint d
+  if prev.length == n && (mem_eq prev.data d.work n); return 1; end
+  // Rotate only the references when the oldest revision falls out.
+  if d.cursor == STUDIO_HISTORY
+    slots:vec = d.history
+    oldest = slots[0]
+    for i in 0..STUDIO_HISTORY
+      slots[i] = slots[i+1]
+    end
+    slots[STUDIO_HISTORY] = oldest
+  else
+    d.cursor += 1
+  end
+  d.history_count = d.cursor
+  d.sequence += 1
+  d.revision = d.sequence
+  next = _checkpoint d
+  next.length = n
+  next.revision = d.revision
+  temp = next.data
+  next.data = d.work
+  d.work = temp
+  return 1

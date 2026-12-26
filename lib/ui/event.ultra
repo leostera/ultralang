@@ -80,8 +80,22 @@ struct UiEventQueue
   head:  i64
 end
 
-fn ui_event_new (kind:i64) -> UiEvent effects(read,write,alloc)
-  ev = alloc UiEvent
+// Optional storage for a single consumer that drains each poll batch.
+// The normal queue API still hands out independent, persistent events.
+struct UiEventPool
+  queue: UiEventQueue
+  slots: vec
+end
+
+fn ui_event_pool_new (queue:UiEventQueue) -> UiEventPool effects(alloc)
+  if queue == 0; return 0; end
+  store = alloc UiEventPool
+  store.queue = queue
+  store.slots = vec_new 16
+  return store
+end
+
+fn __ui_event_reset (ev:UiEvent, kind:i64) -> UiEvent effects(write)
   ev.kind      = kind
   ev.x         = 0.0
   ev.y         = 0.0
@@ -92,15 +106,38 @@ fn ui_event_new (kind:i64) -> UiEvent effects(read,write,alloc)
   ev.modifiers = 0
   ev.width          = 0
   ev.height         = 0
-  ev.text           = bytes_new 0
+  bytes_clear ev.text
   ev.scroll_precise = 0
   ev.scroll_phase   = 0
   ev.momentum_phase = 0
   return ev
 end
 
+fn ui_event_new (kind:i64) -> UiEvent effects(read,write,alloc)
+  ev = alloc UiEvent
+  ev.text = bytes_new 0
+  return __ui_event_reset ev kind
+end
+
+// Fill and enqueue before borrowing another event. Slots are indexed by
+// the insertion point, not the unread count. Partial drains cannot reuse
+// a queued event. A drained batch may be overwritten by the next poll.
+fn ui_event_borrow (store:UiEventPool, kind:i64) -> UiEvent effects(alloc)
+  if store == 0; return ui_event_new kind; end
+  slot = store.queue.items.len
+  while store.slots.len <= slot
+    vec_push store.slots (ui_event_new UI_EVT_NONE)
+  end
+  ev:UiEvent = vec_get store.slots slot
+  return __ui_event_reset ev kind
+end
+
 fn ui_event_mouse (kind:i64, x:f64, y:f64, button:i64, modifiers:i64) -> UiEvent effects(read,write,alloc)
-  ev = ui_event_new kind
+  return ui_event_mouse_in 0 kind x y button modifiers
+end
+
+fn ui_event_mouse_in (store:UiEventPool, kind:i64, x:f64, y:f64, button:i64, modifiers:i64) -> UiEvent effects(alloc)
+  ev = ui_event_borrow store kind
   ev.x         = x
   ev.y         = y
   ev.button    = button
@@ -127,13 +164,15 @@ fn ui_event_scroll_ex (x:f64, y:f64, dx:f64, dy:f64, modifiers:i64, precise:i64,
 end
 
 fn ui_event_key (kind:i64, key:i64, modifiers:i64, text_p:i64, text_len:i64) -> UiEvent effects(read,write,alloc)
-  ev = ui_event_new kind
+  return ui_event_key_in 0 kind key modifiers text_p text_len
+end
+
+fn ui_event_key_in (store:UiEventPool, kind:i64, key:i64, modifiers:i64, text_p:i64, text_len:i64) -> UiEvent effects(alloc)
+  ev = ui_event_borrow store kind
   ev.key       = key
   ev.modifiers = modifiers
   if text_p != 0 && text_len > 0
-    tb = bytes_new text_len
-    bytes_push tb text_p text_len
-    ev.text = tb
+    bytes_push ev.text text_p text_len
   end
   return ev
 end
@@ -189,4 +228,49 @@ fn ui_event_queue_clear (q:UiEventQueue) -> i64 effects(read,write)
   vec_clear q.items
   q.head = 0
   return 0
+end
+
+test ui_event_borrow_fifo_and_reset
+  q = ui_event_queue_new
+  pool = ui_event_pool_new q
+  key = ui_event_key_in pool UI_EVT_KEY_DOWN UI_KEY_W UI_MOD_META "abc" 3
+  text = key.text
+  ui_event_queue_push q key
+  next = ui_event_borrow pool UI_EVT_RESIZE
+  next.width = 100
+  ui_event_queue_push q next
+  assert_eq (ui_event_queue_pop q) key
+  assert_eq text.len 3
+
+  // A partly consumed queue must append after 'next', not over it.
+  mouse = ui_event_mouse_in pool UI_EVT_MOUSE_MOVE 7.0 9.0 0 0
+  ui_event_queue_push q mouse
+  assert_ne mouse next
+  assert_eq (ui_event_queue_pop q) next
+  assert_eq next.width 100
+  assert_eq (ui_event_queue_pop q) mouse
+  assert_eq (i64_from_f64 mouse.y) 9
+
+  for i in 0..10000
+    e = ui_event_borrow pool UI_EVT_REDRAW
+    assert_eq e key
+    assert_eq e.text text
+    assert_eq e.text.len 0
+    assert_eq e.key 0
+    assert_eq e.modifiers 0
+    assert_eq e.scroll_phase 0
+    assert_eq e.momentum_phase 0
+    assert_eq e.scroll_precise 0
+    e.scroll_phase = 2
+    e.momentum_phase = 4
+    e.scroll_precise = 1
+    ui_event_queue_push q e
+    assert_eq (ui_event_queue_pop q) e
+  end
+  assert_eq pool.slots.len 3
+  a = ui_event_key UI_EVT_KEY_UP UI_KEY_A 0 "x" 1
+  b = ui_event_key UI_EVT_KEY_UP UI_KEY_W 0 "y" 1
+  assert_ne a b
+  assert_eq a.text[0] 120
+  assert_eq b.text[0] 121
 end

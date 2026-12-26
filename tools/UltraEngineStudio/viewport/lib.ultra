@@ -1,0 +1,173 @@
+use std/gpu/metal
+use UltraEngine/runtime/editor/document
+use UltraEngine/world/space/pose
+use ./shader
+
+// Shared Metal storage remains valid until the next render or close.
+// Pixels are opaque top-left RGBA8888. IDs are document slots or -1.
+struct StudioViewport
+  ctx: MetalCtx
+  pipeline: i64
+  buffers: vec
+  scalars: vec
+  pose: Pose
+  params: ptr i32
+  pixels: ptr u32
+  ids: ptr i32
+  width: i64
+  height: i64
+  capacity: i64
+  target_y: i64
+  grid: i64
+  quality: i64
+end
+
+fn viewport_close (v:StudioViewport) effects(io)
+  if v == 0 || v.ctx == 0; return 0; end
+  v.width = 0
+  v.height = 0
+  v.pixels = ptr_cast(u32, 0)
+  v.ids = ptr_cast(i32, 0)
+  v.params = ptr_cast(i32, 0)
+  for i in 0..v.buffers.len
+    metal_release v.ctx v.buffers[i]
+  end
+  metal_release v.ctx v.pipeline
+  metal_close v.ctx
+  v.ctx = 0
+  return 1
+
+fn viewport_create () -> StudioViewport effects(io)
+  ctx = metal_open
+  if ctx == 0; return 0; end
+  src = viewport_shader
+  code = metal_compile_library ctx src
+  if code == 0
+    println (metal_last_error ctx)
+    metal_close ctx
+    return 0
+  end
+  pipe = metal_pipeline ctx code "studio" 6
+  metal_release ctx code
+  if pipe == 0
+    println (metal_last_error ctx)
+    metal_close ctx
+    return 0
+  end
+  v = alloc StudioViewport
+  v.target_y = 100
+  v.grid = 1
+  v.quality = 4
+  v.ctx = ctx
+  v.pipeline = pipe
+  v.buffers = vec_new 3
+  v.scalars = vec_new 1
+  v.pose = pose_create
+  // Three int4s for camera and viewport, five per occupied document slot.
+  b = metal_buffer_new ctx ((12+20*STUDIO_SLOTS)*4)
+  vec_push v.buffers b
+  vec_push v.buffers 0
+  vec_push v.buffers 0
+  v.params = ptr_cast(i32, metal_buffer_ptr ctx b)
+  if v.params == 0
+    viewport_close v
+    return 0
+  end
+  return v
+
+fn _viewport_resize (v:StudioViewport, area) effects(io)
+  if area <= v.capacity; return 1; end
+  ctx = v.ctx
+  color = metal_buffer_new ctx (area*4)
+  pick = metal_buffer_new ctx (area*4)
+  pixels = ptr_cast(u32, metal_buffer_ptr ctx color)
+  ids = ptr_cast(i32, metal_buffer_ptr ctx pick)
+  if pixels == 0 || ids == 0
+    metal_release ctx color
+    metal_release ctx pick
+    return 0
+  end
+  metal_release ctx v.buffers[1]
+  metal_release ctx v.buffers[2]
+  v.buffers[1] = color
+  v.buffers[2] = pick
+  v.pixels = pixels
+  v.ids = ids
+  v.capacity = area
+  return 1
+
+fn _viewport_objects (v:StudioViewport, d:StudioDocument) effects(write)
+  p = v.params
+  count = 0
+  for id in 0..STUDIO_SLOTS
+    o = document_object d id
+    if o == 0; continue; end
+    at = 12 + count*20
+    p[at] = o.x
+    p[at+1] = o.y
+    p[at+2] = o.z
+    p[at+3] = o.kind
+    p[at+4] = o.size
+    p[at+5] = o.minor
+    p[at+6] = o.rgb
+    p[at+7] = id
+    p[at+8] = o.metal
+    p[at+9] = o.glow
+    pose_set v.pose 0 0 0 o.yaw o.pitch o.roll
+    for i in 0..9
+      p[at+10+i] = v.pose.basis[i]
+    end
+    count += 1
+  end
+  p[2] = count
+
+fn viewport_render (v:StudioViewport, d:StudioDocument, width, height, yaw, pitch, distance) effects(io)
+  if v == 0 || v.ctx == 0; return 0; end
+  v.width = 0
+  v.height = 0
+  if d == 0 || width < 1 || height < 1 || width > 8192 || height > 8192 || distance < 1; return 0; end
+  if !_viewport_resize v (width*height); return 0; end
+  p = v.params
+  p[0] = width
+  p[1] = height
+  p[3] = d.selected
+  p[4] = yaw & 4095
+  p[5] = pitch & 4095
+  p[6] = distance
+  p[7] = v.target_y
+  p[8] = v.grid
+  p[9] = v.quality
+  _viewport_objects v d
+  if metal_launch_2d v.ctx v.pipeline ((width+7)/8) ((height+7)/8) 8 8 v.buffers v.scalars
+    return 0
+  end
+  v.width = width
+  v.height = height
+  return 1
+
+fn viewport_pick (v:StudioViewport, x, y) effects(read)
+  if v == 0 || x < 0 || y < 0 || x >= v.width || y >= v.height; return -1; end
+  return v.ids[y*v.width+x]
+
+test viewport_pick_and_resize
+  v = viewport_create
+  // The app targets a native Mac. A build host may lack a Metal device.
+  if v == 0; return 0; end
+  d = document_create
+  assert_eq (viewport_pick v 0 0) -1
+  assert_eq (document_add d STUDIO_SPHERE) 0
+  o = document_object d 0
+  o.y = 100
+  o.size = 30
+  assert_eq (viewport_render v d 157 91 -340 230 490) 1
+  assert_eq (viewport_pick v 78 45) 0
+  assert_eq (viewport_pick v 157 45) -1
+  assert_eq (viewport_pick v 0 0) -1
+  assert_eq (document_delete d 0) 1
+  assert_eq (viewport_render v d 160 100 -340 230 490) 1
+  assert_eq (viewport_pick v 80 50) -1
+  assert_eq (viewport_render v d 0 50 0 0 500) 0
+  assert_eq v.width 0
+  assert_eq (viewport_close v) 1
+  assert_eq (viewport_close v) 0
+end

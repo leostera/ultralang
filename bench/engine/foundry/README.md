@@ -32,10 +32,10 @@ node bench/engine/foundry/run.mjs "$out/foundry.wasm" > "$out/results.json"
 
 | Resolution | Ultra preparation p50 | Device query p50 | Completed p50 | Completed p95 |
 | --- | ---: | ---: | ---: | ---: |
-| 1280 × 720 | 0.1 ms | 0.46 ms | 1.2 ms | 2.0 ms |
-| 3840 × 2160 | 0.1 ms | 0.87 ms | 1.7 ms | 2.8 ms |
+| 1280 × 720 | 0.1 ms | 0.45 ms | 1.3 ms | 1.9 ms |
+| 3840 × 2160 | 0.1 ms | 0.86 ms | 1.6 ms | 2.4 ms |
 
-The first 4K draw took 9.2 ms and uploaded 5,229,484 bytes. Each measured draw reused all 24 meshes and sent 51,520 bytes of instance and uniform data. Byte counts cover explicit API payloads. Driver overhead, internal mip generation and the initial fallback texel are excluded. Wall time includes Wasm updates, binding, both render passes and a synchronous one-pixel read. Shader compilation, initial asset creation, full-frame verification, final blit and display scheduling are outside the interval. This benchmark does not establish a sustained display frame rate.
+The first 4K draw took 8.8 ms and uploaded 5,229,484 bytes. Each measured draw reused all 24 meshes and sent 51,520 bytes of instance and uniform data. Byte counts cover explicit API payloads. Driver overhead, internal mip generation and the initial fallback texel are excluded. Wall time includes Wasm updates, binding, both render passes and a synchronous one-pixel read. Shader compilation, initial asset creation, full-frame verification, final blit and display scheduling are outside the interval. This benchmark does not establish a sustained display frame rate.
 
 At 4K, disabling shadows changed 625,524 colors and zero picking IDs. Moving the selected globe changed 409,646 colors and 147,985 IDs. Undo and redo restored their respective attachments byte for byte. The benchmark also checks animation, memory stability, half-size presentation and loss and recreation of the graphics context.
 

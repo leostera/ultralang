@@ -1,0 +1,247 @@
+use UltraEngine/audio/mixer
+
+// Start and stop are absolute output sample frames. Source is an offset
+// in the input clip's own sample frames. The two rates may differ.
+struct AudioCue
+  clip: AudioClip
+  start: i64
+  stop: i64
+  source: i64
+  looping: i64
+  gain: i64
+  speed: i64
+  x: i64
+  y: i64
+  z: i64
+  radius: i64
+  slot: i64
+end
+
+struct AudioTimeline
+  mixer: AudioMixer
+  fps_num: i64
+  fps_den: i64
+  duration: i64
+  length: i64
+  capacity: i64
+  count: i64
+  cues: vec
+  events: ptr i32
+  next: i64
+  live: ptr i32
+  active: i64
+  cursor: i64
+  frames: i64
+  clipped: i64
+  samples: ptr i16
+end
+
+// floor(frame * rate * fps_den / fps_num), without accumulating rounded
+// frame sizes. Splitting the quotient keeps long films inside signed i64.
+fn timeline_boundary (t:AudioTimeline, frame) effects(read,trap)
+  if t == 0 || frame < 0 || frame > t.duration; return -1; end
+  scale = t.mixer.rate*t.fps_den
+  whole = frame/t.fps_num
+  return whole*scale+((frame-whole*t.fps_num)*scale)/t.fps_num
+
+fn timeline_create (rate, fps_num, fps_den, duration, cues, voices, block_frames) -> AudioTimeline effects(alloc,trap)
+  if fps_den < 1 || fps_den > 1000000 || fps_num < fps_den || fps_num > 1000000; return 0; end
+  if fps_num > 1000*fps_den || duration < 1 || duration > 2147483647; return 0; end
+  if cues < 1 || cues > 4096; return 0; end
+  mixer = audio_create rate voices block_frames
+  if mixer == 0; return 0; end
+  t = alloc AudioTimeline
+  t.mixer = mixer
+  t.fps_num = fps_num
+  t.fps_den = fps_den
+  t.duration = duration
+  t.length = timeline_boundary t duration
+  t.capacity = cues
+  t.count = 0
+  t.cues = vec_new cues
+  for i in 0..cues
+    cue = alloc AudioCue
+    vec_push t.cues cue
+  end
+  t.events = ptr_cast(i32, buf_alloc (cues*8))
+  t.live = ptr_cast(i32, buf_alloc (voices*4))
+  t.next = 0
+  t.active = 0
+  t.cursor = 0
+  t.frames = 0
+  t.clipped = 0
+  t.samples = ptr_cast(i16, buf_alloc (block_frames*4))
+  return t
+
+// A positive cue ID starts a voice, its negative stops it. Sort stops
+// before starts at a shared boundary so adjacent cues can reuse a slot.
+fn _time (t:AudioTimeline, event) effects(read)
+  cue:AudioCue = vec_get t.cues ((abs event)-1)
+  return if event > 0 then cue.start else cue.stop end
+
+fn _insert (t:AudioTimeline, n, event, time) effects(write)
+  at = n
+  while at > 0
+    prior = t.events[at-1]
+    point = _time t prior
+    if point < time || (point == time && event > 0); break; end
+    t.events[at] = prior
+    at -= 1
+  end
+  t.events[at] = event
+  return 1
+
+// Reject exhausted polyphony while authoring, before touching the list.
+fn _room (t:AudioTimeline, start, stop) effects(read)
+  active = 0
+  for i in 0..(2*t.count)
+    event = t.events[i]
+    point = _time t event
+    if point > start && active >= t.mixer.capacity; return 0; end
+    if point >= stop; break; end
+    if event > 0; active += 1; else; active -= 1; end
+  end
+  return 1
+
+fn timeline_cue (t:AudioTimeline, clip:AudioClip, first, end_frame, source, looping, gain, speed) effects(write,trap)
+  if t == 0 || t.count >= t.capacity || clip == 0; return 0; end
+  if first < 0 || first >= end_frame || end_frame > t.duration; return 0; end
+  if source < 0 || source >= clip.frames || (looping != 0 && looping != 1); return 0; end
+  if gain < 0 || gain > 4096 || speed < 1 || speed > 8192; return 0; end
+  start = timeline_boundary t first
+  stop = timeline_boundary t end_frame
+  if !looping
+    // A one-shot releases its lane as soon as the source runs out.
+    step = clip.rate*speed
+    remaining = (clip.frames-source)*t.mixer.rate*AUDIO_UNITY
+    stop = min stop (start+(remaining+step-1)/step)
+  end
+  if !(_room t start stop); return 0; end
+  c:AudioCue = vec_get t.cues t.count
+  c.start = start
+  c.stop = stop
+  c.source = source
+  c.clip = clip
+  c.looping = looping
+  c.gain = gain
+  c.speed = speed
+  c.x = 0
+  c.y = 0
+  c.z = 0
+  c.radius = 0
+  id = t.count+1
+  _insert t (2*t.count) id start
+  _insert t (2*t.count+1) (-id) stop
+  t.count = id
+  t.next = 0
+  t.active = 0
+  return id
+
+fn timeline_position (t:AudioTimeline, id, x, y, z, radius) effects(write)
+  if t == 0 || id < 1 || id > t.count || radius < 0 || radius > AUDIO_LIMIT; return 0; end
+  if (min x (min y z)) < -AUDIO_LIMIT || (max x (max y z)) > AUDIO_LIMIT; return 0; end
+  c:AudioCue = vec_get t.cues (id-1)
+  c.x = x
+  c.y = y
+  c.z = z
+  c.radius = radius
+  return 1
+
+fn timeline_seek_sample (t:AudioTimeline, sample) effects(write)
+  if t == 0 || sample < 0 || sample > t.length; return 0; end
+  t.cursor = sample
+  t.next = 0
+  t.active = 0
+  return 1
+
+fn timeline_seek (t:AudioTimeline, frame) effects(write,trap)
+  return timeline_seek_sample t (timeline_boundary t frame)
+
+// Rebuild only the compact active list when seeking. No skipped audio is
+// mixed. During forward playback each event is consumed exactly once.
+fn _advance (t:AudioTimeline) effects(write)
+  while t.next < 2*t.count
+    event = t.events[t.next]
+    boundary = _time t event
+    if boundary > t.cursor; return boundary; end
+    c:AudioCue = vec_get t.cues ((abs event)-1)
+    if event > 0
+      c.slot = t.active
+      t.live[t.active] = event
+      t.active += 1
+    else
+      t.active -= 1
+      last = t.live[t.active]
+      moved:AudioCue = vec_get t.cues (last-1)
+      t.live[c.slot] = last
+      moved.slot = c.slot
+    end
+    t.next += 1
+  end
+  return t.length
+
+// The mixer measures phase in fractions of a source sample with a
+// denominator of output_rate * 1024. Split elapsed time before scaling:
+// even a very late seek never multiplies a full timeline by the speed.
+fn _phase (c:AudioCue, elapsed, units) effects(read,trap)
+  step = c.clip.rate*c.speed
+  whole = elapsed/units
+  base = (c.source+whole*step)%c.clip.frames
+  fraction = (elapsed-whole*units)*step
+  return (base*units+fraction)%(c.clip.frames*units)
+
+// The timeline owns these private mixer slots. Reconstructing their exact
+// phase permits random reads without consuming public voice generations.
+fn _span (t:AudioTimeline, frames) effects(write,trap)
+  m = t.mixer
+  m.active = t.active
+  for i in 0..m.capacity
+    v:AudioVoice = vec_get m.voices i
+    if i >= t.active
+      v.clip = 0
+      continue
+    end
+    c:AudioCue = vec_get t.cues (t.live[i]-1)
+    v.clip = c.clip
+    v.phase = _phase c (t.cursor-c.start) (m.rate*AUDIO_UNITY)
+    v.speed = c.speed
+    v.looping = c.looping
+    v.gain = c.gain
+    v.x = c.x
+    v.y = c.y
+    v.z = c.z
+    v.radius = c.radius
+  end
+  return audio_mix m frames
+
+// Split the requested output only at actual cue changes. A long silent
+// gap costs one cleared mixer block, independent of the video frame rate.
+fn timeline_mix (t:AudioTimeline, frames) effects(write,trap)
+  if t == 0 || frames < 1 || frames > t.mixer.block_frames; return 0; end
+  end_sample = min t.length (t.cursor+frames)
+  t.frames = 0
+  t.clipped = 0
+  while t.cursor < end_sample
+    stop = min end_sample (_advance t)
+    n = _span t (stop-t.cursor)
+    for i in 0..(n*2)
+      t.samples[2*t.frames+i] = t.mixer.samples[i]
+    end
+    t.frames += n
+    t.clipped += t.mixer.clipped
+    t.cursor = stop
+  end
+  return t.frames
+
+// Preview a whole video frame without moving the playback cursor. If the
+// block cannot hold it, the previous output and position remain valid.
+fn timeline_scrub (t:AudioTimeline, frame) effects(write,trap)
+  if t == 0 || frame < 0 || frame >= t.duration; return 0; end
+  start = timeline_boundary t frame
+  n = (timeline_boundary t (frame+1))-start
+  if n > t.mixer.block_frames; return 0; end
+  saved = t.cursor
+  timeline_seek_sample t start
+  timeline_mix t n
+  timeline_seek_sample t saved
+  return n

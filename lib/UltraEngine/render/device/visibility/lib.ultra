@@ -1,0 +1,132 @@
+use UltraEngine/render/mesh/data
+use UltraEngine/world/space/pose
+
+// Cache the bounds of the uploaded revision. A pending or rejected edit
+// of the CPU mesh must never change visibility of the last good revision.
+struct DeviceBounds
+  x: f64
+  y: f64
+  z: f64
+  rx: f64
+  ry: f64
+  rz: f64
+end
+
+fn device_bounds (b:DeviceBounds, m:Mesh) effects(write)
+  xyz = m.xyz
+  x0 = xyz[0]
+  x1 = x0
+  y0 = xyz[1]
+  y1 = y0
+  z0 = xyz[2]
+  z1 = z0
+  for i in 1..m.vertices
+    k = i*3
+    x0 = min x0 xyz[k]
+    x1 = max x1 xyz[k]
+    y0 = min y0 xyz[k+1]
+    y1 = max y1 xyz[k+1]
+    z0 = min z0 xyz[k+2]
+    z1 = max z1 xyz[k+2]
+  end
+  b.x = (f64_from_i64 (x1+x0))*0.5
+  b.y = (f64_from_i64 (y1+y0))*0.5
+  b.z = (f64_from_i64 (z1+z0))*0.5
+  b.rx = (f64_from_i64 (x1-x0))*0.5
+  b.ry = (f64_from_i64 (y1-y0))*0.5
+  b.rz = (f64_from_i64 (z1-z0))*0.5
+  return 1
+
+// One preallocated workspace per filtered view. Pairs in ranges are
+// (first, count) for the light pass, in the same slot order as the camera.
+struct DeviceFilter
+  enabled: i64
+  count: i64
+  faces: i64
+  ranges: ptr u32
+  order: ptr i32
+  planes: ptr f64
+end
+
+fn device_filter (slots, capacity) -> DeviceFilter effects(alloc)
+  if slots < 1 || slots > 65536 || capacity < 1 || capacity > 65535; return 0; end
+  f = alloc DeviceFilter
+  f.enabled = 1
+  f.count = 0
+  f.faces = 0
+  f.ranges = ptr_cast(u32, buf_alloc (slots*8))
+  f.order = ptr_cast(i32, buf_alloc (capacity*4))
+  f.planes = ptr_cast(f64, buf_alloc (12*8*8))
+  return f
+
+fn _magnitude (x:f64) -> f64 effects(pure)
+  if x < 0.0; return 0.0-x; end
+  return x
+
+// Extract w +/- {x,y,z} from the exact float32 matrices used on the GPU.
+// Keep the magnitudes of both source rows before cancellation so the
+// rounding allowance also covers distant origins and the far plane.
+fn device_planes (f:DeviceFilter, view:ptr u32) effects(write)
+  p = f.planes
+  for pass in 0..2
+    for axis in 0..3
+      for column in 0..4
+        k = pass*16+column*4
+        w = __f64_from_f32 (f32_from_bits view[k+3])
+        a = __f64_from_f32 (f32_from_bits view[k+axis])
+        j = pass*48+axis*16+column
+        p[j] = w+a
+        p[j+8] = w-a
+        p[j+4] = ((_magnitude w)+(_magnitude a))*0.000004
+        p[j+12] = p[j+4]
+      end
+    end
+  end
+  return 1
+
+fn _inside (p:ptr f64, start, x:f64, y:f64, z:f64, rx:f64, ry:f64, rz:f64, ax:f64, ay:f64, az:f64) effects(read)
+  for i in 0..6
+    k = start+8*i
+    a = p[k]
+    b = p[k+1]
+    c = p[k+2]
+    center = x*a+y*b+z*c+p[k+3]
+    radius = rx*(_magnitude a)+ry*(_magnitude b)+rz*(_magnitude c)
+    margin = ax*p[k+4]+ay*p[k+5]+az*p[k+6]+p[k+7]
+    if center+radius+margin < 0.0; return 0; end
+  end
+  return 1
+
+// 1 = camera, 2 = shadow. Reject only if a complete transformed box
+// falls outside one plane. Never discard a caster on camera evidence.
+fn device_visibility (f:DeviceFilter, pose:Pose, b:DeviceBounds, casts) effects(read)
+  m = pose.basis
+  xx = (f64_from_i64 m[0])/1024.0
+  xy = (f64_from_i64 m[1])/1024.0
+  xz = (f64_from_i64 m[2])/1024.0
+  yx = (f64_from_i64 m[3])/1024.0
+  yy = (f64_from_i64 m[4])/1024.0
+  yz = (f64_from_i64 m[5])/1024.0
+  zx = (f64_from_i64 m[6])/1024.0
+  zy = (f64_from_i64 m[7])/1024.0
+  zz = (f64_from_i64 m[8])/1024.0
+  tx = f64_from_i64 pose.x
+  ty = f64_from_i64 pose.y
+  tz = f64_from_i64 pose.z
+  x = tx+b.x*xx+b.y*yx+b.z*zx
+  y = ty+b.x*xy+b.y*yy+b.z*zy
+  z = tz+b.x*xz+b.y*yz+b.z*zz
+  rx = b.rx*(_magnitude xx)+b.ry*(_magnitude yx)+b.rz*(_magnitude zx)
+  ry = b.rx*(_magnitude xy)+b.ry*(_magnitude yy)+b.rz*(_magnitude zy)
+  rz = b.rx*(_magnitude xz)+b.ry*(_magnitude yz)+b.rz*(_magnitude zz)
+  // Use pre-cancellation magnitudes for the affine transform as well.
+  u = _magnitude b.x
+  v = _magnitude b.y
+  w = _magnitude b.z
+  ax = (_magnitude tx)+rx+u*(_magnitude xx)+v*(_magnitude yx)+w*(_magnitude zx)
+  ay = (_magnitude ty)+ry+u*(_magnitude xy)+v*(_magnitude yy)+w*(_magnitude zy)
+  az = (_magnitude tz)+rz+u*(_magnitude xz)+v*(_magnitude yz)+w*(_magnitude zz)
+  eye = _inside f.planes 0 x y z rx ry rz ax ay az
+  if !casts; return eye; end
+  light = _inside f.planes 48 x y z rx ry rz ax ay az
+  return eye+2*light

@@ -1,0 +1,164 @@
+use UltraEngine/runtime/editor/document/circuit
+use UltraEngine/world/space/pose
+
+struct StudioPlay
+  scene: StudioDocument
+  active: i64
+  won: i64
+  collected: i64
+  total: i64
+  ticks: i64
+  player: i64
+  length: i64
+  partial: i64
+  axis: Pose
+end
+
+fn play_create () -> StudioPlay effects(alloc)
+  g = alloc StudioPlay
+  g.scene = document_create
+  g.axis = pose_create
+  g.active = 0
+  g.won = 0
+  g.collected = 0
+  g.total = 0
+  g.ticks = 0
+  g.player = -1
+  g.length = 0
+  g.partial = 0
+  return g
+
+// The player is a disc in XZ. A yawed box has a square footprint.
+// A cylinder projects to a capsule along its local Y axis, so a rail
+// can be horizontal, vertical or angled. Compare without dividing.
+fn _touch (g:StudioPlay, o:StudioObject, x, z, radius) effects(write)
+  dx = x-o.x
+  dz = z-o.z
+  if o.kind == STUDIO_BOX || o.kind == STUDIO_PLANE
+    cy = game_cos o.yaw
+    sy = game_sin o.yaw
+    u = dx*cy-dz*sy
+    v = dx*sy+dz*cy
+    a = max 0 ((max u (-u))-o.size*1024)
+    b = max 0 ((max v (-v))-o.size*1024)
+    return a*a+b*b < radius*radius*1048576
+  end
+  r = radius+o.size
+  if o.kind == STUDIO_TORUS; r += o.minor; end
+  if o.kind == STUDIO_CYLINDER
+    pose_set g.axis 0 0 0 o.yaw o.pitch o.roll
+    axis = g.axis.basis
+    a = axis[3]*o.minor >> 10
+    b = axis[5]*o.minor >> 10
+    len2 = a*a+b*b
+    along = dx*a+dz*b
+    if along >= len2
+      dx -= a
+      dz -= b
+    elif along <= -len2
+      dx += a
+      dz += b
+    else
+      cross = dx*b-dz*a
+      return cross*cross < r*r*len2
+    end
+  end
+  return dx*dx+dz*dz < r*r
+
+fn _blocked (g:StudioPlay, x, z, radius) effects(write)
+  if x < -4096 || x > 4096 || z < -4096 || z > 4096; return 1; end
+  for i in 0..STUDIO_SLOTS
+    wall = document_object g.scene i
+    if wall != 0 && wall.role == STUDIO_WALL && (_touch g wall x z radius); return 1; end
+  end
+  return 0
+
+fn _collect (g:StudioPlay, p:StudioObject) effects(write)
+  goal = 0
+  for i in 0..STUDIO_SLOTS
+    o = document_object g.scene i
+    if o == 0 || (o.role != STUDIO_PICKUP && o.role != STUDIO_GOAL); continue; end
+    if !(_touch g o p.x p.z p.size); continue; end
+    if o.role == STUDIO_GOAL
+      goal = 1
+    else
+      o.kind = 0
+      g.scene.count -= 1
+      g.collected += 1
+    end
+  end
+  g.won = goal && g.collected == g.total
+
+// The pristine file lives in the simulator's own buffer for restart.
+// No authoring objects or undo entries are touched during play.
+fn play_reset (g:StudioPlay) effects(write,trap)
+  if g == 0 || !g.length || !(document_load g.scene g.length); return 0; end
+  g.player = -1
+  g.active = 0
+  g.collected = 0
+  g.total = 0
+  g.won = 0
+  g.ticks = 0
+  g.partial = 0
+  g.scene.selected = -1
+  goals = 0
+  for i in 0..STUDIO_SLOTS
+    o = document_object g.scene i
+    if o == 0; continue; end
+    if o.role == STUDIO_PLAYER
+      if g.player >= 0; return 0; end
+      g.player = i
+    elif o.role == STUDIO_PICKUP; g.total += 1
+    elif o.role == STUDIO_GOAL; goals += 1
+    end
+  end
+  p = document_object g.scene g.player
+  if p == 0 || !goals || (_blocked g p.x p.z p.size); return 0; end
+  g.active = 1
+  _collect g p
+  return 1
+
+fn play_start (g:StudioPlay, d:StudioDocument) effects(write,trap)
+  if g == 0 || g.active; return 0; end
+  g.length = doc_transfer d g.scene
+  return play_reset g
+
+fn play_stop (g:StudioPlay) effects(write)
+  if g == 0 || !g.active; return 0; end
+  g.active = 0
+  g.length = 0
+  return 1
+
+// Fixed 60 Hz. Unit axis steps catch even the thinnest wall, allow
+// sliding, and collect before departing a trigger. Diagonal travel
+// carries its fractional speed in 1/256 units between ticks.
+fn play_step (g:StudioPlay, dx, dz) effects(write,trap)
+  if g == 0 || !g.active || g.won; return 0; end
+  if dx < -1 || dx > 1 || dz < -1 || dz > 1; return 0; end
+  g.ticks += 1
+  if !(g.ticks & 1)
+    d = g.scene
+    d.frame = (d.frame+1)%STUDIO_FRAMES
+    for i in 0..STUDIO_SLOTS
+      o = document_object d i
+      if o != 0 && o.role == STUDIO_SCENERY && o.keys; doc_sample o d.frame; end
+    end
+  end
+  if !dx && !dz; return 1; end
+  p = document_object g.scene g.player
+  g.partial += if dx && dz then 362 else 512 end
+  steps = g.partial >> 8
+  g.partial &= 255
+  for n in 0..steps
+    if dx && !(_blocked g (p.x+dx) p.z p.size)
+      p.x += dx
+      _collect g p
+      if g.won; break; end
+    end
+    if dz && !(_blocked g p.x (p.z+dz) p.size)
+      p.z += dz
+      _collect g p
+      if g.won; break; end
+    end
+  end
+  return 1

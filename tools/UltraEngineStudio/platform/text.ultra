@@ -1,0 +1,125 @@
+use ./view
+
+// Cache system fonts at physical pixel sizes. NSFont and CTFont are
+// toll-free bridged. Retain once before draining the AppKit pool.
+fn _studio_font (h:StudioHost, size, style) -> UiFont effects(io)
+  slot = 257*style+size
+  fonts:vec = h.fonts
+  f:UiFont = fonts[slot]
+  if f != 0; return f; end
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  ia = p.iargs
+  fa = p.fargs
+  fo = p.fout
+  ia[0] = h.core.cls_nsfont
+  ia[1] = ffi_call(p.fn_reg_sel, "systemFontOfSize:weight:")
+  if style == STUDIO_MONO
+    ia[1] = ffi_call(p.fn_reg_sel, "monospacedSystemFontOfSize:weight:")
+  end
+  fa[0] = f64_bits (f64_from_i64 size)
+  fa[1] = f64_bits (if style == STUDIO_SEMIBOLD then 0.3 else 0.0 end)
+  ref = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 2, 0)
+  if ref
+    f = alloc UiFont
+    f.plat = p
+    f.ct_font = ffi_call(p.fn_msg_send, ref, p.sel_retain)
+    f.size = f64_from_i64 size
+    ia[0] = ref
+    ffi_call_fp(p.fn_ct_font_ascent, ia, 1, 0, 0, fo)
+    f.ascent = f64_from_bits fo[0]
+    ffi_call_fp(p.fn_ct_font_descent, ia, 1, 0, 0, fo)
+    f.descent = f64_from_bits fo[0]
+    f.leading = 0.0
+    fonts[slot] = f
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return f
+
+// Reuse argument storage on misses. CFStringCreateWithBytes accepts an
+// explicit byte count, including UTF-8 text with no trailing zero.
+fn _studio_shape (h:StudioHost, font:UiFont, data:ptr u8, n) effects(io)
+  p = h.platform
+  text = ffi_call(h.utf8, 0, data, n, 0x08000100, 0)
+  if !text; return 0; end
+  keys = h.attributes
+  vals = h.values
+  keys[0] = p.key_ct_font
+  vals[0] = font.ct_font
+  keys[1] = p.key_ct_fg_from_ctx
+  vals[1] = p.cf_bool_true
+  dict = ffi_call(p.fn_cf_dict_create, 0, keys, vals, 2, p.sym_cf_key_cbs, p.sym_cf_val_cbs)
+  line = 0
+  if dict
+    attr = ffi_call(p.fn_cf_attr_create, 0, text, dict)
+    if attr
+      line = ffi_call(p.fn_ct_line_create, attr)
+      ffi_call(p.fn_cf_release, attr)
+    end
+    ffi_call(p.fn_cf_release, dict)
+  end
+  ffi_call(p.fn_cf_release, text)
+  return line
+
+// The hash selects a slot only. Compare bytes and font before reuse.
+// Long strings use one replaceable entry without growing the cache.
+fn _studio_line (h:StudioHost, font:UiFont, data:ptr u8, n) effects(io)
+  slot = ((mem_hash data n) ^ (font.ct_font >> 5)) & (STUDIO_LINE_SLOTS-1)
+  saved = ptr_add h.labels (slot*STUDIO_LABEL_BYTES)
+  line = h.lines[slot]
+  if line
+    if h.faces[slot] == font.ct_font && h.lengths[slot] == n && (mem_eq saved data n)
+      return line
+    end
+    ffi_call(h.platform.fn_cf_release, line)
+  end
+  line = _studio_shape h font data n
+  h.lines[slot] = line
+  h.faces[slot] = font.ct_font
+  h.lengths[slot] = 0
+  if n <= STUDIO_LABEL_BYTES
+    mem_copy saved data n
+    h.lengths[slot] = n
+  end
+  return line
+
+fn studio_text_buf (h:StudioHost, x, top, size, style, rgb, data:ptr u8, n) effects(io)
+  if h == 0 || h.disposed || data == 0 || n <= 0 || size < 1 || size > 128; return 0; end
+  if style < 0 || style > 2 || x >= h.width || top >= h.height; return 0; end
+  f = _studio_font h (size*h.scale) style
+  if f == 0; return 0; end
+  line = _studio_line h f data n
+  if !line; return 0; end
+  p = h.platform
+  ia = p.iargs
+  fa = p.fargs
+  ia[0] = h.context
+  fa[0] = f64_bits ((f64_from_i64 ((rgb >> 16) & 255))/255.0)
+  fa[1] = f64_bits ((f64_from_i64 ((rgb >> 8) & 255))/255.0)
+  fa[2] = f64_bits ((f64_from_i64 (rgb & 255))/255.0)
+  fa[3] = f64_bits 1.0
+  ffi_call_fp(p.fn_cg_ctx_fill_rgb, ia, 1, fa, 4, 0)
+  baseline = top*h.scale + (i64_from_f64 (f.ascent+0.5))
+  fa[0] = f64_bits (f64_from_i64 (x*h.scale))
+  fa[1] = f64_bits (f64_from_i64 (h.fb.height-baseline))
+  ffi_call_fp(p.fn_cg_ctx_text_pos, ia, 1, fa, 2, 0)
+  ffi_call(p.fn_ct_line_draw, line, h.context)
+  return 1
+
+fn studio_text (h:StudioHost, x, top, size, style, rgb, text:str) effects(io)
+  return studio_text_buf h x top size style rgb (ptr_cast(u8, text)) text.len
+
+fn studio_measure (h:StudioHost, size, style, text:str) effects(io)
+  if h == 0 || h.disposed || !text.len || size < 1 || size > 128 || style < 0 || style > 2; return 0; end
+  f = _studio_font h (size*h.scale) style
+  if f == 0; return 0; end
+  line = _studio_line h f (ptr_cast(u8, text)) text.len
+  if !line; return 0; end
+  p = h.platform
+  ia = p.iargs
+  ia[0] = line
+  ia[1] = 0
+  ia[2] = 0
+  ia[3] = 0
+  ffi_call_fp(p.fn_ct_line_bounds, ia, 4, 0, 0, p.fout)
+  return i64_from_f64 ((f64_from_bits p.fout[0])/(f64_from_i64 h.scale)+0.5)

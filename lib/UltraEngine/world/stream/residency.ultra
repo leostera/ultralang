@@ -1,0 +1,314 @@
+use UltraEngine/world/prefab
+
+// A square of side 2*keep+1 has exactly one cell per pair of residues.
+// This bounds the lookup table independently of the distance travelled.
+const STREAM_MAX_RADIUS = 127
+const STREAM_MAX_COORD = 1073741824
+const STREAM_MAX_SERIAL = 140737488355327
+
+struct WorldStream
+  world: World
+  spacing: i64
+  view_radius: i64
+  keep_radius: i64
+  side: i64
+  capacity: i64
+  center_x: i64
+  center_z: i64
+  cell_x: ptr i64
+  cell_z: ptr i64
+  roots: ptr i32
+  shown: ptr u8
+  tokens: ptr i64
+  tickets: ptr i64
+  serial: i64
+  owner: ptr i32
+  member: ptr i32
+  saved_mesh: ptr i64
+  visible: i64
+  resident: i64
+  pending: i64
+  requested: i64
+  loaded: i64
+  evicted: i64
+  revived: i64
+  cancelled: i64
+  failed: i64
+end
+
+fn stream_create (w:World, spacing, view_radius, keep_radius) -> WorldStream effects(alloc)
+  if w == 0 || !w.capacity || spacing < 1 || spacing > 1048576; return 0; end
+  if view_radius < 0 || keep_radius < view_radius || keep_radius > STREAM_MAX_RADIUS; return 0; end
+  s = alloc WorldStream
+  s.world = w
+  s.spacing = spacing
+  s.view_radius = view_radius
+  s.keep_radius = keep_radius
+  s.side = 2*keep_radius+1
+  n = s.side*s.side
+  s.capacity = n
+  s.cell_x = ptr_cast(i64, buf_alloc (8*n))
+  s.cell_z = ptr_cast(i64, buf_alloc (8*n))
+  s.roots = ptr_cast(i32, buf_alloc (4*n))
+  s.shown = ptr_cast(u8, buf_alloc n)
+  s.tokens = ptr_cast(i64, buf_alloc (8*n))
+  s.tickets = ptr_cast(i64, buf_alloc (8*n))
+  for i in 0..n
+    s.roots[i] = 0
+    s.tokens[i] = 0
+    s.shown[i] = 0
+  end
+  slots = w.capacity+1
+  s.owner = ptr_cast(i32, buf_alloc (4*slots))
+  s.member = ptr_cast(i32, buf_alloc (4*slots))
+  s.saved_mesh = ptr_cast(i64, buf_alloc (8*slots))
+  for i in 0..slots
+    s.owner[i] = 0
+    s.member[i] = 0
+  end
+  s.center_x = 0
+  s.center_z = 0
+  s.serial = 0
+  s.visible = 0
+  s.resident = 0
+  s.pending = 0
+  s.requested = 0
+  s.loaded = 0
+  s.evicted = 0
+  s.revived = 0
+  s.cancelled = 0
+  s.failed = 0
+  return s
+
+fn _stream_index (s:WorldStream, x, z) effects(read,trap)
+  col = x%s.side
+  row = z%s.side
+  if col < 0; col += s.side; end
+  if row < 0; row += s.side; end
+  return row*s.side+col
+
+fn _stream_live (s:WorldStream, root) effects(read)
+  return (world_valid s.world root) && (world_parent s.world root) == 0
+
+// Includes hidden residents. Compare full coordinates to reject aliases
+// from distant cells sharing the same row and column in the ring.
+fn stream_root (s:WorldStream, x, z) effects(read,trap)
+  if s == 0; return 0; end
+  i = _stream_index s x z
+  id = s.roots[i]
+  if !id || s.cell_x[i] != x || s.cell_z[i] != z; return 0; end
+  return if _stream_live s id then id else 0 end
+
+fn stream_visible (s:WorldStream, x, z) effects(read,trap)
+  if !(stream_root s x z); return 0; end
+  return s.shown[_stream_index s x z]
+
+// Walk only on attachment, visibility transitions and eviction. Record
+// full generation handles so a reused child slot never receives an old
+// mesh key. Preserve application-owned subtrees before releasing a root.
+const STREAM_CAPTURE = 0
+const STREAM_HIDE = 1
+const STREAM_SHOW = 2
+const STREAM_RELEASE = 3
+
+fn _stream_tree (s:WorldStream, root, action) effects(write)
+  w = s.world
+  id = root
+  while id
+    index = id & w.mask
+    if action == STREAM_CAPTURE
+      s.member[index] = id
+      s.owner[index] = root
+      s.saved_mesh[index] = world_mesh w id
+    end
+    owned = s.member[index] == id && s.owner[index] == root
+    if owned
+      if action == STREAM_HIDE
+        s.saved_mesh[index] = world_mesh w id
+        world_set_mesh w id WORLD_NO_MESH
+      elif action == STREAM_SHOW
+        world_set_mesh w id s.saved_mesh[index]
+      end
+      child = world_first w id
+      if child
+        id = child
+        continue
+      end
+    end
+    // Locate the successor before detaching a foreign child, because
+    // detaching it changes its sibling and ancestor links.
+    previous = id
+    while id != root && !(world_next w id)
+      id = world_parent w id
+    end
+    id = if id == root then 0 else world_next w id end
+    if !owned && action == STREAM_RELEASE; world_detach w previous; end
+  end
+  return 1
+
+fn _stream_evict (s:WorldStream, i) effects(write)
+  root = s.roots[i]
+  if _stream_live s root
+    _stream_tree s root STREAM_RELEASE
+    world_despawn s.world root
+  end
+  s.visible -= s.shown[i]
+  s.shown[i] = 0
+  s.roots[i] = 0
+  s.resident -= 1
+  s.evicted += 1
+  return 1
+
+fn _stream_cancel (s:WorldStream, i) effects(write)
+  s.tokens[i] = 0
+  s.pending -= 1
+  s.cancelled += 1
+  return 1
+
+fn stream_clear (s:WorldStream) effects(write)
+  if s == 0; return 0; end
+  for i in 0..s.capacity
+    if s.roots[i]; _stream_evict s i; end
+    if s.tokens[i]; _stream_cancel s i; end
+  end
+  s.requested = 0
+  return 1
+
+// Cull pending work outside the requested square. Completed cells use
+// the larger retention square and keep their original handles while warm.
+fn _stream_trim (s:WorldStream) effects(write)
+  for i in 0..s.capacity
+    root = s.roots[i]
+    if !root && !s.tokens[i]; continue; end
+    dx = abs (s.cell_x[i]-s.center_x)
+    dz = abs (s.cell_z[i]-s.center_z)
+    d = max dx dz
+    if !root
+      if d > s.view_radius; _stream_cancel s i; end
+    elif d > s.keep_radius || !(_stream_live s root)
+      _stream_evict s i
+    elif d > s.view_radius && s.shown[i]
+      _stream_tree s root STREAM_HIDE
+      s.visible -= 1
+      s.shown[i] = 0
+    elif d <= s.view_radius && !s.shown[i]
+      _stream_tree s root STREAM_SHOW
+      s.visible += 1
+      s.revived += 1
+      s.shown[i] = 1
+    end
+  end
+  return 1
+
+// A request token combines a never-recycled serial and a one-based slot.
+// Stop issuing on exhaustion instead of ever accepting an old token.
+fn _stream_request (s:WorldStream, x, z) effects(write,trap)
+  i = _stream_index s x z
+  if s.roots[i] || s.tokens[i] || s.serial >= STREAM_MAX_SERIAL; return 0; end
+  s.serial += 1
+  token = (s.serial << 16) | (i+1)
+  s.cell_x[i] = x
+  s.cell_z[i] = z
+  s.tokens[i] = token
+  s.tickets[s.requested] = token
+  s.requested += 1
+  s.pending += 1
+  return 1
+
+fn _stream_cell (position, spacing) effects(trap)
+  if position < 0; return -1-((-1-position)/spacing); end
+  return position/spacing
+
+// World coordinates map to half-open cells, including negative positions.
+// Issue the center first and then walk clockwise around square rings.
+// A zero budget still performs all visibility changes and evictions.
+fn stream_focus (s:WorldStream, camera_x, camera_z, budget) effects(write,trap)
+  if s == 0 || budget < 0; return -1; end
+  if camera_x < -STREAM_MAX_COORD || camera_x > STREAM_MAX_COORD; return -1; end
+  if camera_z < -STREAM_MAX_COORD || camera_z > STREAM_MAX_COORD; return -1; end
+  x = _stream_cell camera_x s.spacing
+  z = _stream_cell camera_z s.spacing
+  s.center_x = x
+  s.center_z = z
+  s.requested = 0
+  _stream_trim s
+  width = 2*s.view_radius+1
+  if !budget || s.visible+s.pending == width*width; return 0; end
+  _stream_request s x z
+  for r in 1..(s.view_radius+1)
+    for j in 0..(8*r)
+      if s.requested >= budget; return s.requested; end
+      if j < 2*r
+        _stream_request s (x-r+j) (z-r)
+      elif j < 4*r
+        _stream_request s (x+r) (z+j-3*r)
+      elif j < 6*r
+        _stream_request s (x+5*r-j) (z+r)
+      else
+        _stream_request s (x-r) (z+7*r-j)
+      end
+    end
+  end
+  return s.requested
+
+fn stream_valid (s:WorldStream, token) effects(read)
+  if s == 0 || token <= 0; return 0; end
+  i = (token & 65535)-1
+  return i >= 0 && i < s.capacity && s.tokens[i] == token
+
+// This list describes the last focus call. Retain the token itself for
+// asynchronous work. New focus calls do not reissue pending requests.
+fn stream_ticket (s:WorldStream, index) effects(read)
+  if s == 0 || index < 0 || index >= s.requested; return 0; end
+  return s.tickets[index]
+
+fn stream_x (s:WorldStream, token) effects(read)
+  if !(stream_valid s token); return 0; end
+  return s.cell_x[(token & 65535)-1]
+
+fn stream_z (s:WorldStream, token) effects(read)
+  if !(stream_valid s token); return 0; end
+  return s.cell_z[(token & 65535)-1]
+
+fn stream_fail (s:WorldStream, token) effects(write)
+  if !(stream_valid s token); return 0; end
+  s.tokens[(token & 65535)-1] = 0
+  s.pending -= 1
+  s.failed += 1
+  return 1
+
+fn _stream_overflow (value, delta) effects(pure)
+  high = 9223372036854775807
+  low = -high-1
+  if delta < 0; return value < low-delta; end
+  return value > high-delta
+
+// Instantiate only after token validation. The captured root's local
+// transform is relative to the cell origin. Reject translation overflow.
+fn stream_complete (s:WorldStream, token, asset:Prefab) effects(write)
+  if !(stream_valid s token); return 0; end
+  i = (token & 65535)-1
+  w = s.world
+  root = prefab_instance asset w 0
+  if !root
+    stream_fail s token
+    return 0
+  end
+  node:WorldNode = vec_get w.slots (root & w.mask)
+  dx = s.cell_x[i]*s.spacing
+  dz = s.cell_z[i]*s.spacing
+  if (_stream_overflow node.x dx) || (_stream_overflow node.z dz)
+    world_despawn w root
+    stream_fail s token
+    return 0
+  end
+  world_set_position w root (node.x+dx) node.y (node.z+dz)
+  _stream_tree s root STREAM_CAPTURE
+  s.tokens[i] = 0
+  s.roots[i] = root
+  s.shown[i] = 1
+  s.pending -= 1
+  s.resident += 1
+  s.visible += 1
+  s.loaded += 1
+  return root
