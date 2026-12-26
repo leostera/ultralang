@@ -7,9 +7,8 @@
 
 ## Summary
 
-Every callable declaration in UltraLang (`fn`, `tx`, `fiber`; legacy `io` is a
-one-release deprecated alias for `fn`) carries a first-class trailing
-`effects(...)` clause, and programs can introduce new nominal domain effects at
+Every callable declaration in UltraLang (`fn`, `tx`, `fiber`) carries a
+first-class trailing `effects(...)` clause, and programs can introduce new nominal domain effects at
 top level with `effect <name>`. The compiler checks every operation and direct
 call against declared effects before optimization or live activation. When a
 direct scalar callee is declared `effects(pure)`, the simplifier can reuse
@@ -37,9 +36,7 @@ With those declarations, both calls must run.
 
 Every `fn`, `tx`, and `fiber` in the merged source must declare its effects via
 a trailing contextual `effects(...)` clause after the parameter list (and
-optional `-> ReturnType`). Legacy `io` and `io_call` remain accepted as
-one-release deprecated aliases for `fn` and `call`, canonicalizing identically
-to `fn`. This includes imported helpers, unused functions and generated code. A
+optional `-> ReturnType`). This includes imported helpers, unused functions and generated code. A
 `test` block has no callable source signature; the compiler still checks every
 function it calls. Local variables need no effect syntax and the compiler never
 fills in a missing declaration.
@@ -60,14 +57,14 @@ EffectRef    := Ident | Ident "." Ident          (* built-in, local, or alias.ef
 fn midpoint (a, b) effects(pure)
   return (a + b) >> 1
 
-fn is_ws (c: i64) -> b1 effects(pure)
-  return if c == 32 then 1 else 0 end
+fn is_ws (c: i64) -> bool effects(pure)
+  return c == 32
 
-fn first_byte (p) effects(read)
-  return ptr_read_u8 p 0
+fn first_byte (p: ptr u8) effects(read)
+  return p[0]
 ```
 
-Semantic rules derived directly from the `effects(...)` mask (replacing the old `fn` vs `io` keyword split):
+Semantic rules derived directly from the `effects(...)` mask (replacing the old `fn` and `io` keyword split):
 
 - `effects(pure)`: pure-call and `comptime const`-eligible; cannot call non-pure targets.
 - `effects(pure)` and `effects(trap)`: eligible for COI model checking and `std/scalar_check` totality verification (covering `div`/`rem`/`mod`).
@@ -78,12 +75,11 @@ Semantic rules derived directly from the `effects(...)` mask (replacing the old 
 Use `ultrac effects examples/ultrac --lib-dir lib` to print the declared bound
 of each resolved function. Canonical output normalizes effect order and emits
 `effect <name>` declarations followed by `fn` headers and first-class
-`effects(...)` clauses. Trailing `# ...` comments are ordinary comments again.
+`effects(...)` clauses. Trailing `// ...` comments are ordinary comments.
 
-**Deprecation window:** Legacy `io` (for `fn`), `io_call` (for `call`), and
-`# @effects(...)` (for `effects(...)`) remain accepted as deprecated aliases
-for one release. Providing both a first-class `effects(...)` clause and a
-`# @effects(...)` comment on the same header is an error.
+**Removed spellings:** `io` (for `fn`), `io_call` (for `call`), and
+`# @effects(...)` (for `effects(...)`) are compile errors that name the
+replacement.
 
 ### Built-in and user-declared (open) effects
 
@@ -115,7 +111,7 @@ effect net
 effect audit
 
 fn http_get (fd: i64, buf: bytes) -> i64 effects(read, write, io, net)
-  return io_read fd (bytes_ptr buf) (bytes_len buf)
+  return io_read fd buf.ptr buf.len
 
 fn record_audit (event_id: i64) -> i64 effects(audit)
   return event_id
