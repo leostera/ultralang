@@ -351,6 +351,7 @@ struct __UComp
   mod_path_len: i64
   mod_line_base: vec
   mod_has_export: i64
+  mod_library: i64     // per module: 1 when it belongs to the library (`#@library`)
   mod_alias_map: i64
   mod_unaliased: i64
   mod_export_map: i64
@@ -957,6 +958,16 @@ fn __u_parse_mod_directive (c:__UComp, lp, ll, ln, is_pass1) effects(read,write,
     end
     return 1
   end
+  if ll >= 9 && (mem_eq lp "#@library" 9) != 0
+    if is_pass1 != 0 && c.cur_mod > 0
+      ml:vec = c.mod_library
+      while ml.len <= c.cur_mod; vec_push ml 0; end
+      ml[c.cur_mod] = 1
+      mlb:vec = c.mod_line_base
+      if c.cur_mod < mlb.len; mlb[c.cur_mod] = ln; end
+    end
+    return 1
+  end
   if ll >= 9 && (mem_eq lp "#@alias " 8) != 0
     if is_pass1 != 0 && c.cur_mod > 0
       i = 8
@@ -1025,6 +1036,12 @@ fn __u_parse_mod_directive (c:__UComp, lp, ll, ln, is_pass1) effects(read,write,
     return 1
   end
   return 0
+
+// 1 inside a module of the library. The pinned seed compiles those too, so they may use forms
+// that programs can no longer use.
+fn __u_in_library (c:__UComp) effects(read)
+  ml:vec = c.mod_library
+  return if c.cur_mod > 0 && c.cur_mod < ml.len then ml[c.cur_mod] else 0 end
 
 fn __u_resolve_sym_tok (c:__UComp, tbl, pos, end_pos, out_info:i64[]) effects(read,write,alloc)
   out_info[0] = -1
@@ -1879,7 +1896,7 @@ fn __u_atom_kw1_maybe (p, l) effects(read)
   if c0 == '_'; return if c1 == '_' && (l == 10 || l == 12 || l == 14) && ((_p_u8[2]) == 'f' || (_p_u8[2]) == 'i') && ((_p_u8[3]) == '3' || (_p_u8[3]) == '6') then 1 else 0 end; end
   if c0 == 'a'
     if c1 == 'b' || c1 == 'd' || c1 == 'n'; return if l == 3 then 1 else 0 end; end
-    if c1 == 'r'; return if l == 5 then 1 else 0 end; end
+    if c1 == 'r'; return if l == 3 || l == 5 then 1 else 0 end; end
     if c1 == 'l'; return if l == 5 || l == 7 || l == 8 then 1 else 0 end; end
     if c1 == 'c'; return if l == 8 || l == 9 then 1 else 0 end; end
     return 0
@@ -4870,6 +4887,10 @@ fn __u_bind_loop_var (c:__UComp, np, nl, k) effects(read,write,alloc)
 fn __u_is_object_kind (k) effects(pure)
   return if (k >= 1 && k <= 3) || k == 19 || k == 20 || (k >= 100 && k < 4000000) || (k >= 5000000 && k < 7000000) then 1 else 0 end
 
+// 1 when a value of kind k and string id sid is text: bytes, str, a literal or a slice.
+fn __u_is_text_kind (k, sid) effects(pure)
+  return if sid != -1 || k == 1 || k == 19 || k == 20 then 1 else 0 end
+
 // Reports the operator at token tok when it would work on an object's address. Returns 1 after
 // reporting.
 fn __u_err_object_op (c:__UComp, tok, lk, rk) effects(read,write,alloc)
@@ -5181,7 +5202,7 @@ fn __u_try_str_compare (c:__UComp, op, ls, lk, lsid, rs, rk, rsid) effects(read,
     em = bytes_new 128
     bytes_push em "cannot compare "
     __u_append_kind_name c em (if l_text == 0 then lk else rk end)
-    bytes_push em " with a string (use str_eq ptr len \"text\", or give it type bytes or str)"
+    bytes_push em " with a string: give it type bytes or str, or compare p[0..n]"
     __u_err_bytes c em
     return 0
   end
@@ -5250,8 +5271,23 @@ fn __u_emit_slice_view (c:__UComp, base_s, base_k, base_sid, lo_s, hi_s) effects
     pair[1] = ls
   elif base_sid != -1 || base_k == 1 || base_k == 19 || (__u_vec_elem_width c base_k) == 1
     __u_expand_slice c base_s (__u_text_sid c base_s base_k base_sid) pair
+  elif base_k == 7000005
+    if lo_s < 0 || hi_s < 0
+      __u_err c "a ptr u8 has no length: give both bounds, as in p[0..n]" 55
+      return 0
+    end
+    sp = __u_alloc_tmp c; __u_emit c 3 sp base_s lo_s
+    d = __u_alloc_tmp c; __u_emit c 4 d hi_s lo_s
+    z = __u_alloc_tmp c; __u_emit c 1 z 0 0
+    sl = __u_alloc_tmp c; __u_emit c 22 sl d z
+    c.last_expr_kind = 0
+    c.last_str_id = 0 - 1000 - sl
+    return sp
+  elif base_k == 7100005
+    __u_err c "cannot dereference nullable ptr? T without non-null check" 57
+    return 0
   else
-    __u_err c "slice view requires bytes, str, Vec<u8>, or [u8; N]" 51
+    __u_err c "slice view requires bytes, str, ptr u8, Vec<u8>, or [u8; N]" 59
     return 0
   end
   bp = pair[0]
@@ -7916,6 +7952,24 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       end
       return __u_apply_postfix c ptr_s (100 + sid_v) -1 end_pos 1
     end
+    if (__u_tok_eq c pos "arg" 3) != 0 && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
+      ai_s = 0
+      if (__u_is_call_paren c (pos + 1) end_pos) != 0
+        arg_s = vec_new 4; arg_k = vec_new 4; arg_sid = vec_new 4
+        if (__u_parse_paren_args c (pos + 1) end_pos arg_s arg_k arg_sid) != 1 || c.had_err != 0
+          __u_err c "arg(i) expects 1 argument" 25
+          return 0
+        end
+        ai_s = arg_s[0]
+      else
+        c.tpos = pos + 1
+        ai_s = __u_parse_atom c end_pos
+        if c.had_err != 0; return 0; end
+      end
+      ap_s = __u_emit_call c 52 ai_s -1
+      al_s = __u_emit_call c 53 ai_s -1
+      return __u_apply_postfix c ap_s 0 (0 - 1000 - al_s) end_pos 1
+    end
     if (__u_tok_eq c pos "slice" 5) != 0 && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
       sa_s = vec_new 4; sa_k = vec_new 4; sa_sid = vec_new 4
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
@@ -9159,6 +9213,10 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         end
       end
       orig_bid = bid
+      if bid == 71 && ak_fb.len == 1 && (pa_sid.len < 1 || (__u_is_text_kind ak_fb[0] pa_sid[0]) != 0) && (__u_in_library c) == 0
+        __u_err c "deprecated `str_len` of text was removed; use `x.len`" 53
+        return 0
+      end
       if ak_fb.len >= 1
         want_hk_fb = 0
         if (orig_bid >= 2 && orig_bid <= 9) || orig_bid == 70 || orig_bid == 214; want_hk_fb = 1
@@ -9396,6 +9454,17 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
             __u_err c "cannot pass nullable ptr? T to mem_*/io_* without non-null check" 64
             return 0
           end
+        end
+      end
+      if (bid == 55 || bid == 61) && (__u_in_library c) == 0
+        if bid == 61
+          __u_err c "deprecated `str_eq` was removed; use `==`, as in p[0..n] == \"text\"" 66
+          return 0
+        end
+        for vi in 0..rcnt
+          if rcnt != 2 && (__u_is_text_kind raw_k[vi] raw_sid[vi]) == 0; continue; end
+          __u_err c "mem_eq compares raw memory: compare text with `==`, as in p[0..n] == \"text\"" 75
+          return 0
         end
       end
       fargs = vec_new 8
@@ -16579,7 +16648,7 @@ fn __u_append_f64_fmt_rt (out:bytes) effects(read,write,alloc)
 
 fn __u_append_re_rt (out:bytes) effects(read,write,alloc)
   bytes_push out "struct __UReProg\n  kind: i64\n  flags: i64\n  has_br: i64\n  bol_only: i64\n  lit_b: i64\n  ops: i64\n  arg_a: i64\n  arg_b: i64\n  cbits: i64\n  ngroups: i64\n  cur_v: i64\n"
-  bytes_push out "  nxt_v: i64\n  vis_v: i64\n  gen: i64\n  stk_v: i64\nend\nstruct __URePar\n  pat_p: i64\n  pat_l: i64\n  pos: i64\n  ere: i64\n  icase: i64\n  nl: i64\n  err: i64\n  prog: i64\n"
+  bytes_push out "  nxt_v: i64\n  vis_v: i64\n  gen: i64\n  stk_v: i64\nend\nstruct __URePar\n  pat_p: ptr u8\n  pat_l: i64\n  pos: i64\n  ere: i64\n  icase: i64\n  nl: i64\n  err: i64\n  prog: i64\n"
   bytes_push out "end\nfn __ure_lo (c) effects(read,write,alloc,trap)\n  if c >= 'A' && c <= 'Z'; return c + 32; end\n  return c\nend\nfn __ure_is_word (c) effects(read,write,alloc,trap)\n"
   bytes_push out "  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'\n    return 1\n  end\n  return 0\nend\nfn __ure_emit (pr:__UReProg, op, a, b) effects(read,write,alloc,trap)\n"
   bytes_push out "  ov:vec = pr.ops\n  av:vec = pr.arg_a\n  bv:vec = pr.arg_b\n  pc = ov.len\n  vec_push ov op\n  vec_push av a\n  vec_push bv b\n  return pc\nend\n"
@@ -16593,42 +16662,42 @@ fn __u_append_re_rt (out:bytes) effects(read,write,alloc)
   bytes_push out "  w = (c >> 6) & 3\n  cb[base + w] = cb[base + w] | (1 << (c & 63))\n  return 0\nend\nfn __ure_btest (cb:vec, base, c) effects(read,write,alloc,trap)\n  w = (c >> 6) & 3\n"
   bytes_push out "  return if (cb[base + w] & (1 << (c & 63))) != 0 then 1 else 0 end\nend\nfn __ure_addc (cb:vec, base, c, ic) effects(read,write,alloc,trap)\n  __ure_bset cb base c\n  if ic != 0\n"
   bytes_push out "    if c >= 'A' && c <= 'Z'; __ure_bset cb base (c + 32); end\n    if c >= 'a' && c <= 'z'; __ure_bset cb base (c - 32); end\n  end\n  return 0\nend\n"
-  bytes_push out "fn __ure_addr (cb:vec, base, lo, hi, ic) effects(read,write,alloc,trap)\n  c = lo\n  while c <= hi\n    __ure_addc cb base c ic\n    c += 1\n  end\n  return 0\nend\nfn __ure_add_pcls (cb:vec, base, np, nl, ic) effects(read,write,alloc,trap)\n"
-  bytes_push out "  if (str_eq np nl \"digit\") != 0; __ure_addr cb base '0' '9' 0; return 1; end\n  if (str_eq np nl \"lower\") != 0; __ure_addr cb base 'a' 'z' ic; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"upper\") != 0; __ure_addr cb base 'A' 'Z' ic; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"alpha\") != 0; __ure_addr cb base 'a' 'z' 0; __ure_addr cb base 'A' 'Z' 0; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"alnum\") != 0; __ure_addr cb base '0' '9' 0; __ure_addr cb base 'a' 'z' 0; __ure_addr cb base 'A' 'Z' 0; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"space\") != 0; __ure_bset cb base 9; __ure_bset cb base 10; __ure_bset cb base 11; __ure_bset cb base 12; __ure_bset cb base 13; __ure_bset cb base 32; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"blank\") != 0; __ure_bset cb base 9; __ure_bset cb base 32; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"xdigit\") != 0; __ure_addr cb base '0' '9' 0; __ure_addr cb base 'a' 'f' 0; __ure_addr cb base 'A' 'F' 0; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"cntrl\") != 0; __ure_addr cb base 0 31 0; __ure_bset cb base 127; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"print\") != 0; __ure_addr cb base 32 126 0; return 1; end\n  if (str_eq np nl \"graph\") != 0; __ure_addr cb base 33 126 0; return 1; end\n"
-  bytes_push out "  if (str_eq np nl \"punct\") != 0; __ure_addr cb base 33 47 0; __ure_addr cb base 58 64 0; __ure_addr cb base 91 96 0; __ure_addr cb base 123 126 0; return 1; end\n  return 0\n"
+  bytes_push out "fn __ure_addr (cb:vec, base, lo, hi, ic) effects(read,write,alloc,trap)\n  c = lo\n  while c <= hi\n    __ure_addc cb base c ic\n    c += 1\n  end\n  return 0\nend\nfn __ure_add_pcls (cb:vec, base, np:ptr u8, nl, ic) effects(read,write,alloc,trap)\n"
+  bytes_push out "  if np[0..nl] == \"digit\"; __ure_addr cb base '0' '9' 0; return 1; end\n  if np[0..nl] == \"lower\"; __ure_addr cb base 'a' 'z' ic; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"upper\"; __ure_addr cb base 'A' 'Z' ic; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"alpha\"; __ure_addr cb base 'a' 'z' 0; __ure_addr cb base 'A' 'Z' 0; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"alnum\"; __ure_addr cb base '0' '9' 0; __ure_addr cb base 'a' 'z' 0; __ure_addr cb base 'A' 'Z' 0; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"space\"; __ure_bset cb base 9; __ure_bset cb base 10; __ure_bset cb base 11; __ure_bset cb base 12; __ure_bset cb base 13; __ure_bset cb base 32; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"blank\"; __ure_bset cb base 9; __ure_bset cb base 32; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"xdigit\"; __ure_addr cb base '0' '9' 0; __ure_addr cb base 'a' 'f' 0; __ure_addr cb base 'A' 'F' 0; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"cntrl\"; __ure_addr cb base 0 31 0; __ure_bset cb base 127; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"print\"; __ure_addr cb base 32 126 0; return 1; end\n  if np[0..nl] == \"graph\"; __ure_addr cb base 33 126 0; return 1; end\n"
+  bytes_push out "  if np[0..nl] == \"punct\"; __ure_addr cb base 33 47 0; __ure_addr cb base 58 64 0; __ure_addr cb base 91 96 0; __ure_addr cb base 123 126 0; return 1; end\n  return 0\n"
   bytes_push out "end\nfn __ure_p_class (pa:__URePar) effects(read,write,alloc,trap)\n  pr:__UReProg = pa.prog\n  cb:vec = pr.cbits\n  p = pa.pat_p; n = pa.pat_l; i = pa.pos + 1\n"
-  bytes_push out "  if i + 6 <= n && (mem_eq (p + i) \"[:<:]]\" 6) != 0\n    pa.pos = i + 6\n    __ure_emit pr 10 0 0\n    return 1\n  end\n  if i + 6 <= n && (mem_eq (p + i) \"[:>:]]\" 6) != 0\n"
+  bytes_push out "  if i + 6 <= n && p[i..i + 6] == \"[:<:]]\"\n    pa.pos = i + 6\n    __ure_emit pr 10 0 0\n    return 1\n  end\n  if i + 6 <= n && p[i..i + 6] == \"[:>:]]\"\n"
   bytes_push out "    pa.pos = i + 6\n    __ure_emit pr 11 0 0\n    return 1\n  end\n  base = cb.len\n  for k in 0..4; vec_push cb 0; end\n  neg = 0\n"
-  bytes_push out "  if i < n && (ptr_cast(u8, p)[i]) == '^'; neg = 1; i += 1; end\n  first = 1\n  while i < n\n    c = (ptr_cast(u8, p)[i])\n    if c == ']' && first == 0\n      i += 1\n      if neg != 0\n"
+  bytes_push out "  if i < n && p[i] == '^'; neg = 1; i += 1; end\n  first = 1\n  while i < n\n    c = p[i]\n    if c == ']' && first == 0\n      i += 1\n      if neg != 0\n"
   bytes_push out "        for k in 0..4; cb[base + k] = cb[base + k] ^ (-1); end\n        if pa.nl != 0\n          cb[base] = cb[base] & ((1 << 10) ^ (-1))\n        end\n      end\n"
-  bytes_push out "      pa.pos = i\n      __ure_emit pr 3 base 0\n      return 1\n    end\n    first = 0\n    if c == '[' && i + 1 < n && (ptr_cast(u8, p)[i + 1]) == ':'\n      j = i + 2\n"
-  bytes_push out "      while j + 1 < n && !((ptr_cast(u8, p)[j]) == ':' && (ptr_cast(u8, p)[j + 1]) == ']')\n        j += 1\n      end\n      if j + 1 < n\n"
+  bytes_push out "      pa.pos = i\n      __ure_emit pr 3 base 0\n      return 1\n    end\n    first = 0\n    if c == '[' && i + 1 < n && p[i + 1] == ':'\n      j = i + 2\n"
+  bytes_push out "      while j + 1 < n && !(p[j] == ':' && p[j + 1] == ']')\n        j += 1\n      end\n      if j + 1 < n\n"
   bytes_push out "        if (__ure_add_pcls cb base (p + i + 2) (j - i - 2) pa.icase) != 0\n          i = j + 2\n          continue\n        end\n      end\n    end\n"
-  bytes_push out "    if i + 2 < n && (ptr_cast(u8, p)[i + 1]) == '-' && (ptr_cast(u8, p)[i + 2]) != ']'\n      hi = (ptr_cast(u8, p)[i + 2])\n      if hi < c; pa.err = 1; return 0; end\n"
+  bytes_push out "    if i + 2 < n && p[i + 1] == '-' && p[i + 2] != ']'\n      hi = p[i + 2]\n      if hi < c; pa.err = 1; return 0; end\n"
   bytes_push out "      __ure_addr cb base c hi pa.icase\n      i += 3\n      continue\n    end\n    __ure_addc cb base c pa.icase\n    i += 1\n  end\n  pa.err = 1\n  return 0\nend\n"
   bytes_push out "fn __ure_p_quant (pa:__URePar, as_pc) effects(read,write,alloc,trap)\n  pr:__UReProg = pa.prog\n  ov:vec = pr.ops\n  ae_pc = ov.len\n  p = pa.pat_p; n = pa.pat_l\n  while pa.pos < n && pa.err == 0\n"
-  bytes_push out "    c = (ptr_cast(u8, p)[pa.pos])\n    if c == '*'\n      pa.pos = pa.pos + 1\n      __ure_ins_gap pr as_pc 1\n      end_pc = ov.len\n"
+  bytes_push out "    c = p[pa.pos]\n    if c == '*'\n      pa.pos = pa.pos + 1\n      __ure_ins_gap pr as_pc 1\n      end_pc = ov.len\n"
   bytes_push out "      __ure_set pr as_pc 9 (as_pc + 1) (end_pc + 1)\n      __ure_emit pr 8 as_pc 0\n      ae_pc = ov.len\n    elif pa.ere != 0 && c == '+'\n      pa.pos = pa.pos + 1\n"
   bytes_push out "      end_pc = ov.len\n      __ure_emit pr 9 as_pc (end_pc + 1)\n      ae_pc = ov.len\n    elif pa.ere != 0 && c == '?'\n      pa.pos = pa.pos + 1\n"
   bytes_push out "      __ure_ins_gap pr as_pc 1\n      end_pc = ov.len\n      __ure_set pr as_pc 9 (as_pc + 1) end_pc\n      ae_pc = ov.len\n"
-  bytes_push out "    elif (pa.ere != 0 && c == '{') || (pa.ere == 0 && c == '\\\\' && pa.pos + 1 < n && (ptr_cast(u8, p)[pa.pos + 1]) == '{')\n"
-  bytes_push out "      j = if pa.ere != 0 then pa.pos + 1 else pa.pos + 2 end\n      if j >= n || (ptr_cast(u8, p)[j]) < '0' || (ptr_cast(u8, p)[j]) > '9'\n        if pa.ere != 0; break; end\n"
-  bytes_push out "        pa.err = 1; return 0\n      end\n      lo = 0\n      while j < n && (ptr_cast(u8, p)[j]) >= '0' && (ptr_cast(u8, p)[j]) <= '9'\n        lo = lo * 10 + ((ptr_cast(u8, p)[j]) - '0')\n"
-  bytes_push out "        if lo > 255; pa.err = 1; return 0; end\n        j += 1\n      end\n      hi = lo\n      if j < n && (ptr_cast(u8, p)[j]) == ','\n        j += 1\n"
-  bytes_push out "        if (pa.ere != 0 && j < n && (ptr_cast(u8, p)[j]) == '}') || (pa.ere == 0 && j + 1 < n && (ptr_cast(u8, p)[j]) == '\\\\' && (ptr_cast(u8, p)[j + 1]) == '}')\n          hi = -1\n"
-  bytes_push out "        else\n          if j >= n || (ptr_cast(u8, p)[j]) < '0' || (ptr_cast(u8, p)[j]) > '9'; pa.err = 1; return 0; end\n          hi = 0\n"
-  bytes_push out "          while j < n && (ptr_cast(u8, p)[j]) >= '0' && (ptr_cast(u8, p)[j]) <= '9'\n            hi = hi * 10 + ((ptr_cast(u8, p)[j]) - '0')\n"
+  bytes_push out "    elif (pa.ere != 0 && c == '{') || (pa.ere == 0 && c == '\\\\' && pa.pos + 1 < n && p[pa.pos + 1] == '{')\n"
+  bytes_push out "      j = if pa.ere != 0 then pa.pos + 1 else pa.pos + 2 end\n      if j >= n || p[j] < '0' || p[j] > '9'\n        if pa.ere != 0; break; end\n"
+  bytes_push out "        pa.err = 1; return 0\n      end\n      lo = 0\n      while j < n && p[j] >= '0' && p[j] <= '9'\n        lo = lo * 10 + (p[j] - '0')\n"
+  bytes_push out "        if lo > 255; pa.err = 1; return 0; end\n        j += 1\n      end\n      hi = lo\n      if j < n && p[j] == ','\n        j += 1\n"
+  bytes_push out "        if (pa.ere != 0 && j < n && p[j] == '}') || (pa.ere == 0 && j + 1 < n && p[j] == '\\\\' && p[j + 1] == '}')\n          hi = -1\n"
+  bytes_push out "        else\n          if j >= n || p[j] < '0' || p[j] > '9'; pa.err = 1; return 0; end\n          hi = 0\n"
+  bytes_push out "          while j < n && p[j] >= '0' && p[j] <= '9'\n            hi = hi * 10 + (p[j] - '0')\n"
   bytes_push out "            if hi > 255; pa.err = 1; return 0; end\n            j += 1\n          end\n        end\n      end\n      if pa.ere != 0\n"
-  bytes_push out "        if j >= n || (ptr_cast(u8, p)[j]) != '}'; pa.err = 1; return 0; end\n        j += 1\n      else\n"
-  bytes_push out "        if j + 1 >= n || (ptr_cast(u8, p)[j]) != '\\\\' || (ptr_cast(u8, p)[j + 1]) != '}'; pa.err = 1; return 0; end\n        j += 2\n      end\n"
+  bytes_push out "        if j >= n || p[j] != '}'; pa.err = 1; return 0; end\n        j += 1\n      else\n"
+  bytes_push out "        if j + 1 >= n || p[j] != '\\\\' || p[j + 1] != '}'; pa.err = 1; return 0; end\n        j += 2\n      end\n"
   bytes_push out "      if hi >= 0 && hi < lo; pa.err = 1; return 0; end\n      pa.pos = j\n      if lo == 0 && hi == 0\n        vec_trunc ov as_pc\n        vec_trunc pr.arg_a as_pc\n"
   bytes_push out "        vec_trunc pr.arg_b as_pc\n      elif lo == 0 && hi < 0\n        __ure_ins_gap pr as_pc 1\n        end_pc = ov.len\n"
   bytes_push out "        __ure_set pr as_pc 9 (as_pc + 1) (end_pc + 1)\n        __ure_emit pr 8 as_pc 0\n      elif lo == 0\n        for k in 1..hi\n          ns = __ure_clone pr as_pc ae_pc\n"
@@ -16638,37 +16707,37 @@ fn __u_append_re_rt (out:bytes) effects(read,write,alloc)
   bytes_push out "          __ure_emit pr 8 ns 0\n        else\n          rem = hi - lo\n          for k in 0..rem\n            ns = __ure_clone pr as_pc ae_pc\n            ne = ov.len\n"
   bytes_push out "            __ure_ins_gap pr ns 1\n            __ure_set pr ns 9 (ns + 1) (ne + 1)\n          end\n        end\n      end\n      ae_pc = ov.len\n    else\n      break\n"
   bytes_push out "    end\n  end\n  return 0\nend\nfn __ure_p_alt (pa:__URePar, depth) effects(read,write,alloc,trap)\n  pr:__UReProg = pa.prog\n  ov:vec = pr.ops\n  p = pa.pat_p; n = pa.pat_l\n  bs = ov.len\n"
-  bytes_push out "  jmps = vec_new 8\n  splits = vec_new 8\n  while pa.err == 0\n    at_start = 1\n    while pa.pos < n && pa.err == 0\n      c = (ptr_cast(u8, p)[pa.pos])\n      if pa.ere != 0\n"
-  bytes_push out "        if c == '|' || (c == ')' && depth > 0); break; end\n      else\n        if c == '\\\\' && pa.pos + 1 < n && (ptr_cast(u8, p)[pa.pos + 1]) == ')' && depth > 0; break; end\n"
+  bytes_push out "  jmps = vec_new 8\n  splits = vec_new 8\n  while pa.err == 0\n    at_start = 1\n    while pa.pos < n && pa.err == 0\n      c = p[pa.pos]\n      if pa.ere != 0\n"
+  bytes_push out "        if c == '|' || (c == ')' && depth > 0); break; end\n      else\n        if c == '\\\\' && pa.pos + 1 < n && p[pa.pos + 1] == ')' && depth > 0; break; end\n"
   bytes_push out "      end\n      as_pc = ov.len\n      if c == '^' && (pa.ere != 0 || at_start != 0)\n        pa.pos = pa.pos + 1\n        __ure_emit pr 4 pa.nl 0\n        at_start = 0\n"
   bytes_push out "        continue\n      end\n      if c == '$'\n        is_end = 0\n        if pa.ere != 0\n          is_end = 1\n        elif pa.pos + 1 == n\n          is_end = 1\n"
-  bytes_push out "        elif depth > 0 && pa.pos + 2 < n && (ptr_cast(u8, p)[pa.pos + 1]) == '\\\\' && (ptr_cast(u8, p)[pa.pos + 2]) == ')'\n          is_end = 1\n        end\n"
+  bytes_push out "        elif depth > 0 && pa.pos + 2 < n && p[pa.pos + 1] == '\\\\' && p[pa.pos + 2] == ')'\n          is_end = 1\n        end\n"
   bytes_push out "        if is_end != 0\n          pa.pos = pa.pos + 1\n          __ure_emit pr 5 pa.nl 0\n          at_start = 0\n          continue\n        end\n      end\n      at_start = 0\n"
   bytes_push out "      if c == '.'\n        pa.pos = pa.pos + 1\n        __ure_emit pr 2 pa.nl 0\n      elif c == '['\n        if (__ure_p_class pa) == 0; return 0; end\n"
   bytes_push out "      elif pa.ere != 0 && c == '('\n        pa.pos = pa.pos + 1\n        gid = pr.ngroups + 1\n        pr.ngroups = gid\n        if gid <= 9; __ure_emit pr 6 (gid * 2) 0; end\n"
-  bytes_push out "        __ure_p_alt pa (depth + 1)\n        if pa.err != 0; return 0; end\n        if pa.pos >= n || (ptr_cast(u8, p)[pa.pos]) != ')'; pa.err = 1; return 0; end\n"
+  bytes_push out "        __ure_p_alt pa (depth + 1)\n        if pa.err != 0; return 0; end\n        if pa.pos >= n || p[pa.pos] != ')'; pa.err = 1; return 0; end\n"
   bytes_push out "        pa.pos = pa.pos + 1\n        if gid <= 9; __ure_emit pr 6 (gid * 2 + 1) 0; end\n"
-  bytes_push out "      elif pa.ere == 0 && c == '\\\\' && pa.pos + 1 < n && (ptr_cast(u8, p)[pa.pos + 1]) == '('\n        pa.pos = pa.pos + 2\n        gid = pr.ngroups + 1\n"
+  bytes_push out "      elif pa.ere == 0 && c == '\\\\' && pa.pos + 1 < n && p[pa.pos + 1] == '('\n        pa.pos = pa.pos + 2\n        gid = pr.ngroups + 1\n"
   bytes_push out "        pr.ngroups = gid\n        if gid <= 9; __ure_emit pr 6 (gid * 2) 0; end\n        __ure_p_alt pa (depth + 1)\n        if pa.err != 0; return 0; end\n"
-  bytes_push out "        if pa.pos + 1 >= n || (ptr_cast(u8, p)[pa.pos]) != '\\\\' || (ptr_cast(u8, p)[pa.pos + 1]) != ')'; pa.err = 1; return 0; end\n        pa.pos = pa.pos + 2\n"
-  bytes_push out "        if gid <= 9; __ure_emit pr 6 (gid * 2 + 1) 0; end\n      elif c == '\\\\'\n        if pa.pos + 1 >= n; pa.err = 1; return 0; end\n        nc = (ptr_cast(u8, p)[pa.pos + 1])\n"
+  bytes_push out "        if pa.pos + 1 >= n || p[pa.pos] != '\\\\' || p[pa.pos + 1] != ')'; pa.err = 1; return 0; end\n        pa.pos = pa.pos + 2\n"
+  bytes_push out "        if gid <= 9; __ure_emit pr 6 (gid * 2 + 1) 0; end\n      elif c == '\\\\'\n        if pa.pos + 1 >= n; pa.err = 1; return 0; end\n        nc = p[pa.pos + 1]\n"
   bytes_push out "        if pa.ere == 0 && nc == ')'\n          pa.err = 1; return 0\n        elif pa.ere == 0 && nc >= '1' && nc <= '9'\n          grp = nc - '0'\n"
   bytes_push out "          if grp > pr.ngroups; pa.err = 1; return 0; end\n          pa.pos = pa.pos + 2\n          pr.has_br = 1\n          __ure_emit pr 7 grp pa.icase\n        elif nc == '<'\n"
   bytes_push out "          pa.pos = pa.pos + 2\n          __ure_emit pr 10 0 0\n          continue\n        elif nc == '>'\n          pa.pos = pa.pos + 2\n          __ure_emit pr 11 0 0\n"
   bytes_push out "          continue\n        else\n          pa.pos = pa.pos + 2\n          __ure_emit pr 1 (if pa.icase != 0 then (__ure_lo nc) else nc end) pa.icase\n        end\n"
   bytes_push out "      elif pa.ere != 0 && (c == '*' || c == '+' || c == '?')\n        pa.err = 1; return 0\n      else\n        pa.pos = pa.pos + 1\n"
   bytes_push out "        __ure_emit pr 1 (if pa.icase != 0 then (__ure_lo c) else c end) pa.icase\n      end\n      __ure_p_quant pa as_pc\n    end\n    if pa.err != 0; return 0; end\n"
-  bytes_push out "    if pa.ere != 0 && pa.pos < n && (ptr_cast(u8, p)[pa.pos]) == '|'\n      pa.pos = pa.pos + 1\n      __ure_ins_gap pr bs 1\n      sp_pc = bs\n      jmp_pc = __ure_emit pr 8 0 0\n"
+  bytes_push out "    if pa.ere != 0 && pa.pos < n && p[pa.pos] == '|'\n      pa.pos = pa.pos + 1\n      __ure_ins_gap pr bs 1\n      sp_pc = bs\n      jmp_pc = __ure_emit pr 8 0 0\n"
   bytes_push out "      next_bs = ov.len\n      __ure_set pr sp_pc 9 (sp_pc + 1) next_bs\n      vec_push jmps jmp_pc\n      bs = next_bs\n    else\n      break\n    end\n  end\n"
-  bytes_push out "  end_all = ov.len\n  nj = jmps.len\n  for k in 0..nj\n    __ure_set pr jmps[k] 8 end_all 0\n  end\n  return 0\nend\nfn __ure_is_pure_lit (p, n, ere) effects(read,write,alloc,trap)\n"
-  bytes_push out "  if n <= 0; return 0; end\n  for i in 0..n\n    c = (ptr_cast(u8, p)[i])\n    if c == '^' || c == '$' || c == '.' || c == '*' || c == '[' || c == '\\\\'; return 0; end\n"
+  bytes_push out "  end_all = ov.len\n  nj = jmps.len\n  for k in 0..nj\n    __ure_set pr jmps[k] 8 end_all 0\n  end\n  return 0\nend\nfn __ure_is_pure_lit (p:ptr u8, n, ere) effects(read,write,alloc,trap)\n"
+  bytes_push out "  if n <= 0; return 0; end\n  for i in 0..n\n    c = p[i]\n    if c == '^' || c == '$' || c == '.' || c == '*' || c == '[' || c == '\\\\'; return 0; end\n"
   bytes_push out "    if ere != 0 && (c == '+' || c == '?' || c == '(' || c == ')' || c == '{' || c == '}' || c == '|'); return 0; end\n  end\n  return 1\nend\n"
   bytes_push out "fn __ure_compile (pat_p, pat_l, flags) -> __UReProg effects(read,write,alloc,trap)\n  if pat_l < 0 || (pat_l > 0 && pat_p == 0); return 0; end\n  ere = flags & 1\n  icase = (flags >> 1) & 1\n  nl = (flags >> 2) & 1\n"
   bytes_push out "  pr = alloc __UReProg\n  pr.kind = 0\n  pr.flags = flags\n  pr.has_br = 0\n  pr.bol_only = 0\n  pr.lit_b = 0\n  pr.ops = vec_new 32\n  pr.arg_a = vec_new 32\n"
   bytes_push out "  pr.arg_b = vec_new 32\n  pr.cbits = vec_new 16\n  pr.ngroups = 0\n  pr.cur_v = vec_new 32\n  pr.nxt_v = vec_new 32\n  pr.vis_v = vec_new 32\n  pr.gen = 0\n"
-  bytes_push out "  pr.stk_v = vec_new 32\n  if (__ure_is_pure_lit pat_p pat_l ere) != 0\n    lb = bytes_new pat_l\n    if icase != 0\n      for i in 0..pat_l\n"
+  bytes_push out "  pr.stk_v = vec_new 32\n  if (__ure_is_pure_lit (ptr_cast(u8, pat_p)) pat_l ere) != 0\n    lb = bytes_new pat_l\n    if icase != 0\n      for i in 0..pat_l\n"
   bytes_push out "        bytes_push_u8 lb (__ure_lo (ptr_cast(u8, pat_p)[i]))\n      end\n      pr.kind = 2\n    else\n      bytes_push lb pat_p pat_l\n      pr.kind = 1\n    end\n    pr.lit_b = lb\n"
-  bytes_push out "    return pr\n  end\n  pa = alloc __URePar\n  pa.pat_p = pat_p; pa.pat_l = pat_l; pa.pos = 0\n  pa.ere = ere; pa.icase = icase; pa.nl = nl; pa.err = 0; pa.prog = pr\n"
+  bytes_push out "    return pr\n  end\n  pa = alloc __URePar\n  pa.pat_p = ptr_cast(u8, pat_p); pa.pat_l = pat_l; pa.pos = 0\n  pa.ere = ere; pa.icase = icase; pa.nl = nl; pa.err = 0; pa.prog = pr\n"
   bytes_push out "  __ure_p_alt pa 0\n  if pa.err != 0 || pa.pos != pat_l; return 0; end\n  __ure_emit pr 0 0 0\n  ov:vec = pr.ops\n  nop = ov.len\n  vv:vec = pr.vis_v\n"
   bytes_push out "  for k in 0..nop; vec_push vv 0; end\n  if nop > 0 && ov[0] == 4; pr.bol_only = 1; end\n  return pr\nend\nfn __ure_add_state (pr:__UReProg, dst:vec, pc, ptr, len, pos, gen) effects(read,write,alloc,trap)\n"
   bytes_push out "  ov:vec = pr.ops; av:vec = pr.arg_a; bv:vec = pr.arg_b; vv:vec = pr.vis_v\n  stk:vec = pr.stk_v\n  vec_clear stk\n  vec_push stk pc\n  while stk.len > 0\n"
@@ -19647,6 +19716,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.mod_path_len = vec_new 16
   c.mod_line_base = vec_new 16
   c.mod_has_export = vec_new 16
+  c.mod_library = vec_new 16
   c.mod_alias_map = map_new
   c.mod_unaliased = vec_new 32
   c.mod_export_map = map_new
