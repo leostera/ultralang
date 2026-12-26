@@ -1,0 +1,55 @@
+// Keep leaf imports narrow as the engine grows. Run from any directory.
+import assert from 'node:assert/strict'
+import {existsSync, readFileSync, readdirSync} from 'node:fs'
+import {join, posix} from 'node:path'
+import {fileURLToPath} from 'node:url'
+
+const root = fileURLToPath(new URL('../../lib/UltraEngine/', import.meta.url))
+const allowed = {
+  core: [],
+  runtime: ['core'],
+  world: ['core'],
+  animation: ['core'],
+  render: ['core', 'world']
+}
+const files = readdirSync(root, {recursive:true})
+  .filter(file => file.endsWith('.ultra'))
+  .map(file => file.replaceAll('\\', '/'))
+const active = new Set()
+const complete = new Set()
+
+function resolve(from, spec) {
+  const to = spec.startsWith('UltraEngine/')
+    ? spec.slice('UltraEngine/'.length)
+    : posix.join(posix.dirname(from), spec)
+  assert(!to.startsWith('../') && !to.startsWith('/'), from + ' leaves the engine tree')
+  const dest = existsSync(join(root, to + '.ultra')) ? to + '.ultra' : to + '/lib.ultra'
+  assert(files.includes(dest), from + ' cannot resolve ' + spec)
+  return dest
+}
+
+function visit(file) {
+  if (complete.has(file)) return
+  assert(!active.has(file), 'Import cycle: ' + [...active, file].join(' -> '))
+  active.add(file)
+  const source = readFileSync(join(root, file), 'utf8')
+  const [layer, group] = file.split('/')
+  for (const [, spec] of source.matchAll(/^\s*use\s+([^\s]+)/gm)) {
+    const dest = resolve(file, spec)
+    const target = dest.split('/')[0]
+    if (file !== 'lib.ultra') {
+      assert(Object.hasOwn(allowed, layer), 'Undeclared engine library ' + layer)
+      assert(layer === target || allowed[layer].includes(target), file + ' imports ' + dest)
+      if (layer === 'render' && group === 'scene') {
+        assert(!dest.startsWith('render/hud/'), file + ' depends on the fixed HUD')
+      }
+    }
+    visit(dest)
+  }
+  active.delete(file)
+  complete.add(file)
+}
+
+visit('lib.ultra')
+assert.deepEqual([...complete].sort(), files.sort(), 'An engine module is missing from the package')
+console.log('Verified dependencies of ' + complete.size + ' UltraEngine modules')

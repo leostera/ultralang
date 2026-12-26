@@ -1,0 +1,53 @@
+# UltraEngine
+
+Build a fixed-step game or sample a short film at a specific frame. The library is written in Ultra. Each example owns the simulation, artwork and framebuffer. The browser sends controls, requests frames and presents pixels.
+
+## Where to start
+
+| Goal | Import | Read a working example |
+| --- | --- | --- |
+| Move and replay at 60 Hz | `UltraEngine/core` | [UltraDrift](../../examples/ultradrift/main.ultra) |
+| Handle brief taps and held buttons | `UltraEngine/runtime/input` | [UltraBreach](../../examples/ultrabreach/main.ultra) |
+| Draw labels, gauges and shapes | `UltraEngine/render/hud` | [UltraOrbit](../../examples/ultraorbit/main.ultra) |
+| Blend light on a 2D surface | `UltraEngine/render/surface/effects` | [UltraGlass](../../examples/ultraglass/main.ultra) |
+| Draw and pick a solid in perspective | `UltraEngine/render/scene` | [UltraMesh](../../examples/ultramesh/main.ultra) |
+| Attach an object to a moving parent | `UltraEngine/world` | [UltraAfterlight](../../examples/ultraafterlight/main.ultra) |
+| Sample hold, linear or eased keys | `UltraEngine/animation/tracks/scalar` | [Film score](../../examples/ultraafterlight/main.ultra) |
+| Step, seek and loop a sequence | `UltraEngine/animation/playback/clock` | [Film capture](../../examples/ultraafterlight/README.md) |
+
+Choose a narrow import for a deployment. `use UltraEngine` loads the complete package, including public functions a small WebAssembly example may never call. The nested `lib.ultra` files group modules for convenience. Leaf modules can be used directly.
+
+## Render a frame
+
+```ultra
+use UltraEngine/render/scene
+
+test first_frame
+  pixels = ptr_cast(u32, buf_alloc (640*360*4))
+  view = scene_create pixels 640 360
+  scene_begin view 0 0 0 0 0 0 360
+  view.tag = 42
+  scene_box view 0 0 600 80 80 80 256 0xffa747
+  assert_eq (scene_pick view 320 180) 42
+end
+```
+
+The caller supplies a contiguous surface with at least `width * height` words and keeps it alive for the view. Allocate a view once. Paint the background each frame. `scene_begin` resets depth, IDs, camera and viewport, leaving the surface colors alone. Use `scene_point` for projection and `scene_visible` for occlusion after submitting opaque geometry. A hit reports the tag of the visible pixel. Background returns −1.
+
+* X points right, Y up and Z forward. The camera looks down positive Z at zero rotation. Pixel rows increase downward. Angles use 4096 units per turn. Focal length is in pixels. A 640-pixel-wide view at focal length 320 spans 90 degrees horizontally.
+* `scene_tri` takes world coordinates. `model_tri` and `model_quad` transform local coordinates through a pose. Submit both windings. Triangles clip against both depth planes. `scene_box` shades and culls its own faces.
+* HUD shapes and RGB geometry take `0xRRGGBB`. The surface stores little-endian RGBA bytes. `hud_ink` packs a literal, and `fx_rgb` packs three numeric channels. The HUD and surface effect drawing routines use a fixed 640 × 360 stride. Use the scene API or your own bounds-aware raster code for other dimensions.
+
+## Run a game or film
+
+Collect events with `pad_push`. Consume one transition with `pad_tick` on each simulation tick, then read held, pressed and released masks. Clear the pad and gesture state on focus loss. The queue holds 32 snapshots. On overflow the newest state survives, including a release.
+
+For motion, evaluate a root with `pose_set` and compose each local attachment using `pose_child`. Update parents first and keep distinct input and output poses. Each pose stores a world-space origin and basis, so no chain traversal occurs during drawing.
+
+For a shot, append keys in increasing frame order. Check `track_key` for rejection of duplicates, invalid curves or capacity overflow. Sample at `play.frame`. A hold key changes value on the next key's frame. `playback_seek` samples directly and clears loop crossings. `playback_step` keeps the remainder and reports signed crossings. At 60 Hz a ten-second film uses frames 0 through 599.
+
+[UltraRift](../../examples/ultrarift/) uses the camera for its flight guide. [UltraPutt](../../examples/ultraputt/) projects a trajectory using the same simulation that advances the ball. Their scoring, physics and rules live beside the games.
+
+## Check a change
+
+From the repository root, use the verified toolchain to run `ultrac test --native --lib-dir lib --deny-legacy-ptrs lib/UltraEngine/lib.ultra`. Run `node bench/showcases/check-layers.mjs` for the import checks and see the [frame results](../../bench/showcases/README.md) for replay methodology. The [architecture decision](../../docs/rfds/RFD0040-ultra-engine.md) describes where a new module belongs.
