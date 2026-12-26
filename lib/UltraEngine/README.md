@@ -62,4 +62,4 @@ For a shot, append keys in increasing frame order. Check `track_key` for rejecti
 
 ## Check a change
 
-From the repository root, use the verified toolchain to run `ultrac test --native --lib-dir lib --deny-legacy-ptrs lib/UltraEngine/lib.ultra`. Run `node bench/showcases/check-layers.mjs` for the import checks and see the [frame results](../../bench/showcases/README.md) for replay methodology. The [architecture decision](../../docs/rfds/RFD0040-ultra-engine.md) describes where a new module belongs.
+From the repository root, use the verified toolchain to run `ultrac test --native --lib-dir lib --deny-legacy-ptrs lib/UltraEngine/lib.ultra`. Also run `ultra test lib/UltraEngine --verify-opt` to compile each test module with its own imports. The full package can supply a dependency that an individual module forgot to import. Run `node bench/showcases/check-layers.mjs` for the import checks and see the [frame results](../../bench/showcases/README.md) for replay methodology. The [architecture decision](../../docs/rfds/RFD0040-ultra-engine.md) describes where a new module belongs.
