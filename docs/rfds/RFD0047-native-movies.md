@@ -21,3 +21,7 @@ Join and append in frame order. On cancellation or failure, join outstanding job
 ## Verification
 
 Run the native Studio tests, then time the [documented commands](../../pkg/UltraStudio/README.md) from process launch through exit. Inspect the actual dimensions, timestamps, sample counts and decoded motion. Compare a short timeline against a serial encode. Exercise a cut, a trim, an overlay, a fade and the end of the sound track. A movie's playback rate alone says nothing about render speed. Report draft, final, flight capture and film export separately.
+
+## Color on reimport
+
+The Photo JPEG sample description carries a QuickTime `colr` atom. Its `nclc` values specify BT.709 primaries, the sRGB transfer function and a BT.601 matrix (1, 13, 6). This keeps the display values stable when a game capture or a rendered shot returns to the timeline. In the [neutral ramp test](https://github.com/leostera/ultralang/issues/123), untagged video moved a gray level of 120 to 131 during import. The tagged track reproduced all 16 steps. This metadata applies to new native movie writes. Existing untagged clips keep their original interpretation.
