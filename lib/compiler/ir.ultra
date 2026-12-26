@@ -183,6 +183,7 @@ struct __UComp
   shut_slot: vec       // first slot and the slot after the last of each finished block or arm
   mixed_names: i64     // names that held different types in separate blocks of this function
   slot_len: i64        // per slot: the slot holding the length of the slice kept there, or 0
+  slot_note: vec       // per slot: notes about the variable kept there, see __u_get_note
   next_slot: i64
   last_slot: i64
   last_expr_kind: i64
@@ -3274,19 +3275,37 @@ fn __u_elem_compat (c:__UComp, a, b) -> i64 effects(read)
 // 1 when kinds a and b are both known, one of them is an object, and neither passes for the other.
 fn __u_kinds_clash (c:__UComp, a, b) -> i64 effects(read)
   if a == b || a == 0 || b == 0 || ((__u_is_object_kind a) == 0 && (__u_is_object_kind b) == 0); return 0; end
-  if a == 23 || b == 23; return 1; end
+  if a == 23 || b == 23 || (__u_is_narrow_int_kind a) != 0 || (__u_is_narrow_int_kind b) != 0; return 1; end
   return if (__u_kinds_compat c a b) == 0 && (__u_kinds_compat c b a) == 0 then 1 else 0 end
 
 // The kind of a value that is of kind a on one path and b on another, or 0. 24 is the literal 0,
-// which also stands for a missing object. Parts that one of them leaves open (`None`, the error
-// of `Ok(1)`) come from the other, as do the elements of a `vec` or `map`.
-fn __u_join_kind (c:__UComp, a, b) -> i64 effects(read,write,alloc)
+// which also stands for a missing object. A value of an unknown type fits an object only when a
+// type is written where the value goes: `want`, or 0. Parts that one of them leaves open (`None`,
+// the error of `Ok(1)`) come from the other, as do the elements of a `vec` or `map`.
+fn __u_join_kind (c:__UComp, a, b, want) -> i64 effects(read,write,alloc)
   if a == b; return a; end
   if a == 24 || b == 24
     other = if a == 24 then b else a end
     if other == 23 || ((__u_is_object_kind other) != 0 && other < 5000000); return other; end
     if other < 5000000 || other >= 7000000; return 0; end
     if a == 24; a = 23; else; b = 23; end
+  end
+  if (a == 0 && (__u_is_object_kind b) != 0) || (b == 0 && (__u_is_object_kind a) != 0)
+    if want != 0; return a + b; end
+    em = bytes_new 128
+    bytes_push em "branches have different types: "
+    __u_append_kind_name c em a
+    bytes_push em " and "
+    __u_append_kind_name c em b
+    bytes_push em ": "
+    if (__u_is_text_kind (a + b) -1) != 0; bytes_push em "write a number as fmt \"{n}\", and "; end
+    bytes_push em "declare a value that is "
+    __u_append_kind_name c em (a + b)
+    bytes_push em ", as in x:"
+    __u_append_kind_name c em (a + b)
+    bytes_push em " = ..."
+    __u_err_bytes c em
+    return 0
   end
   is_res = if (__u_is_result_kind a) != 0 && (__u_is_result_kind b) != 0 then 1 else 0 end
   is_opt = if (__u_is_option_kind a) != 0 && (__u_is_option_kind b) != 0 then 1 else 0 end
@@ -4609,6 +4628,7 @@ fn __u_parse_fmt_template (c:__UComp, sid, append_nl) effects(read,write,alloc,t
         end
       else
         if (__u_err_print_object c val_k) != 0; return 0; end
+        __u_note_number c val_s
         __u_emit c 28 0 buf_s 0
         __u_emit c 28 1 val_s 0
         _dp = __u_alloc_tmp c; __u_emit c 45 _dp 8 2
@@ -4811,40 +4831,141 @@ fn __u_is_outer_slot (c:__UComp, slot, depth) effects(read)
   if depth <= 0; return 0; end
   return if slot < (ptr_read_i64 (vec_ptr c.arm_slot) ((depth << 4) - 8)) then 1 else 0 end
 
-// Prepares name for a value of kind k, held in slot rhs (or -1), at `depth` open blocks. Code
-// after a block sees one type, so a variable that was set before the block keeps being a float,
-// an object of its type, or neither, inside it. One from another block or arm starts over, until
-// this block ends. Returns the kind of the value, a literal having become a float, or -1 after
-// reporting.
+// Reports a value of kind got given to something of kind want. Returns -1.
+fn __u_err_assign (c:__UComp, want, got) effects(read,write,alloc)
+  em = bytes_new 96
+  bytes_push em "type mismatch in assignment: expected "
+  __u_append_kind_name c em want
+  bytes_push em ", got "
+  __u_append_kind_name c em got
+  __u_err_bytes c em
+  return -1
+
+// Copies the value in slot rhs, of kind k and text id sid, to the variable np, which __u_retype
+// has prepared; is_new when it starts here. Returns the variable's slot, or -1 after reporting.
+fn __u_store_var (c:__UComp, np, nl, is_new, rhs, k, sid) effects(read,write,alloc)
+  slot = map_get_i64 c.loc_map np nl -1
+  old = map_get_i64 c.loc_kind np nl 0
+  if is_new == 0 && k != old && ((__u_tbaa_arr_bit old) != 0 || (__u_tbaa_arr_bit k) != 0); __u_mark_tbaa_unsafe c c.cur_fn_id; end
+  is_ptr = __u_is_ptr_kind old
+  is_part = if ((__u_is_option_kind old) != 0 && (__u_is_option_kind k) != 0) || ((__u_is_result_kind old) != 0 && (__u_is_result_kind k) != 0) then 1 else 0 end
+  if is_part != 0 || is_ptr != 0 || old == 21 || (__u_is_narrow_int_kind old) != 0 || (__u_vec_elem_width c old) != 0
+    got = __u_eff_kind k sid
+    if (__u_kinds_compat c old got) == 0; return __u_err_assign c old got; end
+    rhs = __u_emit_narrow c rhs old
+    if is_part != 0; map_set_i64 c.loc_kind np nl (__u_join_kind c old k 0); end
+  elif sid != -1 || (k == 19 && old == 20)
+    rhs = __u_bind_text c np nl slot rhs k sid
+  elif k != 0
+    if (__u_is_narrow_int_kind k) == 0 && !(k == 2 && old >= 2000000 && old < 3000000) && !(k == 3 && old >= 3000000 && old < 4000000)
+      map_set_i64 c.loc_kind np nl k
+    end
+  elif (__u_is_aref_kind old) != 0 || old == 19 || old == 20
+    map_set_i64 c.loc_kind np nl 0
+  end
+  if is_ptr != 0 || c.nn_fld_cnt != 0; __u_nn_kill_slot c slot; end
+  if rhs != slot
+    __u_emit c 2 slot rhs 0
+    __u_slot_set_tbaa_dirty c slot (__u_slot_tbaa_dirty c rhs)
+  end
+  return slot
+
+// Notes about the variable in slot: 1 its type is written down, 2 it has only held the literal 0,
+// 4 it was read as a number in a loop since.
+fn __u_get_note (c:__UComp, slot) effects(read)
+  sv:vec = c.slot_note
+  return if slot >= 0 && slot < sv.len then sv[slot] else 0 end
+
+fn __u_set_note (c:__UComp, slot, note) effects(read,write,alloc)
+  sv:vec = c.slot_note
+  while sv.len <= slot; vec_push sv 0; end
+  sv[slot] = note
+  return 0
+
+// 1 when the current statement may run again.
+fn __u_in_loop (c:__UComp) effects(read)
+  cfk:vec = c.cf_kind
+  for i in 0..cfk.len
+    if cfk[i] >= 2 && cfk[i] <= 4; return 1; end
+  end
+  return 0
+
+// The value in slot is printed, copied or calculated with, so a variable that has only held 0 is
+// a number here.
+fn __u_note_number (c:__UComp, slot) effects(read,write,alloc)
+  note = __u_get_note c slot
+  if (note & 2) != 0 && (__u_in_loop c) != 0; __u_set_note c slot (note | 4); end
+  return 0
+
+// Prepares name for a value of kind k at `depth` open blocks. The value is in slot rhs; -1 means
+// that the type is being written down, -2 that a block gives the value. A variable has one type
+// from where it starts to the end of that block:
+// - One that was set before this block stays a float, an object of its type, or neither.
+// - One from another block or arm, which has ended, starts over until this block ends.
+// - At the level where it starts it may change its type, unless that is written down.
+// A value of kind 0 is an integer or has an unknown type. It fits an object of a written type.
+// The literal 0 also stands for a missing object. Returns the kind of the value, a literal
+// having become a float, or -1 after reporting.
 fn __u_retype (c:__UComp, np, nl, rhs, k, depth) effects(read,write,alloc)
   slot = map_get_i64 c.loc_map np nl -1
   if slot < 0; return k; end
   old = map_get_i64 c.loc_kind np nl 0
-  is_obj = __u_kinds_clash c old k
-  if old == k || (is_obj == 0 && (__u_is_float_kind old) == 0 && (__u_is_float_kind k) == 0); return k; end
-  ap = vec_ptr c.arm_slot
+  if old == k && k != 0; return k; end
+  note = __u_get_note c slot
+  is_known = if k != 0 || (rhs >= 0 && (__u_is_last_zero c rhs) != 0) then 1 else 0 end
+  is_obj = __u_kinds_clash c (if old == 0 && (note & 2) == 0 then 23 else old end) (if is_known == 0 then 23 else k end)
   is_outer = __u_is_outer_slot c slot depth
+  is_reread = if is_outer != 0 && (note & 6) == 6 && (__u_is_object_kind k) != 0 && (__u_in_loop c) != 0 then 1 else 0 end
+  if is_reread == 0 && is_obj == 0 && (__u_is_float_kind old) == 0 && (__u_is_float_kind k) == 0; return k; end
+  is_shut = __u_in_shut_block c slot
+  if is_known == 0 && rhs != -1 && is_shut == 0 && (note & 1) != 0 && (__u_is_object_kind old) != 0; return k; end
+  ap = vec_ptr c.arm_slot
   is_sibling = if is_outer != 0 && slot >= (ptr_read_i64 ap ((depth << 4) - 16)) then 1 else 0 end
   if is_sibling != 0 && rhs >= 0 && (__u_lit_to_float c rhs k old) != 0; return old; end
-  if is_outer != 0 && (__u_in_shut_block c slot) != 0
+  if is_outer != 0 && is_shut != 0
     map_del c.loc_map np nl
     map_set_i64 c.mixed_names np nl 1
     __u_mb_push c depth np nl (__u_alloc_tmp c) k
     return k
   end
   if rhs >= 0 && (__u_lit_to_float c rhs k old) != 0; return old; end
-  if is_outer == 0
+  if is_outer == 0 && (rhs == -1 || is_shut != 0 || ((note & 1) == 0 && (is_known != 0 || (__u_is_object_kind old) == 0)))
+    // In a loop, code above still reads the other slot.
+    if is_shut != 0; map_set_i64 c.loc_map np nl (__u_alloc_tmp c); end
     map_set_i64 c.loc_kind np nl 0
     return k
   end
-  em = bytes_new 96
+  if is_outer == 0 && is_known != 0; return __u_err_assign c old k; end
+  em = bytes_new 128
   bytes_push_u8 em '\''
   bytes_push em np nl
-  bytes_push em "' is "
-  __u_append_kind_name c em old
-  bytes_push em " outside this block and cannot become "
+  if is_known == 0 && (__u_is_object_kind old) != 0
+    bytes_push em "' is "
+    __u_append_kind_name c em old
+    bytes_push em " and this value may be a number: write "
+    bytes_push em np nl
+    bytes_push_u8 em ':'
+    __u_append_kind_name c em old
+    bytes_push em " = ..., or use another name"
+    __u_err_bytes c em
+    return -1
+  end
+  if is_reread != 0
+    bytes_push em "' is read as a number in this loop"
+  else
+    bytes_push em "' is "
+    __u_append_kind_name c em old
+    bytes_push em " outside this block"
+  end
+  bytes_push em " and cannot become "
   __u_append_kind_name c em k
-  if is_obj != 0; bytes_push em " here: use another name"
+  if (is_reread != 0 || old == 0) && (__u_is_object_kind k) != 0
+    bytes_push em " here: write "
+    bytes_push em np nl
+    bytes_push_u8 em ':'
+    __u_append_kind_name c em k
+    bytes_push em " where it starts, or use another name"
+  elif is_obj != 0; bytes_push em " here: use another name"
   elif (__u_is_float_kind old) == 0; bytes_push em " here: start it as a float, such as 0.0, or use another name"
   else; bytes_push em " here: convert the value, or use another name"
   end
@@ -4875,6 +4996,7 @@ fn __u_bind_loop_var (c:__UComp, np, nl, k) effects(read,write,alloc)
       return slot
     end
     __u_nn_kill_slot c slot
+    if (__u_get_note c slot) != 0; __u_set_note c slot ((__u_get_note c slot) & 1); end
   else
     slot = __u_alloc_tmp c
     map_set_i64 c.loc_map np nl slot
@@ -5599,6 +5721,17 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
       end
       if (__u_is_struct_kind cur_k) == 0
         if (__u_err_untyped_param c cur_s cur_k cur_sid base_p base_l) != 0; return 0; end
+        if base_l > 0 && (cur_k == 0 || cur_k == 23) && cur_sid == -1 && (map_get_i64 c.loc_map base_p base_l -1) == cur_s
+          em = bytes_new 128
+          bytes_push_u8 em '\''
+          bytes_push em base_p base_l
+          bytes_push em "' is i64 and has no ."
+          bytes_push em mp ml
+          bytes_push em ": write its type where it starts, as in "
+          bytes_push em base_p base_l
+          if ml == 3 && (mem_eq mp "len" 3) != 0; bytes_push em ":bytes or :vec"; else; bytes_push em ":T"; end
+          return __u_err_bytes c em
+        end
         __u_err c "field access on non-struct variable" 35
         return 0
       end
@@ -6776,7 +6909,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         return 0
       end
       ets = __u_fit_arm c ets c.last_expr_kind c.last_str_id res_k ek_in
-      res_k = __u_join_kind c res_k (__u_branch_kind c ets)
+      res_k = __u_join_kind c res_k (__u_branch_kind c ets) ek_in
       __u_emit c 2 res ets 0
       if (__u_slot_tbaa_dirty c ets) != 0; __u_slot_set_tbaa_dirty c res 1; end
     end
@@ -6810,7 +6943,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       return 0
     end
     es = __u_fit_arm c es c.last_expr_kind c.last_str_id res_k ek_in
-    res_k = __u_join_kind c res_k (__u_branch_kind c es)
+    res_k = __u_join_kind c res_k (__u_branch_kind c es) ek_in
     if c.had_err != 0; return 0; end
     if res_k == 24; res_k = 0; end
     __u_emit c 2 res es 0
@@ -9954,6 +10087,11 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
         continue
       end
     end
+    // Comparing with 0 asks whether an object is missing. Any other use reads a number.
+    if (op != 8 && op != 9) || ((__u_is_last_zero c rhs) == 0 && (__u_is_last_zero c lhs) == 0)
+      __u_note_number c lhs
+      __u_note_number c rhs
+    end
     if (__u_lit_to_float c rhs rhs_k lhs_k) != 0; rhs_k = lhs_k
     elif (__u_lit_to_float c lhs lhs_k rhs_k) != 0; lhs_k = rhs_k
     end
@@ -11611,14 +11749,31 @@ fn __u_store_branch (c:__UComp, depth, dst) effects(read,write,alloc)
         __u_err_bytes c em
         return 0
       end
-      k = if cfs[d] == 0 then (__u_join_kind c jk k) else 0 end
+      k = if cfs[d] == 0 then (__u_join_kind c jk k cfdk[d]) else 0 end
     end
     cfr[d] = k
   end
   __u_emit c 2 dst vs 0
   return 0
 
-// Closes a block used as a value: its joined kind becomes the kind of the variable it is assigned to.
+// `np = if ..` or `np = match ..` ends, inside `depth` open blocks: stores the value in slot vs, of
+// kind k, in np. A kind of -1 means that no arm gives a value, 24 that they all give 0.
+fn __u_end_var_block (c:__UComp, np, nl, vs, k, depth) effects(read,write,alloc)
+  is_new = if (map_get_i64 c.loc_map np nl -1) < 0 then 1 else 0 end
+  if is_new != 0; map_set_i64 c.loc_map np nl vs; end
+  if k == -1; return 0; end
+  if k == 24; k = 0
+  else
+    c.val_k = k
+    k = __u_retype c np nl -2 k depth
+    if k == -1; return 0; end
+  end
+  old = map_get_i64 c.loc_kind np nl 0
+  if k == 0 && (old == 19 || old == 20); k = 19; end
+  __u_store_var c np nl is_new vs k -1
+  return 0
+
+// Closes a block used as a value.
 fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
   c.val_k = 0; c.val_sid = -1
   cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk; cfnp:vec = c.cf_np; cfnl:vec = c.cf_nl; cfdk:vec = c.cf_dk
@@ -11626,11 +11781,13 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
   if depth > cfs.len; return 0; end
   d = depth - 1
   c.stmt_val = vec_get c.cf_bare d
+  k = cfr[d]
   if cfnl[d] < 0
+    if (__u_is_object_kind k) != 0 || (__u_is_float_kind k) != 0; return __u_err_assign c 23 k; end
     __u_emit c 32 cfnp[d] lslot 0
     return 0
   end
-  k = cfr[d]
+  if cfnl[d] > 0; return __u_end_var_block c cfnp[d] cfnl[d] lslot k d; end
   if k == 0 || k == -1 || k == 24; return 0; end
   c.val_k = k
   want = cfdk[d]
@@ -11643,14 +11800,7 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
     __u_append_kind_name c em k
     return __u_err_bytes c em
   end
-  if cfs[d] == 0 && want == 0 && cfnl[d] == 0; __u_check_undeclared_return c k; end
-  if cfnl[d] == 0; return 0; end
-  if (__u_retype c cfnp[d] cfnl[d] -1 k d) == -1; return 0; end
-  if k == 19
-    __u_bind_text c cfnp[d] cfnl[d] lslot lslot 19 -1
-  elif (__u_is_narrow_int_kind k) == 0
-    map_set_i64 c.loc_kind cfnp[d] cfnl[d] k
-  end
+  if cfs[d] == 0 && want == 0; __u_check_undeclared_return c k; end
   return 0
 
 fn __u_branch_slot (c:__UComp, depth) effects(read,write,alloc)
@@ -12524,6 +12674,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         if (__u_tbaa_arr_bit lkind) != 0; __u_mark_tbaa_unsafe c c.cur_fn_id; end
         map_set_i64 c.loc_kind lp ll lkind
         __u_set_slot_narrow c lslot lkind
+        __u_set_note c lslot 1
         __u_open_match c (eq_pos + 2) lslot
         __u_mark_value_block c lp 0 lkind
         return 0
@@ -12537,6 +12688,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         if (__u_tbaa_arr_bit lkind) != 0; __u_mark_tbaa_unsafe c c.cur_fn_id; end
         map_set_i64 c.loc_kind lp ll lkind
         __u_set_slot_narrow c lslot lkind
+        __u_set_note c lslot 1
         __u_open_if c (eq_pos + 2) lslot 0
         __u_mark_value_block c lp 0 lkind
         return 0
@@ -12596,6 +12748,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       map_set_i64 c.loc_kind lp ll lkind
       __u_set_slot_narrow c lslot lkind
+      __u_set_note c lslot 1
       __u_nn_kill_slot c lslot
       __u_emit c 2 lslot rhs 0
       __u_slot_set_tbaa_dirty c lslot (__u_slot_tbaa_dirty c rhs)
@@ -13027,15 +13180,15 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     if is_eq != 0 && (__u_tok_kind c 2) == 1
       is_match = __u_tok_eq c 2 "match" 5
       if is_match != 0 || ((__u_tok_eq c 2 "if" 2) != 0 && (__u_has_top_then c 3) == 0)
-        lslot = map_get_i64 c.loc_map lp ll -1
-        rid = if lslot < 0 then (__u_reg_local_get c lp ll) else -1 end
-        if lslot < 0; lslot = __u_alloc_tmp c; end
+        var_s = map_get_i64 c.loc_map lp ll -1
+        rid = if var_s < 0 then (__u_reg_local_get c lp ll) else -1 end
+        // The block works on a copy, which its `end` stores, of a register and of a variable from
+        // a finished block, which can get another slot.
+        lslot = if var_s < 0 || (__u_in_shut_block c var_s) != 0 then (__u_alloc_tmp c) else var_s end
         if rid >= 0
-          // The block works on a copy of the register, and its `end` writes the register.
           __u_emit c 31 lslot rid 0
           lp = rid; ll = -1
-        else
-          map_set_i64 c.loc_map lp ll lslot
+        elif var_s >= 0 && lslot != var_s; __u_emit c 2 lslot var_s 0
         end
         if is_match != 0; __u_open_match c 3 lslot; else; __u_open_if c 3 lslot 0; end
         __u_mark_value_block c lp ll 0
@@ -13061,6 +13214,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     rid = __u_reg_local_get c lp ll
     if cop != 0 && (__u_err_object_op c 1 (if lslot < 0 then 0 else (map_get_i64 c.loc_kind lp ll 0) end) (__u_eff_kind inferred_k c.last_str_id)) != 0; return 0; end
     if lslot < 0 && rid >= 0
+      reg_k = __u_eff_kind inferred_k c.last_str_id
+      if (__u_is_object_kind reg_k) != 0 || (__u_is_float_kind reg_k) != 0; __u_err_assign c 23 reg_k; return 0; end
       if cop != 0
         old_s = __u_alloc_tmp c
         __u_emit c 31 old_s rid 0
@@ -13111,6 +13266,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_emit c cop upd lslot rhs
       upd = __u_emit_narrow c upd old_lk_c
       __u_emit c 2 lslot upd 0
+      if ((__u_get_note c lslot) & 2) != 0; __u_set_note c lslot ((__u_get_note c lslot) & 1); end
       c.last_slot = lslot
       return 0
     end
@@ -13134,81 +13290,27 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       return 0
     end
     old_lk = map_get_i64 c.loc_kind lp ll 0
-    // Text that a block sets to 0, or to a value of an unknown type, is still text after it.
-    if was_def_lk != 0 && inferred_k == 0 && c.last_str_id == -1 && (old_lk == 19 || old_lk == 20) && (__u_is_outer_slot c lslot m_depth) != 0; inferred_k = 19; end
-    if was_def_lk != 0 && inferred_k != old_lk
+    is_zero = if inferred_k == 0 && c.last_str_id == -1 then (__u_is_last_zero c rhs) else 0 end
+    if was_def_lk != 0 && (inferred_k != old_lk || c.last_str_id != -1)
       rt_k = __u_retype c lp ll rhs (if inferred_k == 0 && c.last_str_id != -1 then 19 else inferred_k end) m_depth
       if rt_k == -1; return 0; end
       if rt_k != 19; inferred_k = rt_k; end
       lslot = map_get_i64 c.loc_map lp ll -1
       old_lk = map_get_i64 c.loc_kind lp ll 0
+      // Text that is set to 0 in a block, or to a value of an unknown type, is still text.
+      if inferred_k == 0 && c.last_str_id == -1 && (old_lk == 19 || old_lk == 20) && (is_zero == 0 || ((__u_get_note c lslot) & 1) != 0 || (__u_is_outer_slot c lslot m_depth) != 0); inferred_k = 19; end
     end
-    if was_def_lk != 0 && inferred_k != old_lk && ((__u_tbaa_arr_bit old_lk) != 0 || (__u_tbaa_arr_bit inferred_k) != 0)
-      __u_mark_tbaa_unsafe c c.cur_fn_id
+    note = __u_get_note c lslot
+    if is_zero != 0
+      if was_def_lk == 0 || (__u_is_outer_slot c lslot m_depth) == 0; __u_set_note c lslot ((note & 1) | 2); end
+    elif (__u_is_object_kind inferred_k) == 0 && c.last_str_id == -1
+      if inferred_k == 0; __u_note_number c rhs; end
+      if (note & 2) != 0; __u_set_note c lslot (note & 1); end
     end
-    if (__u_is_narrow_int_kind old_lk) != 0
-      if (__u_kinds_compat c old_lk inferred_k) == 0
-        em = bytes_new 128
-        bytes_push em "type mismatch in assignment: expected "
-        __u_append_kind_name c em old_lk
-        bytes_push em ", got "
-        __u_append_kind_name c em inferred_k
-        __u_err_bytes c em
-        return 0
-      end
-      if (__u_check_const_width c 2 c.tcnt (__u_narrow_kind_to_width old_lk)) == 0
-        return 0
-      end
-      rhs = __u_emit_narrow c rhs old_lk
-    elif old_lk == 21
-      if (__u_kinds_compat c old_lk inferred_k) == 0
-        em = bytes_new 128
-        bytes_push em "type mismatch in assignment: expected "
-        __u_append_kind_name c em old_lk
-        bytes_push em ", got "
-        __u_append_kind_name c em inferred_k
-        __u_err_bytes c em
-        return 0
-      end
-    elif (__u_vec_elem_width c old_lk) != 0 || (__u_is_ptr_kind old_lk) != 0
-      if (__u_kinds_compat c old_lk (__u_eff_kind inferred_k c.last_str_id)) == 0
-        em = bytes_new 128
-        bytes_push em "type mismatch in assignment: expected "
-        __u_append_kind_name c em old_lk
-        bytes_push em ", got "
-        __u_append_kind_name c em (__u_eff_kind inferred_k c.last_str_id)
-        __u_err_bytes c em
-        return 0
-      end
-      if (__u_is_ptr_kind old_lk) != 0; __u_nn_kill_slot c lslot; end
-    elif ((__u_is_option_kind old_lk) != 0 && (__u_is_option_kind inferred_k) != 0) || ((__u_is_result_kind old_lk) != 0 && (__u_is_result_kind inferred_k) != 0)
-      if (__u_kinds_compat c old_lk inferred_k) == 0
-        em = bytes_new 128
-        bytes_push em "type mismatch in assignment: expected "
-        __u_append_kind_name c em old_lk
-        bytes_push em ", got "
-        __u_append_kind_name c em inferred_k
-        __u_err_bytes c em
-        return 0
-      end
-      map_set_i64 c.loc_kind lp ll (__u_join_kind c old_lk inferred_k)
-    elif inferred_k == 19 && old_lk == 20
-      rhs = __u_bind_text c lp ll lslot rhs 19 -1
-    elif inferred_k != 0
-      if (__u_is_narrow_int_kind inferred_k) == 0 && !(inferred_k == 2 && old_lk >= 2000000 && old_lk < 3000000) && !(inferred_k == 3 && old_lk >= 3000000 && old_lk < 4000000)
-        map_set_i64 c.loc_kind lp ll inferred_k
-      end
-    elif c.last_str_id != -1
-      if old_lk == 0 || old_lk == 19 || old_lk == 20 || old_lk == 23
-        rhs = __u_bind_text c lp ll lslot rhs 0 c.last_str_id
-      end
-    elif (__u_is_aref_kind old_lk) != 0 || old_lk == 19 || old_lk == 20
-      map_set_i64 c.loc_kind lp ll 0
-    end
-    if c.nn_fld_cnt != 0; __u_nn_kill_slot c lslot; end
-    __u_emit c 2 lslot rhs 0
-    __u_slot_set_tbaa_dirty c lslot (__u_slot_tbaa_dirty c rhs)
-    c.last_slot = lslot
+    lk_w = __u_narrow_kind_to_width old_lk
+    if lk_w != 0 && (__u_check_const_width c 2 c.tcnt lk_w) == 0; return 0; end
+    lslot = __u_store_var c lp ll (1 - was_def_lk) rhs inferred_k c.last_str_id
+    if lslot != -1; c.last_slot = lslot; end
     return 0
   end
 
@@ -14366,6 +14468,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     vk = c.last_expr_kind
     vsid = __u_text_sid c vs vk c.last_str_id
     if vk != 1 && vsid == -1 && (__u_err_print_object c vk) != 0; return 0; end
+    if vk == 0 && vsid == -1; __u_note_number c vs; end
     if vk == 1
       __u_emit_io_write_bytes c vs
       if is_nl != 0
@@ -19817,6 +19920,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.shut_slot = vec_new 32
   c.mixed_names = map_new
   c.slot_len = vec_new 32
+  c.slot_note = vec_new 32
   c.next_slot = 0
   c.last_slot = 0
   c.last_expr_kind = 0
@@ -21302,6 +21406,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       map_clear c.loc_kind
       vec_clear c.slot_narrow_kind
       vec_clear c.slot_len
+      vec_clear c.slot_note
       vec_clear cfk
       vec_clear cfj
       vec_clear cfl
@@ -21384,6 +21489,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       map_clear c.loc_kind
       vec_clear c.slot_narrow_kind
       vec_clear c.slot_len
+      vec_clear c.slot_note
       vec_clear cfk
       vec_clear cfj
       vec_clear cfl
@@ -21441,6 +21547,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       poff_p2 = fpo_1b[cur_fn]
       for pi_p2 in 0..ar
         pk_p2 = fpk_1b[poff_p2 + pi_p2]
+        if pk_p2 != 0; __u_set_note c pi_p2 1; end
         if (__u_is_narrow_int_kind pk_p2) != 0
           __u_set_slot_narrow c pi_p2 pk_p2
           pn_s = __u_emit_narrow c pi_p2 pk_p2
