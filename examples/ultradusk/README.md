@@ -16,18 +16,18 @@ ultra build examples/ultradusk --target wasm --strip -o ultradusk.wasm
 
 | Ticks without input | Native and Wasm checksum |
 | ---: | ---: |
-| 0 | 1041749130 |
-| 1 | 301234548 |
-| 60 | 1326009491 |
-| 120 | 102169418 |
+| 0 | 1235245109 |
+| 1 | 626859408 |
+| 60 | 1330957930 |
+| 120 | 1379907191 |
 
 ## How a frame is made
 
 The CPU draws the entire scene in Ultra. A fixed seed supplies all the landscape and sky detail. A winding channel through a repeating 1,024 × 1,024 height field gives the camera a continuous path. Several scales of noise form the ridges. Each terrain cell stores its elevation and a lighting index derived from slope and snow cover.
 
-For each depth slice, the renderer interpolates terrain across the view and projects it onto the screen. It draws the nearest banks first. Each column records the top of the visible terrain, so a ridge hidden behind a closer peak costs no further pixel writes. Depth intervals grow from a quarter of a world unit to two units as the slices move farther away.
+Steering shifts the camera across the river and rotates its forward and right vectors. Each depth slice follows those vectors to sample terrain in both world axes before projecting the height onto the screen. It draws the nearest banks first. Each column records the top of the visible terrain, so a ridge hidden behind a closer peak costs no further pixel writes. Depth intervals grow from a quarter of a world unit to two units as the slices move farther away.
 
-A color table blends the terrain into sunset haze with distance. A sky strip supplies the stars, sun and three distant silhouettes. For the lake, the renderer mirrors the visible terrain and sky across the horizon, then displaces the reflected rows with two wave scales. This screen-space approximation only reflects objects in view.
+A color table blends the terrain into sunset haze with distance. A sky strip supplies the stars, sun and three distant silhouettes. For the lake, rays from the same camera intersect the water plane. Two scales of waves sampled at those world positions displace a reflection of the visible sky and mountains. This screen-space approximation only reflects objects in view.
 
 ## Host interface
 

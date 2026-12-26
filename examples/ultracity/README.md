@@ -6,7 +6,7 @@ Move left and right to explore the street, or up and down to look around. Hold t
 
 The camera follows an endless avenue with two lanes of traffic. Move toward the top to take in the skyline or toward the bottom to study the changing puddles. A fixed seed controls the window lights and building heights. Passing trains and traffic move independently of the camera.
 
-The walk is constrained to the street. A pinhole projection sets each building’s scale, and smaller details use screen-space lighting and reflections. The distant skyline is an environment strip with slower parallax.
+The camera stays in the gap between the two lanes, so you can look along a car as it passes. A pinhole projection sets each building’s scale, and smaller details use screen-space lighting and reflections. The distant skyline is an environment strip with slower parallax.
 
 ## Run locally
 
@@ -20,9 +20,9 @@ ultra build examples/ultracity --target wasm --strip -o ultracity.wasm
 
 | Ticks | Native and Wasm checksum |
 | ---: | ---: |
-| 0 | 1835446329 |
-| 60 | 86364557 |
-| 120 | 1972825907 |
+| 0 | 1208620861 |
+| 60 | 1503923654 |
+| 120 | 522677233 |
 
 ## How it works
 
@@ -36,11 +36,11 @@ Project the passing train, rails and lamps with a common depth scale.
 
 ### Break up the reflections
 
-Each puddle samples a displaced reflection while road markings move in perspective.
+Puddles use the street coordinates of each surface point to break up reflected lights from the shops, signs and trains.
 
 ### Move the traffic
 
-Opposing lanes use separate depths to bring headlights closer and send taillights away.
+Opposing lanes use separate depths to bring headlights closer and send taillights away. The roof and exposed side of each vehicle project at a range of depths, keeping the far end visible after the near bumper passes.
 
 ## Host interface
 

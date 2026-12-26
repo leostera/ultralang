@@ -1,10 +1,13 @@
 // UltraSilk · 3D cloth driven by travelling gusts.
 // All coordinates use 256 units per pixel. One step is 1/60 second.
+use UltraEngine/core
+
 const WIDTH = 576
 const HEIGHT = 324
 const COLS = 121
 const ROWS = 57
 const NODES = 6897
+const LENS = 235520
 const PREROLL = 12
 
 struct Silk
@@ -16,6 +19,7 @@ struct Silk
   prev_z:ptr i32
   screen_x:ptr i32
   screen_y:ptr i32
+  reciprocal:ptr i32
   light:ptr i64
   finish:ptr u32
   depth:ptr i32
@@ -32,13 +36,6 @@ fn web_width () -> i64 effects(pure)
 
 fn web_height () -> i64 effects(pure)
   return HEIGHT
-
-// Period 4096, peak amplitude 1024.
-fn _sin (phase) effects(pure)
-  x = (phase & 2047) - 1024
-  y = 1024 - ((x * x) >> 10)
-  y -= (y * (1024 - y) * 230) >> 20
-  return if (phase & 2048) == 0 then y else -y end
 
 // Relax stretched warp and weft segments. The two ends have equal mass.
 fn _stitch (x:ptr i32, y:ptr i32, z:ptr i32, a, b, rest) effects(read,write,trap)
@@ -97,11 +94,11 @@ fn _wind (s:Silk, mx, my, down) effects(read,write,trap)
   for j in 0..ROWS
     for i in 0..COLS
       k = j * COLS + i
-      sweep = _sin (43 * i + 15 * j - 10 * t)
-      crest = _sin (19 * i - 37 * j - 7 * t)
-      eddy = _sin (82 * i - 52 * j - 17 * t + crest / 2 + sweep / 3)
-      pleat = _sin (138 * i + 31 * j - 17 * t + sweep * 3 / 4 + eddy / 3)
-      ripple = _sin (309 * i - 74 * j - 25 * t + sweep + crest / 3)
+      sweep = game_sin (43 * i + 15 * j - 10 * t)
+      crest = game_sin (19 * i - 37 * j - 7 * t)
+      eddy = game_sin (82 * i - 52 * j - 17 * t + crest / 2 + sweep / 3)
+      pleat = game_sin (138 * i + 31 * j - 17 * t + sweep * 3 / 4 + eddy / 3)
+      ripple = game_sin (309 * i - 74 * j - 25 * t + sweep + crest / 3)
       txp = (i - 60) * 1360 + 288 * 256 + crest * 3
       typ = (j - 28) * 872 + (i - 60) * 205 + 162 * 256 + sweep * 9 + eddy * 2
       tzp = crest * 7 + sweep * 7 + eddy * 8 + pleat * 6 + ripple * 2
@@ -123,9 +120,11 @@ fn _wind (s:Silk, mx, my, down) effects(read,write,trap)
     // Lift a patch, distributing the pull across adjacent threads.
     gx = hold % COLS
     gy = hold / COLS
-    dx = mx * 256 - x[hold]
-    dy = my * 256 + 14500 - y[hold]
-    dz = 26880 - z[hold]
+    // Unproject the pointer onto the plane of the lifted cloth.
+    lift = 26880
+    dx = 288*256 + (mx-288)*256*(LENS-lift)/LENS - x[hold]
+    dy = 162*256 + (my-162)*256*(LENS-lift)/LENS + lift*5/9 - y[hold]
+    dz = lift - z[hold]
     for j in (max 0 (gy - 18))..(min ROWS (gy + 19))
       for i in (max 0 (gx - 18))..(min COLS (gx + 19))
         r2 = (i - gx) * (i - gx) + (j - gy) * (j - gy)
@@ -183,8 +182,10 @@ fn _light (s:Silk) effects(read,write,trap)
   for j in 0..ROWS
     for i in 0..COLS
       k = j * COLS + i
-      s.screen_x[k] = x[k] >> 4
-      s.screen_y[k] = (y[k] - z[k] * 5 / 9) >> 4
+      distance = max 16384 (LENS-z[k])
+      s.reciprocal[k] = 4294967296/distance
+      s.screen_x[k] = 288*16 + (x[k]-288*256)*(LENS/16)/distance
+      s.screen_y[k] = 162*16 + (y[k]-z[k]*5/9-162*256)*(LENS/16)/distance
       a = if i > 0 then k - 1 else k end
       b = if i < COLS - 1 then k + 1 else k end
       c = if j > 0 then k - COLS else k end
@@ -237,6 +238,9 @@ fn _face (s:Silk, p:ptr u32, a, b, c, u, v, dir) effects(read,write,trap)
   end
   row_b = (left * 16 + 8 - ax) * ey - (top * 16 + 8 - ay) * ex
   row_c = (top * 16 + 8 - ay) * dx - (left * 16 + 8 - ax) * dy
+  ra = s.reciprocal[a]
+  rb = s.reciprocal[b]
+  rc = s.reciprocal[c]
   ca = s.light[a]
   cb = s.light[b]
   cc = s.light[c]
@@ -245,8 +249,10 @@ fn _face (s:Silk, p:ptr u32, a, b, c, u, v, dir) effects(read,write,trap)
     nc = row_c
     for px in left..(right + 1)
       if (nb | nc | (area - nb - nc)) >= 0
-        wb = nb * 2048 / area
-        wc = nc * 2048 / area
+        // Normalize the barycentric weights in the cloth's own plane.
+        divisor = (area-nb-nc)*ra + nb*rb + nc*rc
+        wb = nb * rb * 2048 / divisor
+        wc = nc * rc * 2048 / divisor
         wa = 2048 - wb - wc
         sample_z = (wa * z[a] + wb * z[b] + wc * z[c]) >> 11
         k = py * WIDTH + px
@@ -350,6 +356,7 @@ fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
     cloth.prev_x = _nodes
     cloth.prev_y = _nodes
     cloth.prev_z = _nodes
+    cloth.reciprocal = _nodes
     cloth.screen_x = _nodes
     cloth.screen_y = _nodes
     cloth.light = ptr_cast(i64, buf_alloc (NODES * 8))
@@ -379,11 +386,7 @@ fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,
   _draw s pixels
   return s.clock - PREROLL
 fn _digest (pixels:ptr u32) effects(read)
-  checksum = 5381
-  for i in 0..(WIDTH * HEIGHT)
-    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
-  end
-  return checksum
+  return game_digest pixels (WIDTH * HEIGHT)
 
 fn main () -> i64 effects(read,write,alloc,io,state,trap)
   count = 120
@@ -416,15 +419,15 @@ test silk_clock_and_replay
   p = web_start
   assert_eq (web_width) 576
   assert_eq (web_height) 324
-  assert_eq (web_checksum) 1176666526
+  assert_eq (web_checksum) 1341071778
   for i in 0..60
     assert_eq (web_frame p (-1) (-1) 0) (i + 1)
   end
-  assert_eq (web_checksum) 1745697300
+  assert_eq (web_checksum) 1026163935
   assert_eq (web_reset) 1
-  assert_eq (web_checksum) 1176666526
+  assert_eq (web_checksum) 1341071778
   assert_eq (web_frame p 576 324 1) 1
-  assert_eq (web_checksum) 896014840
+  assert_eq (web_checksum) 695677519
 end
 
 test silk_drag_and_release
@@ -433,12 +436,12 @@ test silk_drag_and_release
   web_frame p 288 162 1
   held = s.grabbed
   assert (held >= 0 && held < NODES)
-  assert_ne (web_checksum) 896014840
+  assert_ne (web_checksum) 695677519
   web_frame p 0 0 1
   web_frame p 575 323 1
   assert_eq s.grabbed held
   web_frame p 575 323 0
   assert_eq s.grabbed (-1)
   web_reset
-  assert_eq (web_checksum) 1176666526
+  assert_eq (web_checksum) 1341071778
 end
