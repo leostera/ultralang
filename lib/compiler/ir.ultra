@@ -3245,13 +3245,36 @@ fn __u_part_compat (c:__UComp, want, got_k, is_value) -> i64 effects(read)
   if (__u_is_int_kind c got_k) != 0; return 0; end
   return __u_kinds_compat c want got_k
 
-// The kind of a value that is of kind a on one path and b on another, or 0. Parts that one of
-// them leaves open (`None`, the error of `Ok(1)`) come from the other.
+// Whether containers declared with elements of kinds a and b hold the same type.
+fn __u_elem_compat (c:__UComp, a, b) -> i64 effects(read)
+  if a == b; return 1; end
+  if (__u_is_int_kind c a) != 0 || (__u_is_int_kind c b) != 0; return 0; end
+  return __u_part_compat c a b 0
+
+// 1 when kinds a and b are both known, one of them is an object, and neither passes for the other.
+fn __u_kinds_clash (c:__UComp, a, b) -> i64 effects(read)
+  if a == b || a == 0 || b == 0 || ((__u_is_object_kind a) == 0 && (__u_is_object_kind b) == 0); return 0; end
+  if a == 23 || b == 23; return 1; end
+  return if (__u_kinds_compat c a b) == 0 && (__u_kinds_compat c b a) == 0 then 1 else 0 end
+
+// The kind of a value that is of kind a on one path and b on another, or 0. 24 is the literal 0,
+// which also stands for a missing object. Parts that one of them leaves open (`None`, the error
+// of `Ok(1)`) come from the other, as do the elements of a `vec` or `map`.
 fn __u_join_kind (c:__UComp, a, b) -> i64 effects(read,write,alloc)
   if a == b; return a; end
+  if a == 24 || b == 24
+    other = if a == 24 then b else a end
+    if other == 23 || ((__u_is_object_kind other) != 0 && other < 5000000); return other; end
+    if other < 5000000 || other >= 7000000; return 0; end
+    if a == 24; a = 23; else; b = 23; end
+  end
   is_res = if (__u_is_result_kind a) != 0 && (__u_is_result_kind b) != 0 then 1 else 0 end
-  if is_res == 0 && ((__u_is_option_kind a) == 0 || (__u_is_option_kind b) == 0); return 0; end
-  if (__u_kinds_compat c a b) == 0
+  is_opt = if (__u_is_option_kind a) != 0 && (__u_is_option_kind b) != 0 then 1 else 0 end
+  if is_res == 0 && is_opt == 0 && (__u_kinds_clash c a b) == 0
+    if (a == 2 && (__u_is_vec_kind b) != 0) || (a == 3 && (__u_is_map_kind b) != 0); return b; end
+    return if (b == 2 && (__u_is_vec_kind a) != 0) || (b == 3 && (__u_is_map_kind a) != 0) then a else 0 end
+  end
+  if (is_res == 0 && is_opt == 0) || (__u_kinds_compat c a b) == 0
     em = bytes_new 96
     bytes_push em "branches have different types: "
     __u_append_kind_name c em a
@@ -3357,11 +3380,17 @@ fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
     ek_e = __u_vec_elem_kind c exp_k
     ek_g = __u_vec_elem_kind c got_k
     if ek_e == 21 || ek_g == 21; return if ek_e == ek_g then 1 else 0 end; end
+    // `vec` holds values of an unknown type.
+    if exp_k != 2 && got_k != 2; return __u_elem_compat c ek_e ek_g; end
     return if (__u_vec_elem_width c exp_k) == (__u_vec_elem_width c got_k) then 1 else 0 end
   end
   if exp_k == 1 && (__u_vec_elem_width c got_k) == 1; return 1; end
   if (__u_vec_elem_width c exp_k) == 1 && got_k == 1; return 1; end
-  if (__u_is_map_kind exp_k) != 0 && (__u_is_map_kind got_k) != 0; return 1; end
+  if (__u_is_map_kind exp_k) != 0 && (__u_is_map_kind got_k) != 0
+    // `map` has text keys and holds values of an unknown type.
+    if (__u_map_key_kind c exp_k) != (__u_map_key_kind c got_k); return 0; end
+    return if exp_k == 3 || got_k == 3 then 1 else (__u_elem_compat c (__u_map_val_kind c exp_k) (__u_map_val_kind c got_k)) end
+  end
   if ((__u_is_result_kind exp_k) != 0 && (__u_is_result_kind got_k) != 0) || ((__u_is_option_kind exp_k) != 0 && (__u_is_option_kind got_k) != 0)
     if (__u_part_compat c (__u_part_kind c exp_k 0) (__u_part_kind c got_k 0) 0) == 0; return 0; end
     return __u_part_compat c (__u_part_kind c exp_k 1) (__u_part_kind c got_k 1) 0
@@ -4757,18 +4786,24 @@ fn __u_in_shut_block (c:__UComp, slot) -> i64 effects(read)
   end
   return 0
 
+// 1 when the variable in slot was set before the innermost of `depth` open blocks.
+fn __u_is_outer_slot (c:__UComp, slot, depth) effects(read)
+  if depth <= 0; return 0; end
+  return if slot < (ptr_read_i64 (vec_ptr c.arm_slot) ((depth << 4) - 8)) then 1 else 0 end
+
 // Prepares name for a value of kind k, held in slot rhs (or -1), at `depth` open blocks. Code
-// after a block sees one type, so a variable that was set before the block stays a float, or
-// stays not a float, inside it. One from another block or arm starts over, until this block
-// ends. Returns the kind of the value, a literal having become a float, or -1 after reporting.
+// after a block sees one type, so a variable that was set before the block keeps being a float,
+// an object of its type, or neither, inside it. One from another block or arm starts over, until
+// this block ends. Returns the kind of the value, a literal having become a float, or -1 after
+// reporting.
 fn __u_retype (c:__UComp, np, nl, rhs, k, depth) effects(read,write,alloc)
   slot = map_get_i64 c.loc_map np nl -1
   if slot < 0; return k; end
   old = map_get_i64 c.loc_kind np nl 0
-  is_text = if (old == 23 && (k == 19 || k == 20)) || (k == 23 && (old == 19 || old == 20)) then 1 else 0 end
-  if old == k || (is_text == 0 && (__u_is_float_kind old) == 0 && (__u_is_float_kind k) == 0); return k; end
+  is_obj = __u_kinds_clash c old k
+  if old == k || (is_obj == 0 && (__u_is_float_kind old) == 0 && (__u_is_float_kind k) == 0); return k; end
   ap = vec_ptr c.arm_slot
-  is_outer = if depth > 0 && slot < (ptr_read_i64 ap ((depth << 4) - 8)) then 1 else 0 end
+  is_outer = __u_is_outer_slot c slot depth
   is_sibling = if is_outer != 0 && slot >= (ptr_read_i64 ap ((depth << 4) - 16)) then 1 else 0 end
   if is_sibling != 0 && rhs >= 0 && (__u_lit_to_float c rhs k old) != 0; return old; end
   if is_outer != 0 && (__u_in_shut_block c slot) != 0
@@ -4789,7 +4824,7 @@ fn __u_retype (c:__UComp, np, nl, rhs, k, depth) effects(read,write,alloc)
   __u_append_kind_name c em old
   bytes_push em " outside this block and cannot become "
   __u_append_kind_name c em k
-  if is_text != 0; bytes_push em " here: use another name"
+  if is_obj != 0; bytes_push em " here: use another name"
   elif (__u_is_float_kind old) == 0; bytes_push em " here: start it as a float, such as 0.0, or use another name"
   else; bytes_push em " here: convert the value, or use another name"
   end
@@ -5067,7 +5102,6 @@ fn __u_bind_text (c:__UComp, lp, ll, lslot, rhs, k, sid) effects(read,write,allo
   map_set_i64 c.loc_kind lp ll 20
   return rhs
 
-// Kind of an inline-if branch: a literal joins as str, so the result still prints as text.
 // Reports a returned float when the function does not declare it. Returns 1 after reporting.
 fn __u_check_float_return (c:__UComp, k) effects(read,write,alloc)
   if (__u_is_float_kind k) == 0 || c.cur_fn_ret_kind != 0; return 0; end
@@ -5080,8 +5114,19 @@ fn __u_check_float_return (c:__UComp, k) effects(read,write,alloc)
   __u_err_bytes c em
   return 1
 
-fn __u_branch_kind (c:__UComp) effects(read)
-  return if c.last_expr_kind == 0 && c.last_str_id >= 0 then 19 else c.last_expr_kind end
+// 1 when slot holds the literal 0 and that was the last number parsed.
+fn __u_is_last_zero (c:__UComp, slot) effects(read)
+  lits:vec = c.num_lits; cv:vec = c.code
+  n = lits.len
+  if n < 2; return 0; end
+  if lits[n - 2] != slot; return 0; end
+  return if cv[lits[n - 1] + 2] == 0 then 1 else 0 end
+
+// The kind for __u_join_kind of a finished branch value in slot: a text literal is str.
+fn __u_branch_kind (c:__UComp, slot) effects(read)
+  if c.last_expr_kind != 0; return c.last_expr_kind; end
+  if c.last_str_id >= 0; return 19; end
+  return if (__u_is_last_zero c slot) != 0 then 24 else 0 end
 
 // Reports `==` / `!=` between two objects of kinds lk and rk that would compare addresses where
 // contents are meant: vectors, maps, options and results, and any two different types. Two
@@ -6591,7 +6636,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     for pi_in in pm_in..pm_in_neg; __u_nn_push c pool_in[pi_in] d_in_neg; end
     vec_trunc pool_in pm_in
     ts = __u_fit_arm c ts c.last_expr_kind c.last_str_id -1 ek_in
-    res_k = __u_branch_kind c
+    res_k = __u_branch_kind c ts
     __u_emit c 2 res ts 0
     if (__u_slot_tbaa_dirty c ts) != 0; __u_slot_set_tbaa_dirty c res 1; end
     cv:vec = c.code
@@ -6673,7 +6718,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         return 0
       end
       ets = __u_fit_arm c ets c.last_expr_kind c.last_str_id res_k ek_in
-      res_k = __u_join_kind c res_k (__u_branch_kind c)
+      res_k = __u_join_kind c res_k (__u_branch_kind c ets)
       __u_emit c 2 res ets 0
       if (__u_slot_tbaa_dirty c ets) != 0; __u_slot_set_tbaa_dirty c res 1; end
     end
@@ -6707,8 +6752,9 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       return 0
     end
     es = __u_fit_arm c es c.last_expr_kind c.last_str_id res_k ek_in
-    res_k = __u_join_kind c res_k (__u_branch_kind c)
+    res_k = __u_join_kind c res_k (__u_branch_kind c es)
     if c.had_err != 0; return 0; end
+    if res_k == 24; res_k = 0; end
     __u_emit c 2 res es 0
     if (__u_slot_tbaa_dirty c es) != 0; __u_slot_set_tbaa_dirty c res 1; end
     if c.had_err != 0 || c.tpos >= end_pos || (__u_tok_eq c c.tpos "end" 3) == 0
@@ -8957,9 +9003,8 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         __u_record_legacy_ptr c bid
       end
       arg_start = pos + 1
-      vec_new_vk = 0
+      vec_new_vk = if bid == 10 || (bid == 20 && (__u_is_map_kind ek_in) != 0) then ek_in else 0 end
       if bid == 10
-        vec_new_vk = ek_in
         if pos + 3 < end_pos && (__u_tok_adj c (pos + 1)) != 0 && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "<" 1) != 0
           gt_vn = -1
           ad_vn = 0
@@ -10804,7 +10849,7 @@ fn __u_emit_pat_template (c:__UComp, ptr_s, len_s, sid) effects(read,write,alloc
   fails = vec_new 8
   ok = __u_alloc_tmp c; __u_emit c 1 ok 0 0
   pos = __u_alloc_tmp c; __u_emit c 1 pos 0 0
-  hole_p = 0; hole_l = -1
+  hole:bytes = 0; hole_l = -1
   i = 0
   p = ptr_cast(u8, bytes_as_ptr t)
   while 1
@@ -10833,7 +10878,7 @@ fn __u_emit_pat_template (c:__UComp, ptr_s, len_s, sid) effects(read,write,alloc
       z = __u_alloc_tmp c; __u_emit c 1 z 0 0
       found = __u_alloc_tmp c; __u_emit c 13 found at z
       vec_push fails (__u_emit c 27 found 0 0)
-      __u_pat_bind_slice c hole_p hole_l rest_p at
+      __u_pat_bind_slice c (bytes_as_ptr hole) hole_l rest_p at
       past = __u_alloc_tmp c; __u_emit c 3 past at ll_s
       __u_emit c 3 pos pos past
     elif ll > 0
@@ -10844,27 +10889,26 @@ fn __u_emit_pat_template (c:__UComp, ptr_s, len_s, sid) effects(read,write,alloc
         at = __u_alloc_tmp c; __u_emit c 4 at rest_l ll_s
         tail = __u_alloc_tmp c; __u_emit c 3 tail rest_p at
         vec_push fails (__u_emit c 27 (__u_emit_text_eq c tail ll_s lp_s ll_s) 0 0)
-        __u_pat_bind_slice c hole_p hole_l rest_p at
+        __u_pat_bind_slice c (bytes_as_ptr hole) hole_l rest_p at
       else
         vec_push fails (__u_emit c 27 (__u_emit_text_eq c rest_p ll_s lp_s ll_s) 0 0)
         __u_emit c 2 pos ll_s 0
       end
     elif hole_l >= 0
-      __u_pat_bind_slice c hole_p hole_l rest_p rest_l
+      __u_pat_bind_slice c (bytes_as_ptr hole) hole_l rest_p rest_l
     end
     if i >= n; break; end
-    hole_p = bytes_new 16
+    hole = bytes_new 16
     i += 1
     while i < n && p[i] != '}'
       if !((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= 'A' && p[i] <= 'Z') || p[i] == '_' || (p[i] >= '0' && p[i] <= '9'))
         __u_err c "a hole in a text pattern is a name: \"/kv/{key}\"" 47
         return 0
       end
-      bytes_push_u8 hole_p p[i]
+      bytes_push_u8 hole p[i]
       i += 1
     end
-    hole_l = hole_p.len
-    hole_p = bytes_as_ptr hole_p
+    hole_l = hole.len
     if i >= n || hole_l == 0
       __u_err c "a hole in a text pattern is a name: \"/kv/{key}\"" 47
       return 0
@@ -11445,6 +11489,7 @@ fn __u_store_branch (c:__UComp, depth, dst) effects(read,write,alloc)
     elif sid >= 0
       k = 19
     end
+    if k == 0 && cfs[d] == 0 && (__u_is_last_zero c vs) != 0; k = 24; end
     if jk != -1 && jk != k
       if cfs[d] == 0 && (jk == 17 || jk == 21 || k == 17 || k == 21)
         em = bytes_new 96
@@ -11473,11 +11518,11 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
     return 0
   end
   k = cfr[d]
-  if k == 0 || k == -1; return 0; end
+  if k == 0 || k == -1 || k == 24; return 0; end
   c.val_k = k
   want = cfdk[d]
   is_text_or_float = if k == 17 || k == 19 || k == 21 || want == 17 || want == 19 || want == 21 then 1 else 0 end
-  if want != 0 && is_text_or_float != 0 && (__u_kinds_compat c want k) == 0
+  if want != 0 && (is_text_or_float != 0 || (__u_kinds_clash c want k) != 0) && (__u_kinds_compat c want k) == 0
     em = bytes_new 96
     bytes_push em "type mismatch in block value: expected "
     __u_append_kind_name c em want
@@ -11626,7 +11671,8 @@ fn __u_tail_kind (c:__UComp) -> i64 effects(read)
     if d < cfs.len && (ptr_read_i64 (vec_ptr cfs) (d << 3)) == 0
       // Without a declared type, later arms follow the first.
       want = ptr_read_i64 (vec_ptr cfdk) (d << 3)
-      return if want != 0 then want else (ptr_read_i64 (vec_ptr c.cf_rk) (d << 3)) end
+      if want == 0; want = ptr_read_i64 (vec_ptr c.cf_rk) (d << 3); end
+      return if want == 24 then 0 else want end
     end
     d -= 1
   end
@@ -12355,7 +12401,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       ll = __u_tok_len c 0
       lkind = __u_parse_type c 2 eq_pos
       if c.had_err != 0; return 0; end
-      if (__u_retype c lp ll -1 lkind m_depth) == -1; return 0; end
+      if (__u_retype c lp ll -1 (if lkind == 0 && (__u_tok_eq c 2 "i64" 3) != 0 then 23 else lkind end) m_depth) == -1; return 0; end
       if (__u_tok_kind c (eq_pos + 1)) == 1 && (__u_tok_eq c (eq_pos + 1) "match" 5) != 0
         lslot = map_get_i64 c.loc_map lp ll -1
         if lslot < 0
@@ -12975,6 +13021,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       return 0
     end
     old_lk = map_get_i64 c.loc_kind lp ll 0
+    // Text that a block sets to 0, or to a value of an unknown type, is still text after it.
+    if was_def_lk != 0 && inferred_k == 0 && c.last_str_id == -1 && (old_lk == 19 || old_lk == 20) && (__u_is_outer_slot c lslot m_depth) != 0; inferred_k = 19; end
     if was_def_lk != 0 && inferred_k != old_lk
       rt_k = __u_retype c lp ll rhs (if inferred_k == 0 && c.last_str_id != -1 then 19 else inferred_k end) m_depth
       if rt_k == -1; return 0; end
