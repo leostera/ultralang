@@ -185,7 +185,7 @@ export async function mount(root, slug) {
   screen.className = 'sim-screen'
   canvas.before(screen)
   screen.append(canvas)
-  bindFullscreen(root, full, {focus: sim.web_keys ? canvas : full})
+  bindFullscreen(root, full, {focus: sim.web_keys ? canvas : full, game: !!sim.web_keys})
   button('save').addEventListener('click', () => {
     const link = document.createElement('a')
     link.download = slug + '.png'

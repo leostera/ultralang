@@ -244,7 +244,7 @@ export async function mount(root) {
     if(prompt.hidden)focus()
   }
   bindFullscreen(root,expand,{
-    icon:true,focus:canvas,
+    icon:true,focus:canvas,game:true,
     onChange:on=>{
       root.classList.toggle('gfx-full',on)
       resize()

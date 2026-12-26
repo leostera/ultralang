@@ -1,9 +1,10 @@
 // One player per example page. Keep the actual player mounted so the canvas,
 // the audio device and any in-progress simulation survive the transition.
-export function bindFullscreen(root, button, {icon = false, focus = button, onChange} = {}) {
+export function bindFullscreen(root, button, {icon = false, focus = button, game = false, onChange} = {}) {
   let expanded = false
   let pending = false
   let fallback = false
+  let automatic = false
   const siblings = []
   const nativeRoot = () => document.fullscreenElement || document.webkitFullscreenElement
   button.hidden = false
@@ -28,7 +29,8 @@ export function bindFullscreen(root, button, {icon = false, focus = button, onCh
     focus.focus({preventScroll:true})
   }
 
-  function windowMode(on) {
+  function windowMode(on, fromRotation = false) {
+    automatic = on && fromRotation
     fallback = on
     document.documentElement.classList.toggle('ex-window-full', on)
     if (on) {
@@ -72,6 +74,19 @@ export function bindFullscreen(root, button, {icon = false, focus = button, onCh
     } finally {
       pending = false
     }
+  }
+
+  // A rotation has no user activation for requestFullscreen. Only react
+  // to orientation transitions so an explicit exit survives normal resizes.
+  if (game) {
+    const landscape = matchMedia('(orientation: landscape)')
+    function orient() {
+      if (!landscape.matches && automatic) windowMode(false)
+      else if (landscape.matches && !expanded && !pending && !nativeRoot()) windowMode(true, true)
+    }
+    landscape.addEventListener('change', orient)
+    // Keep direct links into the source and instructions accessible.
+    if (!location.hash || location.hash === '#ex-live') orient()
   }
 
   button.addEventListener('click', toggle)

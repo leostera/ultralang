@@ -315,7 +315,7 @@ export async function mount(root,slug) {
   }
 
   bindFullscreen(root,expand,{
-    icon:true,focus:canvas,
+    icon:true,focus:canvas,game:['snake','galaga','asteroids','doomlike'].includes(slug),
     onChange:on=>root.classList.toggle('gfx-full',on)
   })
 

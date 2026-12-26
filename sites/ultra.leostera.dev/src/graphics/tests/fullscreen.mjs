@@ -11,6 +11,10 @@ assert(['http:', 'https:'].includes(site.protocol))
 const {chromium} = createRequire(import.meta.url)(PLAYWRIGHT_MODULE)
 const browser = await chromium.launch({executablePath: CHROME, headless: true})
 const selection = new Set(process.argv.slice(2))
+const legacyGames = new Set(['snake', 'galaga', 'asteroids', 'ashfall', 'doomlike'])
+const portrait = {width: 390, height: 844}
+const landscape = {width: 844, height: 390}
+const desktop = {width: 1280, height: 800}
 
 async function players(page) {
   await page.goto('/examples/', {waitUntil: 'domcontentloaded'})
@@ -26,6 +30,7 @@ async function players(page) {
       all.set(slug, topic)
     }
   }
+  for (const slug of legacyGames) assert(all.has(slug), 'Missing legacy game ' + slug)
   for (const slug of selection) assert(all.has(slug), 'Unknown player ' + slug)
   return [...all].filter(([slug]) => !selection.size || selection.has(slug))
 }
@@ -62,15 +67,20 @@ async function checkExpanded(page, native) {
   })
 }
 
-async function checkInput(page, slug, topic) {
-  if (topic === 'games') {
-    // Listen after the player so this observes its handling of a trusted key.
-    await page.evaluate(() => window.addEventListener('keydown', event => {
+async function checkArrow(page) {
+  // Listen after the player so this observes its handling of a trusted key.
+  await page.evaluate(() => {
+    window.arrowHandled = false
+    window.addEventListener('keydown', event => {
       window.arrowHandled = event.target.tagName === 'CANVAS' && event.defaultPrevented
-    }, {once: true}))
-    await page.keyboard.press('ArrowRight')
-    assert(await page.evaluate(() => window.arrowHandled), 'ArrowRight did not reach the game')
-  }
+    }, {once: true})
+  })
+  await page.keyboard.press('ArrowRight')
+  assert(await page.evaluate(() => window.arrowHandled), 'ArrowRight did not reach the game')
+}
+
+async function checkInput(page, slug, topic) {
+  if (topic === 'games') await checkArrow(page)
   if (slug === 'ultraputt') {
     // The end of the power meter must turn from navy to mint.
     await page.keyboard.down('ArrowUp')
@@ -89,31 +99,10 @@ async function checkInput(page, slug, topic) {
   }
 }
 
-async function exercise(page, slug, topic, native) {
-  await page.goto('/examples/' + slug + '/', {waitUntil: 'domcontentloaded'})
-  const button = page.locator('#ex-live [data-full]')
-  await button.waitFor()
-  await button.scrollIntoViewIfNeeded()
-  await page.locator('#ex-live .ex-live-note').waitFor({state: 'hidden'})
-  assert.equal(await button.getAttribute('aria-keyshortcuts'), 'F')
-  assert.equal(await button.getAttribute('aria-pressed'), 'false')
-  assert(await button.isEnabled())
-  if (native) await button.click()
-  else {
-    await button.focus()
-    await page.keyboard.press('f')
-  }
-  await checkExpanded(page, native)
-  await checkInput(page, slug, topic)
-  if (!native && ['ultraputt', 'ultramodel', 'ultraray', 'ashfall', 'snake', 'ultrascope'].includes(slug)) {
-    const portrait = page.viewportSize()
-    await page.setViewportSize({width: portrait.height, height: portrait.width})
-    await checkExpanded(page, false)
-    await page.setViewportSize(portrait)
-    await checkExpanded(page, false)
-  }
-  await page.keyboard.press(native ? 'f' : 'Escape')
+async function checkInline(page) {
   await page.locator('#ex-live [data-full][aria-pressed=false]').waitFor()
+  // Give resize and orientation listeners a chance to reopen a dismissed player.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   assert(await page.evaluate(() => !document.fullscreenElement &&
     !document.querySelector('.ex-full, .ex-window-full') &&
     !document.querySelector('#ex-live > header').inert &&
@@ -121,9 +110,66 @@ async function exercise(page, slug, topic, native) {
     document.documentElement.scrollWidth <= innerWidth + 1), 'Inline layout and focus must recover')
 }
 
+async function exercise(page, slug, topic, native) {
+  const game = topic === 'games' || legacyGames.has(slug)
+  await page.goto('/examples/' + slug + '/', {waitUntil: 'domcontentloaded'})
+  const button = page.locator('#ex-live [data-full]')
+  await button.waitFor()
+  await page.locator('#ex-live .ex-live-note').waitFor({state: 'hidden'})
+  assert.equal(await button.getAttribute('aria-keyshortcuts'), 'F')
+  assert(await button.isEnabled())
+
+  // Landscape load needs no user gesture, even where the native API exists.
+  if (game && native) {
+    await checkExpanded(page, false)
+    if (topic === 'games') await checkArrow(page)
+    await button.click()
+    await checkInline(page)
+    await page.setViewportSize({width: 1216, height: 742})
+    await checkInline(page)
+    await page.setViewportSize(desktop)
+    await checkInline(page)
+  }
+
+  assert.equal(await button.getAttribute('aria-pressed'), 'false')
+  await button.scrollIntoViewIfNeeded()
+  if (native) await button.click()
+  else {
+    await button.focus()
+    await page.keyboard.press('f')
+  }
+  await checkExpanded(page, native)
+  await checkInput(page, slug, topic)
+  if (!native && (game || ['ultramodel', 'ultraray', 'ultrascope'].includes(slug))) {
+    // An explicit choice must survive a full rotation in either direction.
+    await page.setViewportSize(landscape)
+    await checkExpanded(page, false)
+    await page.setViewportSize(portrait)
+    await checkExpanded(page, false)
+  }
+  await page.keyboard.press(native ? 'f' : 'Escape')
+  await checkInline(page)
+
+  if (game && !native) {
+    await page.setViewportSize(landscape)
+    await checkExpanded(page, false)
+    await page.setViewportSize(portrait)
+    await checkInline(page)
+    // Re-enter on a fresh rotation, but respect Escape on a same-orientation resize.
+    await page.setViewportSize(landscape)
+    await checkExpanded(page, false)
+    await page.keyboard.press('Escape')
+    await checkInline(page)
+    await page.setViewportSize({width: 812, height: 375})
+    await checkInline(page)
+    await page.setViewportSize(portrait)
+    await checkInline(page)
+  }
+}
+
 try {
   for (const native of [true, false]) {
-    const viewport = native ? {width: 1280, height: 800} : {width: 390, height: 844}
+    const viewport = native ? desktop : portrait
     const page = await browser.newPage({baseURL: site.origin, viewport, reducedMotion: 'no-preference'})
     page.setDefaultTimeout(12000)
     const errors = []
