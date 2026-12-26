@@ -4,7 +4,7 @@ Move with the arrow keys and aim with the pointer while your cannon fires automa
 
 Survive 45 seconds on five hull points. Start with a key or a press. The cannon fires continuously. Use the pointer for direct aim while the arrows control the ship. For one-handed play, drag without the arrows to steer toward your pointer and track the nearest target. Holding Space also locks onto the nearest target.
 
-Every pink crosshair predicts an incoming strike. Fly away, then draw the swarm into it. A hull hit gives you a short shield. Press Space or tap after a run to play again, or R to restart. The 60-tick demo checksum is 2031575146.
+Every pink crosshair predicts an incoming strike. Fly away, then draw the swarm into it. The marker counts down in tenths of a second. A hull hit gives you a short shield, shown by the shrinking blue ring. The timer stops when your ship is lost. Press Space or tap after a run to play again, or R to restart. The 60-tick demo checksum is 1852290307.
 
 ## Run or build
 

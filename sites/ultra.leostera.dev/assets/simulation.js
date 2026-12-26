@@ -109,6 +109,7 @@ export async function mount(root, slug) {
     release()
     edges.length = 0
     if (keys.size) { keys.clear(); sendKeys() }
+    sim.web_cancel?.()
   }
   if (sim.web_keys) {
     canvas.tabIndex = 0

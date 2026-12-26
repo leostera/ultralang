@@ -7,7 +7,7 @@ import {mount} from '../../../assets/simulation.js'
 let ticks = 0, paints = 0, frame, observer
 const stub = { addEventListener() {} }
 const handlers = {}
-let sample
+let sample, cancels = 0
 const canvas = {
   addEventListener(name, f) {handlers[name] = f},
   getBoundingClientRect: () => ({left:0, top:0, width:1, height:1}),
@@ -25,7 +25,7 @@ globalThis.IntersectionObserver = class {
 globalThis.ImageData = class {constructor(data) {this.data = data}}
 globalThis.fetch = async () => new Response()
 WebAssembly.instantiate = async () => ({instance:{exports:{
-  web_start:()=>0n, web_width:()=>1n, web_height:()=>1n,
+  web_cancel: () => {cancels++}, web_start:()=>0n, web_width:()=>1n, web_height:()=>1n,
   memory:{buffer:new ArrayBuffer(4)}, web_frame(ptr,x,y,down){ticks++;sample=[x,y,down]}
 }}})
 await mount(root, 'fake')
@@ -56,7 +56,9 @@ for (let i=1; i<=4; i++) {
   assert.deepEqual(sample, i%2 ? [0n,0n,1n] : [-1n,-1n,0n])
 }
 handlers.pointerdown(event)
+const beforeHide = cancels
 observer([{isIntersecting:false}])
+assert.equal(cancels,beforeHide + 1)
 observer([{isIntersecting:true}])
 frame(200)
 assert.deepEqual(sample, [-1n,-1n,0n])

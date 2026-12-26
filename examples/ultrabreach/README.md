@@ -2,9 +2,13 @@
 
 Clear three walls with a ricocheting ball and trigger electric chain reactions. Press to start, then drag the paddle or steer with the arrow keys.
 
-Blue glass shatters in one hit. The yellow bars count the hits left in a concrete block. Pink cells can destroy whole clusters, and every block they break is worth triple points. Catch the ball near the paddle’s edge for a flatter rebound. You have three lives across all three waves.
+Blue glass shatters in one hit. The yellow bars count the hits left in a concrete block. Pink cells can destroy whole clusters, and every block they break is worth triple points. You have three lives across all three waves.
 
-Press the pointer or Space after a win or loss to play again. R starts a fresh run at any time. The 60-tick demo checksum is 399152147.
+A chevron predicts the incoming ball’s landing point. Catch it closer to the edge to change its direction. When three blocks remain, the yellow center of your paddle steers a clean catch toward the nearest block. After a miss, move into position and press Space or tap to launch before the countdown runs out.
+
+Keep a chain going by breaking another block within 85 ticks. Every four consecutive breaks raise the score multiplier, up to five times the base award. Watch the bar under the multiplier for the time remaining.
+
+Press the pointer or Space after a win or loss to play again. R starts a fresh run at any time. The 60-tick demo checksum is 1465033685.
 
 ## Run or build
 

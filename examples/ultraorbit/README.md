@@ -1,10 +1,12 @@
 # UltraOrbit
 
-Touch down on the amber pad while both speed gauges are green. Steer with left and right, tap Space for thrust, or pulse the pointer toward your target.
+Touch down on the amber pad while both speed gauges are green. Use left and right to steer and Space or Up to fire the main engine. On touchscreens, steer and brake with one finger.
 
-Follow the demo for a gentle approach. Press the pointer or a movement key to take over from the starting position. Your first task is to slow the descent with short bursts of thrust. The lander starts moving to the right. To brake, nudge it left, or hold a point near the desired landing zone while firing the main engine. Green SIDE and DROP readings indicate a safe approach velocity.
+Press the pointer or a movement key to take over from the starting position. Drag horizontally to set your target. Above the blue marks at the edges, the main engine fires. Drag below them to steer without lifting. Start by pressing the pad, then slide up briefly each time the descent speeds up.
 
-Three impacts exhaust the hull. One high-speed impact can destroy it outright. Once you land or crash, press Space or tap to try again. R restarts the flight at any time. The 60-tick demo checksum is 1516572304.
+The dotted line marks the ground beneath the lander. ALT measures clearance under the foot nearest the ground. Follow the PAD arrow until it reads LOCK, then keep SIDE and DROP green. The white notch on the vertical speed gauge marks the safe descent limit. Use short pulses and watch the fuel bar, which turns red below 20% capacity.
+
+Three impacts exhaust the hull. One high-speed impact can destroy it outright. Once you land or crash, press Space or tap to try again. R restarts the flight at any time. The 60-tick demo checksum is 849325457.
 
 ## Run or build
 
@@ -23,11 +25,11 @@ The native command replays the demo and prints the final frame checksum. The def
 
 ### Light a gas giant
 
-A spherical depth field and wavy bands turn a flat disk into a planet.
+A spherical depth field and wavy bands turn a flat disk into a planet. Projecting the rings onto a tilted plane lets the far side disappear behind the planet.
 
 ### Pilot with pulses
 
-Gravity pulls every tick and each thruster consumes the same limited fuel reserve.
+Gravity pulls every tick. The main engine consumes three fuel units and a side jet uses one. The main burn takes priority. If less than three units remain, the last pulse produces proportionally less thrust.
 
 ### Protect the hull
 

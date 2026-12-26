@@ -2,9 +2,9 @@
 
 Tap the lane with the bright gate as it reaches the glowing line. Use left arrow, Space and right arrow, or tap the matching third of the screen.
 
-Press once to start. There are four beats of count-in before the first gate. The first eight gates arrive on alternate beats, then one arrives every beat. Tap separately for each of the 40 gates. The timing window extends eight ticks each way, with a perfect hit within three ticks. Seven missed gates end the run. Press R for a fresh start.
+Press once to start. There are four beats of count-in before the first gate. The first eight gates arrive on alternate beats, then one arrives every beat. Tap separately for each of the 40 gates. The timing window extends eight ticks each way, with a perfect hit within three ticks. The first correct early tap locks in, even if another pad is pressed. An early or late label means the hit still counted. Seven misses end the run. Tap or press Space to retry after the results screen. Press R for a fresh start.
 
-The sound is an original synthesized drum pattern at 120 beats per minute. Immediately after each tick, `web_audio()` returns the address of 800 signed 16-bit mono samples at 48 kHz. Copy or queue them before the next tick. No audio file or browser oscillator is involved. The 60-tick demo checksum is 1366902274.
+The sound is an original synthesized drum pattern at 120 beats per minute. Immediately after each tick, `web_audio()` returns the address of 800 signed 16-bit mono samples at 48 kHz. Copy or queue them before the next tick. No audio file or browser oscillator is involved. The 60-tick demo checksum is 724437489.
 
 ## Run or build
 

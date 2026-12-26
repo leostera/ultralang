@@ -1,13 +1,13 @@
 # UltraDrift
 
-Race the Aster coast at sunset. The car drives itself until the first input, then your timed run starts at the line. Stay off the shoulders, charge a drift through a bend and release to boost. Beat the cyan ghost of your fastest lap.
+Race the Aster coast at sunset. The car drives itself until you press the track or a driving key, then your timed run starts at the line. Stay off the shoulders, charge a drift through a bend and release to boost. Beat the cyan ghost of your fastest lap.
 
 ## Drive
 
-- Move the pointer left or right of center to steer. The farther from the center, the harder you turn. On a touchscreen, drag to steer.
-- Hold the pointer down or press Space to drift. Turn into the bend until the orange meter fills past its first fifth. Release for a burst of speed.
-- On a keyboard, use the arrow keys or A and D to steer. The car accelerates automatically. Release the wheel at low speed to ease back onto the road.
-- The top bar tracks your position around the course. The lap clock starts over at each crossing, with your fastest time on the right. Reset clears the ghost and returns to the demo.
+- Move the pointer left or right of center to steer. The farther from the center, the harder you turn. Hovering alone keeps the demo running. Press R to return to the starting line. On a touchscreen, drag to steer.
+- Hold the pointer down or press Space to drift. Turn in the direction of the gold chevrons. When the orange meter reaches the white notch, release for a burst of speed. Countersteer to catch a slide.
+- On a keyboard, use the arrow keys or A and D to steer. The car accelerates automatically. Steering on keys takes priority until the pointer moves again. Release the wheel at low speed to ease back onto the road.
+- The top bar tracks your position around the course. Its white marker tracks your best run. The lap clock starts over at each crossing, with your fastest time on the right. Reset clears the ghost and returns to the demo.
 
 ## Replay on the CPU
 
@@ -20,11 +20,11 @@ ultra run examples/ultradrift -- 60
 ultra build examples/ultradrift --target wasm --strip -o ultradrift.wasm
 ```
 
-The command line runs the same demo headlessly, taking a tick count from 0 through 36,000. The default is 120. At 60 ticks the frame checksum is `206351475`. At 120 it is `922019361`.
+The command line runs the same demo headlessly, taking a tick count from 0 through 36,000. The default is 120. At 60 ticks the frame checksum is `1104491683`. At 120 it is `366894293`.
 
 ## How it works
 
-All gameplay and drawing live in [main.ultra](main.ultra). The skyline and ridges are a procedural panorama. Each road row projects a different distance along a looping course, with the camera following part of the car's lateral displacement. The solver combines steering, lateral inertia and speed-dependent cornering forces. A slide trades some top speed for extra steering and stored boost.
+All gameplay and drawing live in [main.ultra](main.ultra). The skyline and ridges are a procedural panorama. Each row below the horizon maps to a road distance by inverse depth. Eight samples of the bends ahead determine the curve of each strip. The same projection places the rear axle, ghost, lights, palms and corner signs. The skyline turns as the accumulated heading changes. The solver combines steering, lateral inertia and speed-dependent cornering forces. A slide trades some top speed for extra steering and stored boost.
 
 At each tick the game packs forward distance and signed lateral offset into one 32-bit sample. When you improve your best time, the current and record buffers swap. On later laps a cyan silhouette appears whenever the recorded car is ahead and close enough to see. Timing and replay use fixed 60 Hz ticks, so a slow display can present every few ticks without changing the simulation.
 
