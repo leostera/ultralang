@@ -81,7 +81,16 @@ export async function mount(root, slug) {
   let x = -1n, y = -1n, down = 0n
   let stop
   const keys = new Set()
-  const bindings = {ArrowLeft:1, KeyA:1, ArrowRight:2, KeyD:2, Space:4}
+  const bindings = {ArrowLeft:1, KeyA:1, ArrowRight:2, KeyD:2, Space:4,
+    ArrowUp:8, KeyW:8, ArrowDown:16, KeyS:16, KeyR:32}
+  // Deliver press/release edges in order even if both arrive between ticks.
+  // Continuous pointer motion still uses the latest coordinates.
+  const edges = []
+  function tick() {
+    const edge = edges.shift()
+    if (edge) sim.web_frame(pixels, ...edge)
+    else sim.web_frame(pixels, x, y, down)
+  }
   function sendKeys() {
     let mask = 0
     for (const code of keys) mask |= bindings[code]
@@ -89,33 +98,34 @@ export async function mount(root, slug) {
   }
   function clearInput() {
     release()
+    edges.length = 0
     if (keys.size) { keys.clear(); sendKeys() }
   }
   if (sim.web_keys) {
     canvas.tabIndex = 0
-    canvas.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight A D Space')
+    canvas.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight ArrowUp ArrowDown A D W S Space R')
     window.addEventListener('keydown', event => {
       if (!playing || !visible || !Object.hasOwn(bindings, event.code)) return
       if (event.metaKey || event.ctrlKey || event.altKey) return
       if (event.target !== canvas && event.target !== document.body) return
       event.preventDefault()
       if (event.repeat) return
-      release()
+      if (!down) release()
       keys.add(event.code)
       sendKeys()
     })
     window.addEventListener('keyup', event => {
       if (keys.delete(event.code)) sendKeys()
     })
-    window.addEventListener('blur', clearInput)
     canvas.addEventListener('blur', clearInput)
   }
+  window.addEventListener('blur', clearInput)
   function schedule() {
     stop?.()
     toggle.textContent = playing ? 'Pause' : 'Play'
     counter.value = playing ? width + ' × ' + height : 'Paused'
     if (playing && visible && !document.hidden) {
-      stop = animate(() => sim.web_frame(pixels, x, y, down), present, counter)
+      stop = animate(tick, present, counter)
     } else clearInput()
   }
   function locate(event) {
@@ -124,15 +134,17 @@ export async function mount(root, slug) {
     y = BigInt(Math.max(0, Math.min(height - 1, Math.floor((event.clientY - bounds.top) * height / bounds.height))))
   }
   function release() {
+    if (down && playing && visible) edges.push([-1n, -1n, 0n])
     down = 0n
     x = y = -1n
   }
   canvas.addEventListener('pointerdown', event => {
-    if (!event.isPrimary) return
+    if (!event.isPrimary || !playing || !visible) return
     if (sim.web_keys) canvas.focus({preventScroll:true})
     canvas.setPointerCapture(event.pointerId)
     down = 1n
     locate(event)
+    edges.push([x, y, down])
   })
   canvas.addEventListener('pointermove', event => { if (event.isPrimary) locate(event) })
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture', 'pointerleave']) {

@@ -6,7 +6,12 @@ import {mount} from '../../../assets/simulation.js'
 
 let ticks = 0, paints = 0, frame, observer
 const stub = { addEventListener() {} }
-const canvas = { ...stub, getContext: () => ({ putImageData() { paints++ } }) }
+const handlers = {}
+let sample
+const canvas = {
+  addEventListener(name, f) {handlers[name] = f},
+  getBoundingClientRect: () => ({left:0, top:0, width:1, height:1}),
+  setPointerCapture() {}, getContext: () => ({ putImageData() { paints++ } }) }
 const root = {querySelector: selector => selector === 'canvas' ? canvas : {...stub}}
 Object.defineProperty(globalThis,'performance',{value:{now:()=>0}})
 globalThis.window = globalThis.document = stub
@@ -21,7 +26,7 @@ globalThis.ImageData = class {constructor(data) {this.data = data}}
 globalThis.fetch = async () => new Response()
 WebAssembly.instantiate = async () => ({instance:{exports:{
   web_start:()=>0n, web_width:()=>1n, web_height:()=>1n,
-  memory:{buffer:new ArrayBuffer(4)}, web_frame(){ticks++}
+  memory:{buffer:new ArrayBuffer(4)}, web_frame(ptr,x,y,down){ticks++;sample=[x,y,down]}
 }}})
 await mount(root, 'fake')
 for (const hz of [60, 90, 120, 144, 30]) {
@@ -37,3 +42,21 @@ for (const hz of [60, 90, 120, 144, 30]) {
   observer([{isIntersecting:false}])
   assert.equal(frame,undefined)
 }
+
+observer([{isIntersecting:true}])
+frame(0)
+const event = {isPrimary:true, clientX:0, clientY:0}
+for (let i=0; i<2; i++) {
+  handlers.pointerdown(event)
+  handlers.pointerup(event)
+  handlers.lostpointercapture(event)
+}
+for (let i=1; i<=4; i++) {
+  frame(i*1000/60)
+  assert.deepEqual(sample, i%2 ? [0n,0n,1n] : [-1n,-1n,0n])
+}
+handlers.pointerdown(event)
+observer([{isIntersecting:false}])
+observer([{isIntersecting:true}])
+frame(200)
+assert.deepEqual(sample, [-1n,-1n,0n])
