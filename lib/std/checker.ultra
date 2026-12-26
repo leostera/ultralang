@@ -796,7 +796,7 @@ fn __chk_resolve_tbl_col (ch:UltraChecker, tid, tok_idx) effects(read,write,allo
   return -1
 
 // Parses an integer constant, optional leading `-`, `true`/`false`, or enum variant.
-fn __chk_try_const (ch:UltraChecker, out_val) effects(read,write)
+fn __chk_try_const (ch:UltraChecker, out_val) effects(read,write,alloc)
   p = ch.tok_pos
   if p >= ch.tok_end
     return 0
@@ -825,6 +825,17 @@ fn __chk_try_const (ch:UltraChecker, out_val) effects(read,write)
     end
     tp = __chk_tok_ptr ch p
     tl = __chk_tok_len ch p
+    if p + 2 < ch.tok_end && (__chk_tok_eq ch (p + 1) "." 1) != 0 && (__chk_tok_kind ch (p + 2)) == 1
+      bytes_clear ch.col_key_tmp
+      bytes_push ch.col_key_tmp tp tl
+      bytes_push_u8 ch.col_key_tmp '.'
+      bytes_push ch.col_key_tmp (__chk_tok_ptr ch (p + 2)) (__chk_tok_len ch (p + 2))
+      kp = bytes_as_ptr ch.col_key_tmp; kl = bytes_len ch.col_key_tmp
+      if (map_has ch.enum_val_map kp kl) == 0; return 0; end
+      vec_set out_val 0 (map_get_i64 ch.enum_val_map kp kl 0)
+      ch.tok_pos = p + 3
+      return 1
+    end
     if (map_has ch.enum_val_map tp tl) != 0
       vec_set out_val 0 (map_get_i64 ch.enum_val_map tp tl 0)
       ch.tok_pos = p + 1
@@ -1877,7 +1888,65 @@ fn __chk_parse_expr (ch:UltraChecker, min_prec) effects(read,write,alloc,trap)
 
 // ---- Declaration parsers ----
 
-fn __chk_parse_range (ch:UltraChecker, out_pair) effects(read,write,alloc)
+// Evaluates the constant expression at tok_pos into out_val[0], or only its first operand when `one`
+// is 1. 0 when it is not constant; then tok_pos is where reading it stopped.
+fn __chk_const (ch:UltraChecker, one, out_val) effects(read,write,alloc,trap)
+  start = ch.tok_pos
+  if (__chk_try_const ch out_val) != 0
+    if one != 0 || ch.tok_pos >= ch.tok_end; return 1; end
+    ch.tok_pos = start
+  end
+  if start >= ch.tok_end; return 0; end
+  n = vec_len ch.op_kind
+  status = ch.status
+  params = ch.cur_param_map; param_cnt = ch.cur_param_cnt; op_start = ch.cur_op_start; mode = ch.in_fn_mode
+  ch.cur_param_map = map_new; ch.cur_param_cnt = 0; ch.cur_op_start = n; ch.in_fn_mode = 1
+  r = if one != 0 then (__chk_parse_primary ch) else (__chk_parse_expr ch 1) end
+  ch.cur_param_map = params; ch.cur_param_cnt = param_cnt; ch.cur_op_start = op_start; ch.in_fn_mode = mode
+  if ch.status == -1
+    ch.status = status
+    bytes_clear ch.err_buf
+    __chk_ops_cut ch n
+    return 0
+  end
+  vals = vec_new 8
+  for i in n..(vec_len ch.op_kind)
+    k = vec_get ch.op_kind i; a = vec_get ch.op_a i; b = vec_get ch.op_b i; c = vec_get ch.op_c i
+    if k == 1; v = a
+    elif k == 6; v = if (vec_get vals a) != 0 then (vec_get vals b) else (vec_get vals c) end
+    elif k == 7; v = __chk_eval_un a (vec_get vals b)
+    elif k == 8
+      if (a == 4 || a == 5) && (vec_get vals c) == 0; break; end
+      v = __chk_eval_bin a (vec_get vals b) (vec_get vals c)
+    elif k == 50
+      at = vec_get vals b
+      v = if at >= 0 && at < (vec_get ch.const_arr_len a) then (vec_get ch.const_arr_vals ((vec_get ch.const_arr_off a) + at)) else 0 end
+    else
+      break
+    end
+    vec_push vals v
+  end
+  ok = if r >= 0 && r < (vec_len vals) then 1 else 0 end
+  if ok != 0; vec_set out_val 0 (vec_get vals r); end
+  __chk_ops_cut ch n
+  return ok
+
+// Parses `lo..hi`. A bound is a number, a name, `Enum.Variant` or an expression in parentheses.
+fn __chk_parse_bounds (ch:UltraChecker, out_pair) effects(read,write,alloc,trap)
+  tmp = vec_new 2
+  vec_push tmp 0
+  if (__chk_const ch 1 tmp) == 0; return 0; end
+  lo = vec_get tmp 0
+  if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos ".." 2) == 0; return 0; end
+  ch.tok_pos += 1
+  if (__chk_const ch 1 tmp) == 0; return 0; end
+  hi = vec_get tmp 0
+  if lo > hi; return 0; end
+  vec_set out_pair 0 lo
+  vec_set out_pair 1 hi
+  return 1
+
+fn __chk_parse_range (ch:UltraChecker, out_pair) effects(read,write,alloc,trap)
   p = ch.tok_pos
   if p >= ch.tok_end
     return 0
@@ -1910,26 +1979,7 @@ fn __chk_parse_range (ch:UltraChecker, out_pair) effects(read,write,alloc)
       return 1
     end
   end
-  tmp = vec_new 2
-  vec_push tmp 0
-  if (__chk_try_const ch tmp) == 0
-    return 0
-  end
-  lo = vec_get tmp 0
-  if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos ".." 2) == 0
-    return 0
-  end
-  ch.tok_pos += 1
-  if (__chk_try_const ch tmp) == 0
-    return 0
-  end
-  hi = vec_get tmp 0
-  if lo > hi
-    return 0
-  end
-  vec_set out_pair 0 lo
-  vec_set out_pair 1 hi
-  return 1
+  return __chk_parse_bounds ch out_pair
 
 // 1 when the line ends at token `at`; anything left over is an error.
 fn __chk_line_ends (ch:UltraChecker, at) effects(read,write,alloc,trap)
@@ -2200,42 +2250,25 @@ fn __chk_parse_state_line (ch:UltraChecker) effects(read,write,alloc,trap)
   cval = vec_new 1
   vec_push cval 0
 
-  // Form A: `reg <name> <range> <init>` or `reg <name> [: <range>] = <init>`
+  // `reg NAME lo..hi INIT`, `reg NAME = INIT` or `reg NAME: i64 = INIT`
   if (__chk_tok_eq ch 0 "reg" 3) != 0
     if ch.tok_end < 4 || (__chk_tok_kind ch 1) != 1
       return __chk_err ch "invalid reg declaration" 23
     end
-    np = __chk_tok_ptr ch 1
-    nl = __chk_tok_len ch 1
+    vec_set pair 0 (0 - 9223372036854775807 - 1)
+    vec_set pair 1 9223372036854775807
+    ch.tok_pos = 2
     if (__chk_tok_eq ch 2 "=" 1) != 0
       ch.tok_pos = 3
-      if (__chk_try_const ch cval) == 0
-        return __chk_err ch "invalid reg init value" 22
-      end
-      return __chk_add_reg ch np nl (0 - 9223372036854775807 - 1) 9223372036854775807 (vec_get cval 0)
+    elif ch.tok_end >= 6 && (__chk_tok_eq ch 2 ":" 1) != 0 && (__chk_tok_eq ch 3 "i64" 3) != 0 && (__chk_tok_eq ch 4 "=" 1) != 0
+      ch.tok_pos = 5
+    elif (__chk_parse_bounds ch pair) == 0
+      return __chk_err_tok ch "invalid reg range" ch.tok_pos
     end
-    if (__chk_tok_eq ch 2 ":" 1) != 0 && ch.tok_end >= 6
-      ch.tok_pos = 3
-      if (__chk_parse_range ch pair) == 0
-        return __chk_err ch "invalid reg range" 17
-      end
-      if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos "=" 1) == 0
-        return __chk_err ch "invalid reg declaration" 23
-      end
-      ch.tok_pos += 1
-      if (__chk_try_const ch cval) == 0
-        return __chk_err ch "invalid reg init value" 22
-      end
-      return __chk_add_reg ch np nl (vec_get pair 0) (vec_get pair 1) (vec_get cval 0)
+    if (__chk_const ch 0 cval) == 0
+      return __chk_err_tok ch "invalid reg init value" ch.tok_pos
     end
-    ch.tok_pos = 2
-    if (__chk_parse_range ch pair) == 0
-      return __chk_err ch "invalid reg range" 17
-    end
-    if (__chk_try_const ch cval) == 0
-      return __chk_err ch "invalid reg init value" 22
-    end
-    return __chk_add_reg ch np nl (vec_get pair 0) (vec_get pair 1) (vec_get cval 0)
+    return __chk_add_reg ch (__chk_tok_ptr ch 1) (__chk_tok_len ch 1) (vec_get pair 0) (vec_get pair 1) (vec_get cval 0)
   end
 
   // Form B: `<field> : <type_or_inline_enum> = <init>`
@@ -3809,6 +3842,7 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
   p1_coff = 0
   p1_ename = bytes_new 64
   p1_env = array i64 1
+  p1_val = vec_new 1; vec_push p1_val 0
   pos = 0
   line_no = 0
   while pos < n
@@ -3916,14 +3950,10 @@ fn checker_parse (src_ptr, src_len) effects(read,write,alloc,trap)
             end
             continue
           else
-            // Simple scalar const: integer or negated integer
-            cv_p = eq_ci + 1
-            cv_sgn = 1
-            if (__chk_tok_eq ch cv_p "-" 1) != 0 && cv_p + 1 < ch.tok_end
-              cv_sgn = -1; cv_p += 1
-            end
-            if cv_p + 1 == ch.tok_end && (__chk_tok_kind ch cv_p) == 2
-              map_set_i64 ch.enum_val_map (bytes_as_ptr p1_cname) (bytes_len p1_cname) (cv_sgn * (vec_get ch.tok_val cv_p))
+            // A constant that models cannot evaluate, such as text, is unknown in them, not an error.
+            ch.tok_pos = eq_ci + 1
+            if (__chk_const ch 0 p1_val) != 0 && ch.tok_pos == ch.tok_end
+              map_set_i64 ch.enum_val_map (bytes_as_ptr p1_cname) (bytes_len p1_cname) (vec_get p1_val 0)
             end
             section = 0
             continue
@@ -9100,7 +9130,7 @@ test checker_bitpacked_state_keys_roundtrip_and_edges
   bytes_push s1 "reg cst 5..5 5\n"
   bytes_push s1 "reg b0 0..1 0\n"
   bytes_push s1 "reg b1 0..1 0\n"
-  bytes_push s1 "reg wide i64 0\n"
+  bytes_push s1 "reg wide = 0\n"
   bytes_push s1 "inv ok expr neg >= -3 && neg <= 2 && cst == 5 && (b0 + b1 <= 2) && (wide == 0 || wide == -1000000000000 || wide == 1000000000000)\n"
   bytes_push s1 "tx INC_NEG ()\n  guard neg < 2\n  neg += 1\n"
   bytes_push s1 "tx DEC_NEG ()\n  guard neg > -3\n  neg -= 1\n"
