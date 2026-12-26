@@ -19,6 +19,23 @@ const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8'
 const sha = data => createHash('sha256').update(data).digest('hex')
 const out = process.argv[2] || path.join(here, 'results')
 const names = {
+  ultraswarm: 'UltraSwarm',
+  ultrabreach: 'UltraBreach',
+  ultraburrow: 'UltraBurrow',
+  ultrasiege: 'UltraSiege',
+  ultraorbit: 'UltraOrbit',
+  ultrafoundry: 'UltraFoundry',
+  ultravault: 'UltraVault',
+  ultrapulse: 'UltraPulse',
+  ultracolony: 'UltraColony',
+  ultraglass: 'UltraGlass',
+  ultraember: 'UltraEmber',
+  ultraocean: 'UltraOcean',
+  ultracity: 'UltraCity',
+  ultrascope: 'UltraScope',
+  ultrapixel: 'UltraPixel',
+  ultramesh: 'UltraMesh',
+  ultrareplay: 'UltraReplay',
   ultradrift: 'UltraDrift', ultradusk: 'UltraDusk', ultrasilk: 'UltraSilk',
   ultralensing: 'UltraLensing', ultraflux: 'UltraFlux'
 }
