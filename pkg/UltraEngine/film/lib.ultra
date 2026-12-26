@@ -1,0 +1,287 @@
+use UltraEngine/animation/edit
+use UltraEngine/runtime/editor/document
+
+// A script assembles an ordinary, editable Film. Picture advances the
+// playhead. Text and audio can straddle cuts without moving it.
+const FILM_REGULAR = 0
+const FILM_BOLD = 1
+const FILM_MONO = 2
+const FILM_TERMINAL = 3
+const FILM_PARTICLES = 4
+const FILM_LABEL = 5
+
+struct FilmScript
+  edit: Film
+  cursor: i64
+  stages: vec
+  error: str
+end
+
+struct FilmStage
+  name: str
+  data: bytes
+end
+
+fn film_seconds (seconds) effects(pure)
+  if seconds < 0 || seconds > FILM_LIMIT/STUDIO_FPS; return -1; end
+  return seconds*STUDIO_FPS
+
+// Round absolute positions, never a repeatedly accumulated beat length.
+fn film_beat (bpm, beat) effects(trap)
+  if bpm < 1 || bpm > 1000 || beat < 0 || beat > 3000; return -1; end
+  n = (beat*60*STUDIO_FPS+bpm/2)/bpm
+  return if n > FILM_LIMIT then -1 else n end
+
+fn film_fail (s:FilmScript, why:str) effects(write)
+  if !s.error.len; s.error = why; end
+  return 0
+
+fn _film_line (text:str) effects(read)
+  if text == 0 || !text.len; return 0; end
+  for i in 0..text.len
+    if text[i] < 32; return 0; end
+  end
+  return 1
+
+fn film_script (name:str) -> FilmScript effects(alloc)
+  s = alloc FilmScript
+  s.error = ""
+  s.stages = vec_new 4
+  if _film_line name; s.edit = film_new name FILM_LIMIT; end
+  if s.edit == 0; film_fail s "Choose a film name of 1 to 62 bytes on one line."; end
+  return s
+
+fn film_is_scene (path:str) effects(read)
+  n = path.len
+  return n > 9 && path[n-9..n] == ".uestudio"
+
+fn _film_add (s:FilmScript, c:FilmCue) effects(alloc)
+  if s.error.len; return 0; end
+  if !(_film_line c.value); return film_fail s "Cue text and paths must fit on one line."; end
+  if s.edit.count >= 256; return film_fail s "A film can hold up to 256 cues."; end
+  if c.kind == FILM_VIDEO && (film_is_scene c.value)
+    if c.trim < 0 || c.trim >= STUDIO_FRAMES || c.frames > STUDIO_FRAMES-c.trim
+      return film_fail s "Scene extends beyond frame 239."
+    end
+  end
+  if !(film_append s.edit c)
+    if c.kind == FILM_VIDEO; return film_fail s "Check the shot path, duration and source trim."; end
+    if c.kind == FILM_AUDIO; return film_fail s "Check sound timing, gain and relative PCM path."; end
+    return film_fail s "Check text timing, position, size, color and style."
+  end
+  return 1
+
+fn film_clip (s:FilmScript, source:str, trim, length) effects(alloc)
+  c = alloc FilmCue
+  c.kind = FILM_VIDEO
+  c.start = s.cursor
+  c.frames = length
+  c.trim = trim
+  c.gain = 1000
+  c.value = source
+  if !(_film_add s c); return 0; end
+  s.cursor += length
+  return 1
+
+fn film_stage (s:FilmScript, name:str) -> bytes effects(read)
+  for i in 0..s.stages.len
+    a:FilmStage = vec_get s.stages i
+    if a.name == name; return a.data; end
+  end
+  return 0
+
+// Snapshot at insertion. A later change to the authoring document must
+// not change an earlier take. Additional cuts can reuse the same name.
+fn film_scene (s:FilmScript, name:str, d:StudioDocument, trim, length) effects(alloc)
+  if s.error.len; return 0; end
+  if d == 0 || !(film_is_scene name) || (film_stage s name) != 0
+    return film_fail s "Use a unique .uestudio filename for each authored scene."
+  end
+  n = document_save d
+  if n <= 0; return film_fail s "The scene cannot be serialized."; end
+  if !(film_clip s name trim length); return 0; end
+  a = alloc FilmStage
+  a.name = name
+  a.data = bytes_new n
+  bytes_push a.data d.data n
+  vec_push s.stages a
+  return 1
+
+fn film_sound (s:FilmScript, source:str, at, trim, length, gain) effects(alloc)
+  c = alloc FilmCue
+  c.kind = FILM_AUDIO
+  c.value = source
+  c.start = at
+  c.trim = trim
+  c.frames = length
+  c.gain = gain
+  return _film_add s c
+
+fn film_title (s:FilmScript, text:str, at, length, x, y, size, style, rgb) effects(alloc)
+  c = alloc FilmCue
+  c.kind = FILM_TITLE
+  c.start = at
+  c.frames = length
+  c.value = text
+  c.x = x
+  c.y = y
+  c.size = size
+  c.rgb = rgb
+  c.style = style
+  return _film_add s c
+
+fn film_caption (s:FilmScript, text:str, at, length) effects(alloc)
+  if !(film_title s text at length 0 944 44 FILM_REGULAR 0xffffff); return 0; end
+  c = film_get s.edit (s.edit.count-1)
+  c.kind = FILM_CAPTION
+  return 1
+
+fn film_fade (s:FilmScript, attack, release) effects(write)
+  if s.error.len; return 0; end
+  c = film_get s.edit (s.edit.count-1)
+  if c == 0 || attack < 0 || release < 0 || attack > c.frames || release > c.frames-attack
+    return film_fail s "Fades must fit inside the preceding cue."
+  end
+  c.fade_in = attack
+  c.fade_out = release
+  return 1
+
+// Return a detached timeline. Re-reading also checks every authored byte
+// against the same format and limits as a project reopened in Studio.
+fn film_resolve (s:FilmScript) -> Film effects(alloc)
+  if s.error.len; return 0; end
+  if !s.cursor; film_fail s "Add at least one picture cue."; return 0; end
+  s.edit.frames = s.cursor
+  b = film_write s.edit
+  s.edit.frames = FILM_LIMIT
+  f = film_read b
+  if b != 0; bytes_free b; end
+  if f == 0; film_fail s "A cue exceeds the picture duration or project limits."; end
+  return f
+
+test film_script_rounds_positions_on_the_edit_clock
+  assert_eq (film_seconds 0) 0
+  assert_eq (film_seconds 1) 30
+  assert_eq (film_seconds 180) FILM_LIMIT
+  assert_eq (film_seconds 181) (-1)
+  assert_eq (film_seconds -1) (-1)
+  // At 144 bpm a beat spans 12.5 frames. Rounding each interval would drift.
+  assert_eq (film_beat 144 0) 0
+  assert_eq (film_beat 144 1) 13
+  assert_eq (film_beat 144 2) 25
+  assert_eq (film_beat 144 432) FILM_LIMIT
+  assert_eq (film_beat 144 433) (-1)
+  assert_eq (film_beat 0 1) (-1)
+  assert_eq (film_beat 120 -1) (-1)
+end
+
+test film_script_overlays_cross_a_picture_cut
+  s = film_script "Opening"
+  assert film_clip s "Shots/First.mov" 6 30
+  assert film_fade s 3 0
+  assert film_sound s "Audio/Room.pcm" 20 4 40 725
+  assert film_fade s 5 7
+  assert film_title s "ultra run" 16 32 80 70 40 FILM_TERMINAL 0xffb452
+  assert film_caption s "A new world" 26 12
+  assert_eq s.cursor 30
+  assert film_clip s "#orbit" 0 30
+  f = film_resolve s
+  assert_ne f 0
+  assert_eq f.frames 60
+  assert_eq (film_find f FILM_VIDEO 29) 0
+  assert_eq (film_find f FILM_VIDEO 30) 4
+  assert_eq (film_find f FILM_CAPTION 30) 3
+  assert_eq (film_find f FILM_AUDIO 59) 1
+  sound = film_get f 1
+  assert_eq sound.trim 4
+  assert_eq sound.gain 725
+  assert_eq sound.fade_in 5
+  assert_eq sound.fade_out 7
+  title = film_get f 2
+  assert_eq title.style FILM_TERMINAL
+  assert_eq title.rgb 0xffb452
+  // The resolved cut is independent of subsequent edits to its author.
+  assert film_fade s 0 8
+  assert film_clip s "#black" 0 4
+  next = film_resolve s
+  assert_ne next 0
+  assert_eq next.frames 64
+  old = film_get f 4
+  revised = film_get next 4
+  assert_eq old.fade_out 0
+  assert_eq revised.fade_out 8
+  assert_eq f.count 5
+end
+
+test film_script_snapshots_and_reuses_a_scene
+  d = document_create
+  assert document_meridian d
+  s = film_script "Two takes"
+  assert film_scene s "First.uestudio" d 239 1
+  assert document_atlas d
+  assert film_scene s "Second.uestudio" d 0 240
+  assert film_clip s "First.uestudio" 60 20
+  assert_eq s.stages.len 2
+  f = film_resolve s
+  assert_ne f 0
+  assert_eq f.frames 261
+  first = film_stage s "First.uestudio"
+  assert_ne first 0
+  assert_eq (film_stage s "Missing.uestudio") 0
+  assert (first.len <= d.capacity)
+  mem_copy d.data (bytes_as_ptr first) first.len
+  assert document_load d first.len
+  assert (d.name == "Meridian")
+  assert_eq (film_scene s "First.uestudio" d 0 1) 0
+  assert_eq s.cursor 261
+  assert_eq s.stages.len 2
+  assert_eq (film_resolve s) 0
+end
+
+test film_script_rejects_invalid_cues_before_advancing
+  s = film_script "Invalid scene"
+  assert_eq (film_clip s "Stage.uestudio" 239 2) 0
+  original = s.error
+  assert (original.len > 0)
+  assert_eq (film_clip s "#black" 0 5) 0
+  assert_eq (film_fade s 1 1) 0
+  assert (s.error == original)
+  assert_eq s.cursor 0
+  assert_eq s.edit.count 0
+  assert_eq (film_resolve s) 0
+  assert_eq (film_clip (film_script "Missing") "../shot.mov" 0 1) 0
+  assert_eq (film_caption (film_script "Caption") "Bad\nline" 0 1) 0
+  assert_eq (film_sound (film_script "Gain") "A.pcm" 0 0 1 4001) 0
+  assert_eq (film_fade (film_script "Empty") 0 0) 0
+end
+
+test film_script_requires_picture_and_bounded_overlays
+  s = film_script "Audio alone"
+  assert film_sound s "Sound.pcm" 0 0 30 1000
+  assert_eq (film_resolve s) 0
+  s = film_script "Overrun"
+  assert film_clip s "#field" 0 30
+  assert film_caption s "Too late" 25 6
+  assert_eq (film_resolve s) 0
+  s = film_script "Fade overlap"
+  assert film_clip s "#black" 0 12
+  assert_eq (film_fade s 8 5) 0
+  assert_eq (film_resolve s) 0
+end
+
+test film_script_project_and_cue_limits
+  invalid = film_script "Line one\nLine two"
+  assert (invalid.error.len > 0)
+  assert_eq (film_clip invalid "#black" 0 1) 0
+  s = film_script "At capacity"
+  assert film_clip s "#black" 0 FILM_LIMIT
+  for i in 0..255
+    assert film_caption s "Next" (i*10) 10
+  end
+  f = film_resolve s
+  assert_ne f 0
+  assert_eq f.count 256
+  assert_eq (film_caption s "Too many" 2550 10) 0
+  assert_eq s.edit.count 256
+  assert_eq s.cursor FILM_LIMIT
+end

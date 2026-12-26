@@ -9,6 +9,7 @@ const allowed = {
   core: [],
   runtime: ['core','animation','world','render','physics','assets','audio','effects','navigation'],
   audio: ['core'],
+  film: ['animation','runtime'],
   effects: ['core','world'],
   navigation: ['core'],
   world: ['core'],

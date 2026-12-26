@@ -4,6 +4,8 @@ Build a fixed-step game or sample a short film at a specific frame. Ultra handle
 
 ## Create a film or game
 
+[Write a movie in Ultra](film/) with keyed 3D scenes, cuts, sound, titles and captions. Start from [Iris](../../examples/ultrafilm/main.ultra) or the [game reel](../../bench/showcases/native/).
+
 [UltraStudio](../../pkg/UltraStudio/) runs on Apple silicon. Start with a keyed scene or playable level, change a pose or game role, test your edits, and export a 4K still or an eight-second film. The [document, history and playtest runtime](runtime/editor/document/) are portable Ultra. [RFD 0043](../../docs/rfds/RFD0043-studio.md) covers the editor and its limits.
 
 | Runtime task | Module |

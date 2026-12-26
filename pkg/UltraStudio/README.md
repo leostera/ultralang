@@ -1,5 +1,7 @@
 # UltraStudio
 
+[Write a movie in Ultra](../UltraEngine/film/) and open its generated timeline and scenes here. Use `--film PROJECT.ufilm --check` to check the cut, then `--draft` or `--final` to select the sampling quality for embedded 3D scenes.
+
 UltraStudio is a native Apple silicon app for editing films, animating 3D shots and testing small games. Start in **Projects**. Open or create a film (`.ufilm`) or a scene (`.uestudio`). Meridian and Circuit are sample scenes. [UltraEngine](../UltraEngine/) supplies the project types and runtime.
 
 ## Cut a film
