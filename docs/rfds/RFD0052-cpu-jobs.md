@@ -16,3 +16,11 @@ Give the engine a [single-owner job pool](../../pkg/UltraEngine/core/jobs/). Use
 ## Verification
 
 The [benchmark](../../bench/engine/scaling/) compares the previous implementation at `84c906c463e7dd68d0b86ef53fc71b9382ff527b`, forced one-lane execution, every budget through the host limit and automatic selection. Require matching checksums and event counts for every sample and target at least twice the one-lane throughput for each large workload. Unit tests exercise uneven partitions, simultaneous impacts, contact clipping, invalid poses, graph failure and shutdown.
+
+## M1 Ultra observations
+
+The [measured code](https://github.com/leostera/ultralang/commit/9c075d61ec0411f0a8e86ed5dd2927c6b7eeef72) ran three trials per setting on a 20-core M1 Ultra. All 5,544 samples matched the stock digest and event sequences. Each workload reached 20 productive lanes during at least one dispatch. The [full sweep](../../bench/engine/scaling/summary.csv) separates the original engine, forced budgets and unconfigured selection.
+
+At 20 lanes the median trial averaged 4.83 ms per software 4K frame, 0.612 ms per pose and 2.16 ms per exhaustive tick. One lane averaged 48.22, 4.62 and 9.97 ms respectively. Each clears the throughput target. Gains flatten at different points. The fastest observed settings were 15, 13 and 9 lanes respectively. Three trials on one machine do not establish universal optimal counts. Keep a configurable budget and avoid spinning idle workers.
+
+The 64-impact tick took up to 26.59 ms at 20 lanes. Repeated barriers and ordered impact resolution remain on the critical path. The [separate sparse control](../../bench/engine/scaling/indexed.csv) measured median times of 68.43 ms exhaustive and 3.77 ms indexed for all 24 ticks at 512 bodies. Use the index for sparse scenes. Algorithm selection matters more here than adding workers. No conclusion about GPU frame time or non-Darwin scaling follows from these measurements.
