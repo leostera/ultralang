@@ -407,6 +407,8 @@ struct __UComp
   fn_param_consume: i64 // bit 0: consumed; bit 1: declared without a type
   fn_param_rng: i64     // per parameter: where its range starts in rng_vals, or -1
   rng_vals: i64         // lo and hi of each range
+  tx_guards_on: i64     // 1 in the body of a transaction
+  tx_guards: i64        // per guard in a transaction: function, first op, op after its exit, line
   lin_names: i64
   lin_name_off: i64
   lin_name_len: i64
@@ -13749,9 +13751,14 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
 
   if (__u_tok_eq c 0 "guard" 5) != 0
     pjs_g = vec_new 4
+    from_g = vec_len cv
     __u_compile_cond_jump_pol c 1 c.tcnt pjs_g 1
     if c.had_err != 0; return 0; end
     __u_emit_tx_fail c
+    if c.tx_guards_on != 0
+      tg:vec = c.tx_guards
+      vec_push tg c.cur_fn_id; vec_push tg from_g; vec_push tg (vec_len cv); vec_push tg c.cur_line
+    end
     npj_g = vec_len pjs_g
     for pj_i in 0..npj_g; __u_patch_jmp c pjs_g[pj_i] (vec_len cv); end
     return 0
@@ -17998,19 +18005,15 @@ fn __u_finish_observed_tx (c:__UComp, stop) effects(read,write,alloc)
   c.tx_status = -1
   code:vec = c.code
   pc = vec_get c.fn_pc c.tx_fid
-  wrote = 0
   while pc < stop
     op = code[pc]
     reason = 0
     if op == 32 && code[pc + 1] == -1
-      if wrote != 0
-        reason = "observed tx requires guards before register writes"
-      end
       code[pc + 1] = status
     elif (op == 31 && code[pc + 2] == status) || (op == 32 && code[pc + 1] == status)
       reason = "observed tx cannot access its status register"
     elif op == 32
-      wrote = 1
+      reason = 0
     elif op < 1 || op == 28 || op == 29 || (op > 32 && (op < 48 || op > 52)) || ((op == 26 || op == 27) && code[pc + 2] <= pc)
       reason = "observed tx requires a closed, loop-free scalar body"
     end
@@ -19073,6 +19076,81 @@ fn __u_effect_error (c:__UComp, f, allowed, required, callee) effects(read,write
   end
   return __u_err_bytes c msg
 
+// 1 per function that writes a register other than status, itself or through a call.
+fn __u_find_writers (c:__UComp, status) effects(read,write,alloc)
+  code:vec = c.code; starts:vec = c.fn_pc; ends:vec = c.fn_end_pc
+  nf = c.fn_count
+  writes = array i64 nf
+  again = 1
+  while again != 0
+    again = 0
+    for f in 0..nf
+      pc = starts[f]
+      while writes[f] == 0 && pc < ends[f]
+        op = code[pc]
+        if op == 32 && code[pc + 1] != status; writes[f] = 1
+        elif op == 29 && code[pc + 2] >= 0 && code[pc + 2] < nf && writes[code[pc + 2]] != 0; writes[f] = 1
+        end
+        if writes[f] != 0; again = 1; end
+        pc += 4
+      end
+    end
+  end
+  return ptr_cast(i64, writes)
+
+// A failed guard returns 0 but does not undo writes, so an error when a write can come before one.
+// A call in the guard's own condition may write, as in `guard (TAKE n) != 0`.
+fn __u_check_tx_guards (c:__UComp, status) effects(read,write,alloc)
+  g:vec = c.tx_guards
+  if c.had_err != 0 || (vec_len g) == 0; return 0; end
+  code:vec = c.code; starts:vec = c.fn_pc; ends:vec = c.fn_end_pc; mods:vec = c.fn_mod
+  writes:i64[] = __u_find_writers c status
+  gi = 0
+  while gi < (vec_len g)
+    f = g[gi]; st = starts[f]; en = ends[f]
+    gend = gi
+    while gend < (vec_len g) && g[gend] == f; gend += 4; end
+    if writes[f] != 0
+      seen = array i64 (((en - st) >> 2) + 1)
+      todo = vec_new 16
+      pc = st
+      while pc < en
+        op = code[pc]
+        if op == 32 && code[pc + 1] != status
+          vec_push todo (pc + 4)
+        elif op == 29 && code[pc + 2] >= 0 && code[pc + 2] < c.fn_count && writes[code[pc + 2]] != 0
+          from = pc + 4
+          for k in 0..((gend - gi) >> 2)
+            if pc >= g[gi + k * 4 + 1] && pc < g[gi + k * 4 + 2]; from = g[gi + k * 4 + 2]; end
+          end
+          vec_push todo from
+        end
+        pc += 4
+      end
+      while (vec_len todo) > 0
+        pc = vec_pop todo
+        while pc < en && seen[(pc - st) >> 2] == 0
+          seen[(pc - st) >> 2] = 1
+          op = code[pc]
+          if op == 30; break; end
+          if op == 27; vec_push todo code[pc + 2]; end
+          pc = if op == 26 then code[pc + 2] else pc + 4 end
+        end
+      end
+      while gi < gend
+        if seen[(g[gi + 2] - 4 - st) >> 2] != 0
+          c.cur_mod = mods[f]
+          c.cur_line = g[gi + 3]
+          msg = "a failed guard keeps the writes above it, so guards come before the first write"
+          return __u_err c msg (str_len msg)
+        end
+        gi += 4
+      end
+    end
+    gi = gend
+  end
+  return 0
+
 fn __u_check_effects (c:__UComp) effects(read,write,alloc)
   bounds:vec = c.effect_bounds
   headers:vec = c.fn_hdr_len
@@ -19390,6 +19468,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.fn_param_consume = vec_new 64
   c.fn_param_rng = vec_new 64
   c.rng_vals = vec_new 16
+  c.tx_guards = vec_new 8
   c.lin_names = bytes_new 128
   c.lin_name_off = vec_new 16
   c.lin_name_len = vec_new 16
@@ -21048,6 +21127,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
         c.tx_fid = cur_fn
         __u_emit c 32 -1 c.last_slot 0
       end
+      c.tx_guards_on = is_tx_fn
       poff_p2 = fpo_1b[cur_fn]
       for pi_p2 in 0..ar
         pk_p2 = fpk_1b[poff_p2 + pi_p2]
@@ -21249,6 +21329,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   end
 
   __u_check_effects c
+  __u_check_tx_guards c observed
   c.tx_status = observed
   return c
 

@@ -1,9 +1,10 @@
-// Arguments of a transaction outside their declared range.
+// A transaction happens completely or not at all: arguments outside their range and failed guards change nothing.
 
 use compiler/ir
 
 reg seats 0..9 0
 reg mode 0..2 0
+reg into 0..9 0
 
 enum Mode { Off, On, Auto }
 
@@ -32,6 +33,41 @@ test a_transaction_checks_the_ranges_of_its_parameters
   assert_eq (choose Mode.On high) 0; assert_eq mode 2
 end
 
+tx early (n:0..9) effects(state)
+  if n == 1
+    into = 9
+    return 1
+  end
+  guard n > 5
+  into = n
+end
+
+test a_write_that_returns_is_not_above_the_guard
+  into = 0
+  assert_eq (early 1) 1; assert_eq into 9
+  assert_eq (early 2) 0; assert_eq into 9
+  early 7; assert_eq into 7
+end
+
+fn _tr_error (body:str) -> bytes effects(read,write,alloc,io,trap)
+  src = fmt "reg a 0..9 0\nfn bump (x) effects(state)\n  a += x\n  return a\nend\ntx T (n:0..3) effects(state)\n{body}end\nfn go (x) effects(state)\n  return T x\nend\n"
+  u:UltraEnv = ultra_new
+  ultra_compile u src.ptr src.len
+  return u.err_buf
+end
+
+// A failed guard does not undo writes (#17), so the compiler rejects a guard that can run after one.
+test a_guard_after_a_write_is_an_error
+  late = "a failed guard keeps the writes above it, so guards come before the first write"
+  assert_eq (_tr_error "  guard n > 1\n  a = n\n") ""
+  assert_eq (_tr_error "  a = n\n  guard n > 1\n") (fmt "line 8: {late}")
+  assert_eq (_tr_error "  if n > 2; a = n; end\n  guard n > 1\n  a = 1\n") (fmt "line 8: {late}")
+  assert_eq (_tr_error "  if n > 2; a = n; return 1; end\n  guard n > 1\n  a = 1\n") ""
+  assert_eq (_tr_error "  for i in 0..n\n    guard a < 2\n    a += 1\n  end\n") (fmt "line 8: {late}")
+  assert_eq (_tr_error "  b = bump n\n  guard b > 1\n") (fmt "line 8: {late}")
+  assert_eq (_tr_error "  if n > 2; reg_set a 1; else; b = 2; end\n  match n\n    1 => 0\n    _ =>\n      guard n > 0\n      a = 5\n  end\n") (fmt "line 11: {late}")
+end
+
 fn _tr_call (args:str) -> bytes effects(read,write,alloc,io,trap)
   return _tr_source (fmt "tx T (n:0..3, b:bool) effects(state)\n  a = n\nend\nfn f (x:0..3) effects(pure)\n  return x\nend\nfn go () effects(state)\n  return {args}\nend\n")
 end
@@ -50,4 +86,16 @@ test a_constant_argument_outside_its_range_is_an_error
   assert_eq (_tr_call "f (-1)") "line 9: argument 1 of `f` is -1, outside its range 0..3"
   assert_eq (_tr_source "tx T (n:0..3 1) effects(state)\n  a = n\nend\n") "line 2: unexpected token after a parameter's range: '1'"
   assert_eq (_tr_source "tx T (n:3..0) effects(state)\n  a = n\nend\n") "line 2: the range 3..0 is empty"
+end
+
+// The model checker does not follow a call from one transaction to another, so this is compiled from text.
+test a_guard_may_test_another_transaction
+  take = "reg from 0..9 5\nreg into 0..9 0\ntx take (n:0..9) effects(state)\n  guard from >= n\n  from -= n\n  return 1\nend\n"
+  move = "tx move (n:0..9) effects(state)\n  guard into + n <= 9\n  guard (take n) != 0\n  into += n\nend\n"
+  u:UltraEnv = ultra_new
+  src = fmt "{take}{move}"
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  ultra_call1 u "move" 4 3; assert_eq (ultra_reg_get u "from" 4) 2; assert_eq (ultra_reg_get u "into" 4) 3
+  // `take` fails before it writes, so nothing changes.
+  ultra_call1 u "move" 4 3; assert_eq (ultra_reg_get u "from" 4) 2; assert_eq (ultra_reg_get u "into" 4) 3
 end
