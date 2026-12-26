@@ -426,6 +426,8 @@ struct __UComp
   type_fns: map         // functions that belong to a type: "<kind>.<name>" -> function id
   dots: i64             // 1 when the program has such functions
   sorters: vec          // functions that sort for vec_sort: the function, then the `cmp` it calls
+  names: map            // "<module>:<name>" -> line of its definition; <name> -> how many modules share it
+  name_clash: i64       // 1 when two modules define the same name
   tx_guards: i64        // per guard in a transaction: function, first op, op after its exit, line
   lin_names: i64
   lin_name_off: i64
@@ -826,6 +828,70 @@ fn __u_sym_set (c:__UComp, tbl, np, nl, val) effects(read,write,alloc)
   map_set_i64 tbl np nl val
   return 0
 
+// Records that this module defines np. A module defines a name once. `shared` is 1 for a name that
+// other modules can use. Returns 0 after reporting.
+fn __u_define (c:__UComp, np, nl, shared) -> i64 effects(read,write,alloc)
+  names:map = c.names
+  mid = c.cur_mod
+  kb:bytes = __u_mod_key c mid np nl
+  first = map_get_i64 names (bytes_as_ptr kb) kb.len 0
+  if first != 0
+    mlb:vec = c.mod_line_base
+    if mid > 0 && mid < mlb.len; first -= mlb[mid]; end
+    em = bytes_new 64
+    bytes_push em np nl
+    bytes_push em " is defined twice, first on line "
+    bytes_push_i64 em first
+    __u_err_bytes c em
+    return 0
+  end
+  map_set_i64 names (bytes_as_ptr kb) kb.len c.cur_line
+  if nl == 4 && (mem_eq np "main" 4) != 0; return 1; end
+  if shared != 0 && (__u_is_mod_priv c mid np nl) != 0; shared = 0; end
+  if (map_has names np nl) != 0; c.name_clash = 1; end
+  map_set_i64 names np nl ((map_get_i64 names np nl 0) + shared)
+  return 1
+
+// Where the file name of module m starts in c.mod_paths: `json.ultra`, or `render/lib.ultra`.
+fn __u_mod_base (c:__UComp, m) -> i64 effects(read)
+  mpo:vec = c.mod_path_off; mpl:vec = c.mod_path_len; mpb:bytes = c.mod_paths
+  at = mpo[m] + mpl[m]
+  if mpl[m] > 9 && (mem_eq ((bytes_as_ptr mpb) + at - 9) "lib.ultra" 9) != 0; at -= 10; end
+  while at > mpo[m] && (bytes_get mpb (at - 1)) != '/'; at -= 1; end
+  return at
+
+// 1 when the program uses a module whose file is np.ultra, or np/lib.ultra.
+fn __u_is_mod_name (c:__UComp, np, nl) -> i64 effects(read)
+  mpo:vec = c.mod_path_off; mpl:vec = c.mod_path_len; mpb:bytes = c.mod_paths
+  for m in 1..mpo.len
+    from = __u_mod_base c m
+    rest = mpo[m] + mpl[m] - from - nl
+    p = (bytes_as_ptr mpb) + from
+    if (rest == 6 || rest == 10) && (mem_eq p np nl) != 0 && (mem_eq (p + nl + rest - 6) ".ultra" 6) != 0; return 1; end
+  end
+  return 0
+
+// Reports a name that this module does not define and two others do.
+fn __u_err_ambiguous (c:__UComp, np, nl) effects(read,write,alloc)
+  em = bytes_new 160
+  bytes_push em "ambiguous symbol '"
+  bytes_push em np nl
+  bytes_push_u8 em '\''
+  mpo:vec = c.mod_path_off; mpl:vec = c.mod_path_len; mpb:bytes = c.mod_paths
+  seen = 0
+  for m in 1..mpo.len
+    kb:bytes = __u_mod_key c m np nl
+    if (map_has c.names (bytes_as_ptr kb) kb.len) == 0 || (__u_is_mod_priv c m np nl) != 0; continue; end
+    if seen == 0; bytes_push em ": it is in "; else; bytes_push em " and "; end
+    from = __u_mod_base c m
+    bytes_push em ((bytes_as_ptr mpb) + from) (mpo[m] + mpl[m] - from)
+    seen += 1
+  end
+  bytes_push em ". Write `use .. as m` and m."
+  bytes_push em np nl
+  __u_err_bytes c em
+  return 0
+
 fn __u_sym_get (c:__UComp, tbl, np, nl, def) effects(read,write,alloc)
   mid = c.cur_mod
   if mid > 0
@@ -840,14 +906,12 @@ fn __u_sym_get (c:__UComp, tbl, np, nl, def) effects(read,write,alloc)
     if (map_has tbl kp kl) != 0
       return sent
     end
+    // This module's own definition, of whatever kind, comes before the other modules'.
+    if c.name_clash != 0 && (map_has c.names kp kl) != 0; return def; end
   end
   v = map_get_i64 tbl np nl def
-  if v == -2 && tbl != c.sconst_map
-    em_amb = bytes_new 96
-    bytes_push em_amb "ambiguous symbol '"
-    bytes_push em_amb np nl
-    bytes_push em_amb "' (use module alias)"
-    __u_err_bytes c em_amb
+  if (v == -2 && tbl != c.sconst_map) || (c.name_clash != 0 && (map_get_i64 c.names np nl 0) > 1 && (map_has tbl np nl) != 0)
+    __u_err_ambiguous c np nl
     return def
   end
   return v
@@ -859,6 +923,7 @@ fn __u_sym_has (c:__UComp, tbl, np, nl) effects(read,write,alloc)
     if (map_has tbl (bytes_as_ptr kb) kb.len) != 0
       return 1
     end
+    if c.name_clash != 0 && (map_has c.names (bytes_as_ptr kb) kb.len) != 0; return 0; end
   end
   return map_has tbl np nl
 
@@ -10402,19 +10467,20 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     if fid >= 0
       return __u_parse_fn_call c end_pos fid pos
     end
-    if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_kind c (pos + 2)) == 1
-      em = bytes_new 64
+    if pos + 2 < end_pos && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_kind c (pos + 2)) == 1
+      em = bytes_new 96
       if (__u_sym_has c c.struct_map np nl) != 0
         bytes_push em np nl
         bytes_push em " has no function named "
         bytes_push em (__u_tok_ptr c (pos + 2)) (__u_tok_len c (pos + 2))
-      else
-        bytes_push em "unknown protocol '"
+        __u_err_bytes c em
+      elif (__u_is_mod_name c np nl) != 0
+        bytes_push em "to name a module write `use .. as "
         bytes_push em np nl
-        bytes_push em "'"
+        bytes_push_u8 em '`'
+        __u_err_bytes c em
       end
-      __u_err_bytes c em
-      return 0
+      if c.had_err != 0; return 0; end
     end
     if nl == 15 && (mem_eq np "io_set_nonblock" 15) != 0; c.model_only = 1; end
     if (map_has c.mixed_names np nl) != 0
@@ -19833,6 +19899,8 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.type_fns = map_new
   c.dots = 0
   c.sorters = vec_new 4
+  c.names = map_new
+  c.name_clash = 0
   c.fiber_step = -1
   c.fiber_fid = -1
   c.cf_fj_pc = vec_new 16
@@ -20311,10 +20379,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
         __u_err c "cannot redeclare built-in effect" 32
         return c
       end
-      if (__u_sym_has_in_cur_mod c c.effect_decl_map enp enl) != 0
-        __u_err c "duplicate effect definition" 27
-        return c
-      end
+      if (__u_define c enp enl 1) == 0; return c; end
       if c.effect_decl_count >= 55
         __u_err c "too many effect declarations (max 55)" 37
         return c
@@ -20337,10 +20402,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       end
       pnp = __u_tok_ptr c 1
       pnl = __u_tok_len c 1
-      if (__u_sym_has_in_cur_mod c c.proto_map pnp pnl) != 0
-        __u_err c "duplicate protocol definition" 29
-        return c
-      end
+      if (__u_define c pnp pnl 1) == 0; return c; end
       pid = c.proto_count
       __u_sym_set c c.proto_map pnp pnl pid
       pnb:bytes = c.proto_names
@@ -20383,10 +20445,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       if c.had_err != 0 || tx_ar < 0; return c; end
       fnp = __u_tok_ptr c 1
       fnl = __u_tok_len c 1
-      if (__u_sym_has_in_cur_mod c c.fn_map fnp fnl) != 0
-        __u_err c "duplicate function definition" 29
-        return c
-      end
+      if (__u_define c fnp fnl 1) == 0; return c; end
       fid = c.fn_count
       __u_sym_set c c.fn_map fnp fnl fid
       vec_push c.tx_fns fid
@@ -20428,6 +20487,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       continue
     end
     if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "const" 5) != 0 && (__u_tok_kind c 2) == 1
+      if (__u_define c (__u_tok_ptr c 2) (__u_tok_len c 2) 1) == 0; return c; end
       continue
     end
     if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 3 && (__u_tok_eq c 1 "assert" 6) != 0
@@ -20436,10 +20496,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
     if (__u_tok_eq c 0 "enum" 4) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       enp = __u_tok_ptr c 1
       enl = __u_tok_len c 1
-      if (__u_sym_has_in_cur_mod c c.enum_map enp enl) != 0
-        __u_err c "duplicate enum definition" 25
-        return c
-      end
+      if (__u_define c enp enl 1) == 0; return c; end
       eid = c.enum_count
       __u_sym_set c c.enum_map enp enl eid
       enb:bytes = c.enum_names
@@ -20554,6 +20611,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
         st_flags = st_hdr_p1[6]
         snp = __u_tok_ptr c st_name_i
         snl = __u_tok_len c st_name_i
+        if (__u_define c snp snl 1) == 0; return c; end
         sid = c.struct_count
         __u_sym_set c c.struct_map snp snl sid
         snb_p:bytes = c.struct_names
@@ -20656,6 +20714,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       ti += 1
       cnp = __u_tok_ptr c 1
       cnl = __u_tok_len c 1
+      if (__u_define c cnp cnl 1) == 0; return c; end
       cid = c.const_count
       __u_sym_set c c.const_map cnp cnl cid
       cvals:vec = c.const_vals
@@ -20719,6 +20778,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
         cty = ch1[1]
         cnp = __u_tok_ptr c 1
         cnl = __u_tok_len c 1
+        if (__u_define c cnp cnl 1) == 0; return c; end
         bytes_clear const_name_b
         bytes_push const_name_b cnp cnl
         rhs_tk = __u_tok_kind c (eq_i + 1)
@@ -20835,33 +20895,31 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       rnl = __u_tok_len c 1
       init_v = __u_parse_reg_init c
       if c.had_err != 0; return c; end
-      reg_known = __u_sym_has_in_cur_mod c c.reg_id_map rnp rnl
-      if reg_known == 0
-        rid = c.reg_count
-        need_reg_mangle = if c.cur_mod > 0 && ((__u_is_mod_priv c c.cur_mod rnp rnl) != 0 || (map_has c.reg_id_map rnp rnl) != 0) then 1 else 0 end
-        __u_reg_sym_set c rnp rnl rid
-        rn:bytes = c.reg_names
-        rno:vec = c.reg_name_off
-        rnlv:vec = c.reg_name_len
-        riv:vec = c.reg_init
-        rn_s = rn.len
-        vec_push rno rn_s
-        if need_reg_mangle != 0
-          bytes_push rn "__m" 3
-          bytes_push_i64 rn c.cur_mod
-          bytes_push_u8 rn '_'
-        end
-        bytes_push rn rnp rnl
-        vec_push rnlv (rn.len - rn_s)
-        vec_push riv init_v
-        c.reg_count = rid + 1
-        if status_l > 0 && (str_eq ((bytes_as_ptr rn) + rn_s) (rn.len - rn_s) status_p status_l) != 0
-          observed = rid
-        end
+      if (__u_define c rnp rnl 0) == 0; return c; end
+      rid = c.reg_count
+      need_reg_mangle = if c.cur_mod > 0 && ((__u_is_mod_priv c c.cur_mod rnp rnl) != 0 || (map_has c.reg_id_map rnp rnl) != 0) then 1 else 0 end
+      __u_reg_sym_set c rnp rnl rid
+      rn:bytes = c.reg_names
+      rno:vec = c.reg_name_off
+      rnlv:vec = c.reg_name_len
+      riv:vec = c.reg_init
+      rn_s = rn.len
+      vec_push rno rn_s
+      if need_reg_mangle != 0
+        bytes_push rn "__m" 3
+        bytes_push_i64 rn c.cur_mod
+        bytes_push_u8 rn '_'
+      end
+      bytes_push rn rnp rnl
+      vec_push rnlv (rn.len - rn_s)
+      vec_push riv init_v
+      c.reg_count = rid + 1
+      if status_l > 0 && (str_eq ((bytes_as_ptr rn) + rn_s) (rn.len - rn_s) status_p status_l) != 0
+        observed = rid
       end
       if observed >= 0 && (__u_sym_get c c.reg_id_map rnp rnl -1) == observed
         bit = (__u_tok_eq c 2 "0" 1) && (__u_tok_eq c 3 ".." 2) && (__u_tok_eq c 4 "1" 1)
-        if reg_known != 0 || c.tcnt != 6 || bit == 0 || (__u_tok_eq c 5 "0" 1) == 0
+        if c.tcnt != 6 || bit == 0 || (__u_tok_eq c 5 "0" 1) == 0
           msg = "expected one status declaration: reg <name> 0..1 0"
           __u_err c msg (str_len msg)
           return c
@@ -20952,10 +21010,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       if c.had_err != 0 || arity < 0; return c; end
       fnp = __u_tok_ptr c 1
       fnl = __u_tok_len c 1
-      if (__u_sym_has_in_cur_mod c c.fn_map fnp fnl) != 0
-        __u_err c "duplicate function definition" 29
-        return c
-      end
+      if (__u_define c fnp fnl 1) == 0; return c; end
       need_fn_mangle = if c.cur_mod > 0 && ((__u_is_mod_priv c c.cur_mod fnp fnl) != 0 || (map_has c.fn_map fnp fnl) != 0) then 1 else 0 end
       if fnl == 4 && (mem_eq fnp "main" 4) != 0; need_fn_mangle = 0; end
       fid = c.fn_count
