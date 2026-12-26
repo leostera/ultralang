@@ -423,6 +423,9 @@ struct __UComp
   rng_vals: i64         // lo and hi of each range
   tx_guards_on: i64     // 1 in the body of a transaction
   tx_fns: vec           // the ids of the transactions
+  type_fns: map         // functions that belong to a type: "<kind>.<name>" -> function id
+  dots: i64             // 1 when the program has such functions
+  sorters: vec          // functions that sort for vec_sort: the function, then the `cmp` it calls
   tx_guards: i64        // per guard in a transaction: function, first op, op after its exit, line
   lin_names: i64
   lin_name_off: i64
@@ -787,6 +790,12 @@ fn __u_is_mod_priv (c:__UComp, mid, np, nl) effects(read,write,alloc)
   end
   if nl >= 2 && (_np_u8[0]) == '_' && (_np_u8[1]) != '_'
     return 1
+  end
+  if c.dots != 0
+    // `Money._round` is private; the other functions of a type are as visible as the type.
+    dot = __u_dot_at np nl
+    if dot > 0 && (_np_u8[dot + 1]) == '_'; return 1; end
+    if dot > 0; nl = dot; end
   end
   mhe:vec = c.mod_has_export
   if mid < mhe.len && mhe[mid] != 0
@@ -1430,6 +1439,104 @@ fn __u_open_type_args (c:__UComp, n) -> i64 effects(read)
   end
   return open
 
+// Where the name that starts at s ends. The word s..i is followed by a dot: `Money.add` is one name
+// in the header of a function, and wherever that function exists and Money is not a variable.
+fn __u_dotted_end (c:__UComp, p, s, i, n, tcnt) -> i64 effects(read,write,alloc)
+  u = ptr_cast(u8, p)
+  e = i + 1
+  while e < n
+    ch = u[e]
+    if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (ch >= '0' && ch <= '9' && e > i + 1); e += 1; else; break; end
+  end
+  if e == i + 1; return i; end
+  c.tcnt = tcnt
+  if tcnt == 1 && ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "fiber" 5) != 0)
+    c.dots = 1
+    return e
+  end
+  if c.dots == 0 || (__u_sym_has c c.fn_map (p + s) (e - s)) == 0 || (map_has c.loc_map (p + s) (i - s)) != 0; return i; end
+  // `shape.money.add`: here money is a field, unless `shape` names a module.
+  if tcnt >= 2 && s > 0 && u[s - 1] == '.' && (__u_resolve_alias c (__u_tok_ptr c (tcnt - 2)) (__u_tok_len c (tcnt - 2))) <= 0; return i; end
+  return e
+
+// The position of the dot in the function name np, or -1.
+fn __u_dot_at (np, nl) -> i64 effects(read)
+  u = ptr_cast(u8, np)
+  for i in 1..nl
+    if u[i] == '.'; return i; end
+  end
+  return -1
+
+// The key of c.type_fns for the function np of the type with kind k.
+fn __u_type_fn_key (k, np, nl) -> bytes effects(read,write,alloc)
+  key = bytes_new 32
+  bytes_push_i64 key k
+  bytes_push_u8 key '.'
+  bytes_push key np nl
+  return key
+
+// The function np that belongs to the type of a value of kind k, or -1.
+fn __u_type_fn (c:__UComp, k, np, nl) -> i64 effects(read,write,alloc)
+  if c.dots == 0; return -1; end
+  if k == 20; k = 19; end
+  key:bytes = __u_type_fn_key k np nl
+  fid = map_get_i64 c.type_fns (bytes_as_ptr key) key.len -1
+  // A Vec<T> also has the functions of vec, and a Map<K, V> those of map.
+  if fid < 0 && k >= 2000000 && k < 4000000; return __u_type_fn c (if k < 3000000 then 2 else 3 end) np nl; end
+  return fid
+
+// The function that `x.name` calls when x has kind k, or -1.
+fn __u_method (c:__UComp, k, np, nl) -> i64 effects(read,write,alloc)
+  fid = __u_type_fn c k np nl
+  if fid < 0; return -1; end
+  if ptr_cast(u8, np)[0] == '_' && (vec_get c.fn_mod fid) != c.cur_mod && (__u_check_alias_vis c (vec_get c.fn_mod fid) np nl) == 0; return -1; end
+  if (vec_get c.fn_arity fid) > 0 && (vec_get c.fn_param_kind (vec_get c.fn_param_off fid)) != 0; return fid; end
+  em = bytes_new 96
+  bytes_push em np nl
+  bytes_push em " has no `self` parameter: call it as "
+  __u_append_kind_name c em k
+  bytes_push em "."
+  bytes_push em np nl
+  __u_err_bytes c em
+  return -1
+
+// Registers function fid, named by token 1 of its header, with its type. Returns the kind of the
+// type, or 0 for a function without one.
+fn __u_reg_type_fn (c:__UComp, fid) -> i64 effects(read,write,alloc,trap)
+  if c.dots == 0; return 0; end
+  np = __u_tok_ptr c 1; nl = __u_tok_len c 1
+  dot = __u_dot_at np nl
+  if dot < 0; return 0; end
+  c.tlen[1] = dot
+  k = __u_parse_type c 1 2
+  c.tlen[1] = nl
+  if c.had_err != 0; return 0; end
+  fp = np + dot + 1; fl = nl - dot - 1
+  em = bytes_new 96
+  if k == 0 || (__u_is_ptr_kind k) != 0 || (__u_is_narrow_int_kind k) != 0
+    bytes_push em "a function can belong to a struct, an enum, str, bytes, vec, map or f64, not to "
+    bytes_push em np dot
+    __u_err_bytes c em
+    return 0
+  end
+  if (__u_is_struct_kind k) != 0 && (__u_field_off c (k - 100) fp fl) >= 0
+    bytes_push em np dot
+    bytes_push em " has a field named "
+    bytes_push em fp fl
+    bytes_push em ": give this function another name"
+    __u_err_bytes c em
+    return 0
+  end
+  key:bytes = __u_type_fn_key k fp fl
+  if (map_has c.type_fns (bytes_as_ptr key) key.len) != 0
+    bytes_push em np nl
+    bytes_push em " is defined twice"
+    __u_err_bytes c em
+    return 0
+  end
+  map_set_i64 c.type_fns (bytes_as_ptr key) key.len fid
+  return k
+
 fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
   _p_u8 = ptr_cast(u8, p)
   tcap = c.tbuf
@@ -1462,6 +1569,7 @@ fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
           break
         end
       end
+      if i + 1 < n && (_p_u8[i]) == '.' && (tcnt == 1 || c.dots != 0); i = __u_dotted_end c p s i n tcnt; end
       if tcnt >= tcap
         tcap = __u_tok_grow c tcnt
         to = c.toff; tl = c.tlen; tk = c.tkind; tv = c.tval; ta = c.tadj
@@ -4339,7 +4447,12 @@ fn __u_emit_write_err_lit (c:__UComp, lit:bytes) effects(read,write,alloc)
   return __u_emit_write_err c ps ls
 
 // Writes one side of a failed text or float assertion to stderr.
-fn __u_emit_write_err_value (c:__UComp, slot, k, sid) effects(read,write,alloc)
+fn __u_emit_write_err_value (c:__UComp, slot, k, sid) effects(read,write,alloc,trap)
+  own = __u_hook c k "text" 4
+  if own >= 0
+    slot = __u_call_hook c own (__u_vals slot k sid) 0
+    k = c.last_expr_kind; sid = c.last_str_id
+  end
   if k == 17 || k == 21
     if k == 21
       wide = __u_alloc_tmp c; __u_emit c 94 wide slot 0
@@ -4390,9 +4503,13 @@ fn __u_compile_assert_cmp (c:__UComp, is_ne) effects(read,write,alloc,trap)
     return __u_err_bytes c em
   end
   op = 8 + is_ne
-  cmp_s = if is_float != 0 then -1 else (__u_try_str_compare c op s[0] k[0] sid[0] s[1] k[1] sid[1]) end
+  own = __u_try_op_hook c op s[0] k[0] sid[0] s[1] k[1] sid[1]
+  if c.had_err != 0; return 0; end
+  cmp_s = if is_float != 0 then -1 elif own >= 0 then own else (__u_try_str_compare c op s[0] k[0] sid[0] s[1] k[1] sid[1]) end
   if c.had_err != 0; return 0; end
   show = if is_float != 0 || cmp_s >= 0 then 1 else 0 end
+  text_f = __u_hook c k[0] "text" 4
+  if own >= 0 && text_f < 0; show = 0; end
   if cmp_s < 0
     cmp_s = __u_alloc_tmp c
     if k[0] == 17; op = __u_f64_binop op; elif k[0] == 21; op = __u_f32_binop op; end
@@ -4604,6 +4721,13 @@ fn __u_parse_fmt_template (c:__UComp, sid, append_nl) effects(read,write,alloc,t
       c.tkind = old_tk; c.tval = old_tv; c.tadj = old_ta
       c.tcnt = old_cnt; c.tpos = old_pos
       if c.had_err != 0; return 0; end
+      own = __u_hook c val_k "text" 4
+      if own >= 0
+        val_s = __u_call_hook c own (__u_vals val_s val_k -1) 0
+        if c.had_err != 0; return 0; end
+        val_k = c.last_expr_kind
+        val_sid = __u_text_sid c val_s val_k c.last_str_id
+      end
       if hint == 2
         if (__u_err_float_int c val_k "':i' takes an integer (i64_from_f64 drops the fraction)") != 0; return 0; end
         __u_emit c 28 0 buf_s 0
@@ -5057,6 +5181,121 @@ fn __u_is_object_kind (k) effects(pure)
 fn __u_is_text_kind (k, sid) effects(pure)
   return if sid != -1 || k == 1 || k == 19 || k == 20 then 1 else 0 end
 
+// A value of a struct or enum works with the constructs of the language when its type has the
+// function that they call: `a + b` is `a.add b`, and in the same way sub, mul, div, mod and neg;
+// `a == b` is `a.eq b`; `a < b` is `a.cmp(b) < 0`; `a[i]` is `a.at i`; `a[i] = x` is `a.put i x`;
+// `"{a}"` is `"{a.text}"`; `for x in a` is `for x in a.each`.
+// The id of that function for a value of kind k, or -1.
+fn __u_hook (c:__UComp, k, np, nl) -> i64 effects(read,write,alloc)
+  if c.dots == 0 || ((__u_is_struct_kind k) == 0 && k > -1000); return -1; end
+  return __u_type_fn c k np nl
+
+// Calls hook fid with values: slot, kind and string id each. Returns the slot of the result; its
+// kind is in c.last_expr_kind. `how` is 1 for the fiber of a loop.
+fn __u_call_hook (c:__UComp, fid, vals:vec, how) effects(read,write,alloc,trap)
+  args = vec_new 28
+  n = vals.len / 3
+  for i in 0..n
+    c.last_expr_kind = vals[i * 3 + 1]; c.last_str_id = vals[i * 3 + 2]
+    c.last_var_ptr = 0; c.last_var_len = 0
+    __u_push_arg c args vals[i * 3] -1 -1
+  end
+  name = bytes_new 32
+  __u_append_fn_name c name fid
+  if (vec_get c.fn_arity fid) != n || (how == 0 && (__u_is_fiber c fid) != 0)
+    em = bytes_new 96
+    bytes_push em (bytes_as_ptr name) name.len
+    if (vec_get c.fn_arity fid) != n
+      bytes_push em " takes "
+      bytes_push_i64 em (vec_get c.fn_arity fid)
+      bytes_push em " values here, not "
+      bytes_push_i64 em n
+    else
+      bytes_push em " is a fiber, not a function"
+    end
+    __u_err_bytes c em
+    return 0
+  end
+  return __u_emit_fn_call c fid (bytes_as_ptr name) name.len args how
+
+fn __u_vals (a, ak, asid) -> vec effects(read,write,alloc)
+  v = vec_new 9
+  vec_push v a; vec_push v ak; vec_push v asid
+  return v
+
+// The function that orders two values of kind k for vec_sort, or -1: `cmp` of their type, or the
+// one for text in the runtime.
+fn __u_cmp_fn (c:__UComp, k) -> i64 effects(read,write,alloc)
+  if k == 19; return map_get_i64 c.fn_map "__u_rt_cmp_str" 14 -1; end
+  if k == 1; return map_get_i64 c.fn_map "__u_rt_cmp_bytes" 16 -1; end
+  return __u_hook c k "cmp" 3
+
+// The function that sorts a vec of values of kind k: __u_rt_sort with calls of cmp. Its code is
+// made by __u_build_sorters.
+fn __u_sorter (c:__UComp, k, cmp) -> i64 effects(read,write,alloc)
+  key:bytes = __u_type_fn_key k "vec_sort" 8
+  f = map_get_i64 c.type_fns (bytes_as_ptr key) key.len -1
+  if f >= 0; return f; end
+  name = bytes_new 32
+  bytes_push name "vec_sort."
+  __u_append_kind_name c name k
+  f = __u_new_fn c name 1 0 0
+  map_set_i64 c.type_fns (bytes_as_ptr key) key.len f
+  vec_set c.effect_bounds f ((((vec_get c.effect_bounds cmp) - 1) | 7) + 1)
+  vec_push c.sorters f; vec_push c.sorters cmp
+  return f
+
+// Copies the code of __u_rt_sort for each function of __u_sorter, with calls of its `cmp` instead
+// of __u_rt_cmp: the sort of a type calls its order directly.
+fn __u_build_sorters (c:__UComp) effects(read,write,alloc)
+  list:vec = c.sorters
+  if list.len == 0 || c.had_err != 0; return 0; end
+  code:vec = c.code; pcs:vec = c.fn_pc; ends:vec = c.fn_end_pc; locals:vec = c.fn_locals
+  from = map_get_i64 c.fn_map "__u_rt_sort" 11 -1
+  old = map_get_i64 c.fn_map "__u_rt_cmp" 10 -1
+  i = 0
+  while i < list.len
+    f = list[i]
+    by = code.len - pcs[from]
+    pcs[f] = code.len
+    locals[f] = locals[from]
+    pc = pcs[from]
+    while pc < ends[from]
+      op = code[pc]; a = code[pc + 2]
+      if op == 26 || op == 27; a += by; elif op == 29 && a == old; a = list[i + 1]; end
+      __u_emit_quad code op code[pc + 1] a code[pc + 3]
+      pc += 4
+    end
+    ends[f] = code.len
+    i += 2
+  end
+  return 0
+
+// The slot with the value of `a op b` when the type of a has a function for it, or -1.
+fn __u_try_op_hook (c:__UComp, op, a, ak, asid, b, bk, bsid) effects(read,write,alloc,trap)
+  if c.dots == 0 || op < 3 || op > 13; return -1; end
+  if op >= 8 && ak != bk; return -1; end
+  fid = -1
+  if op == 3; fid = __u_hook c ak "add" 3
+  elif op == 4; fid = __u_hook c ak "sub" 3
+  elif op == 5; fid = __u_hook c ak "mul" 3
+  elif op == 6; fid = __u_hook c ak "div" 3
+  elif op == 7; fid = __u_hook c ak "mod" 3
+  elif op <= 9; fid = __u_hook c ak "eq" 2
+  else; fid = __u_hook c ak "cmp" 3
+  end
+  if fid < 0; return -1; end
+  vals = __u_vals a ak asid
+  vec_push vals b; vec_push vals bk; vec_push vals bsid
+  r = __u_call_hook c fid vals 0
+  if op < 8 || op == 8 || c.had_err != 0; return r; end
+  z = __u_alloc_tmp c
+  __u_emit c 1 z 0 0
+  dst = __u_alloc_tmp c
+  __u_emit c (if op == 9 then 8 else op end) dst r z
+  c.last_expr_kind = 23; c.last_str_id = -1
+  return dst
+
 // Reports the operator at token tok when it would work on an object's address. Returns 1 after
 // reporting.
 fn __u_err_object_op (c:__UComp, tok, lk, rk) effects(read,write,alloc)
@@ -5068,7 +5307,9 @@ fn __u_err_object_op (c:__UComp, tok, lk, rk) effects(read,write,alloc)
   bytes_push em op (__u_tok_len c tok)
   bytes_push em " on "
   __u_append_kind_name c em k
-  if (__u_is_struct_kind k) != 0; bytes_push em ": name one of its fields"
+  if (__u_is_struct_kind k) != 0
+    bytes_push em ": name one of its fields"
+    __u_push_hook_hint c em k (if op[0] == '+' then "add" elif op[0] == '-' then "sub" elif op[0] == '*' then "mul" elif op[0] == '/' then "div" elif op[0] == '%' then "mod" elif (op[0] == '<' || op[0] == '>') && op[1] != op[0] then "cmp" else "" end)
   elif k >= 5000000; bytes_push em ": unwrap it with ? or match"
   elif k >= 1000000 && k < 2000000; return __u_err_bytes c em | 1
   elif (op[0] == '<' || op[0] == '>') && op[1] != op[0]
@@ -5080,6 +5321,26 @@ fn __u_err_object_op (c:__UComp, tok, lk, rk) effects(read,write,alloc)
   __u_err_bytes c em
   return 1
 
+// Adds ", or write fn T.np" to a message about a value of kind k.
+fn __u_push_hook_hint (c:__UComp, em:bytes, k, np) effects(read,write,alloc)
+  if (str_len np) == 0; return 0; end
+  bytes_push em ", or write fn "
+  __u_append_kind_name c em k
+  bytes_push em "."
+  bytes_push em np (str_len np)
+  return 0
+
+// Reports `a[i]` for a struct or enum without the function np (at or put). Returns 1 after
+// reporting.
+fn __u_err_own_index (c:__UComp, k, np) effects(read,write,alloc)
+  if (__u_is_struct_kind k) == 0 && k > -1000; return 0; end
+  em = bytes_new 96
+  __u_append_kind_name c em k
+  bytes_push em " has no elements: name one of its fields"
+  __u_push_hook_hint c em k np
+  __u_err_bytes c em
+  return 1
+
 // Reports printing a value of kind k when it is an object other than text. Returns 1 after
 // reporting.
 fn __u_err_print_object (c:__UComp, k) effects(read,write,alloc)
@@ -5087,7 +5348,7 @@ fn __u_err_print_object (c:__UComp, k) effects(read,write,alloc)
   em = bytes_new 96
   bytes_push em "cannot print "
   __u_append_kind_name c em k
-  if (__u_is_struct_kind k) != 0; bytes_push em ": print its fields"
+  if (__u_is_struct_kind k) != 0; bytes_push em ": print its fields"; __u_push_hook_hint c em k "text"
   elif k >= 5000000; bytes_push em ": unwrap it with ? or match"
   elif (__u_is_aref_kind k) == 0; bytes_push em ": loop over it, or print its .len"
   end
@@ -5796,6 +6057,14 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         cur_s = dst; cur_k = fk; cur_sid = new_sid
         continue
       end
+      mfid = __u_method c (__u_eff_kind cur_k cur_sid) mp ml
+      if c.had_err != 0; return 0; end
+      if mfid >= 0
+        cur_s = __u_parse_fn_call_ex c end_pos mfid (c.tpos + 1) cur_s cur_k cur_sid
+        if c.had_err != 0; return 0; end
+        cur_k = c.last_expr_kind; cur_sid = c.last_str_id
+        continue
+      end
       if (__u_is_call_paren c (c.tpos + 2) end_pos) != 0
         mfid = __u_sym_get c c.fn_map mp ml -1
         if mfid >= 0
@@ -5832,8 +6101,13 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         __u_err c "field access on non-struct variable" 35
         return 0
       end
-      __u_err c "unknown struct field" 20
-      return 0
+      em = bytes_new 64
+      __u_append_kind_name c em cur_k
+      bytes_push em " has no field"
+      if c.dots != 0; bytes_push em " or function"; end
+      bytes_push em " named "
+      bytes_push em mp ml
+      return __u_err_bytes c em
     end
     if tk == 6
       if require_adj != 0 && (__u_tok_adj c c.tpos) == 0
@@ -5873,6 +6147,15 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
       idx_sid = c.last_str_id
       if c.had_err != 0; return 0; end
       c.tpos = close_br + 1
+      at_f = __u_hook c cur_k "at" 2
+      if at_f >= 0
+        vals = __u_vals cur_s cur_k cur_sid
+        vec_push vals idx_s; vec_push vals idx_k; vec_push vals idx_sid
+        cur_s = __u_call_hook c at_f vals 0
+        if c.had_err != 0; return 0; end
+        cur_k = c.last_expr_kind; cur_sid = c.last_str_id
+        continue
+      end
       if (__u_is_ptr_kind cur_k) != 0
         if (__u_is_nonnull_ptr_kind cur_k) == 0
           __u_err c "cannot dereference nullable ptr? T without non-null check" 57
@@ -5967,7 +6250,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         __u_emit c 37 dst cur_s idx_s
         cur_s = dst; cur_k = 17; cur_sid = -1
       else
-        if (__u_err_untyped_param c cur_s cur_k -1 base_p base_l) != 0; return 0; end
+        if (__u_err_untyped_param c cur_s cur_k -1 base_p base_l) != 0 || (__u_err_own_index c cur_k "at") != 0; return 0; end
         dst = __u_alloc_tmp c
         __u_emit c 37 dst cur_s idx_s
         cur_s = dst; cur_k = 0; cur_sid = -1
@@ -6849,7 +7132,10 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     end
     a = __u_parse_atom c end_pos
     ak = c.last_expr_kind
-    if c.had_err != 0 || (__u_err_object_op c pos (__u_eff_kind ak c.last_str_id) 0) != 0; return 0; end
+    if c.had_err != 0; return 0; end
+    neg = __u_hook c ak "neg" 3
+    if neg >= 0; return __u_call_hook c neg (__u_vals a ak -1) 0; end
+    if (__u_err_object_op c pos (__u_eff_kind ak c.last_str_id) 0) != 0; return 0; end
     c.last_str_id = -1
     dst = __u_alloc_tmp c
     if ak == 17
@@ -9575,11 +9861,24 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
           args[arity - 1] = __u_fit_text c args[arity - 1] ak_fb[arity - 1] pa_sid[arity - 1] vek_fb
           ak_fb[arity - 1] = c.last_expr_kind
         end
+        cmp_f = if orig_bid == 19 && (__u_is_object_kind vek_fb) != 0 then (__u_cmp_fn c vek_fb) else -1 end
+        if cmp_f >= 0
+          sort_f = __u_sorter c vek_fb cmp_f
+          __u_emit c 28 0 args[0] 0
+          dst = __u_alloc_tmp c
+          __u_emit c 29 dst sort_f 1
+          c.last_expr_kind = 0; c.last_str_id = -1
+          return dst
+        end
         if orig_bid == 19 && (__u_is_object_kind vek_fb) != 0
           em = bytes_new 96
-          bytes_push em "vec_sort orders numbers, not "
+          bytes_push em "vec_sort cannot order "
           __u_append_kind_name c em vek_fb
-          bytes_push em ": for text, use the keys of a map and map_sort"
+          if (__u_is_struct_kind vek_fb) != 0
+            bytes_push em ": write fn "
+            __u_append_kind_name c em vek_fb
+            bytes_push em ".cmp (self, b)"
+          end
           __u_err_bytes c em
           return 0
         end
@@ -10105,9 +10404,15 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     end
     if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_kind c (pos + 2)) == 1
       em = bytes_new 64
-      bytes_push em "unknown protocol '"
-      bytes_push em np nl
-      bytes_push em "'"
+      if (__u_sym_has c c.struct_map np nl) != 0
+        bytes_push em np nl
+        bytes_push em " has no function named "
+        bytes_push em (__u_tok_ptr c (pos + 2)) (__u_tok_len c (pos + 2))
+      else
+        bytes_push em "unknown protocol '"
+        bytes_push em np nl
+        bytes_push em "'"
+      end
       __u_err_bytes c em
       return 0
     end
@@ -10234,6 +10539,11 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
     rhs_k = c.last_expr_kind
     if c.had_err != 0
       return 0
+    end
+    if c.dots != 0
+      own = __u_try_op_hook c op lhs lhs_ek lhs_sid rhs (__u_eff_kind rhs_k c.last_str_id) c.last_str_id
+      if c.had_err != 0; return 0; end
+      if own >= 0; lhs = own; continue; end
     end
     if (__u_is_payload_enum_kind c lhs_k) != 0 || (__u_is_payload_enum_kind c rhs_k) != 0
       __u_err c "cannot apply binary operator to payload enum; use match to inspect" 66
@@ -13074,6 +13384,13 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_err_tok c "unexpected trailing tokens in field assign" 42 c.tpos
           return 0
         end
+        if asgn_cop != 0 && c.dots != 0 && (__u_is_struct_kind fk) != 0
+          was = __u_alloc_tmp c
+          __u_emit c 43 was base_s foff
+          own = __u_try_op_hook c asgn_cop was fk -1 rhs rhs_k c.last_str_id
+          if c.had_err != 0; return 0; end
+          if own >= 0; rhs = own; rhs_k = __u_eff_kind c.last_expr_kind c.last_str_id; asgn_cop = 0; end
+        end
         if asgn_cop != 0 && (__u_err_object_op c asgn_pos fk rhs_k) != 0; return 0; end
         if asgn_cop == 0 && (__u_kinds_compat c fk rhs_k) == 0
           em = bytes_new 128
@@ -13202,6 +13519,16 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             __u_err_tok c "unexpected trailing tokens in index assign" 42 c.tpos
             return 0
           end
+          put_f = __u_hook c base_k "put" 3
+          if put_f >= 0
+            if asgn_cop != 0; return __u_err c "write it as a[i] = a[i] + x" 27; end
+            vals = __u_vals base_s base_k -1
+            vec_push vals idx_s; vec_push vals idx_k; vec_push vals idx_sid
+            vec_push vals rhs; vec_push vals rhs_k; vec_push vals c.last_str_id
+            __u_call_hook c put_f vals 0
+            return 0
+          end
+          if (__u_err_own_index c base_k "put") != 0; return 0; end
           if asgn_cop != 0
             old_ek = if (__u_is_map_kind base_k) != 0 then (__u_map_val_kind c base_k) elif (__u_is_vec_kind base_k) != 0 then (__u_vec_elem_kind c base_k) else 0 end
             if (__u_err_object_op c asgn_pos old_ek (__u_eff_kind rhs_k c.last_str_id)) != 0; return 0; end
@@ -13463,6 +13790,17 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     inferred_k = c.last_expr_kind
     lslot = map_get_i64 c.loc_map lp ll -1
     rid = __u_reg_local_get c lp ll
+    if cop != 0 && lslot >= 0 && c.dots != 0
+      was_k = map_get_i64 c.loc_kind lp ll 0
+      own = __u_try_op_hook c cop lslot was_k -1 rhs (__u_eff_kind inferred_k c.last_str_id) c.last_str_id
+      if c.had_err != 0; return 0; end
+      if own >= 0
+        if c.last_expr_kind != was_k; __u_err_assign c was_k c.last_expr_kind; return 0; end
+        __u_emit c 2 lslot own 0
+        c.last_slot = lslot
+        return 0
+      end
+    end
     if cop != 0 && (__u_err_object_op c 1 (if lslot < 0 then 0 else (map_get_i64 c.loc_kind lp ll 0) end) (__u_eff_kind inferred_k c.last_str_id)) != 0; return 0; end
     if lslot < 0 && rid >= 0
       reg_k = __u_eff_kind inferred_k c.last_str_id
@@ -14179,6 +14517,11 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_err c "unexpected tokens in for .. in header" 37
         return 0
       end
+      own = if c.fiber_fid >= 0 then -1 else (__u_hook c c.last_expr_kind "each" 4) end
+      if own >= 0
+        src_s = __u_call_hook c own (__u_vals src_s c.last_expr_kind -1) 1
+        if c.had_err != 0; return 0; end
+      end
       if c.fiber_fid >= 0; return __u_open_fiber_loop c 1 (if is_cp_idx != 0 then 3 else -1 end); end
       src_k = c.last_expr_kind
       src_sid = c.last_str_id
@@ -14209,6 +14552,13 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         n_s = __u_alloc_tmp c
         __u_emit c 28 0 src_s 0
         __u_emit c 45 n_s 71 1
+      elif (__u_is_struct_kind src_k) != 0
+        em = bytes_new 96
+        bytes_push em "cannot loop over "
+        __u_append_kind_name c em src_k
+        bytes_push em ": loop over one of its fields"
+        __u_push_hook_hint c em src_k "each"
+        return __u_err_bytes c em
       else
         __u_err c "for .. in expects a string, bytes, vec, map, or range (over an array: for i in 0..n)" 84
         return 0
@@ -14727,6 +15077,11 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_err_tok c "unexpected trailing tokens after 'print' (separate statements with ';')" 71 c.tpos
       return 0
     end
+    own = __u_hook c c.last_expr_kind "text" 4
+    if own >= 0
+      vs = __u_call_hook c own (__u_vals vs c.last_expr_kind -1) 0
+      if c.had_err != 0; return 0; end
+    end
     vk = c.last_expr_kind
     vsid = __u_text_sid c vs vk c.last_str_id
     if vk != 1 && vsid == -1 && (__u_err_print_object c vk) != 0; return 0; end
@@ -15017,6 +15372,8 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
   fpc_v:vec = c.fn_param_consume
   frk:vec = c.fn_ret_kind
   fpo[fid] = fpk.len
+  self_k = __u_reg_type_fn c fid
+  if c.had_err != 0; return 0; end
   texts = 0
   rp = __u_find_matching c 2 c.tcnt 3 4
   if rp < 0
@@ -15062,6 +15419,8 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
       if c.had_err != 0; return 0; end
       rng = __u_param_range c ts ti pk
       if c.had_err != 0; return 0; end
+    elif self_k != 0 && fpk.len == fpo[fid] && (__u_tok_eq c (ti - 1) "self" 4) != 0
+      pk = self_k
     else
       p_cons |= 2
     end
@@ -16960,6 +17319,7 @@ fn __u_src_scan_rt_flags (p, l) effects(read)
   if ((__u_src_has_ident p l "print" 5) != 0 || (__u_src_has_ident p l "println" 7) != 0 || (__u_src_has_ident p l "fmt" 3) != 0 || (__u_src_has_ident p l "assert_eq" 9) != 0 || (__u_src_has_ident p l "assert_ne" 9) != 0) && ((__u_src_has_float_lit p l) != 0 || (mem_find p l "f64" 3) >= 0 || (mem_find p l "f32" 3) >= 0)
     flags = flags | 64
   end
+  if (__u_src_has_ident p l "vec_sort" 8) != 0 && (__u_src_has_ident p l "__u_rt_sort" 11) == 0; flags = flags | 128; end
   return flags
 
 fn __u_src_uses_ident (p, l, np, nl) effects(read)
@@ -16990,6 +17350,35 @@ fn __u_src_uses_ident (p, l, np, nl) effects(read)
     if pos < l && (__u_is_alnum (_p_u8[pos])) != 0; continue; end
     return 1
   end
+  return 0
+
+// A merge sort that keeps equal elements in order. It works on copies, so nothing that the order
+// function does to the vec can harm it.
+fn __u_append_sort_rt (out:bytes) effects(read,write,alloc)
+  bytes_push out "fn __u_rt_cmp (a, b) effects(pure)\n  a - b\n"
+  bytes_push out "fn __u_rt_cmp_str (a:str, b:str) effects(read)\n  mem_cmp a b\n"
+  bytes_push out "fn __u_rt_cmp_bytes (a:bytes, b:bytes) effects(read)\n  mem_cmp a b\n"
+  bytes_push out "fn __u_rt_sort (v:vec) effects(read,write,alloc)\n"
+  bytes_push out "  n = v.len\n  if n < 2; return 0; end\n"
+  bytes_push out "  from = vec_new n; to = vec_new n\n"
+  bytes_push out "  for i in 0..n; vec_push from v[i]; vec_push to 0; end\n"
+  bytes_push out "  a = from.ptr; b = to.ptr\n"
+  // runs of 8 by insertion
+  bytes_push out "  lo = 0\n  while lo < n\n    hi = min (lo + 8) n\n"
+  bytes_push out "    for i in (lo + 1)..hi\n      x = a[i]; j = i\n"
+  bytes_push out "      while j > lo && (__u_rt_cmp a[j - 1] x) > 0; a[j] = a[j - 1]; j -= 1; end\n"
+  bytes_push out "      a[j] = x\n    end\n    lo = hi\n  end\n"
+  // merge runs of w
+  bytes_push out "  w = 8\n  while w < n\n    lo = 0\n    while lo < n\n"
+  bytes_push out "      mid = min (lo + w) n; hi = min (mid + w) n\n      i = lo; j = mid; k = lo\n"
+  bytes_push out "      if mid < hi && (__u_rt_cmp a[mid - 1] a[mid]) > 0\n"
+  bytes_push out "        while i < mid && j < hi\n"
+  bytes_push out "          if (__u_rt_cmp a[i] a[j]) <= 0; b[k] = a[i]; i += 1; else; b[k] = a[j]; j += 1; end\n"
+  bytes_push out "          k += 1\n        end\n      end\n"
+  bytes_push out "      while i < mid; b[k] = a[i]; i += 1; k += 1; end\n"
+  bytes_push out "      while j < hi; b[k] = a[j]; j += 1; k += 1; end\n"
+  bytes_push out "      lo = hi\n    end\n    t = a; a = b; b = t\n    w *= 2\n  end\n"
+  bytes_push out "  if v.len == n; for i in 0..n; v[i] = a[i]; end; end\n  0\n"
   return 0
 
 fn __u_append_f64_fmt_rt (out:bytes) effects(read,write,alloc)
@@ -19332,13 +19721,15 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   need_re = if (rt_flags & 2) == 0 && (rt_flags & 4) != 0 then 1 else 0 end
   need_z = if (rt_flags & 8) == 0 && (rt_flags & 16) != 0 then 1 else 0 end
   need_f64 = if (rt_flags & 32) == 0 && (rt_flags & 64) != 0 then 1 else 0 end
-  if need_re != 0 || need_z != 0 || need_f64 != 0
+  need_sort = rt_flags & 128
+  if need_re != 0 || need_z != 0 || need_f64 != 0 || need_sort != 0
     aug_src = bytes_new (src_l + 40960)
     if src_p != 0 && src_l > 0; bytes_push aug_src src_p src_l; end
     bytes_push_u8 aug_src 10
     if need_re != 0; __u_append_re_rt aug_src; end
     if need_z != 0; __u_append_z_rt aug_src; end
     if need_f64 != 0; __u_append_f64_fmt_rt aug_src; end
+    if need_sort != 0; __u_append_sort_rt aug_src; end
     src_p = bytes_as_ptr aug_src
     src_l = aug_src.len
   end
@@ -19439,6 +19830,9 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.fn_fiber = vec_new 8
   c.fiber_defer = vec_new 8
   c.tx_fns = vec_new 8
+  c.type_fns = map_new
+  c.dots = 0
+  c.sorters = vec_new 4
   c.fiber_step = -1
   c.fiber_fid = -1
   c.cf_fj_pc = vec_new 16
@@ -21141,6 +21535,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       poff_p2 = fpo_1b[cur_fn]
       for pi_p2 in 0..ar
         pk_p2 = fpk_1b[poff_p2 + pi_p2]
+        if pi_p2 == 0 && c.dots != 0 && pk_p2 != 0 && (map_get_i64 c.loc_map "self" 4 -1) == 0; map_set_i64 c.loc_kind "self" 4 (if pk_p2 == 19 && c.in_fiber != 0 then 20 else pk_p2 end); end
         if pk_p2 != 0; __u_set_note c pi_p2 1; end
         if pk_p2 == 19 && c.in_fiber != 0; ar_len += 1; __u_set_slot_len c pi_p2 (ar_len - 1); end
         if (__u_is_narrow_int_kind pk_p2) != 0
@@ -21347,6 +21742,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
 
   __u_check_effects c
   __u_check_tx_guards c observed
+  __u_build_sorters c
   __u_lower_fibers c
   c.tx_status = observed
   return c
