@@ -62,6 +62,8 @@ After starting the game, call `web_photo()` to render the same instant at 3840 Ã
 
 The first photo and the first software 4K frame each allocate a separate pixel buffer. Reacquire the typed array from the current Wasm memory buffer after any of those calls.
 
+For Studio on Apple silicon, [build the native QuickTime capture](../../bench/showcases/README.md#native-movie-sources). It writes a 4K60 source movie directly from the native Ultra executable.
+
 To export ten seconds of the demo without instruments, build the Wasm file above and pipe all 600 frames to an encoder.
 
 ```sh

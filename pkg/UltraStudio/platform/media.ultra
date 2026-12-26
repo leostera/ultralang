@@ -71,8 +71,21 @@ fn _media_count (m:StudioMedia, asset) effects(io,trap)
   if !(flags&1) || (flags&28) || range[5]; return 0; end
   return _media_intervals value scale
 
-// The generator retains its own asset. Neither the decoded CGImage nor
-// any temporary Cocoa objects survive an individual request.
+// A generator retains its asset and owns its own requested-time storage.
+fn _media_generator (m:StudioMedia, asset) effects(io)
+  p = m.host.platform
+  cls = ffi_call(p.fn_get_class, "AVAssetImageGenerator")
+  ref = ffi_call(p.fn_msg_send, cls, p.sel_alloc)
+  m.generator = ffi_call(p.fn_msg_send, ref, (ffi_call(p.fn_reg_sel, "initWithAsset:")), asset)
+  if !m.generator; return 0; end
+  ffi_call(p.fn_msg_send, m.generator, (ffi_call(p.fn_reg_sel, "setAppliesPreferredTrackTransform:")), 1)
+  _media_time_call m (ffi_call(p.fn_reg_sel, "setRequestedTimeToleranceBefore:")) 0 0
+  _media_time_call m (ffi_call(p.fn_reg_sel, "setRequestedTimeToleranceAfter:")) 0 0
+  m.copy_image = ffi_call(p.fn_reg_sel, "copyCGImageAtTime:actualTime:error:")
+  m.blend = dl_sym p.h_cg "CGContextSetBlendMode"
+  if !m.blend || !p.fn_cg_ctx_draw_img || !p.fn_cg_img_w || !p.fn_cg_img_h || !p.fn_cg_img_release; return 0; end
+  return 1
+
 fn _media_init (m:StudioMedia, path:str) effects(io,trap)
   p = m.host.platform
   text = ui_macos_nsstring p path path.len
@@ -85,16 +98,7 @@ fn _media_init (m:StudioMedia, path:str) effects(io,trap)
   if !asset; return 0; end
   m.frames = _media_count m asset
   if !m.frames; return 0; end
-  cls = ffi_call(p.fn_get_class, "AVAssetImageGenerator")
-  ref = ffi_call(p.fn_msg_send, cls, p.sel_alloc)
-  m.generator = ffi_call(p.fn_msg_send, ref, (ffi_call(p.fn_reg_sel, "initWithAsset:")), asset)
-  if !m.generator; return 0; end
-  ffi_call(p.fn_msg_send, m.generator, (ffi_call(p.fn_reg_sel, "setAppliesPreferredTrackTransform:")), 1)
-  _media_time_call m (ffi_call(p.fn_reg_sel, "setRequestedTimeToleranceBefore:")) 0 0
-  _media_time_call m (ffi_call(p.fn_reg_sel, "setRequestedTimeToleranceAfter:")) 0 0
-  m.copy_image = ffi_call(p.fn_reg_sel, "copyCGImageAtTime:actualTime:error:")
-  m.blend = dl_sym p.h_cg "CGContextSetBlendMode"
-  if !m.blend || !p.fn_cg_ctx_draw_img || !p.fn_cg_img_w || !p.fn_cg_img_h || !p.fn_cg_img_release; return 0; end
+  if !(_media_generator m asset); return 0; end
   // Verify a frame can be read before accepting a source into the timeline.
   first = _media_time_call m m.copy_image 0 1
   if !first; return 0; end
@@ -159,6 +163,15 @@ fn media_frame (m:StudioMedia, frame) effects(io)
   p = h.platform
   pool = ffi_call(p.fn_pool_push)
   image = _media_time_call m m.copy_image frame 1
+  ffi_call(p.fn_pool_pop, pool)
+  return media_present m image
+
+// Consume a retained CGImage on the editor thread. Only this thread writes
+// the CGContext or uses the platform scratch arrays.
+fn media_present (m:StudioMedia, image) effects(io)
+  h = m.host
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
   ok = 0
   if image
     sw = ffi_call(p.fn_cg_img_w, image)
@@ -218,3 +231,104 @@ test studio_media_reject_missing_clip
     assert_eq (studio_close h) 1
   end
 end
+
+// UHD export can ask AVFoundation for several exact source times while
+// the editor composites the current frame. A decoder has its own CMTime,
+// image generator and Cocoa pool. It never draws into the shared surface.
+const MEDIA_LOOKAHEAD = 3
+
+struct MediaRequest
+  media: StudioMedia
+  frame: i64
+  image: i64
+  worker: i64
+end
+
+struct MovieReader
+  slots: vec
+  next: i64
+  expected: i64
+  limit: i64
+end
+
+fn _decode_image (r:MediaRequest) effects(io)
+  m = r.media
+  p = m.host.platform
+  pool = ffi_call(p.fn_pool_push)
+  r.image = _media_time_call m m.copy_image r.frame 1
+  ffi_call(p.fn_pool_pop, pool)
+  return 0
+
+fn _request_image (r:MediaRequest, frame) effects(io,state)
+  r.frame = frame
+  r.worker = thread_spawn _decode_image r
+  if !r.worker; _decode_image r; end
+  return 1
+
+fn _take_image (r:MediaRequest) effects(io)
+  if r.worker; thread_join r.worker; r.worker = 0; end
+  image = r.image
+  r.image = 0
+  return image
+
+fn reader_close (q:MovieReader) effects(io)
+  if q == 0 || q.slots == 0; return 0; end
+  for i in 0..q.slots.len
+    r:MediaRequest = q.slots[i]
+    image = _take_image r
+    p = r.media.host.platform
+    if image; ffi_call(p.fn_cg_img_release, image); end
+    // The original generator belongs to the CutView. Extra generators
+    // borrow its framework handle, which stays open until all joins finish.
+    if i; ffi_call(p.fn_msg_send, r.media.generator, p.sel_release); end
+  end
+  q.slots = 0
+  q.next = 0
+  return 1
+
+fn _reader_start (q:MovieReader, m:StudioMedia, frame, limit) effects(io,state)
+  p = m.host.platform
+  q.slots = vec_new MEDIA_LOOKAHEAD
+  q.expected = frame
+  q.limit = limit
+  pool = ffi_call(p.fn_pool_push)
+  asset = ffi_call(p.fn_msg_send, m.generator, (ffi_call(p.fn_reg_sel, "asset")))
+  for i in 0..(min MEDIA_LOOKAHEAD (limit-frame))
+    r = alloc MediaRequest
+    r.media = m
+    if i
+      if !asset; break; end
+      other = alloc StudioMedia
+      other.host = m.host
+      other.time = alloc StudioMediaTime
+      if !(_media_generator other asset)
+        if other.generator; ffi_call(p.fn_msg_send, other.generator, p.sel_release); end
+        break
+      end
+      r.media = other
+    end
+    vec_push q.slots r
+    _request_image r (frame+i)
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return 1
+
+fn reader_frame (q:MovieReader, m:StudioMedia, frame, limit) effects(io,state)
+  if m == 0 || frame < 0 || frame >= limit || limit > m.frames; return 0; end
+  if q == 0; return media_frame m frame; end
+  if q.slots != 0 && (q.expected != frame || q.limit != limit); reader_close q; end
+  if q.slots == 0; _reader_start q m frame limit; end
+  r:MediaRequest = q.slots[q.next]
+  image = _take_image r
+  next = frame+q.slots.len
+  if next < limit; _request_image r next; end
+  q.next += 1
+  if q.next == q.slots.len; q.next = 0; end
+  q.expected += 1
+  if !image
+    // If a concurrent decoder ran out of resources, retry the exact
+    // same time on the original generator after draining the rest.
+    reader_close q
+    return media_frame m frame
+  end
+  return media_present m image

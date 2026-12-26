@@ -1,0 +1,208 @@
+use ./lib
+use ../viewport
+
+// A scene lends a Metal target to each worker. A film copies its composite
+// into a private buffer. The producer joins a worker before reusing its slot.
+// File offsets and sample order are owned exclusively by the producer.
+const MOVIE_BUFFERS = 4
+
+struct MovieFrame
+  movie: StudioMovie
+  buffer: i64
+  copy: bytes
+  pixels: ptr u32
+  worker: i64
+  encoder_result: i64
+  pending: i64
+end
+
+struct MovieQueue
+  view: StudioViewport
+  slots: vec
+  next: i64
+  ready: i64
+end
+
+fn _encode_frame (slot:MovieFrame) effects(io)
+  slot.encoder_result = movie_encode_jpeg slot.movie slot.pixels
+  return 0
+
+// If memory is tight, fewer buffers lower concurrency without losing a frame.
+// The first slot borrows the viewport color buffer, including on cancellation.
+fn movie_queue (v:StudioViewport, m:StudioMovie) -> MovieQueue effects(io)
+  if m == 0 || !m.active || m.jpeg == 0 || !m.jpeg.framework; return 0; end
+  area = m.width*m.height
+  if v != 0 && !(viewport_reserve v area); return 0; end
+  q = alloc MovieQueue
+  q.view = v
+  q.slots = vec_new MOVIE_BUFFERS
+  count = if v == 0 then 3 else MOVIE_BUFFERS end
+  for i in 0..count
+    f = alloc MovieFrame
+    f.movie = m
+    if v == 0
+      // The compositor reuses a CGContext. Copy its pixels before
+      // drawing the next frame so each encoder sees a stable image.
+      f.copy = bytes_new (area*4)
+      vec_push q.slots f
+      continue
+    end
+    f.buffer = if !i then v.buffers[1] else metal_buffer_new v.ctx (area*4) end
+    if !f.buffer; break; end
+    f.pixels = ptr_cast(u32,metal_buffer_ptr v.ctx f.buffer)
+    if f.pixels == 0
+      if i; metal_release v.ctx f.buffer; end
+      break
+    end
+    vec_push q.slots f
+  end
+  if !q.slots.len; return 0; end
+  return q
+
+fn _movie_collect (f:MovieFrame, write_frame) effects(io)
+  if !f.pending; return 1; end
+  ok = 1
+  if f.worker
+    ok = (thread_join f.worker) == 0
+    f.worker = 0
+  end
+  jpeg = f.encoder_result
+  if write_frame && ok; ok = movie_append_jpeg f.movie jpeg; end
+  if jpeg
+    p = f.movie.host.platform
+    ffi_call(p.fn_msg_send, jpeg, p.sel_release)
+    f.encoder_result = 0
+  end
+  f.pending = 0
+  return ok
+
+fn movie_queue_begin (q:MovieQueue) effects(io)
+  if q == 0 || q.ready || !q.slots.len; return 0; end
+  f:MovieFrame = q.slots[q.next]
+  if !(_movie_collect f 1); return 0; end
+  v = q.view
+  if v != 0
+    v.buffers[1] = f.buffer
+    v.pixels = f.pixels
+  end
+  q.ready = 1
+  return 1
+
+fn movie_queue_submit (q:MovieQueue) effects(io,state)
+  if q == 0 || !q.ready; return 0; end
+  f:MovieFrame = q.slots[q.next]
+  m = f.movie
+  v = q.view
+  if v == 0
+    h = m.host
+    if h.disposed || h.fb.width != m.width || h.fb.height != m.height; return 0; end
+    bytes_clear f.copy
+    bytes_push f.copy (ptr_cast(u8,h.pixels)) (m.width*m.height*4)
+    f.pixels = ptr_cast(u32, bytes_as_ptr f.copy)
+  else
+    if f.pixels != v.pixels || v.width != m.width || v.height != m.height; return 0; end
+  end
+  q.ready = 0
+  f.pending = 1
+  f.worker = thread_spawn _encode_frame f
+  if !f.worker; _encode_frame f; end
+  q.next += 1
+  if q.next == q.slots.len; q.next = 0; end
+  return 1
+
+// Drain in presentation order, including a partially filled ring. Never
+// release a pixel buffer or the shared codec until its worker has stopped.
+fn movie_queue_end (q:MovieQueue, publish) effects(io,trap)
+  if q == 0 || !q.slots.len; return 0; end
+  v = q.view
+  ok = publish && !q.ready
+  for n in 0..q.slots.len
+    i = (q.next+n)%q.slots.len
+    f:MovieFrame = q.slots[i]
+    if !(_movie_collect f ok); ok = 0; end
+    if v == 0; bytes_free f.copy
+    elif i; metal_release v.ctx f.buffer
+    end
+  end
+  first:MovieFrame = q.slots[0]
+  if v != 0
+    v.buffers[1] = first.buffer
+    v.pixels = first.pixels
+    v.width = 0
+    v.height = 0
+  end
+  vec_clear q.slots
+  q.ready = 0
+  q.view = 0
+  return ok
+
+test movie_queue_owns_pixels_until_join
+  assert_eq (movie_queue 0 0) 0
+  if ui_macos_available
+    h = studio_host 64 64 1
+    assert_ne h 0
+    m = alloc StudioMovie
+    m.host = h
+    m.width = 64
+    m.height = 64
+    m.active = 1
+    assert (movie_encoder_open m)
+    q = movie_queue 0 m
+    assert_ne q 0
+    assert_eq (movie_queue_submit q) 0
+    for i in 0..q.slots.len
+      assert (movie_queue_begin q)
+      assert_eq (movie_queue_begin q) 0
+      h.pixels[0] = 0xff000000+i
+      assert (movie_queue_submit q)
+    end
+    h.pixels[0] = 0
+    for i in 0..q.slots.len
+      f:MovieFrame = q.slots[i]
+      assert_eq f.pixels[0] (0xff000000+i)
+      assert_eq f.pending 1
+    end
+    first:MovieFrame = q.slots[0]
+    assert_eq (movie_queue_end q 0) 0
+    assert_eq first.pending 0
+    assert_eq first.worker 0
+    assert_eq first.encoder_result 0
+    assert_eq (movie_queue_end q 1) 0
+    assert_eq (movie_queue_begin q) 0
+    movie_encoder_close m
+    studio_close h
+  end
+end
+
+test movie_queue_restores_metal_target_on_cancel
+  v = viewport_create
+  if v != 0
+    h = studio_host 128 72 1
+    m = alloc StudioMovie
+    m.host = h
+    m.width = 128
+    m.height = 72
+    m.active = 1
+    assert (movie_encoder_open m)
+    assert (viewport_reserve v (128*72))
+    before = v.buffers[1]
+    pixels = v.pixels
+    d = document_create
+    document_atlas d
+    q = movie_queue v m
+    assert_ne q 0
+    for i in 0..(min 2 q.slots.len)
+      assert (movie_queue_begin q)
+      assert (viewport_render v d 128 72 -340 230 490)
+      assert (movie_queue_submit q)
+    end
+    assert_eq (movie_queue_end q 0) 0
+    assert_eq v.buffers[1] before
+    assert (v.pixels == pixels)
+    assert_eq v.width 0
+    assert (viewport_render v d 128 72 -340 230 490)
+    movie_encoder_close m
+    viewport_close v
+    studio_close h
+  end
+end

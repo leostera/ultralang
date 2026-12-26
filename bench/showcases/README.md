@@ -34,6 +34,22 @@ The table measures the simulation and Canvas submission. It excludes startup, de
 
 UltraAfterlight samples the first two seconds in idle mode and scrubs through multiple shots in drag mode. UltraPutt shows the aiming preview while the pointer is held. The separate [playthrough tests](../../sites/ultra.leostera.dev/src/graphics/tests/arcade.mjs) exercise release, impact, finishing and restart. Run `node bench/showcases/check-layers.mjs` to verify the library dependency graph.
 
+## Native movie sources
+
+On Apple silicon, compile either flight directly into an executable that writes a 3840 × 2160 Photo JPEG QuickTime movie. Both drivers use UltraStudio's native writer. The `web_*` functions are ordinary Ultra functions compiled for arm64. They render on the CPU, so these are offline source captures. The browser benchmark and Studio's Metal scenes use separate renderers.
+
+From the repository root, set `WORK` as described under Reproduce, then run
+
+```sh
+out=$(mktemp -d "$WORK/language/film.XXXXXX")
+for scene in rift afterlight; do
+  "$WORK/uc" build --native --strip --deny-legacy-ptrs --lib-dir lib "bench/showcases/native/$scene.ultra" -o "$out/$scene"
+  "$WORK/native" "$out/$scene" "$out/$scene.mov"
+done
+```
+
+Each movie has 600 frames at 60 fps. Import it in UltraStudio with ⌘I. Use the timeline's 4K setting to preserve the source resolution. The film timeline samples 30 times per second.
+
 ## Live 4K
 
 Run from the repository root with Playwright and a hardware-accelerated Chromium. For the interaction test, serve `sites/ultra.leostera.dev` on port 8764 or supply its URL in `ORIGIN`.

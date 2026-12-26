@@ -12,6 +12,8 @@ The renderer reconstructs positions from reciprocal depth and transforms them ba
 
 ## Capture all 600 frames at 4K
 
+For Studio on Apple silicon, [build the native QuickTime capture](../../bench/showcases/README.md#native-movie-sources). It writes a 4K60 source movie directly from the native Ultra executable.
+
 From the repository root, choose fresh output paths and stream the Ultra framebuffer to a video encoder.
 
 ```sh

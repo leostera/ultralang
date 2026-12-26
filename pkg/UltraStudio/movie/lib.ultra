@@ -1,6 +1,70 @@
 use ../platform
 use ./atoms
 
+// A movie shares one immutable ImageIO configuration across frames. The
+// encoder borrows the platform handles from the host until finish or cancel.
+struct StudioJpeg
+  framework: i64
+  wrap: i64
+  drop: i64
+  image: i64
+  create: i64
+  add: i64
+  finalize: i64
+  data_class: i64
+  data: i64
+  bytes_sel: i64
+  length_sel: i64
+  format: i64
+  options: i64
+end
+
+fn movie_encoder_close (m:StudioMovie) effects(io)
+  if m == 0; return 0; end
+  j = m.jpeg
+  if j == 0 || !j.framework; return 0; end
+  p = m.host.platform
+  if j.format; ffi_call(p.fn_msg_send, j.format, p.sel_release); end
+  if j.options; ffi_call(p.fn_msg_send, j.options, p.sel_release); end
+  dl_close j.framework
+  j.framework = 0
+  return 1
+
+fn movie_encoder_open (m:StudioMovie) effects(io)
+  if m == 0 || !m.active || m.host == 0 || m.host.disposed || m.jpeg != 0; return 0; end
+  p = m.host.platform
+  j = alloc StudioJpeg
+  m.jpeg = j
+  j.framework = dl_open "/System/Library/Frameworks/ImageIO.framework/ImageIO"
+  if !j.framework; return 0; end
+  j.wrap = dl_sym p.h_cg "CGDataProviderCreateWithData"
+  j.drop = dl_sym p.h_cg "CGDataProviderRelease"
+  j.image = dl_sym p.h_cg "CGImageCreate"
+  j.create = dl_sym j.framework "CGImageDestinationCreateWithData"
+  j.add = dl_sym j.framework "CGImageDestinationAddImage"
+  j.finalize = dl_sym j.framework "CGImageDestinationFinalize"
+  key:ptr? i64 = ptr_cast(i64, dl_sym j.framework "kCGImageDestinationLossyCompressionQuality")
+  if !j.wrap || !j.drop || !j.image || !j.create || !j.add || !j.finalize; return 0; end
+  if key == 0; return 0; end
+  if !key[0] || !p.fn_cf_release || !p.fn_cg_img_release; return 0; end
+  j.data_class = ffi_call(p.fn_get_class, "NSMutableData")
+  j.data = ffi_call(p.fn_reg_sel, "data")
+  j.bytes_sel = ffi_call(p.fn_reg_sel, "bytes")
+  j.length_sel = ffi_call(p.fn_reg_sel, "length")
+  pool = ffi_call(p.fn_pool_push)
+  format = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, "public.jpeg")
+  j.format = ffi_call(p.fn_msg_send, format, p.sel_retain)
+  decimal = ffi_call(p.fn_get_class, "NSDecimalNumber")
+  quality = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, "0.94")
+  factor = ffi_call(p.fn_msg_send, decimal, (ffi_call(p.fn_reg_sel, "decimalNumberWithString:")), quality)
+  if factor
+    dict = ffi_call(p.fn_reg_sel, "dictionaryWithObject:forKey:")
+    options = ffi_call(p.fn_msg_send, m.host.core.cls_nsdict, dict, factor, key[0])
+    j.options = ffi_call(p.fn_msg_send, options, p.sel_retain)
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return j.data_class && j.data && j.bytes_sel && j.length_sel && j.format && j.options
+
 // A movie borrows the StudioHost until completion. Submit tightly packed,
 // opaque RGBA8 in display order. A failed frame cancels export.
 // A sibling staging file keeps the chosen destination intact until finish.
@@ -16,6 +80,7 @@ struct StudioMovie
   header: i64
   total: i64
   active: i64
+  jpeg: StudioJpeg
 end
 
 fn movie_start (h:StudioHost, path:str, width, height) -> StudioMovie effects(io)
@@ -48,65 +113,74 @@ fn movie_start_rate (h:StudioHost, path:str, width, height, fps) -> StudioMovie 
   m.total = m.header
   m.chunk = bytes_new 8
   m.active = 1
+  if !(movie_encoder_open m); movie_cancel m; return 0; end
   return m
 
 fn movie_cancel (m:StudioMovie) effects(io)
   if m == 0 || !m.active; return 0; end
   m.active = 0
+  movie_encoder_close m
   return (path_remove m.stage) == 0
 
 fn _movie_frame (m:StudioMovie, data, length) effects(io)
-  // stco uses unsigned 32-bit offsets. Reserve space for the final index.
-  if !data || length <= 0 || length > MOVIE_LIMIT-m.total-8-1024-8*(m.sizes.len+1); return 0; end
-  movie_data_header m.chunk length
+  if !data || m.sizes.len >= MOVIE_FRAME_LIMIT; return 0; end
+  if !(movie_data_header m.chunk length); return 0; end
   if file_append m.stage m.chunk; return 0; end
   if file_append m.stage data length; return 0; end
   vec_push m.sizes length
   m.total += 8+length
   return 1
 
-fn _movie_encode (m:StudioMovie, image) effects(io)
+fn _jpeg_image (m:StudioMovie, image) effects(io)
   p = m.host.platform
-  cls = ffi_call(p.fn_get_class, "NSBitmapImageRep")
-  rep = ffi_call(p.fn_msg_send, cls, p.sel_alloc)
-  rep = ffi_call(p.fn_msg_send, rep, (ffi_call(p.fn_reg_sel, "initWithCGImage:")), image)
-  if !rep; return 0; end
-  decimal = ffi_call(p.fn_get_class, "NSDecimalNumber")
-  quality = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, "0.94")
-  factor = ffi_call(p.fn_msg_send, decimal, (ffi_call(p.fn_reg_sel, "decimalNumberWithString:")), quality)
-  key = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, "NSImageCompressionFactor")
-  dict = ffi_call(p.fn_reg_sel, "dictionaryWithObject:forKey:")
-  options = ffi_call(p.fn_msg_send, m.host.core.cls_nsdict, dict, factor, key)
-  encode = ffi_call(p.fn_reg_sel, "representationUsingType:properties:")
-  jpeg = ffi_call(p.fn_msg_send, rep, encode, 3, options)
-  ok = 0
-  if jpeg
-    data = ffi_call(p.fn_msg_send, jpeg, (ffi_call(p.fn_reg_sel, "bytes")))
-    length = ffi_call(p.fn_msg_send, jpeg, (ffi_call(p.fn_reg_sel, "length")))
-    ok = _movie_frame m data length
-  end
-  ffi_call(p.fn_msg_send, rep, p.sel_release)
-  return ok
+  j = m.jpeg
+  jpeg = ffi_call(p.fn_msg_send, j.data_class, j.data)
+  if !jpeg; return 0; end
+  dst = ffi_call(j.create, jpeg, j.format, 1, 0)
+  if !dst; return 0; end
+  ffi_call(j.add, dst, image, j.options)
+  ok = ffi_call(j.finalize, dst) & 255
+  ffi_call(p.fn_cf_release, dst)
+  if !ok; return 0; end
+  return ffi_call(p.fn_msg_send, jpeg, p.sel_retain)
 
-fn movie_push (m:StudioMovie, pixels:ptr u32) effects(io)
-  if m == 0 || !m.active; return 0; end
-  if m.host.disposed || pixels == 0
-    movie_cancel m
-    return 0
-  end
+// Synchronous. Borrow tightly packed RGBA8 just until this call returns.
+// The caller owns the retained NSData and releases it after writing it.
+// Each worker has its own pool, provider and destination. No worker touches
+// the file, the chunk table or another worker's pixels.
+fn movie_encode_jpeg (m:StudioMovie, pixels:ptr u32) effects(io)
+  if m == 0 || !m.active || m.jpeg == 0 || !m.jpeg.framework || m.host.disposed || pixels == 0; return 0; end
   p = m.host.platform
+  j = m.jpeg
   pool = ffi_call(p.fn_pool_push)
-  ctx = ffi_call(p.fn_cg_bmp_create, pixels, m.width, m.height, 8, 4*m.width, p.cg_colorspace, 0x4001)
-  ok = 0
-  if ctx
-    image = ffi_call(p.fn_cg_bmp_image, ctx)
+  result = 0
+  data = ffi_call(j.wrap, 0, pixels, 4*m.width*m.height, 0)
+  if data
+    image = ffi_call(j.image, m.width, m.height, 8, 32, 4*m.width, p.cg_colorspace, 0x4001, data, 0, 0, 0)
     if image
-      ok = _movie_encode m image
+      result = _jpeg_image m image
       ffi_call(p.fn_cg_img_release, image)
     end
-    ffi_call(p.fn_cg_ctx_release, ctx)
+    ffi_call(j.drop, data)
   end
   ffi_call(p.fn_pool_pop, pool)
+  return result
+
+// Only the writer may append, in display order. It owns cancellation.
+fn movie_append_jpeg (m:StudioMovie, jpeg) effects(io)
+  if m == 0 || !m.active || m.jpeg == 0 || !m.jpeg.framework || m.host.disposed || !jpeg; return 0; end
+  p = m.host.platform
+  data = ffi_call(p.fn_msg_send, jpeg, m.jpeg.bytes_sel)
+  length = ffi_call(p.fn_msg_send, jpeg, m.jpeg.length_sel)
+  return _movie_frame m data length
+
+fn movie_push (m:StudioMovie, pixels:ptr u32) effects(io)
+  jpeg = movie_encode_jpeg m pixels
+  ok = movie_append_jpeg m jpeg
+  if jpeg
+    p = m.host.platform
+    ffi_call(p.fn_msg_send, jpeg, p.sel_release)
+  end
   if !ok; movie_cancel m; end
   return ok
 
@@ -121,7 +195,7 @@ fn _movie_commit (m:StudioMovie, audio, pcm:ptr u8, length) effects(io)
     if pcm == 0 || length <= 0 || length != (movie_pcm_bytes m.sizes.len); return 0; end
     idx = movie_index_audio m.width m.height m.sizes m.header m.total
     if idx == 0; return 0; end
-    movie_data_header m.chunk length
+    if !(movie_data_header m.chunk length); return 0; end
     if file_append m.stage m.chunk; return 0; end
     if file_append m.stage pcm length; return 0; end
     end_at += 8+length
@@ -133,6 +207,7 @@ fn _movie_commit (m:StudioMovie, audio, pcm:ptr u8, length) effects(io)
   if (path_stat m.stage) != end_at+idx.len; return 0; end
   if path_rename m.stage m.path; return 0; end
   m.active = 0
+  movie_encoder_close m
   return 1
 
 fn _movie_finish (m:StudioMovie, audio, pcm:ptr u8, length) effects(io)

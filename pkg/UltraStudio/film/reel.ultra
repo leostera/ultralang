@@ -1,7 +1,7 @@
 use ui/text/field
 use ./composite
 use ./panel
-use ../movie
+use ../movie/queue
 use ../platform/media
 use ../platform/sound
 use UltraEngine/audio/mix
@@ -11,6 +11,7 @@ struct CutView
   mask: StudioHost
   media: StudioMedia
   source: str
+  stream: MovieReader
 end
 
 struct EditSession
@@ -46,15 +47,22 @@ fn film_relative (path:str, leaf:str) -> str effects(alloc)
 
 fn cut_release (v:CutView) effects(io)
   if v == 0; return 0; end
+  reader_close v.stream
   if v.media != 0; media_close v.media; v.media = 0; end
   studio_close v.frame
   studio_close v.mask
   return 1
 
+// Keep the 1080p title coordinates at 4K. CoreText and the media
+// decoder draw directly into the double-density backing store.
 fn cut_surface (scale) -> CutView effects(io)
+  if scale != 1 && scale != 2 && scale != 4; return 0; end
+  backing = if scale == 4 then 2 else 1 end
+  width = 960*(min 2 scale)
+  height = 540*(min 2 scale)
   v = alloc CutView
-  v.frame = studio_host (960*scale) (540*scale) 1
-  v.mask = studio_host (960*scale) (540*scale) 1
+  v.frame = studio_host width height backing
+  v.mask = studio_host width height backing
   v.media = 0
   v.source = ""
   if v.frame == 0 || v.mask == 0
@@ -63,7 +71,7 @@ fn cut_surface (scale) -> CutView effects(io)
   end
   return v
 
-fn cut_sample (e:EditSession, v:CutView, at) effects(io,trap)
+fn cut_sample (e:EditSession, v:CutView, at) effects(io,state,trap)
   f = e.cut.film
   h = v.frame
   c = film_get f (film_find f FILM_VIDEO at)
@@ -71,11 +79,12 @@ fn cut_sample (e:EditSession, v:CutView, at) effects(io,trap)
     cut_background h c at
   else
     if v.media == 0 || v.source != c.value
+      reader_close v.stream
       if v.media != 0; media_close v.media; end
       v.media = media_open h (film_relative e.path c.value)
       v.source = c.value
     end
-    if v.media == 0 || c.frames+c.trim > v.media.frames || !(media_frame v.media (at-c.start+c.trim))
+    if v.media == 0 || c.frames+c.trim > v.media.frames || !(reader_frame v.stream v.media (at-c.start+c.trim) (c.trim+c.frames))
       e.cut.message = "Missing media or frame outside the source clip."
       return 0
     end
@@ -122,6 +131,7 @@ fn cut_open (s:Workspace, path:str, f:Film) -> EditSession effects(io,trap)
   c.film = f
   c.sources = vec_new 256
   c.captions = 1
+  c.uhd = 0
   c.selected = if f.count then 0 else -1 end
   c.message = "Space to play     Left and right to step     Shift for ten frames"
   total = 0
@@ -189,14 +199,19 @@ fn _cut_progress (c:Cut, frame) effects(io,trap)
   end
   return 1
 
-fn cut_still (e:EditSession, target:str) effects(io,trap)
-  v = cut_surface 2
+fn _cut_output (c:Cut) -> CutView effects(io)
+  v = cut_surface (if c.uhd then 4 else 2 end)
+  if v == 0; c.message = "Cannot allocate the export buffers."; end
+  return v
+
+fn cut_still (e:EditSession, target:str) effects(io,state,trap)
+  v = _cut_output e.cut
   if v == 0; return 0; end
   ok = (cut_sample e v e.cut.frame) && (studio_png v.frame target)
   cut_release v
   return ok
 
-fn cut_render (e:EditSession, target:str) effects(io,trap)
+fn cut_render (e:EditSession, target:str) effects(io,state,trap)
   c = e.cut
   if !target.len || target == e.path; return 0; end
   for i in 0..c.film.count
@@ -208,15 +223,18 @@ fn cut_render (e:EditSession, target:str) effects(io,trap)
   end
   cut_stop e
   if !(cut_mix e) || e.mix.clipped; return 0; end
-  v = cut_surface 2
+  v = _cut_output c
   if v == 0; return 0; end
-  m = movie_start v.frame target 1920 1080
-  ok = m != 0
+  m = movie_start v.frame target v.frame.fb.width v.frame.fb.height
+  if c.uhd; v.stream = alloc MovieReader; end
+  q = movie_queue 0 m
+  ok = q != 0
   c.message = "Rendering movie. Escape cancels."
   for frame in 0..c.film.frames
     if !ok; break; end
-    ok = (_cut_progress c frame) && (cut_sample e v frame) && (movie_push m v.frame.pixels)
+    ok = (_cut_progress c frame) && (cut_sample e v frame) && (movie_queue_begin q) && (movie_queue_submit q)
   end
+  ok = movie_queue_end q ok
   if ok
     ok = movie_finish_audio m (ptr_cast(u8,e.mix.samples)) e.mix.length
   elif m != 0
@@ -224,7 +242,52 @@ fn cut_render (e:EditSession, target:str) effects(io,trap)
   end
   c.progress = 0
   cut_release v
-  if ok; c.message = "Exported 1080p movie with stereo sound."
+  if ok
+    c.message = if c.uhd then "Exported 4K movie with stereo sound." else "Exported 1080p movie with stereo sound." end
   elif c.message == "Rendering movie. Escape cancels."; c.message = "Could not write the movie."
   end
   return ok
+
+test film_uhd_export_composites_at_physical_resolution
+  if ui_macos_available
+    c = alloc Cut
+    hd = _cut_output c
+    assert_ne hd 0
+    assert_eq hd.frame.fb.width 1920
+    assert_eq hd.frame.fb.height 1080
+    cut_release hd
+    c.uhd = 1
+    v = _cut_output c
+    assert_ne v 0
+    h = v.frame
+    assert_eq h.fb.width 3840
+    assert_eq h.fb.height 2160
+    assert_eq h.stride 3840
+    assert_eq v.mask.stride h.stride
+    assert_eq v.mask.fb.height h.fb.height
+    data = bytes_new 128
+    bytes_push data "UltraFilm 1\n90\n4K\n1 0 90 0 0 0 500 #black\n2 0 90 0 0 0 760 128 1 16777215 ULTRA\n"
+    f = film_read data
+    assert_ne f 0
+    studio_rect h 0 0 h.width h.height 0xffffff
+    assert (cut_grade h (film_get f 0) 0)
+    assert_eq h.pixels[0] 0xff7f7f7f
+    assert_eq h.pixels[3840*2160-1] 0xff7f7f7f
+    // A maximum-size title in the lower half needs both the full 256px
+    // glyph and the correct physical row stride for the particle mask.
+    title = film_get f 1
+    for style in 1..5
+      title.style = style
+      studio_rect h 0 0 h.width h.height 0
+      assert (cut_overlay h v.mask title 45)
+      lit = 0
+      for y in 1520..1900
+        for x in 1200..2640
+          if h.pixels[y*h.stride+x]&0xffffff; lit += 1; end
+        end
+      end
+      assert (lit > 1000)
+    end
+    cut_release v
+  end
+end
