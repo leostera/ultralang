@@ -4,7 +4,7 @@
 
 Move left and right to steer the boat, then hold to accelerate. Watch the wake bend behind each turn as the sun catches the wave crests.
 
-The sea is a projected plane. A lookup table of wave slopes controls water color, and the projected sun breaks up across the waves. Foam follows a history of the boat’s position. These are visual approximations for a live scene, with no fluid solver running beneath the surface.
+The sea is a projected plane. A lookup table of wave slopes controls water color, and the projected sun breaks up across the waves. A chase camera pulls back as the boat accelerates. The hull and the foamy wake use the same projection as the water. These are visual approximations for a live scene, with no fluid solver running beneath the surface.
 
 ## Run locally
 
@@ -18,9 +18,9 @@ ultra build examples/ultraocean --target wasm --strip -o ultraocean.wasm
 
 | Ticks | Native and Wasm checksum |
 | ---: | ---: |
-| 0 | 1712755567 |
-| 60 | 1992570918 |
-| 120 | 544717656 |
+| 0 | 378940527 |
+| 60 | 1373240202 |
+| 120 | 472051879 |
 
 ## How it works
 
@@ -30,7 +30,7 @@ Three overlapping silhouettes create a hazy coastline beneath a procedural sunri
 
 ### Record the boat’s path
 
-A circular buffer keeps the last 256 horizontal positions for the wake.
+Two circular buffers store the last 256 lateral positions and distances traveled. Interpolating the boat’s position at each depth lets the wake keep its shape through changes of speed.
 
 ### Cross the waves
 
@@ -38,7 +38,7 @@ Projecting each row onto the sea plane lets different wave directions interfere 
 
 ### Bank into a turn
 
-The boat’s lateral motion tips the mast and rails while the hull moves up and down.
+Steering builds lateral momentum and tips the mast and rails. The swell under the stern lifts the hull. Prop wash joins the boat to the older wake.
 
 ## Host interface
 
