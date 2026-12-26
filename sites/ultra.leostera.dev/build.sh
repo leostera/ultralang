@@ -185,6 +185,7 @@ cp "$MODEL_ZIP/ultramodel.zip" "$MODEL_OUT/"
 "$ULTRAC" test --native --deny-legacy-ptrs "$REPO_ROOT/examples/ashfall/main.ultra" --lib-dir "$LIB_DIR"
 cp "$REPO_ROOT/examples/ashfall/main.ultra" "$SITE_DIR/examples/ashfall/main.ultra"
 "$ULTRAC" build --native --deny-legacy-ptrs "$SITE_DIR/src/examples_gen.ultra" -o "$EXAMPLES_GEN_BIN" --lib-dir "$LIB_DIR"
+mkdir -p "$SITE_DIR/examples/ultravesper" "$SITE_DIR/examples/ashfall-classic"
 "$EXAMPLES_GEN_BIN" "$SITE_DIR/examples"
 
 for slug in "${labs[@]}"; do
@@ -224,6 +225,17 @@ done
 bash "$SITE_DIR/build-tools.sh" --ultrac "$ULTRAC" --lib-dir "$LIB_DIR"
 "$ULTRAC" build --native --target wasm --deny-legacy-ptrs examples/ashfall/main.ultra --lib-dir "$WASM_LIB" -o "$SCRATCH/ashfall.wasm"
 cp "$SCRATCH/ashfall.wasm" "$WASM_DIR/examples/"
+ARENA_EXPORTS=arena_web_start,arena_web_step,arena_web_tick,arena_web_resize,arena_web_result,arena_web_status,arena_web_status_len,arena_web_plan
+for scene in fps rpg; do
+  name=ultravesper
+  if [[ "$scene" == rpg ]]; then name=ashfall-3d; fi
+  "$ULTRAC" build --native --target wasm --strip --deny-legacy-ptrs --lib-dir "$LIB_DIR" \
+    --wasm-exports "$ARENA_EXPORTS" "bench/showcases/native/$scene/web.ultra" -o "$SCRATCH/$name.wasm"
+  cp "$SCRATCH/$name.wasm" "$WASM_DIR/examples/"
+done
+# Shaders are committed like the native replay films. Check regeneration
+# when the optional offline shader compiler is present.
+if [[ -n "${SLANGC:-}" ]]; then ULTRAC="$ULTRAC" bash bench/showcases/native/build-web.sh --check; fi
 (cd "$SCRATCH" && "$ULTRAC" build --native --target wasm --deny-legacy-ptrs "ultraray/web.ultra" --lib-dir lib -o "$SCRATCH/ultraray.wasm")
 cp "$SCRATCH/ultraray.wasm" "$WASM_DIR/examples/"
 (cd "$MODEL_ZIP" && "$ULTRAC" build --native --target wasm --deny-legacy-ptrs "ultramodel/web.ultra" --lib-dir lib -o "$SCRATCH/ultramodel.wasm")
@@ -236,7 +248,12 @@ for runtime in bun node; do
       const fs = require("node:fs");
       const directory = process.argv[1] + "/../examples";
       const examples = fs.readdirSync(directory, {withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>"examples/"+d.name+".wasm");
-      if (examples.length !== 56) throw Error("Expected a module per example page");
+      // Preserve the original 2D game and its historical asset path.
+      const modules = examples.map(name => ({
+        "examples/ashfall.wasm":"examples/ashfall-3d.wasm",
+        "examples/ashfall-classic.wasm":"examples/ashfall.wasm"
+      })[name] || name);
+      if (examples.length !== 58 || new Set(modules).size !== examples.length) throw Error("Expected a module per example page");
       // Keep the browser boundary auditable. Standalone examples need no
       // host functions. CLI modules can only ask for the WASI calls we serve.
       const wasi = new Set([
@@ -255,7 +272,7 @@ for runtime in bun node; do
       for (const name of examples) {
         const page = site + "/" + name.slice(0, -5) + "/index.html";
         const html = fs.readFileSync(page, "utf8");
-        const label = html.match(/<h1>(Ultra[A-Z][a-zA-Z0-9]*)<\/h1>/)?.[1];
+        const label = html.match(/<h1>(Ultra[A-Z][a-zA-Z0-9]*(?: Classic)?)<\/h1>/)?.[1];
         const link = "href=\"/" + name.slice(0, -5) + "/\"><h3>" + label + "</h3>";
         if (!label || displayNames.has(label) || !directoryHtml.includes(link) || !html.includes("<title>" + label + " · ")) {
           throw Error("Missing, inconsistent or duplicate example name on " + page);
@@ -276,12 +293,23 @@ for runtime in bun node; do
           if (!fs.existsSync(site + path)) throw Error("Missing " + path + " on " + page);
         }
       }
-      for (const f of ["app.wasm", "checker.wasm", "ultrac_compiler.wasm", "examples/console.wasm", ...examples]) {
+      for (const f of ["app.wasm", "checker.wasm", "ultrac_compiler.wasm", "examples/console.wasm", ...modules]) {
         const bytes = fs.readFileSync(process.argv[1] + "/" + f);
         if (!WebAssembly.validate(bytes)) { console.error("INVALID WASM:", f); process.exit(1); }
         if (f.startsWith("examples/")) {
           const module = new WebAssembly.Module(bytes);
           const imports = WebAssembly.Module.imports(module);
+          if (f === "examples/ultravesper.wasm" || f === "examples/ashfall-3d.wasm") {
+            if (imports.length) throw Error(f + " must run without host imports");
+            const exports = new Set(WebAssembly.Module.exports(module).map(entry=>entry.name));
+            for (const op of ["memory","arena_web_start","arena_web_step","arena_web_status","arena_web_status_len","arena_web_plan"]) {
+              if (!exports.has(op)) throw Error("Missing " + op + " for " + f);
+            }
+            const slug = f === "examples/ultravesper.wasm" ? "ultravesper" : "ashfall";
+            for (const asset of ["assets/arena.js","assets/arena-gpu.js","assets/arena.css","assets/arena/display.wgsl","assets/arena/"+slug+".wgsl","examples/"+slug+"/preview.jpg","examples/"+slug+"/replay.mp4"]) {
+              if (!fs.statSync(site+"/"+asset).size) throw Error("Empty asset " + asset);
+            }
+          }
           if (f === "examples/ultramodel.wasm") {
             if (imports.length) throw Error("UltraModel must run without host imports");
             const names = new Set(WebAssembly.Module.exports(module).map(entry=>entry.name));

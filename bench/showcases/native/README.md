@@ -9,6 +9,18 @@ On an Apple silicon Mac with Metal, play two short encounters or render their sc
 
 **R** restarts either encounter. **Escape** quits.
 
+## Play in a browser
+
+[UltraVesper](https://ultra.leostera.dev/examples/ultravesper/) and [UltraAshfall](https://ultra.leostera.dev/examples/ashfall/) run the same encounters at 3840 × 2160 on WebGPU. Select Play to take over from the replay. P pauses and F toggles fullscreen. A device without the necessary GPU support gets a labeled recording. The original [Ashfall Classic](https://ultra.leostera.dev/examples/ashfall-classic/) remains available separately.
+
+The site build compiles the two `web.ultra` entry points to Wasm. After changing a shader, set `ULTRAC`, `RUN_NATIVE` and `SLANGC` (Slang 2026.24.2), then run `bash bench/showcases/native/build-web.sh` from the repository root. Use a temporary directory writable by the native launcher. Pass `--check` to verify all three generated assets without modifying them. See [RFD 0053](../../../docs/rfds/RFD0053-browser-games.md).
+
+With the site served locally and a WebGPU-capable Chrome plus Playwright installed, run the following from the repository root. Omit `ARENA_STILLS` to skip PNG capture. Compare these with `--4k --frame` at ticks 118 and 242 for Vesper and 91 and 157 for Ashfall.
+
+```sh
+ORIGIN=http://127.0.0.1:8000 ARENA_STILLS="$project/browser" node bench/showcases/arena.mjs
+```
+
 ## Build
 
 Run from the repository root. Set `ULTRAC` and `RUN_NATIVE` to the absolute paths of the [verified compiler and execution launchers](../../../tools/ultraboot/ci/README.md). Set `TMPDIR` to their writable scratch directory. Use fresh output paths.

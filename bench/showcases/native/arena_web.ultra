@@ -1,0 +1,191 @@
+use ./arena
+
+// One session per Wasm instance. The browser owns scheduling and GPU
+// submission. Keep the same integer controls and parameter layout as the
+// native application, including a previous pose for motion blur.
+struct ArenaWeb
+  arena: Arena
+  params: ptr i32
+  replay: i64
+  valid: i64
+end
+
+reg browser_arena = 0
+
+fn arena_web_extent (width, height) effects(pure)
+  return width > 0 && height > 0 && width <= 3840 && height <= 2160
+
+fn arena_web_resize (width, height) effects(write,state)
+  s:ArenaWeb = reg_get browser_arena
+  if s == 0 || !(arena_web_extent width height); return 0; end
+  p = s.params
+  if p[0] == width && p[1] == height; return 1; end
+  p[0] = width
+  p[1] = height
+  p[504] = width
+  p[505] = height
+  p[506] = 0
+  p[508] = 1
+  p[509] = width >= 1280
+  s.valid = 0
+  return 1
+
+// Returns a stable byte offset to two consecutive 512-word i32 snapshots.
+// Reset puts the clock before tick zero. Step once before the first draw.
+fn arena_web_start (width, height, replay) -> ptr i32 effects(alloc,state)
+  if !(arena_web_extent width height) || (replay != 0 && replay != 1); return ptr_cast(i32,0); end
+  s:ArenaWeb = reg_get browser_arena
+  if s == 0
+    s = alloc ArenaWeb
+    s.arena = alloc Arena
+    s.arena.status = bytes_new 128
+    s.params = ptr_cast(i32,buf_alloc (METAL_SCENE_WORDS*8))
+    reg_set browser_arena s
+  end
+  a = s.arena
+  a.tick = 0
+  a.finished = 0
+  a.won = 0
+  a.walking = 0
+  bytes_clear a.status
+  if replay; bytes_push a.status "REPLAY"; end
+  s.replay = replay
+  for i in 0..(METAL_SCENE_WORDS*2)
+    s.params[i] = 0
+  end
+  arena_web_resize width height
+  return s.params
+
+fn arena_web_status () -> ptr u8 effects(read,state)
+  s:ArenaWeb = reg_get browser_arena
+  if s == 0; return ptr_cast(u8,0); end
+  return ptr_cast(u8,bytes_as_ptr s.arena.status)
+
+fn arena_web_status_len () effects(read,state)
+  s:ArenaWeb = reg_get browser_arena
+  if s == 0; return 0; end
+  return s.arena.status.len
+
+fn arena_web_result () effects(read,state)
+  s:ArenaWeb = reg_get browser_arena
+  if s == 0; return 0; end
+  if !s.arena.finished; return 1; end
+  return if s.arena.won then 2 else 3 end
+
+fn arena_web_tick () effects(read,state)
+  s:ArenaWeb = reg_get browser_arena
+  if s == 0; return -1; end
+  return s.arena.tick-1
+
+// Compact browser key masks. Pressed bits preserve a tap between ticks.
+fn _web_keys (keys) effects(pure)
+  mask = 0
+  if keys&1; mask |= 1 << UI_KEY_W; end
+  if keys&2; mask |= 1 << UI_KEY_A; end
+  if keys&4; mask |= 1 << UI_KEY_S; end
+  if keys&8; mask |= 1 << ARENA_KEY_D; end
+  if keys&16; mask |= 1 << UI_KEY_SPACE; end
+  if keys&32; mask |= 1 << UI_KEY_H; end
+  return mask
+
+fn arena_web_controls (s:ArenaWeb, held, pressed, mx, my, down, click) effects(write)
+  a = s.arena
+  a.held = _web_keys held
+  a.pressed = _web_keys pressed
+  a.mouse_x = max (-5000) (min 4999 mx)
+  a.mouse_y = max (-5000) (min 4999 my)
+  a.down = down != 0
+  a.click = click != 0
+  if s.replay && a.tick == COMBAT_TICKS; a.tick = 0; end
+  p = s.params
+  if s.valid
+    for i in 0..METAL_SCENE_WORDS
+      p[METAL_SCENE_WORDS+i] = p[i]
+    end
+  end
+  p[506] = combat_history s.valid p[2] a.tick
+  p[2] = a.tick
+
+fn arena_web_advance (s:ArenaWeb) effects(alloc,state)
+  a = s.arena
+  a.tick += 1
+  s.valid = 1
+  if a.finished
+    bytes_clear a.status
+    bytes_push a.status a.result
+  end
+  return arena_web_result
+
+test arena_web_controls_and_resize
+  p = arena_web_start 3840 2160 0
+  assert p != 0
+  assert_eq (arena_web_tick) (-1)
+  assert_eq (arena_web_start 0 2160 1) 0
+  assert_eq (arena_web_start 3840 2160 2) 0
+  assert_eq (arena_web_resize 3840 20000) 0
+  s:ArenaWeb = reg_get browser_arena
+  arena_web_controls s 9 48 6000 (-6000) 1 0
+  a = s.arena
+  assert_eq (arena_axis a UI_KEY_A ARENA_KEY_D) 1
+  assert_eq (arena_axis a UI_KEY_S UI_KEY_W) 1
+  assert (a.pressed & (1 << UI_KEY_SPACE))
+  assert (a.pressed & (1 << UI_KEY_H))
+  assert_eq a.mouse_x 4999
+  assert_eq a.mouse_y (-5000)
+  assert_eq a.down 1
+  assert_eq p[506] 0
+  assert_eq (arena_web_advance s) 1
+  assert arena_web_resize 3840 2160
+  arena_web_controls s 6 0 0 0 0 1
+  assert_eq (arena_axis a UI_KEY_A ARENA_KEY_D) (-1)
+  assert_eq (arena_axis a UI_KEY_S UI_KEY_W) (-1)
+  assert_eq a.pressed 0
+  assert_eq a.down 0
+  assert_eq a.click 1
+  assert_eq p[506] 1
+  assert_eq (arena_web_advance s) 1
+  assert arena_web_resize 1280 720
+  arena_web_controls s 0 0 0 0 0 0
+  assert_eq p[0] 1280
+  assert_eq p[1] 720
+  assert_eq p[504] 1280
+  assert_eq p[505] 720
+  assert_eq p[506] 0
+end
+
+// WebGPU storage buffers may be smaller than the full Metal scene
+// cache. Give each 16-byte half of a surface its own binding, with
+// separate slots for the two game-specific buffers.
+reg web_plan_words = 0
+
+fn arena_web_layout (width, height, first, second, clear, count) -> ptr i32 effects(alloc,state)
+  if !(arena_web_extent width height) || count < 1 || count > 6; return ptr_cast(i32,0); end
+  if !(reg_get web_plan_words); reg_set web_plan_words (buf_alloc (4*(8+5*6)+6*16)); end
+  p = ptr_cast(i32,reg_get web_plan_words)
+  pixels = width*height
+  p[0] = METAL_SCENE_WORDS*8
+  p[1] = pixels*8
+  p[2] = first
+  p[3] = second
+  p[4] = pixels*16
+  p[5] = pixels*16
+  p[6] = clear
+  p[7] = count
+  return p
+
+// XYZ workgroup counts are followed by Wasm byte offsets and lengths for
+// each UTF-8 entry point. The first pass runs once on resource creation.
+fn arena_web_pass (p:ptr i32, index, entry:str, x, y) effects(write)
+  if index < 0 || index >= p[7] || !entry.len || entry.len > 16; return 0; end
+  pos = 8+3*index
+  p[pos] = x
+  p[pos+1] = y
+  p[pos+2] = 1
+  name = 8+3*p[7]+2*index
+  label = (ptr_cast(u8,p))+4*(8+5*6)+index*16
+  for i in 0..entry.len
+    label[i] = entry[i]
+  end
+  p[name] = ptr_to_i64 label
+  p[name+1] = entry.len
+  return 1

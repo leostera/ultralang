@@ -11,7 +11,7 @@ assert(['http:', 'https:'].includes(site.protocol))
 const {chromium} = createRequire(import.meta.url)(PLAYWRIGHT_MODULE)
 const browser = await chromium.launch({executablePath: CHROME, headless: true})
 const selection = new Set(process.argv.slice(2))
-const legacyGames = new Set(['snake', 'galaga', 'asteroids', 'ashfall', 'doomlike'])
+const legacyGames = new Set(['snake', 'galaga', 'asteroids', 'ashfall-classic', 'doomlike'])
 const portrait = {width: 390, height: 844}
 const landscape = {width: 844, height: 390}
 const desktop = {width: 1280, height: 800}
@@ -68,6 +68,10 @@ async function checkExpanded(page, native) {
 }
 
 async function checkArrow(page) {
+  if (await page.locator('.ex-full[data-state="recording"]').count()) {
+    assert(await page.locator('.ex-full video[controls]').isVisible())
+    return
+  }
   // Listen after the player so this observes its handling of a trusted key.
   await page.evaluate(() => {
     window.arrowHandled = false
@@ -115,7 +119,11 @@ async function exercise(page, slug, topic, native) {
   await page.goto('/examples/' + slug + '/', {waitUntil: 'domcontentloaded'})
   const button = page.locator('#ex-live [data-full]')
   await button.waitFor()
-  await page.locator('#ex-live .ex-live-note').waitFor({state: 'hidden'})
+  if (slug === 'ultravesper' || slug === 'ashfall') {
+    await page.locator('.arena:is([data-state=replay],[data-state=recording])').waitFor()
+  } else {
+    await page.locator('#ex-live .ex-live-note').waitFor({state:'hidden'})
+  }
   assert.equal(await button.getAttribute('aria-keyshortcuts'), 'F')
   assert(await button.isEnabled())
 

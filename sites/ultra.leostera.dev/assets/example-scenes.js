@@ -530,7 +530,8 @@ if (previews && window.WebAssembly) {
   }
   function start(link) {
     stop();
-    if (reduce.matches || document.documentElement.dataset.motion === 'paused') return;
+    // The arena posters have their own WebGPU player, with a different Wasm API.
+    if (link.hasAttribute('data-arena') || reduce.matches || document.documentElement.dataset.motion === 'paused') return;
     active = link;
     pending = setTimeout(async () => {
       const controller = current = new AbortController();
