@@ -405,6 +405,8 @@ struct __UComp
   defer_cap_line: i64
   struct_is_linear: i64
   fn_param_consume: i64 // bit 0: consumed; bit 1: declared without a type
+  fn_param_rng: i64     // per parameter: where its range starts in rng_vals, or -1
+  rng_vals: i64         // lo and hi of each range
   lin_names: i64
   lin_name_off: i64
   lin_name_len: i64
@@ -6015,6 +6017,8 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       end
       args[ai] = __u_emit_narrow c args[ai] exp_k
     end
+    rng = if (poff + ai) < (vec_len c.fn_param_rng) then (vec_get c.fn_param_rng (poff + ai)) else -1 end
+    if rng >= 0 && a_ts[ai] >= 0 && (__u_check_const_range c fid ai a_ts[ai] a_te[ai] rng) == 0; return 0; end
   end
   for ai in 0..arity
     __u_emit c 28 ai args[ai] 0
@@ -13747,12 +13751,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     pjs_g = vec_new 4
     __u_compile_cond_jump_pol c 1 c.tcnt pjs_g 1
     if c.had_err != 0; return 0; end
-    z0 = __u_alloc_tmp c
-    __u_emit c 1 z0 0 0
-    if c.tx_status >= 0
-      __u_emit c 32 -1 z0 0
-    end
-    __u_emit c 30 z0 0 0
+    __u_emit_tx_fail c
     npj_g = vec_len pjs_g
     for pj_i in 0..npj_g; __u_patch_jmp c pjs_g[pj_i] (vec_len cv); end
     return 0
@@ -14270,6 +14269,82 @@ fn __u_parse_fn_hdr (c:__UComp, fill_locals) effects(read,write,alloc,trap)
   end
   return arity
 
+// The values that a parameter with the type in tokens s..e may have: an index into c.rng_vals, or -1.
+// Transactions also take `bool` as 0..1 and an enum as the range of its values, like the model checker.
+fn __u_param_range (c:__UComp, s, e, kind) effects(read,write,alloc,trap)
+  r = array i64 2
+  dots = 0
+  for ti in s..e
+    if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ".." 2) != 0; dots = 1; break; end
+  end
+  if dots != 0
+    c.tpos = s
+    if (__u_parse_bounds c e r) == 0; return -1; end
+    if c.tpos != e; __u_err_tok c "unexpected token after a parameter's range" 42 c.tpos; return -1; end
+  elif (__u_tok_eq c 0 "tx" 2) != 0 && e == s + 1 && (__u_tok_eq c s "bool" 4) != 0
+    r[1] = 1
+  elif (__u_tok_eq c 0 "tx" 2) != 0 && kind <= -1000
+    off:vec = c.enum_var_off; cnt:vec = c.enum_var_cnt; vals:vec = c.evar_vals
+    eid = -1000 - kind
+    if cnt[eid] == 0; return -1; end
+    r[0] = vals[off[eid]]; r[1] = r[0]
+    for vi in off[eid]..(off[eid] + cnt[eid])
+      r[0] = min r[0] vals[vi]; r[1] = max r[1] vals[vi]
+    end
+  else
+    return -1
+  end
+  out:vec = c.rng_vals
+  at = vec_len out
+  vec_push out r[0]; vec_push out r[1]
+  return at
+
+// 0 with an error when tokens s..e are a constant outside the range of parameter ai of fid.
+fn __u_check_const_range (c:__UComp, fid, ai, s, e, rng) effects(read,write,alloc)
+  v = array i64 1
+  if (__u_try_static_int_const c s e v) == 0; return 1; end
+  rv:vec = c.rng_vals
+  lo = rv[rng]; hi = rv[rng + 1]
+  if v[0] >= lo && v[0] <= hi; return 1; end
+  names:bytes = c.fn_names; off:vec = c.fn_name_off; len:vec = c.fn_name_len
+  name = bytes_new 32
+  bytes_push name ((bytes_as_ptr names) + off[fid]) len[fid]
+  got = v[0]; n = ai + 1
+  __u_err_bytes c (fmt "argument {n} of `{name}` is {got}, outside its range {lo}..{hi}")
+  return 0
+
+// Returns 0 from the transaction, like a failed guard, when an argument is outside its declared range.
+fn __u_emit_param_checks (c:__UComp, fid, ar) effects(read,write,alloc)
+  offs:vec = c.fn_param_off; rngs:vec = c.fn_param_rng; rv:vec = c.rng_vals; cv:vec = c.code
+  fails = vec_new 8
+  for pi in 0..ar
+    rng = rngs[offs[fid] + pi]
+    if rng < 0; continue; end
+    for side in 0..2
+      bound = rv[rng + side]
+      if bound == (if side == 0 then -9223372036854775807 - 1 else 9223372036854775807 end); continue; end
+      b_s = __u_alloc_tmp c
+      __u_emit c 1 b_s bound 0
+      ok_s = __u_alloc_tmp c
+      __u_emit c (if side == 0 then 13 else 11 end) ok_s pi b_s
+      vec_push fails (__u_emit c 27 ok_s 0 0)
+    end
+  end
+  n = vec_len fails
+  if n == 0; return 0; end
+  ok = __u_emit c 26 0 0 0
+  for i in 0..n; __u_patch_jmp c (vec_get fails i) (vec_len cv); end
+  __u_emit_tx_fail c
+  __u_patch_jmp c ok (vec_len cv)
+  return 0
+
+fn __u_emit_tx_fail (c:__UComp) effects(read,write,alloc)
+  z = __u_alloc_tmp c
+  __u_emit c 1 z 0 0
+  if c.tx_status >= 0; __u_emit c 32 -1 z 0; end
+  __u_emit c 30 z 0 0
+  return 0
+
 fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
   fpo:vec = c.fn_param_off
   fpk:vec = c.fn_param_kind
@@ -14295,7 +14370,7 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
       break
     end
     ti += 1
-    pk = 0
+    pk = 0; rng = -1
     if ti < rp && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ":" 1) != 0
       ti += 1
       ts = ti
@@ -14318,11 +14393,14 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
       end
       pk = __u_parse_type c ts ti
       if c.had_err != 0; return 0; end
+      rng = __u_param_range c ts ti pk
+      if c.had_err != 0; return 0; end
     else
       p_cons |= 2
     end
     vec_push fpk pk
     vec_push fpc_v p_cons
+    vec_push c.fn_param_rng rng
   end
   eff_i = __u_find_effects_tok c rp
   if rp + 1 < eff_i
@@ -19310,6 +19388,8 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.defer_cap_line = 0
   c.struct_is_linear = vec_new 16
   c.fn_param_consume = vec_new 64
+  c.fn_param_rng = vec_new 64
+  c.rng_vals = vec_new 16
   c.lin_names = bytes_new 128
   c.lin_name_off = vec_new 16
   c.lin_name_len = vec_new 16
@@ -20977,6 +21057,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
           __u_emit c 2 pi_p2 pn_s 0
         end
       end
+      if is_tx_fn != 0; __u_emit_param_checks c cur_fn ar; end
       if semi_p2 == ll; continue; end
       inline_seg_start = semi_p2 + 1
     end
