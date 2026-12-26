@@ -1,0 +1,238 @@
+// `ultra doc MODULE`: the public functions, types and constants of a module, with their comments.
+// `ultra doc` lists the packages. A leading `_` or an `export` line that omits a name makes it private.
+
+use compiler/loader
+use cli/flags
+
+// Where the line that starts at i ends.
+fn _doc_line_end (p: ptr u8, n, i) effects(read)
+  r = mem_find_u8 (p + i) (n - i) '\n'
+  return if r < 0 then n else i + r end
+
+// Where the declared name starts in the line p, l, or -1 when it declares nothing a caller can use.
+fn _doc_name (p: ptr u8, l) effects(read)
+  i = 0
+  if (uc_starts p l "kernel fn ") != 0; i = 10
+  elif (uc_starts p l "protocol ") != 0; i = 9
+  elif (uc_starts p l "struct C packed ") != 0; i = 16
+  elif (uc_starts p l "struct C ") != 0; i = 9
+  elif (uc_starts p l "struct ") != 0 || (uc_starts p l "effect ") != 0; i = 7
+  elif (uc_starts p l "struct(") != 0
+    i = (mem_find_u8 p l ')') + 2
+    if i < 2 || i >= l; return -1; end
+  elif (uc_starts p l "const ") != 0 || (uc_starts p l "fiber ") != 0; i = 6
+  elif (uc_starts p l "enum ") != 0; i = 5
+  elif (uc_starts p l "lut ") != 0; i = 4
+  elif (uc_starts p l "fn ") != 0 || (uc_starts p l "tx ") != 0; i = 3
+  else; return -1
+  end
+  return if p[i] == '_' then -1 else i end
+
+// Appends the comment lines from a to b, without rulers like `// ====`.
+fn _doc_push_comment (out:bytes, p: ptr u8, a, b) effects(read,write,alloc)
+  while a < b
+    e = _doc_line_end p b a
+    if e - a > 3 && (p[a + 3] != '=' || p[a + 4] != '=') && (p[a + 3] != '-' || p[a + 4] != '-')
+      bytes_push out (p + a) (e - a)
+      bytes_push_u8 out '\n'
+    end
+    a = e + 1
+  end
+  return 0
+
+// Appends the public declarations of the module text p, n to out, and to subs the modules that it
+// imports from its own directory.
+fn doc_module (p: ptr u8, n, out:bytes, subs:bytes) effects(read,write,alloc)
+  exports = bytes_new 64
+  pos = 0
+  while pos < n
+    e = _doc_line_end p n pos
+    if (uc_starts (p + pos) (e - pos) "export ") != 0; uc_parse_export_line (p + pos) (e - pos) exports; end
+    pos = e + 1
+  end
+  if exports.len > 0; bytes_push_u8 exports ' '; end
+  comment = -1
+  pos = 0
+  while pos < n
+    e = _doc_line_end p n pos
+    lp = ptr_cast(u8, p + pos)
+    ll = e - pos
+    if (uc_starts lp ll "//") != 0
+      if comment < 0; comment = pos; end
+      pos = e + 1
+      continue
+    end
+    if (uc_starts lp ll "use ./") != 0
+      bytes_push subs (lp + 6) (ll - 6)
+      bytes_push_u8 subs '\n'
+    end
+    i = _doc_name lp ll
+    if i >= 0 && exports.len > 0
+      ne = i
+      while ne < ll && (uc_is_ident_ch lp[ne]) != 0; ne += 1; end
+      key = bytes_new 64
+      bytes_push_u8 key ' '
+      bytes_push key (lp + i) (ne - i)
+      bytes_push_u8 key ' '
+      if (mem_find (bytes_as_ptr exports) exports.len (bytes_as_ptr key) key.len) < 0; i = -1; end
+    end
+    if i >= 0
+      if comment >= 0; _doc_push_comment out p comment pos; end
+      is_block = if (uc_starts lp ll "struct") != 0 || (uc_starts lp ll "enum ") != 0 || (uc_starts lp ll "protocol ") != 0 then 1 else 0 end
+      if is_block != 0 && (lp[ll - 1] == ')' || lp[ll - 1] == '}'); is_block = 0; end
+      if is_block != 0
+        while e < n && (uc_starts (p + e + 1) (n - e - 1) "end") == 0; e = _doc_line_end p n (e + 1); end
+        ll = e - pos
+      else
+        // The body of a function on one line is not part of its header.
+        fx = mem_find lp ll "effects(" 8
+        if fx >= 0; ll = fx + (mem_find_u8 (lp + fx) (ll - fx) ')') + 1; end
+      end
+      bytes_push out lp ll
+      bytes_push_u8 out '\n'
+    end
+    comment = -1
+    pos = e + 1
+  end
+  return 0
+
+// The names of one kind ('f' for files, 'd' for directories) in a typed listing, in alphabetical order.
+fn _doc_names (listing:bytes, kind) -> Vec<bytes> effects(read,write,alloc)
+  names = vec_new<bytes> 32
+  p = bytes_as_ptr listing
+  pos = 0
+  while pos < listing.len
+    e = _doc_line_end p listing.len pos
+    if p[pos] == kind
+      name = bytes_new 32
+      bytes_push name (p + pos + 2) (e - pos - 2)
+      i = names.len
+      vec_push names name
+      while i > 0
+        prev:bytes = vec_get names (i - 1)
+        if (mem_cmp (bytes_as_ptr prev) prev.len (bytes_as_ptr name) name.len) <= 0; break; end
+        vec_set names i prev
+        vec_set names (i - 1) name
+        i -= 1
+      end
+    end
+    pos = e + 1
+  end
+  return names
+
+// Appends one line for the directory rel of the library at root, `rel: module module`, and the lines of
+// the directories in it. A directory with a lib.ultra is a module too.
+fn _doc_package (out:bytes, root:bytes, rel:bytes) effects(read,write,alloc,io)
+  path = bytes_new 256
+  bytes_push path (bytes_as_ptr root) root.len
+  bytes_push_u8 path '/'
+  bytes_push path (bytes_as_ptr rel) rel.len
+  listing = dir_list_typed (bytes_as_ptr path) path.len
+  if listing == 0; return 0; end
+  files = _doc_names listing 'f'
+  shown = 0
+  for i in 0..files.len
+    name:bytes = vec_get files i
+    if name.len < 7 || (uc_ends_with_ultra (bytes_as_ptr name) name.len) == 0; continue; end
+    if shown == 0 && rel.len > 0; bytes_push out (bytes_as_ptr rel) rel.len; end
+    shown = max shown 1
+    if (str_eq (bytes_as_ptr name) name.len "lib.ultra" 9) == 0
+      if shown == 1 && rel.len > 0; bytes_push_u8 out ':'; end
+      bytes_push_u8 out ' '
+      bytes_push out (bytes_as_ptr name) (name.len - 6)
+      shown = 2
+    end
+  end
+  if shown > 0; bytes_push_u8 out '\n'; end
+  dirs = _doc_names listing 'd'
+  for i in 0..dirs.len
+    name:bytes = vec_get dirs i
+    sub = bytes_new 64
+    if rel.len > 0
+      bytes_push sub (bytes_as_ptr rel) rel.len
+      bytes_push_u8 sub '/'
+    end
+    bytes_push sub (bytes_as_ptr name) name.len
+    _doc_package out root sub
+  end
+  return 0
+
+fn _doc_fail (msg:bytes, status) effects(read,write,alloc,io,trap)
+  io_write 2 "ultra doc: "
+  bytes_push_u8 msg '\n'
+  io_write 2 (bytes_as_ptr msg) msg.len
+  exit status
+  return 0
+
+fn native_cli_doc () effects(read,write,alloc,io,trap)
+  spec = bytes_new 64
+  libraries = bytes_new 64
+  cache_dir = bytes_new 64
+  flags:CliCommonFlags = cli_common_flags_new
+  flags.lib_dir = libraries
+  flags.cache_dir = cache_dir
+  mask = (CLI_F_LIB_DIR) | (CLI_F_PKG) | (CLI_F_NO_DUP_PATHS) | (CLI_F_REJECT_DASH_VAL)
+  i = (uc_cli_arg_base) + 1
+  while i < arg_count
+    if (str_eq (arg_ptr i) (arg_len i) "--help" 6) != 0 || (str_eq (arg_ptr i) (arg_len i) "-h" 2) != 0
+      io_write 1 "usage: ultra doc [module] [--lib-dir <dir>]\n"
+      return 0
+    end
+    used = cli_parse_common_flag flags i mask
+    if used < 0; return _doc_fail flags.err_buf 2; end
+    if used > 0; i += used; continue; end
+    if spec.len != 0
+      msg = bytes_new 64
+      bytes_push msg "one module at a time" 20
+      return _doc_fail msg 2
+    end
+    bytes_push spec (arg_ptr i) (arg_len i)
+    i += 1
+  end
+  loader:UltracLoader = uc_loader_new (bytes_as_ptr libraries) libraries.len
+  uc_loader_set_pkg_opts loader (bytes_as_ptr cache_dir) cache_dir.len flags.offline flags.frozen flags.vendor
+  path = bytes_new 256
+  is_std = array i64 1
+  wanted = if spec.len == 0 then "std" else (bytes_as_ptr spec) end
+  if (uc_resolve_module loader "." 1 wanted (if spec.len == 0 then 3 else spec.len end) 0 path is_std) == 0
+    msg = bytes_new 96
+    bytes_push msg "no module `" 11
+    bytes_push msg (bytes_as_ptr spec) spec.len
+    bytes_push msg "` (`ultra doc` lists the library)" 33
+    return _doc_fail msg 1
+  end
+  if spec.len == 0
+    dir = bytes_new 256
+    root = bytes_new 256
+    uc_dirname (bytes_as_ptr path) path.len dir
+    uc_dirname (bytes_as_ptr dir) dir.len root
+    out = bytes_new 4096
+    _doc_package out root (bytes_new 1)
+    io_write 1 (bytes_as_ptr out) out.len
+    return 0
+  end
+  text = file_read (bytes_as_ptr path) path.len
+  if text == 0
+    msg = bytes_new 64
+    bytes_push msg "cannot read the module" 22
+    return _doc_fail msg 1
+  end
+  out = bytes_new 4096
+  subs = bytes_new 256
+  doc_module (bytes_as_ptr text) text.len out subs
+  if subs.len > 0
+    bytes_push out "modules:" 8
+    sp = bytes_as_ptr subs
+    pos = 0
+    while pos < subs.len
+      e = _doc_line_end sp subs.len pos
+      bytes_push_u8 out ' '
+      bytes_push out (bytes_as_ptr spec) spec.len
+      bytes_push_u8 out '/'
+      bytes_push out (sp + pos) (e - pos)
+      pos = e + 1
+    end
+    bytes_push_u8 out '\n'
+  end
+  io_write 1 (bytes_as_ptr out) out.len
+  return 0
