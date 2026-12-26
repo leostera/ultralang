@@ -8,40 +8,39 @@ Each ring restores 28 ticks of boost and earns 100 points, doubled for a centred
 
 ## Run or build
 
-From the UltraLang checkout, choose a fresh output path when rebuilding.
+From the UltraLang checkout, include both the standard library and engine packages. Choose a fresh output path when rebuilding.
 
 ```sh
+export ULTRA_LIB_PATH="$PWD/lib:$PWD/pkg"
 ultra check examples/ultrarift
 ultra test examples/ultrarift --verify-opt
 ultra run examples/ultrarift -- 120
 ultra build examples/ultrarift --target wasm --strip -o ultrarift.wasm
 ```
 
-The native command replays the demo and prints the final frame checksum. Supply an integer from 0 through 36,000 to change the run length. The demo checksum at 60 ticks is 670787135 and at the default 120 ticks it is 2003614533.
+The native command replays the demo and prints the final frame checksum. Supply an integer from 0 through 36,000 to change the run length. The demo checksum at 60 ticks is 1009753914 and at the default 120 ticks it is 299675459.
 
 ## Inside the game
 
-All flight physics, the procedural sky, geometry and rendering run in Ultra. [UltraEngine](../../lib/UltraEngine/) supplies the camera, near-plane clipping, software depth buffer, input queue and HUD. The flight advances at 60 Hz in centimetres, with a gate every 35.4 metres.
+All flight physics, the procedural sky, geometry and rendering run in Ultra. [UltraEngine](../../pkg/UltraEngine/) supplies the camera, near-plane clipping, software depth buffer, input queue and HUD. The flight advances at 60 Hz in centimetres, with a gate every 35.4 metres.
+
+### Fly through the skyline
+
+The course passes between floating basalt islands. Each island grows from rings of broken rock into a district of spires, suspended bridges and narrow lit windows. A fixed seed keeps every district in place as the camera moves. The 4K camera adds smaller towers, denser rock facets and more architectural detail to the same course.
 
 ### Light the scene
 
-A warm key light and cool sky light shade the metal, glass and stone. The engine calculates the light on each transformed surface, so banking changes the reflections on the canopy. A second pass uses the depth buffer to place scratches, darken creases and check whether a tower blocks the sun. Silhouette antialiasing smooths the edges, then wingtip vapour and turbine light feed the bloom filter before the instruments are drawn.
+The eclipsed sun casts warm light across the spires. A cool fill from the sky brings out the shadowed sides. A pass over the depth buffer reconstructs surface positions for weathered stone and metal. The glider’s panel seams use its own coordinate system so they follow the craft through a bank.
+
+For each point on a 161 × 91 grid, the renderer samples the depth buffer toward the sun. A tower in front of the sun interrupts the light. Interpolating between samples softens the shafts, and the valleys fill with mist. Antialiasing and bloom finish the picture before the instruments appear.
+
+### Read a gate
+
+Each active arch has 64 segments with stepped bands, rotating gear teeth and recessed lamps. The inner lip turns green after a hit and red after a miss. The exact point where your trajectory crosses the gate plane determines the result.
 
 ### Bank into a turn
 
-Velocity eases toward your input while the glider rolls into each turn.
-
-### Score a crossing
-
-The exact point where your trajectory crosses the gate plane determines a perfect hit, an ordinary pass, a miss or a collision with a pillar.
-
-### Build a luminous arch
-
-The active arch joins 64 angular sections. The inner lip glows, alternating facets catch the sky light, and recessed lamps mark the rim. Distant arches use fewer sections.
-
-### Tilt the wings
-
-Pitch and roll transform every local vertex before the engine draws the panel in world space.
+Velocity eases toward your input. The wings, turbine vanes and canopy roll together while the ailerons move with the turn. Boost stretches the glowing exhaust behind each turbine.
 
 ## Browser controls
 

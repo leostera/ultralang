@@ -1,0 +1,141 @@
+use ../platform
+use ./atoms
+
+// A movie borrows the StudioHost until completion. Submit tightly packed,
+// opaque RGBA8 in display order at 30 fps. A failed frame cancels export.
+// A sibling staging file keeps the chosen destination intact until finish.
+struct StudioMovie
+  host: StudioHost
+  path: bytes
+  stage: bytes
+  chunk: bytes
+  width: i64
+  height: i64
+  sizes: vec
+  header: i64
+  total: i64
+  active: i64
+end
+
+fn movie_start (h:StudioHost, path:str, width, height) -> StudioMovie effects(io)
+  if h == 0 || h.disposed || path == 0 || !path.len || path.len > 980; return 0; end
+  if width < 1 || height < 1 || width > 4096 || height > 4096; return 0; end
+  stage = bytes_new (path.len+32)
+  bytes_push stage path
+  bytes_push stage ".part-"
+  bytes_push_i64 stage (clock_ns)
+  header = movie_header
+  if file_write_new (bytes_as_ptr stage) stage.len (bytes_as_ptr header) header.len 384
+    return 0
+  end
+  m = alloc StudioMovie
+  m.path = bytes_new path.len
+  bytes_push m.path path
+  m.stage = stage
+  m.host = h
+  m.width = width
+  m.height = height
+  m.sizes = vec_new 240
+  m.header = header.len
+  m.total = m.header
+  m.chunk = bytes_new 8
+  m.active = 1
+  return m
+
+fn movie_cancel (m:StudioMovie) effects(io)
+  if m == 0 || !m.active; return 0; end
+  m.active = 0
+  return (path_remove m.stage) == 0
+
+fn _movie_frame (m:StudioMovie, data, length) effects(io)
+  // stco uses unsigned 32-bit offsets. Reserve space for the final index.
+  if !data || length <= 0 || length > MOVIE_LIMIT-m.total-8-1024-8*(m.sizes.len+1); return 0; end
+  movie_data_header m.chunk length
+  if file_append m.stage m.chunk; return 0; end
+  if file_append m.stage data length; return 0; end
+  vec_push m.sizes length
+  m.total += 8+length
+  return 1
+
+fn _movie_encode (m:StudioMovie, image) effects(io)
+  p = m.host.platform
+  cls = ffi_call(p.fn_get_class, "NSBitmapImageRep")
+  rep = ffi_call(p.fn_msg_send, cls, p.sel_alloc)
+  rep = ffi_call(p.fn_msg_send, rep, (ffi_call(p.fn_reg_sel, "initWithCGImage:")), image)
+  if !rep; return 0; end
+  decimal = ffi_call(p.fn_get_class, "NSDecimalNumber")
+  quality = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, "0.94")
+  factor = ffi_call(p.fn_msg_send, decimal, (ffi_call(p.fn_reg_sel, "decimalNumberWithString:")), quality)
+  key = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, "NSImageCompressionFactor")
+  dict = ffi_call(p.fn_reg_sel, "dictionaryWithObject:forKey:")
+  options = ffi_call(p.fn_msg_send, m.host.core.cls_nsdict, dict, factor, key)
+  encode = ffi_call(p.fn_reg_sel, "representationUsingType:properties:")
+  jpeg = ffi_call(p.fn_msg_send, rep, encode, 3, options)
+  ok = 0
+  if jpeg
+    data = ffi_call(p.fn_msg_send, jpeg, (ffi_call(p.fn_reg_sel, "bytes")))
+    length = ffi_call(p.fn_msg_send, jpeg, (ffi_call(p.fn_reg_sel, "length")))
+    ok = _movie_frame m data length
+  end
+  ffi_call(p.fn_msg_send, rep, p.sel_release)
+  return ok
+
+fn movie_push (m:StudioMovie, pixels:ptr u32) effects(io)
+  if m == 0 || !m.active; return 0; end
+  if m.host.disposed || pixels == 0
+    movie_cancel m
+    return 0
+  end
+  p = m.host.platform
+  pool = ffi_call(p.fn_pool_push)
+  ctx = ffi_call(p.fn_cg_bmp_create, pixels, m.width, m.height, 8, 4*m.width, p.cg_colorspace, 0x4001)
+  ok = 0
+  if ctx
+    image = ffi_call(p.fn_cg_bmp_image, ctx)
+    if image
+      ok = _movie_encode m image
+      ffi_call(p.fn_cg_img_release, image)
+    end
+    ffi_call(p.fn_cg_ctx_release, ctx)
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  if !ok; movie_cancel m; end
+  return ok
+
+fn _movie_commit (m:StudioMovie, audio, pcm:ptr u8, length) effects(io)
+  if !m.sizes.len || (path_stat m.stage) != m.total; return 0; end
+  end_at = m.total
+  idx:bytes = 0
+  if audio
+    // Require an exact number of complete stereo frames. The PCM is
+    // already little-endian in the caller's buffer and can stream as bytes.
+    if pcm == 0 || length <= 0 || length != (movie_pcm_bytes m.sizes.len); return 0; end
+    idx = movie_index_audio m.width m.height m.sizes m.header m.total
+    if idx == 0; return 0; end
+    movie_data_header m.chunk length
+    if file_append m.stage m.chunk; return 0; end
+    if file_append m.stage pcm length; return 0; end
+    end_at += 8+length
+  else
+    idx = movie_index m.width m.height m.sizes m.header
+  end
+  if file_append m.stage idx; return 0; end
+  if (path_stat m.stage) != end_at+idx.len; return 0; end
+  if path_rename m.stage m.path; return 0; end
+  m.active = 0
+  return 1
+
+fn _movie_finish (m:StudioMovie, audio, pcm:ptr u8, length) effects(io)
+  if m == 0 || !m.active; return 0; end
+  ok = _movie_commit m audio pcm length
+  if !ok; movie_cancel m; end
+  return ok
+
+fn movie_finish (m:StudioMovie) effects(io)
+  return _movie_finish m 0 (ptr_cast(u8, 0)) 0
+
+// Borrow signed, interleaved stereo s16le at 48 kHz until this call
+// returns. Supply 1600 stereo samples (6400 bytes) per submitted frame.
+// Failure discards the unfinished file and preserves the destination.
+fn movie_finish_audio (m:StudioMovie, pcm:ptr u8, length) effects(io)
+  return _movie_finish m 1 pcm length

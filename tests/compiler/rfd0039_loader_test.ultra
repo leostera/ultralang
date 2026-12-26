@@ -75,6 +75,113 @@ test rfd0039_classify_and_escape
   assert_eq esc "github.com/!acme/!json!r!p!c"
 end
 
+test workspace_relative_pkg_directories_do_not_claim_library_keys
+  root = _test_tmp_root "pkg-relative" 12
+  _test_write root "a/pkg/helpers.ultra" "const LEFT = 3\n"
+  _test_write root "b/pkg/helpers.ultra" "const RIGHT = 5\n"
+  _test_write root "left.ultra" "use ./a/pkg/helpers\n"
+  _test_write root "main.ultra" "use ./left\nuse ./b/pkg/helpers\nuse ./a/pkg/helpers\n"
+  target = bytes_new 256
+  bytes_push target root
+  bytes_push target "/main.ultra"
+  ld = uc_loader_new 0 0
+  assert_eq (uc_load_target ld (bytes_as_ptr target) target.len (bytes_new 64)) 1
+  assert_eq ld.file_n 4
+  merged:bytes = ld.merged
+  assert_ne (mem_find (bytes_as_ptr merged) merged.len "const LEFT" 10) (-1)
+  assert_ne (mem_find (bytes_as_ptr merged) merged.len "const RIGHT" 11) (-1)
+  assert_eq (map_has ld.module_paths_by_logical_key "lib:helpers" 11) 0
+  _ = pkg_cli_rm_rf (bytes_as_ptr root) root.len
+end
+
+test workspace_pkg_mixed_absolute_and_relative_spellings_deduplicate
+  root = _test_tmp_root "pkg-alias" 9
+  _test_write root "lib/std/lib.ultra" "const STD = 1\n"
+  _test_write root "pkg/Brushes/core.ultra" "const PAINT = 7\n"
+  _test_write root "app/first.ultra" "use ../pkg/Brushes/core\nuse Brushes/core\n"
+  _test_write root "app/second.ultra" "use Brushes/core\nuse ../pkg/Brushes/core\n"
+  lib = bytes_new 256
+  bytes_push lib root
+  bytes_push lib "/lib/std"
+  // Use a relative path to the fixture while --lib-dir stays absolute.
+  cwd = bytes_new 512
+  assert_eq (proc_exec "pwd -P" 6 cwd) 0
+  for order in 0..2
+    app = bytes_new 256
+    for i in 0..cwd.len
+      if cwd[i] == '/'; bytes_push app "../"; end
+    end
+    bytes_push app (bytes_as_ptr root + 1) (root.len-1)
+    if order == 0; bytes_push app "/app/first.ultra"
+    else; bytes_push app "/app/second.ultra"
+    end
+    ld = uc_loader_new (bytes_as_ptr lib) lib.len
+    assert_eq (uc_load_target ld (bytes_as_ptr app) app.len (bytes_new 64)) 1
+    assert_eq ld.file_n 2
+    assert_eq (map_has ld.module_paths_by_logical_key "lib:Brushes/core" 16) 1
+  end
+  _ = pkg_cli_rm_rf (bytes_as_ptr root) root.len
+end
+
+fn _workspace_root_case (root:bytes, suffix:str) effects(io)
+  lib = bytes_new 256
+  bytes_push lib root
+  bytes_push lib suffix
+  resolved = bytes_new 256
+  kind = array i64 1
+  ld = uc_loader_new (bytes_as_ptr lib) lib.len
+  assert_eq (uc_resolve_module ld "." 1 "Brushes/core" 12 0 resolved kind) 1
+  assert_eq kind[0] 1
+  assert_ne (mem_find (bytes_as_ptr resolved) resolved.len "/pkg/Brushes/core.ultra" 23) (-1)
+  assert_eq (uc_resolve_module ld "." 1 "Dual" 4 0 resolved kind) 1
+  assert_ne (mem_find (bytes_as_ptr resolved) resolved.len "/lib/Dual/lib.ultra" 19) (-1)
+  ld.pkg_no_workspace_lib = 1
+  assert_eq (uc_resolve_module ld "." 1 "Brushes/core" 12 0 resolved kind) 0
+  isolated = uc_loader_new (bytes_as_ptr lib) lib.len
+  uc_loader_set_pkg_opts isolated (bytes_as_ptr root) root.len 1 0 0
+  assert_eq (uc_resolve_module isolated "." 1 "Brushes/core" 12 0 resolved kind) 0
+  assert_eq (uc_resolve_module isolated "." 1 "Dual" 4 0 resolved kind) 1
+end
+
+test workspace_packages_use_library_precedence_and_respect_cache_isolation
+  root = _test_tmp_root "workspace" 9
+  _test_write root "lib/Dual/lib.ultra" "const FROM_LIBRARY = 1\n"
+  _test_write root "lib/std/lib.ultra" "const STD = 1\n"
+  _test_write root "pkg/Dual/lib.ultra" "const FROM_PACKAGE = 1\n"
+  _test_write root "pkg/Brushes/core.ultra" "const PAINT = 7\n"
+  _test_write root "pkg/Brushes/lib.ultra" "use Brushes/core\n"
+  _test_write root "app/main.ultra" "use Dual\nuse Brushes\nuse ../pkg/Brushes/core\n"
+  app = bytes_new 256
+  bytes_push app root
+  bytes_push app "/app/main.ultra"
+  lib = bytes_new 256
+  bytes_push lib root
+  bytes_push lib "/lib/"
+
+  // Discover from the importing file, deduplicating bare and relative uses.
+  loader = uc_loader_new 0 0
+  assert_eq (uc_load_target loader (bytes_as_ptr app) app.len (bytes_new 64)) 1
+  assert_eq loader.file_n 4
+  merged:bytes = loader.merged
+  assert_ne (mem_find (bytes_as_ptr merged) merged.len "FROM_LIBRARY" 12) (-1)
+  assert_eq (mem_find (bytes_as_ptr merged) merged.len "FROM_PACKAGE" 12) (-1)
+
+  // Generated sources outside the workspace pass --lib-dir explicitly.
+  _workspace_root_case root "/lib/"
+  _workspace_root_case root "/lib/."
+  _workspace_root_case root "/lib/std"
+  _workspace_root_case root "/lib/std/./"
+
+  // Ambiguity must not fall through to a different search root.
+  _test_write root "pkg/Brushes.ultra" "const AMBIGUOUS = 1\n"
+  loader = uc_loader_new (bytes_as_ptr lib) lib.len
+  resolved = bytes_new 256
+  kind = array i64 1
+  assert_eq (uc_resolve_module loader "." 1 "Brushes" 7 0 resolved kind) 0
+  assert_eq loader.had_err 1
+  _ = pkg_cli_rm_rf (bytes_as_ptr root) root.len
+end
+
 test rfd0039_semver_mvs_order
   assert_eq (pkg_cli_ver_cmp "v1.2.0" 6 "v1.1.9" 6) 1
   assert_eq (pkg_cli_ver_cmp "v1.1.9" 6 "v1.2.0" 6) (-1)

@@ -268,7 +268,7 @@ for runtime in bun node; do
           const program = fs.readFileSync(input);
           if (!program.equals(fs.readFileSync(site + "/" + input))) throw Error("Stale source " + input);
           const shared = /^use UltraEngine(?:\/|$)/m.test(program.toString());
-          if (shared !== source?.includes("https://github.com/leostera/ultralang/tree/main/lib/UltraEngine")) throw Error("Incorrect engine source link on " + label);
+          if (shared !== source?.includes("https://github.com/leostera/ultralang/tree/main/pkg/UltraEngine")) throw Error("Incorrect engine source link on " + label);
           if (!fs.statSync(site + "/" + folder + "/preview.jpg").size) throw Error("Missing preview " + label);
         }
         if (!source?.includes(".ultra\"")) throw Error("Missing Ultra source for " + page);

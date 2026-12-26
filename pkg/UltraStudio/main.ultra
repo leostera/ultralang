@@ -1,0 +1,200 @@
+use ./events
+use ./film/batch
+use ./home
+use ./panels
+
+fn _loop (s:Workspace, limit) effects(io,trap)
+  h = s.host
+  until = (studio_now)+limit
+  while !h.closed && !s.quitting
+    now = studio_now
+    if limit && now >= until; break; end
+    if workspace_tick s now
+      if !(workspace_draw s) || !(studio_present h); return 1; end
+    end
+    delay = if s.game.active && !s.game.won then 6 elif s.playing then 10 else 250 end
+    studio_poll h delay
+    while !s.quitting
+      e = studio_event h
+      if e == 0; break; end
+      workspace_event s e
+    end
+  end
+  return 0
+
+fn _capture_scene (s:Workspace, count, dest:str) effects(io,trap)
+  h = s.host
+  if count < 1 || count > STUDIO_FRAMES || (path_stat dest dest.len) >= 0; return 0; end
+  m = movie_start h dest h.fb.width h.fb.height
+  if m == 0; return 0; end
+  s.playing = 1
+  first = s.doc.frame
+  ok = 1
+  for i in 0..count
+    workspace_seek s ((first+i)%STUDIO_FRAMES)
+    if !(workspace_draw s) || !(movie_push m h.pixels)
+      ok = 0
+      break
+    end
+  end
+  s.playing = 0
+  workspace_seek s first
+  if !ok; movie_cancel m; return 0; end
+  return movie_finish m
+
+// Batch operations use the same editor, device and project format as
+// the native window. Flags apply in order, e.g. --frame 80 --png X.
+fn _run (s:Workspace, headless) effects(io,trap)
+  i = 0
+  limit = 0
+  while i < arg_count
+    more = i+1 < arg_count
+    match arg i
+      "--circuit" => workspace_replace s ACT_CIRCUIT
+      "--atlas" =>
+        document_atlas s.doc
+        s.view.lens = 2
+      "--macro" => s.view.lens = 2
+      "--dolly" => s.view.lens = 1
+      "--meridian" => workspace_replace s ACT_DEMO
+      "--layout" => workspace_action s ACT_LAYOUT
+      "--animate" => workspace_action s ACT_ANIMATE
+      "--game" => workspace_action s ACT_GAME
+      "--playtest" =>
+        if !(workspace_playtest s); return 1; end
+      "--open" if more =>
+        i += 1
+        if !(workspace_open s (arg i)); return 1; end
+      "--frame" if more =>
+        i += 1
+        value:str = arg i
+        if !value.len || value.len > 3; return 1; end
+        for k in 0..value.len
+          if value[k] < 48 || value[k] > 57; return 1; end
+        end
+        frame = parse_i64 (arg_ptr i) (arg_len i)
+        if frame < 0 || frame >= STUDIO_FRAMES; return 1; end
+        workspace_seek s frame
+      "--live-ms" if more =>
+        i += 1
+        limit = max 10 (parse_i64 (arg_ptr i) (arg_len i))
+      "--capture" if i+2 < arg_count =>
+        i += 2
+        count = parse_i64 (arg_ptr (i-1)) (arg_len (i-1))
+        if !(_capture_scene s count (arg i)); return 1; end
+      "--save" if more =>
+        i += 1
+        if !(workspace_save s (arg i)); return 1; end
+      "--screenshot" if more =>
+        i += 1
+        s.notice_until = 0
+        if !(workspace_draw s) || !(studio_png s.host (arg i)); return 1; end
+      "--png" if more =>
+        i += 1
+        if !(workspace_still s (arg i)); return 1; end
+      "--movie" if more =>
+        i += 1
+        if !(workspace_movie s (arg i)); return 1; end
+      "--retina" => s.render = 1
+      _ =>
+        println "Use --open PROJECT, --circuit, --save PROJECT, --frame N, --screenshot FILE, --png FILE or --movie FILE."
+        return 2
+    end
+    i += 1
+  end
+  if headless; return 0; end
+  return _loop s limit
+
+fn _projects (s:Workspace, action, limit) effects(io,trap)
+  while !s.host.closed
+    s.quitting = 0
+    if action != HOME_FILM_OPEN; action = studio_home s limit; end
+    if !action; return 0; end
+    s.notice_until = 0
+    if action == HOME_FILM_OPEN || action == HOME_FILM_NEW
+      fresh = action == HOME_FILM_NEW
+      path = studio_choose_film s.host fresh
+      action = 0
+      if !path.len; continue; end
+      e:EditSession = 0
+      if fresh
+        e = cut_open s path (film_new "Untitled" 1)
+        if e != 0 && !(cut_save e); cut_close e; e = 0; end
+      else
+        e = cut_load s path
+      end
+      if e == 0
+        workspace_notice s "Cannot load film. Check the edit file and its audio sources."
+        continue
+      end
+      next = cut_loop e limit
+      cut_close e
+      if !next; return 0; end
+      if next == CUT_OPEN; action = HOME_FILM_OPEN; end
+    else
+      if s.view == 0; s.view = viewport_create; end
+      if s.view == 0
+        workspace_notice s "The 3D viewport requires Metal."
+        continue
+      end
+      if !(workspace_replace s action); continue; end
+      status = _loop s limit
+      if s.quitting != 2; return status; end
+      action = 0
+    end
+  end
+  return 0
+
+fn _dispatch (s:Workspace, headless) effects(io,trap)
+  if !arg_count; return _projects s 0 0; end
+  first:str = arg 0
+  if first == "--home"
+    if arg_count == 1; return _projects s 0 0; end
+    if arg_count == 3
+      option:str = arg 1
+      if option != "--screenshot"; return 2; end
+      if !(home_draw s) || !(studio_png s.host (arg 2)); return 1; end
+      return 0
+    end
+    return 2
+  end
+  if first == "--live-ms" && arg_count == 2
+    return _projects s 0 (max 10 (parse_i64 (arg_ptr 1) (arg_len 1)))
+  end
+  if first == "--film" && arg_count >= 2
+    e = cut_load s (arg 1)
+    if e == 0; println "Cannot open the film or its sound files."; return 1; end
+    result = film_batch e headless
+    cut_close e
+    if result == CUT_HOME; return _projects s 0 0; end
+    if result == CUT_OPEN; return _projects s HOME_FILM_OPEN 0; end
+    return result
+  end
+  s.view = viewport_create
+  if s.view == 0; println "Studio could not initialize the Metal viewport."; return 1; end
+  rc = _run s headless
+  if s.quitting == 2; return _projects s 0 0; end
+  return rc
+
+fn main () effects(io,trap)
+  headless = 0
+  for i in 0..arg_count
+    item:str = arg i
+    if item == "--capture" || item == "--png" || item == "--movie" || item == "--screenshot" || item == "--save"
+      headless = max 1 headless
+    elif item == "--retina"
+      headless = 2
+    end
+  end
+  recording = 0
+  for i in 0..arg_count
+    opt:str = arg i
+    if opt == "--capture"; recording = 1; end
+  end
+  h = studio_host (if recording then 1920 else 1340 end) (if recording then 1080 else 820 end) headless
+  if h == 0; println "Studio needs macOS with AppKit and CoreText."; return 1; end
+  s = workspace_create h 0
+  status = _dispatch s headless
+  if s.view != 0; viewport_close s.view; end
+  studio_close h
+  return status

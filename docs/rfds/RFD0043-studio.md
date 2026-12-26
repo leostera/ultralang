@@ -4,7 +4,7 @@
 
 ## Decision
 
-Build the authoring app in [tools/UltraEngineStudio](../../tools/UltraEngineStudio/). Keep editable data, timeline sampling, undo history and fixed-step play in [the portable runtime](../../lib/UltraEngine/runtime/editor/document/). Use the same data and sampler for inspection, playtest, stills and movies. The desktop target owns its window, file dialogs, system fonts and device lifetime. It can launch entirely offline.
+Build the authoring app in [pkg/UltraStudio](../../pkg/UltraStudio/). Keep editable data, timeline sampling, undo history and fixed-step play in [the portable runtime](../../pkg/UltraEngine/runtime/editor/document/). Use the same data and sampler for inspection, playtest, stills and movies. The desktop target owns its window, file dialogs, system fonts and device lifetime. It can launch entirely offline.
 
 ### Project boundary
 
@@ -16,13 +16,13 @@ UI and input are local to Studio. A resizable window hosts a Metal viewport, sea
 
 The editor uses a dedicated analytic primitive renderer. Ultra packs the document into Metal buffers and generates the shading program. Apple's Metal runtime compiles and executes it. An integer ID attachment supports picking. The current editor has a different renderer and material model from the [retained triangle device](RFD0042-retained-scenes.md). A general mesh asset workflow across both devices is a future milestone.
 
-The interactive view samples wall time. Recording explicitly seeks each frame, hides editor marks and restores the previous frame on exit. The QuickTime writer stages a sibling file and publishes it after building the frame index. Native bitmap services encode JPEG and PNG. A 32-bit offset table limits output to under 4 GiB. The current movie path is silent. The separate [audio scheduler](../../lib/UltraEngine/audio/timeline/) places PCM cues at rational frame boundaries, ready for later integration.
+The interactive view samples wall time. Recording explicitly seeks each frame, hides editor marks and restores the previous frame on exit. The QuickTime writer stages a sibling file and publishes it after building the frame index. Native bitmap services encode JPEG and PNG. A 32-bit offset table limits output to under 4 GiB. The current movie path is silent. The separate [audio scheduler](../../pkg/UltraEngine/audio/timeline/) places PCM cues at rational frame boundaries, ready for later integration.
 
 ### Game and world runtime
 
-The first game authoring model is one player with walls, pickups and goals on the XZ plane. Scenery can be animated. The separate [animation controller](../../lib/UltraEngine/animation/controller/) schedules and blends skeletal clips and preserves pose continuity on interruption. Neither skeletal import nor multiplayer is in the desktop workflow.
+The first game authoring model is one player with walls, pickups and goals on the XZ plane. Scenery can be animated. The separate [animation controller](../../pkg/UltraEngine/animation/controller/) schedules and blends skeletal clips and preserves pose continuity on interruption. Neither skeletal import nor multiplayer is in the desktop workflow.
 
-A [world stream](../../lib/UltraEngine/world/stream/) accepts budgeted requests and validates completion tickets against the current camera region. The extra ring keeps hidden cells available for cheap reentry. The application supplies prefab data. The streamer owns residency and generation-safe retirement.
+A [world stream](../../pkg/UltraEngine/world/stream/) accepts budgeted requests and validates completion tickets against the current camera region. The extra ring keeps hidden cells available for cheap reentry. The application supplies prefab data. The streamer owns residency and generation-safe retirement.
 
 The retained triangle renderer offers an opt-in second index list with independent visibility for camera and shadow casters. Clip planes come from the actual float32 matrices. Bounds belong to the last successfully uploaded revision. Offscreen casters survive and partial intersections still reach the hardware clipper. A split device reserves up to two instance records per object. The bridge uses the combined count for upload and separate stable draw ranges per pass. A [paired benchmark](../../bench/engine/city/) measured substantially less geometry and a small wall-time cost on the reference machine. The shared device stays the default.
 

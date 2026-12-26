@@ -1,0 +1,220 @@
+use ./view
+
+// AVFoundation's CMTime is a 24-byte aggregate. arm64 passes it indirectly.
+// Intel passes the same three words on the stack. The low word of the
+// middle field is the timescale, and flag bit zero marks a numeric time.
+struct StudioMediaTime
+  value: i64
+  scale_flags: i64
+  epoch: i64
+end
+
+struct StudioMedia
+  host: StudioHost
+  framework: i64
+  generator: i64
+  copy_image: i64
+  time: StudioMediaTime
+  blend: i64
+  frames: i64
+end
+
+fn _media_time_call (m:StudioMedia, selector, frame, copy) effects(io)
+  p = m.host.platform
+  t = m.time
+  t.value = frame
+  t.scale_flags = (1 << 32) | 30
+  t.epoch = 0
+  if p.fn_msg_send_stret
+    ia = p.iargs
+    sa = p.fargs
+    ia[0] = m.generator
+    ia[1] = selector
+    ia[2] = 0
+    ia[3] = 0
+    sa[0] = t.value
+    sa[1] = t.scale_flags
+    sa[2] = 0
+    return ffi_call_fp(p.fn_msg_send, ia, (if copy then 4 else 2 end), sa, (3 << 8), 0)
+  end
+  if copy; return ffi_call(p.fn_msg_send, m.generator, selector, t, 0, 0); end
+  return ffi_call(p.fn_msg_send, m.generator, selector, t)
+
+// Containers can round up a video's end by less than one tick, e.g.
+// 736 frames at 30 fps stored as 24534/1000. Do not add a phantom frame.
+fn _media_intervals (value, scale) effects(trap)
+  if scale <= 0 || scale > 2147483647; return 0; end
+  if value <= 0 || value > 300000000000000000; return 0; end
+  whole = divz (value*30) scale
+  extra = value*30-whole*scale
+  if extra > 0 && (extra >= 30 || scale <= 30); return whole+1; end
+  return max 1 whole
+
+// The movie container duration may include trailing audio or a fractional
+// frame of padding. Use the video track's time range instead. KVC boxes
+// this 48-byte aggregate, avoiding an ABI-specific indirect return address.
+fn _media_count (m:StudioMedia, asset) effects(io,trap)
+  p = m.host.platform
+  video:ptr? i64 = ptr_cast(i64, dl_sym m.framework "AVMediaTypeVideo")
+  if video == 0; return 0; end
+  tracks = ffi_call(p.fn_msg_send, asset, (ffi_call(p.fn_reg_sel, "tracksWithMediaType:")), video[0])
+  track = ffi_call(p.fn_msg_send, tracks, (ffi_call(p.fn_reg_sel, "firstObject")))
+  if !track; return 0; end
+  key = ui_macos_nsstring p "timeRange" 9
+  boxed = ffi_call(p.fn_msg_send, track, (ffi_call(p.fn_reg_sel, "valueForKey:")), key)
+  if !boxed; return 0; end
+  range = ptr_cast(i64, buf_alloc 48)
+  ffi_call(p.fn_msg_send, boxed, (ffi_call(p.fn_reg_sel, "getValue:size:")), range, 48)
+  scale = range[4]&0xffffffff
+  flags = range[4] >> 32
+  value = range[3]
+  if !(flags&1) || (flags&28) || range[5]; return 0; end
+  return _media_intervals value scale
+
+// The generator retains its own asset. Neither the decoded CGImage nor
+// any temporary Cocoa objects survive an individual request.
+fn _media_init (m:StudioMedia, path:str) effects(io,trap)
+  p = m.host.platform
+  text = ui_macos_nsstring p path path.len
+  if !text; return 0; end
+  url_class = ffi_call(p.fn_get_class, "NSURL")
+  url = ffi_call(p.fn_msg_send, url_class, (ffi_call(p.fn_reg_sel, "fileURLWithPath:")), text)
+  if !url; return 0; end
+  asset_class = ffi_call(p.fn_get_class, "AVURLAsset")
+  asset = ffi_call(p.fn_msg_send, asset_class, (ffi_call(p.fn_reg_sel, "URLAssetWithURL:options:")), url, 0)
+  if !asset; return 0; end
+  m.frames = _media_count m asset
+  if !m.frames; return 0; end
+  cls = ffi_call(p.fn_get_class, "AVAssetImageGenerator")
+  ref = ffi_call(p.fn_msg_send, cls, p.sel_alloc)
+  m.generator = ffi_call(p.fn_msg_send, ref, (ffi_call(p.fn_reg_sel, "initWithAsset:")), asset)
+  if !m.generator; return 0; end
+  ffi_call(p.fn_msg_send, m.generator, (ffi_call(p.fn_reg_sel, "setAppliesPreferredTrackTransform:")), 1)
+  _media_time_call m (ffi_call(p.fn_reg_sel, "setRequestedTimeToleranceBefore:")) 0 0
+  _media_time_call m (ffi_call(p.fn_reg_sel, "setRequestedTimeToleranceAfter:")) 0 0
+  m.copy_image = ffi_call(p.fn_reg_sel, "copyCGImageAtTime:actualTime:error:")
+  m.blend = dl_sym p.h_cg "CGContextSetBlendMode"
+  if !m.blend || !p.fn_cg_ctx_draw_img || !p.fn_cg_img_w || !p.fn_cg_img_h || !p.fn_cg_img_release; return 0; end
+  // Verify a frame can be read before accepting a source into the timeline.
+  first = _media_time_call m m.copy_image 0 1
+  if !first; return 0; end
+  ffi_call(p.fn_cg_img_release, first)
+  return 1
+
+// Close each clip before closing its StudioHost.
+fn media_close (m:StudioMedia) effects(io)
+  if m == 0 || !m.framework || m.host.disposed; return 0; end
+  p = m.host.platform
+  if m.generator
+    pool = ffi_call(p.fn_pool_push)
+    ffi_call(p.fn_msg_send, m.generator, p.sel_release)
+    ffi_call(p.fn_pool_pop, pool)
+    m.generator = 0
+  end
+  dl_close m.framework
+  m.framework = 0
+  return 1
+
+fn media_open (h:StudioHost, path:str) -> StudioMedia effects(io,trap)
+  if h == 0 || h.disposed || !h.context || !path.len; return 0; end
+  if (path_stat path path.len) <= 0; return 0; end
+  framework = dl_open "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"
+  if !framework; return 0; end
+  m = alloc StudioMedia
+  m.host = h
+  m.framework = framework
+  m.generator = 0
+  m.time = alloc StudioMediaTime
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  ok = _media_init m path
+  ffi_call(p.fn_pool_pop, pool)
+  if !ok; media_close m; return 0; end
+  return m
+
+// Center a cover crop in physical pixels, including Retina displays.
+// The shared CGContext clips the excess and writes directly to h.pixels.
+fn _media_cover (rect:i64[], sw, sh, dw, dh) effects(write)
+  if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0; return 0; end
+  width = f64_from_i64 dw
+  height = f64_from_i64 dh
+  w = width
+  h = height
+  if sw*dh > dw*sh
+    w = height*(f64_from_i64 sw)/(f64_from_i64 sh)
+  else
+    h = width*(f64_from_i64 sh)/(f64_from_i64 sw)
+  end
+  rect[0] = f64_bits ((width-w)*0.5)
+  rect[1] = f64_bits ((height-h)*0.5)
+  rect[2] = f64_bits w
+  rect[3] = f64_bits h
+  return 1
+
+// Frame is a source time in 1/30 second units, independent of capture rate.
+fn media_frame (m:StudioMedia, frame) effects(io)
+  if m == 0 || !m.generator || frame < 0 || frame >= m.frames; return 0; end
+  h = m.host
+  if h.disposed || !h.context; return 0; end
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  image = _media_time_call m m.copy_image frame 1
+  ok = 0
+  if image
+    sw = ffi_call(p.fn_cg_img_w, image)
+    sh = ffi_call(p.fn_cg_img_h, image)
+    if _media_cover p.fargs sw sh h.fb.width h.fb.height
+      ffi_call(p.fn_cg_ctx_save, h.context)
+      ffi_call(m.blend, h.context, 17) // kCGBlendModeCopy replaces translucent pixels too.
+      ia = p.iargs
+      ia[0] = h.context
+      ia[1] = image
+      ui_macos_call_with_rect p p.fn_cg_ctx_draw_img ia 2 p.fargs
+      ffi_call(p.fn_cg_ctx_restore, h.context)
+      ok = 1
+    end
+    ffi_call(p.fn_cg_img_release, image)
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return ok
+
+test studio_media_source_intervals
+  assert_eq (_media_intervals 0 30) 0
+  assert_eq (_media_intervals 300 0) 0
+  assert_eq (_media_intervals 240 30) 240
+  assert_eq (_media_intervals 600 60) 300
+  assert_eq (_media_intervals 61 60) 31
+  assert_eq (_media_intervals 24534 1000) 736
+  assert_eq (_media_intervals 24000 24000) 30
+  assert_eq (_media_intervals 1001 24000) 2
+  assert_eq (_media_intervals 0x7fffffffffffffff 30) 0
+end
+
+test studio_media_cover
+  rect = array i64 4
+  assert_eq (_media_cover rect 3840 2160 1280 720) 1
+  assert_eq rect[0] (f64_bits 0.0)
+  assert_eq rect[1] (f64_bits 0.0)
+  assert_eq rect[2] (f64_bits 1280.0)
+  assert_eq rect[3] (f64_bits 720.0)
+  assert_eq (_media_cover rect 1920 1080 720 720) 1
+  assert_eq rect[0] (f64_bits (-280.0))
+  assert_eq rect[1] (f64_bits 0.0)
+  assert_eq (_media_cover rect 1080 1920 720 720) 1
+  assert_eq rect[0] (f64_bits 0.0)
+  assert_eq rect[1] (f64_bits (-280.0))
+  assert_eq (_media_cover rect 0 1080 720 720) 0
+end
+
+test studio_media_reject_missing_clip
+  assert_eq (media_open 0 "") 0
+  assert_eq (media_frame 0 0) 0
+  assert_eq (media_close 0) 0
+  if ui_macos_available
+    h = studio_host 80 64 1
+    assert_ne h 0
+    assert_eq (media_open h "") 0
+    assert_eq (media_open h "/dev/null") 0
+    assert_eq (studio_close h) 1
+  end
+end

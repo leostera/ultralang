@@ -1,0 +1,128 @@
+use ./view
+
+// A preview can start at any stereo sample pair and spans up to three
+// minutes. The WAV payload is already signed 16-bit little-endian stereo.
+const SOUND_MAX_BYTES = 34560000
+comptime assert SOUND_MAX_BYTES == 180*48000*4
+
+fn _sound_length (n) effects(pure)
+  return n >= 4 && n <= SOUND_MAX_BYTES && !(n&3)
+
+// The caller supplies at least 44 writable bytes. macOS stores both the
+// WAVE header words and the PCM samples in little-endian order.
+fn _sound_header (dst:ptr u8, n) effects(write)
+  if dst == 0 || !(_sound_length n); return 0; end
+  words = ptr_cast(u32, dst)
+  mem_copy dst "RIFF" 4
+  words[1] = n+36
+  mem_copy (dst+8) "WAVEfmt " 8
+  words[4] = 16
+  words[5] = (2 << 16)|1
+  words[6] = 48000
+  words[7] = 48000*4
+  words[8] = (16 << 16)|4
+  mem_copy (dst+36) "data" 4
+  words[10] = n
+  return 1
+
+// Allocate the WAVE data in the Cocoa pool. Only the initialized sound
+// survives the pool, so the caller may immediately reuse the mix buffer.
+fn _sound_load (p:UiMacPlatform, samples:ptr u8, length) effects(io)
+  buffer = ffi_call(p.fn_get_class, "NSMutableData")
+  player = ffi_call(p.fn_get_class, "NSSound")
+  if !buffer || !player; return 0; end
+  make = ffi_call(p.fn_reg_sel, "dataWithLength:")
+  data = ffi_call(p.fn_msg_send, buffer, make, length+44)
+  if !data; return 0; end
+  dest = ffi_call(p.fn_msg_send, data, (ffi_call(p.fn_reg_sel, "mutableBytes")))
+  if !dest; return 0; end
+  dst = ptr_cast(u8, dest)
+  if !(_sound_header dst length); return 0; end
+  mem_copy (dst+44) samples length
+  sound = ffi_call(p.fn_msg_send, player, p.sel_alloc)
+  if !sound; return 0; end
+  return ffi_call(p.fn_msg_send, sound, (ffi_call(p.fn_reg_sel, "initWithData:")), data)
+
+// Start asynchronously and transfer one retained handle on success.
+// All arguments travel in integer registers. Only the low BOOL bit of
+// the play result is significant on arm64.
+fn sound_play (h:StudioHost, samples:ptr u8, length) -> i64 effects(io)
+  if h == 0 || h.closed || h.disposed || h.platform == 0; return 0; end
+  if samples == 0 || !(_sound_length length); return 0; end
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  sound = _sound_load p samples length
+  if sound
+    ok = ffi_call(p.fn_msg_send, sound, (ffi_call(p.fn_reg_sel, "play")))
+    if !(ok&1)
+      ffi_call(p.fn_msg_send, sound, p.sel_release)
+      sound = 0
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return sound
+
+// Consume a nonzero handle exactly once before studio_close. Release it
+// even if playback has already reached the end or the window has closed.
+fn sound_stop (h:StudioHost, handle) effects(io)
+  if !handle || h == 0 || h.disposed || h.platform == 0; return 0; end
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  ffi_call(p.fn_msg_send, handle, (ffi_call(p.fn_reg_sel, "stop")))
+  ffi_call(p.fn_msg_send, handle, p.sel_release)
+  ffi_call(p.fn_pool_pop, pool)
+  return 1
+
+test studio_preview_wave_layout
+  header = ptr_cast(u8, buf_alloc 48)
+  mem_set header 255 48
+  assert_eq (_sound_header header 6400) 1
+  assert (header[0..4] == "RIFF")
+  assert (header[8..16] == "WAVEfmt ")
+  words = ptr_cast(u32, header)
+  assert_eq words[1] 6436
+  assert_eq words[4] 16
+  halves = ptr_cast(u16, header)
+  assert_eq halves[10] 1
+  assert_eq halves[11] 2
+  assert_eq words[6] 48000
+  assert_eq words[7] 192000
+  assert_eq halves[16] 4
+  assert_eq halves[17] 16
+  assert (header[36..40] == "data")
+  assert_eq words[10] 6400
+  assert_eq words[11] 4294967295
+  assert_eq (_sound_header header SOUND_MAX_BYTES) 1
+  assert_eq words[1] (34560000+36)
+  assert_eq words[10] 34560000
+  assert_eq (_sound_header header (SOUND_MAX_BYTES+4)) 0
+  assert_eq (_sound_header header 0) 0
+  assert_eq (_sound_header header 9223372036854775807) 0
+  assert_eq (_sound_header header (-4)) 0
+  assert_eq (_sound_header header 6402) 0
+  assert_eq words[10] 34560000
+end
+
+test studio_preview_sound_lifetime
+  pcm = ptr_cast(u8, buf_alloc 6400)
+  mem_set pcm 0 6400
+  assert_eq (sound_play 0 pcm 6400) 0
+  assert_eq (sound_stop 0 0) 0
+  if ui_macos_available
+    h = studio_host 80 64 1
+    assert_ne h 0
+    assert_eq (sound_play h (ptr_cast(u8, 0)) 6400) 0
+    assert_eq (sound_play h pcm 6399) 0
+    assert_eq (sound_play h pcm (SOUND_MAX_BYTES+4)) 0
+    assert_eq (sound_stop h 0) 0
+    // Decoding does not require an output device or initiate playback.
+    p = h.platform
+    pool = ffi_call(p.fn_pool_push)
+    handle = _sound_load p pcm 6400
+    ffi_call(p.fn_pool_pop, pool)
+    assert_ne handle 0
+    assert_eq (sound_stop h handle) 1
+    assert_eq (studio_close h) 1
+    assert_eq (sound_play h pcm 6400) 0
+  end
+end

@@ -1,0 +1,690 @@
+use ./state
+
+const CUT_TITLE = 721
+const CUT_CAPTION = 722
+const CUT_EDIT_TEXT = 723
+
+// Track numbers describe display order only. Selection always uses the
+// original cue index, even if several overlays share the same interval.
+fn _lane (q:FilmCue, total) effects(read)
+  if q.kind == FILM_TITLE; return 0; end
+  if q.kind == FILM_VIDEO; return 1; end
+  if q.kind == FILM_CAPTION; return 2; end
+  if (mem_find q.value q.value.len "Score" 5) >= 0; return 4; end
+  if (mem_find q.value q.value.len "Voice" 5) >= 0; return 3; end
+  return if q.frames > total/2 then 4 else 3 end
+
+fn _track (lane) -> str effects(read)
+  if lane == 0; return "V2"; end
+  if lane == 1; return "V1"; end
+  if lane == 2; return "CC"; end
+  if lane == 3; return "A1"; end
+  return "A2"
+
+fn _track_name (lane) -> str effects(read)
+  if lane == 0; return "Titles"; end
+  if lane == 1; return "Picture"; end
+  if lane == 2; return "Captions"; end
+  if lane == 3; return "Voice / FX"; end
+  return "Music"
+
+fn _ink (lane) effects(pure)
+  if lane == 0; return 0xc7a2ff; end
+  if lane == 1; return 0x80bffe; end
+  if lane == 2; return 0xecc97c; end
+  if lane == 3; return 0x7adcb6; end
+  return 0x58ccd5
+
+fn _tint (lane) effects(pure)
+  if lane == 0; return 0x493463; end
+  if lane == 1; return 0x224566; end
+  if lane == 2; return 0x54452e; end
+  if lane == 3; return 0x1e493e; end
+  return 0x19434c
+
+fn _caption (q:FilmCue) -> str effects(read)
+  if q.kind != FILM_VIDEO && q.kind != FILM_AUDIO; return q.value; end
+  path:str = q.value
+  start = 0
+  for i in 0..path.len
+    if path[i] == 47; start = i+1; end
+  end
+  return (ptr_cast(u8, path))+start
+
+// Truncation is based on measured text width and keeps UTF-8 boundaries.
+// The shared buffer gets a trailing zero only for studio_measure.
+fn _fit (s:Workspace, x, y, width, size, style, ink, text:str) effects(io)
+  if width < 12 || !text.len; return 0; end
+  if (studio_measure s.host size style text) <= width
+    return studio_text s.host x y size style ink text
+  end
+  b = s.buf
+  low = 0
+  high = text.len
+  while high-low > 1
+    mid = (low+high)/2
+    n = mid
+    while n > 0 && (text[n]&192) == 128; n -= 1; end
+    bytes_clear b
+    bytes_push b text n
+    bytes_push b "…"
+    bytes_push_u8 b 0
+    if (studio_measure s.host size style (bytes_as_ptr b)) <= width; low = mid; else high = mid; end
+  end
+  while low > 0 && (text[low]&192) == 128; low -= 1; end
+  bytes_clear b
+  bytes_push b text low
+  bytes_push b "…"
+  return buffer_label s x y size style ink b
+
+fn _stamp (b:bytes, frames, subframes) effects(alloc)
+  two_digits b (frames/1800)
+  bytes_push_u8 b 58
+  two_digits b (frames/30%60)
+  if subframes
+    bytes_push_u8 b 58
+    two_digits b (frames%30)
+  end
+  return 1
+
+fn _clock (s:Workspace, x, y, color, frame) effects(io)
+  bytes_clear s.buf
+  _stamp s.buf frame 1
+  return buffer_label s x y 11 2 color s.buf
+
+fn _toolbar (c:Cut) effects(io)
+  s = c.ui
+  w = s.host.width
+  slab s 0 0 w 37 0x141519
+  if w < 500
+    button s CUT_HOME 5 6 68 25 "Projects" 0
+    button s CUT_OPEN 78 6 46 25 "Open" 2
+    button s CUT_SAVE 126 6 45 25 "Save" 2
+    if w >= 340; button s CUT_APPEND 174 6 (min 91 (w-256)) 25 "+  Import" 0; end
+    if w >= 260; button s CUT_EXPORT (w-79) 6 72 25 "Export" 1; end
+    return 1
+  end
+  studio_mark s 12 8
+  button s CUT_HOME 43 6 81 25 "‹  Projects" 2
+  slab s 129 9 1 19 RULE
+  right = w-119
+  button s CUT_EXPORT right 6 108 25 "Export movie" 1
+  button s CUT_SAVE (right-58) 6 51 25 "Save" 0
+  button s CUT_OPEN (right-112) 6 50 25 "Open" 2
+  edge = right-119
+  if w >= 640
+    button s (if c.undo then CUT_UNDO else 0 end) (edge-70) 6 66 25 "↶  Undo" 2
+    slab s (edge-3) 9 1 19 RULE
+    edge -= 77
+  end
+  if w < 750
+    button s CUT_APPEND (edge-83) 6 81 25 "+  Import" 0
+    edge -= 89
+  else
+    button s CUT_APPEND (edge-105) 6 99 25 "+  Import clip" 0
+    edge -= 114
+  end
+  if w >= 1010
+    button s CUT_TITLE (edge-214) 6 91 25 "+  Title    ⌘T" 0
+    button s CUT_CAPTION (edge-118) 6 111 25 "+  Caption  ⇧⌘T" 0
+    edge -= 218
+  elif w >= 837
+    button s CUT_TITLE (edge-161) 6 66 25 "+  Title" 0
+    button s CUT_CAPTION (edge-90) 6 83 25 "+  Caption" 0
+    edge -= 165
+  end
+  if c.dirty; diamond s 145 18 4 GOLD; end
+  _fit s (if c.dirty then 156 else 143 end) 11 (edge-159) 13 1 TEXT c.film.name
+  return 1
+
+fn _list (c:Cut, w, bottom) effects(io,trap)
+  s = c.ui
+  f = c.film
+  slab s 0 38 (w-1) (bottom-38) PANEL
+  slab s 0 38 (w-1) 26 BAR
+  heading s 11 44 "Cue list"
+  number s 72 45 QUIET f.count
+  note s (w-60) 45 "Start"
+  c.rows = max 1 ((bottom-68)/24)
+  c.scroll = max 0 (min c.scroll (f.count-c.rows))
+  if !f.count; note s 10 79 "Import a clip to start."; end
+  for row in 0..c.rows
+    i = c.scroll+row
+    if i >= f.count; break; end
+    q = film_get f i
+    lane = _lane q f.frames
+    ink = _ink lane
+    y = 65+row*24
+    chosen = c.selected == i
+    action = CUT_SELECT+i
+    if chosen || s.hover == action
+      slab s 0 y (w-1) 24 (if chosen then ACTIVE else HOVER end)
+    elif row&1
+      slab s 0 y (w-1) 24 0x1f2227
+    end
+    if chosen; slab s 0 y 2 24 GOLD; end
+    pill s 9 (y+4) 25 16 (_tint lane)
+    studio_text s.host 14 (y+5) 10 2 ink (_track lane)
+    _fit s 41 (y+5) (w-123) 11 0 (if chosen then GOLD else TEXT end) (_caption q)
+    if film_active q c.frame; diamond s (w-76) (y+12) 3 ink; end
+    _clock s (w-68) (y+5) (if chosen then GOLD else QUIET end) q.start
+    workspace_box s action 0 y (w-1) 24
+  end
+  if f.count > c.rows
+    length = bottom-68
+    size = max 12 (length*c.rows/f.count)
+    slab s (w-4) (66+(length-size)*c.scroll/(f.count-c.rows)) 2 size FAINT
+  end
+  return 1
+
+// Draw the supplied program image exactly once, letterboxed in points.
+// The source bitmap belongs to the preview host, which can be 1x or 2x.
+fn _monitor (c:Cut, left, right, bottom) effects(io,trap)
+  s = c.ui
+  h = s.host
+  src = c.preview
+  w = right-left
+  slab s left 38 w (bottom-38) 0x0b0c0e
+  slab s left 38 w 26 BAR
+  heading s (left+11) 44 "Program"
+  active = film_find c.film FILM_VIDEO c.frame
+  if w >= 310 && active >= 0
+    q = film_get c.film active
+    _fit s (left+87) 45 (w-239) 11 0 QUIET (_caption q)
+  end
+  if w >= 253
+    studio_text h (right-143) 45 11 2 QUIET "1920 × 1080  ·  30"
+  end
+  if src == 0 || src.disposed || !src.context || w < 2 || bottom < 67; return 0; end
+  p = h.platform
+  img = ffi_call(p.fn_cg_bmp_image, src.context)
+  if !img; return 0; end
+  sw = src.fb.width
+  sh = src.fb.height
+  box_h = bottom-64
+  dw = min w (box_h*sw/sh)
+  dh = min box_h (w*sh/sw)
+  scale = h.scale
+  ia = p.iargs
+  rect = p.fargs
+  ia[0] = h.context
+  ia[1] = img
+  rect[0] = f64_bits (f64_from_i64 ((left+(w-dw)/2)*scale))
+  rect[1] = f64_bits (f64_from_i64 ((h.height-64-(box_h-dh)/2-dh)*scale))
+  rect[2] = f64_bits (f64_from_i64 (dw*scale))
+  rect[3] = f64_bits (f64_from_i64 (dh*scale))
+  ui_macos_call_with_rect p p.fn_cg_ctx_draw_img ia 2 rect
+  ffi_call(p.fn_cg_img_release, img)
+  return 1
+
+fn _field_name (i) -> str effects(read)
+  if i == 0; return "Start"; end
+  if i == 1; return "Duration"; end
+  if i == 2; return "Source in"; end
+  if i == 3; return "Gain"; end
+  if i == 4; return "Fade in"; end
+  if i == 5; return "Fade out"; end
+  if i == 6; return "Position X"; end
+  if i == 7; return "Position Y"; end
+  return "Text size"
+
+fn _field_value (q:FilmCue, i) effects(read)
+  if i == 0; return q.start; end
+  if i == 1; return q.frames; end
+  if i == 2; return q.trim; end
+  if i == 3; return q.gain; end
+  if i == 4; return q.fade_in; end
+  if i == 5; return q.fade_out; end
+  if i == 6; return q.x; end
+  if i == 7; return q.y; end
+  return q.size
+
+fn _stepper (s:Workspace, x, y, end_x, i, v) effects(io)
+  label s (x+11) (y+4) QUIET (_field_name i)
+  width = min 160 (end_x-x-97)
+  left = end_x-width-10
+  pill s left y width 23 DEEP
+  button s (CUT_MINUS+i) left y 24 23 "−" 0
+  button s (CUT_PLUS+i) (end_x-34) y 24 23 "+" 0
+  b = s.buf
+  bytes_clear b
+  if i == 6 && v == 0
+    bytes_push b "Center"
+  elif i == 3
+    bytes_push_i64 b (v/10)
+    if v%10; bytes_push_u8 b 46; bytes_push_i64 b (v%10); end
+    bytes_push_u8 b 37
+  else
+    bytes_push_i64 b v
+    bytes_push b (if i >= 6 then " px" else " f" end)
+  end
+  dx = (width-b.len*7)/2
+  buffer_label s (left+dx) (y+5) 11 2 TEXT b
+  return 1
+
+fn _inspector (c:Cut, left, bottom) effects(io,trap)
+  s = c.ui
+  w = s.host.width
+  width = w-left
+  slab s left 38 width (bottom-38) PANEL
+  slab s left 38 width 26 BAR
+  heading s (left+11) 44 "Inspector"
+  q = film_get c.film c.selected
+  if q == 0
+    note s (left+11) 78 "Select a cue to adjust timing."
+    return 1
+  end
+  lane = _lane q c.film.frames
+  ink = _ink lane
+  studio_text s.host (w-103) 45 11 1 ink (_track_name lane)
+  number s (w-35) 45 QUIET (c.selected+1)
+  pill s (left+10) 73 28 20 (_tint lane)
+  studio_text s.host (left+16) 76 11 2 ink (_track lane)
+  text = q.kind == FILM_TITLE || q.kind == FILM_CAPTION
+  _fit s (left+45) 75 (width-(if text then 136 else 56 end)) 12 1 TEXT (_caption q)
+  if text; button s CUT_EDIT_TEXT (w-81) 72 70 22 "Edit text" 0; end
+  y = 102
+  if bottom >= 358
+    _clock s (left+11) y TEXT q.start
+    label s (left+77) (y-1) FAINT "→"
+    _clock s (left+98) y TEXT (q.start+q.frames)
+    if width >= 240 && text; pill s (w-36) (y+1) 24 12 q.rgb; end
+    y += 24
+  end
+  if bottom >= 391
+    slab s left y width 22 BAR
+    studio_text s.host (left+10) (y+4) 11 1 TEXT "Timing"
+    note s (w-55) (y+4) "Frames"
+    y += 30
+  end
+  spacing = if bottom >= 479 then 32 elif bottom >= 398 then 28 else 24 end
+  for i in 0..9
+    if text && (i == 2 || i == 3); continue; end
+    if !text && i >= 6; break; end
+    if i == 6 && bottom >= 398
+      slab s left (y+3) width 22 BAR
+      studio_text s.host (left+10) (y+7) 11 1 TEXT "Typography"
+      note s (w-48) (y+7) "Pixels"
+      y += 33
+    end
+    if y+23 > bottom; break; end
+    _stepper s left y w i (_field_value q i)
+    y += spacing
+  end
+  if bottom-y >= 63
+    slab s left (y+3) width 1 RULE
+    note s (left+11) (y+14) (if text then "Text" elif q.kind == FILM_VIDEO && q.value[0] == 35 then "Generator" else "Source" end)
+    _fit s (left+11) (y+32) (width-21) 11 0 TEXT q.value
+  end
+  if bottom-y >= 114
+    slab s left (bottom-53) width 1 RULE
+    note s (left+11) (bottom-43) "Cue position"
+    slab s (left+11) (bottom-20) (width-22) 4 FACE
+    start = q.start*(width-22)/c.film.frames
+    len = max 2 (q.frames*(width-22)/c.film.frames)
+    slab s (left+11+start) (bottom-20) len 4 ink
+    slab s (left+11+c.frame*(width-22)/c.film.frames) (bottom-24) 1 12 GOLD
+  end
+  return 1
+
+fn _transport (c:Cut, y) effects(io)
+  s = c.ui
+  w = s.host.width
+  slab s 0 y w 36 BAR
+  slab s 0 y w 1 RULE
+  if w >= 590
+    heading s 11 (y+10) "Timeline"
+    pill s 85 (y+7) 76 22 DEEP
+    _clock s 94 (y+11) GOLD c.frame
+  end
+  if w >= 775
+    note s 171 (y+11) "/"
+    _clock s 185 (y+11) QUIET c.film.frames
+  end
+  if w >= 1020
+    slab s 262 (y+9) 1 17 HOVER
+    b = s.buf
+    bytes_clear b
+    bytes_push b "Frame "
+    bytes_push_i64 b c.frame
+    bytes_push b " / "
+    bytes_push_i64 b (c.film.frames-1)
+    buffer_label s 275 (y+11) 11 2 QUIET b
+  end
+  x = if w >= 590 then w/2-102 else 6 end
+  button s CUT_PREV x (y+6) 73 25 "‹  Prev cut" 2
+  button s CUT_PLAY (x+77) (y+5) 45 27 (if c.playing then "Ⅱ" else "▶" end) 1
+  button s CUT_NEXT (x+126) (y+6) 73 25 "Next cut  ›" 2
+  if w >= 339
+    button s CUT_CAPTIONS (w-121) (y+6) 110 25 (if c.captions then "CC   Captions on" else "CC   Captions off" end) (if c.captions then 0 else 2 end)
+  end
+  if w >= 835
+    note s (w-209) (y+11) "Stereo  ·  30 fps"
+  end
+  return 1
+
+// Every interval is mapped with the same integer division, so adjacent
+// cuts meet on a single pixel and the playhead agrees with the ruler.
+fn _at (c:Cut, frame) effects(read,trap)
+  return c.ruler_x+frame*c.ruler_w/c.film.frames
+
+fn _ruler (c:Cut, y, row) effects(io,trap)
+  s = c.ui
+  w = s.host.width
+  x = c.ruler_x
+  slab s 0 y w 27 0x17191d
+  slab s x (y+27) c.ruler_w (row*5) 0x131518
+  if x >= 124
+    note s 12 (y+6) "Track"
+    note s (x-44) (y+6) "Cues"
+  end
+  for lane in 0..5
+    top = y+27+lane*row
+    if lane&1; slab s x top c.ruler_w row 0x191c20; end
+    slab s 0 top (x-1) row PANEL
+    mid = top+row/2
+    ink = _ink lane
+    if row >= 18
+      pill s 10 (mid-8) 27 16 (_tint lane)
+      studio_text s.host 16 (mid-7) 11 2 ink (_track lane)
+      if x >= 124
+        studio_text s.host 42 (mid-7) 11 1 (if lane == 2 && !c.captions then FAINT else TEXT end) (_track_name lane)
+        count = 0
+        for i in 0..c.film.count
+          if (_lane (film_get c.film i) c.film.frames) == lane; count += 1; end
+        end
+        number s 107 (mid-7) FAINT count
+      end
+    end
+    slab s 0 top w 1 RULE
+  end
+  step = 1
+  while step*c.ruler_w < c.film.frames*75
+    if step == 1; step = 5
+    elif step == 5; step = 15
+    elif step == 15; step = 30
+    elif step == 60; step = 150
+    elif step == 300; step = 450
+    else; step *= 2; end
+  end
+  t = 0
+  b = s.buf
+  while t < c.film.frames
+    tick = _at c t
+    slab s tick (y+18) 1 9 FAINT
+    slab s tick (y+27) 1 (row*5) 0x2a2d31
+    if tick+64 <= w
+      bytes_clear b
+      _stamp b t (step < 30)
+      buffer_label s (tick+4) (y+4) 10 2 QUIET b
+    end
+    if step > 1
+      slices = if step%5 == 0 then 5 else 2 end
+      for i in 1..slices
+        minor = t+i*step/slices
+        if minor < c.film.frames; slab s (_at c minor) (y+22) 1 5 HOVER; end
+      end
+    end
+    t += step
+  end
+  workspace_box s CUT_SEEK x y c.ruler_w 27
+  return 1
+
+// Sample a bounded number of stereo pairs per display column. This is a
+// visual overview, not a clipping meter. Source selection follows trim,
+// and the vertical scale follows gain and the current fade envelope.
+fn _peak (data:ptr i16, start, limit) effects(read)
+  stride = max 1 ((limit-start+31)/32)
+  peak = 0
+  at = start
+  while at < limit
+    a = abs data[at*2]
+    b = abs data[at*2+1]
+    peak = max peak (max a b)
+    at += stride
+  end
+  return peak
+
+fn _wave (c:Cut, i, q:FilmCue, x, y, w, h, ink) effects(write,trap)
+  if c.sources == 0 || i >= c.sources.len; return 0; end
+  pcm:bytes = vec_get c.sources i
+  if pcm == 0 || pcm.len < (q.trim+q.frames)*6400 || (pcm.len&3); return 0; end
+  data = ptr_cast(i16, bytes_as_ptr pcm)
+  offset = q.trim*1600
+  length = q.frames*1600
+  radius = h/2
+  for column in 0..w
+    a = column*length/w
+    b = (column+1)*length/w
+    gain = q.gain
+    if a < q.fade_in*1600
+      gain = gain*a/(q.fade_in*1600)
+    elif b > length-q.fade_out*1600
+      gain = gain*(length-b)/(q.fade_out*1600)
+    end
+    amp = gain*(_peak data (offset+a) (offset+b))
+    r = i64_from_f64 ((sqrt ((f64_from_i64 amp)/32768000.0))*(f64_from_i64 radius)+0.5)
+    r = min radius r
+    slab c.ui (x+column) (y+radius-r) 1 (2*r+1) ink
+  end
+  return 1
+
+// Display the actual clip gain envelope. No audio samples are synthesized
+// for the timeline. The plotted ramps correspond to the editable fades.
+fn _envelope (s:Workspace, q:FilmCue, x, y, w, h, ink) effects(write,trap)
+  left = q.fade_in*w/q.frames
+  right = q.fade_out*w/q.frames
+  level = if q.kind == FILM_AUDIO then min h ((q.gain*h+1000)/2000) else h end
+  mid = y+h-level
+  if q.kind == FILM_AUDIO; slab s x (y+h) w 1 0x101416; end
+  for j in 0..left
+    a = j*level/left
+    b = (j+1)*level/left
+    slab s (x+j) (y+h-b) 1 (b-a+1) ink
+  end
+  slab s (x+left) mid (w-left-right) 1 ink
+  for j in 0..right
+    a = j*level/right
+    b = (j+1)*level/right
+    slab s (x+w-j-1) (y+h-b) 1 (b-a+1) ink
+  end
+  return 1
+
+fn _clip (c:Cut, i, top, row) effects(io,trap)
+  s = c.ui
+  q = film_get c.film i
+  lane = _lane q c.film.frames
+  x = _at c q.start
+  w = max 1 ((_at c (q.start+q.frames))-x-1)
+  y = top+lane*row+2
+  h = row-3
+  if row >= 36 && q.kind != FILM_VIDEO
+    // Split overlapping overlays into two targetable strips when space
+    // allows. The cue list always exposes every original layer.
+    for j in 0..c.film.count
+      if j == i; continue; end
+      other = film_get c.film j
+      if q.kind != other.kind || other.start >= q.start+q.frames || q.start >= other.start+other.frames; continue; end
+      if (_lane other c.film.frames) != lane; continue; end
+      h = (row-4)/2
+      if j < i; y += h+1; end
+      break
+    end
+  end
+  action = CUT_SELECT+i
+  selected = c.selected == i
+  hot = s.hover == action
+  muted = lane == 2 && !c.captions
+  ink = if muted then FAINT else _ink lane end
+  slab s x y w h (if muted then FACE else _tint lane end)
+  slab s x y w 2 ink
+  if h >= 27 && w > 12 && (q.kind == FILM_AUDIO || q.fade_in || q.fade_out)
+    if q.kind != FILM_AUDIO || !(_wave c i q (x+3) (y+17) (w-6) (h-21) ink)
+      _envelope s q (x+3) (y+17) (w-6) (h-21) ink
+    end
+  end
+  if w > 26 && h >= 15
+    lines = h >= 31
+    _fit s (x+6) (if lines then y+3 else y+(h-13)/2 end) (w-11) 11 1 (if muted then FAINT else TEXT end) (_caption q)
+    if lines && !q.fade_in && !q.fade_out && lane < 3 && w >= 75
+      _clock s (x+6) (y+h-15) ink q.frames
+    end
+  end
+  if selected || hot
+    color = if selected then GOLD else TEXT end
+    slab s x y w 2 color
+    slab s x (y+h-2) w 2 color
+    slab s x y 1 h color
+    slab s (x+w-1) y 1 h color
+  end
+  return workspace_box s action x y w h
+
+fn _timeline (c:Cut, top, row) effects(io,trap)
+  s = c.ui
+  _transport c top
+  y = top+36
+  _ruler c y row
+  for i in 0..c.film.count
+    if c.selected != i; _clip c i (y+27) row; end
+  end
+  if (film_get c.film c.selected) != 0; _clip c c.selected (y+27) row; end
+  at = _at c c.frame
+  slab s at (y+15) 1 (row*5+12) GOLD
+  for j in 0..7
+    slab s (at-6+j) (y+12+j) (13-2*j) 1 GOLD
+  end
+  return 1
+
+fn _status (c:Cut) effects(io,trap)
+  s = c.ui
+  y = s.host.height-24
+  w = s.host.width
+  slab s 0 y w 24 DEEP
+  if c.progress
+    slab s 0 y (w*c.progress/c.film.frames) 2 GOLD
+    label s 10 (y+5) GOLD "Rendering movie"
+    number s 125 (y+5) TEXT (100*c.progress/c.film.frames)
+    note s 150 (y+5) "%"
+    s.hits = 0
+    return 1
+  end
+  if c.message != 0 && c.message.len
+    _fit s 11 (y+5) (max 40 (w-169)) 11 0 TEXT c.message
+  elif w >= 510
+    note s 11 (y+5) "Select a cue to edit    ·    Drag the time ruler to scrub    ·    Space to play"
+  end
+  if w >= 300
+    _clock s (w-147) (y+5) QUIET c.film.frames
+    studio_text s.host (w-76) (y+5) 11 1 (if c.dirty then GOLD else MINT end) (if c.dirty then "Modified" else "Saved" end)
+  end
+  return 1
+
+fn cut_draw (c:Cut) effects(io,trap)
+  if c == 0 || c.ui == 0 || c.film == 0 || c.film.frames <= 0; return 0; end
+  s = c.ui
+  h = s.host
+  if h == 0 || h.disposed; return 0; end
+  w = h.width
+  height = h.height
+  s.hits = 0
+  c.rows = 1
+  c.ruler_x = 0
+  c.ruler_w = 0
+  slab s 0 0 w height DEEP
+  _toolbar c
+  if w < 340 || height < 295
+    if height > 55; note s 11 46 "Enlarge the window to edit."; end
+    return 1
+  end
+  row = max 18 (min 47 ((height-355)/11))
+  top = height-87-row*5
+  left = if w >= 1170 then 270 elif w >= 878 then 216 else 0 end
+  right = if w >= 1170 then w-287 elif w >= 650 then w-240 else w end
+  if top < 280; left = 0; right = w; end
+  s.left = left
+  s.right = right
+  s.top = 38
+  s.bottom = top
+  c.ruler_x = if w >= 600 then 136 else 47 end
+  c.ruler_w = w-c.ruler_x-8
+  if !(_monitor c left right top); return 0; end
+  if left; _list c left top; end
+  if right < w; _inspector c right top; end
+  _timeline c top row
+  _status c
+  s.redraw = 0
+  return 1
+
+fn _present (s:Workspace, action) effects(read)
+  for i in 0..s.hits
+    if s.hit[5*i] == action; return 1; end
+  end
+  return 0
+
+test film_panel_matches_hits_to_cues_and_edits
+  if ui_macos_available
+    h = studio_host 1120 700 1
+    assert_ne h 0
+    c = alloc Cut
+    s = workspace_create h 0
+    c.ui = s
+    c.preview = studio_host 160 90 1
+    assert_ne c.preview 0
+    studio_rect c.preview 0 0 160 45 0xee2200
+    studio_rect c.preview 0 45 160 45 0x0066ff
+    data = bytes_new 256
+    bytes_push data "UltraFilm 1\n150\nOne shot\n1 0 150 4 0 0 1000 #orbit\n2 50 30 0 0 0 240 18 1 123 Main title\n3 0 150 0 0 0 1000 Media/Score.pcm\n"
+    c.film = film_read data
+    assert_ne c.film 0
+    c.frame = 51
+    c.selected = 1
+    c.scroll = 88
+    c.undo = 0
+    c.progress = 0
+    c.message = ""
+    c.sources = vec_new 3
+    assert_eq (cut_draw c) 1
+    assert_eq c.scroll 0
+    assert_eq (workspace_hit s 40 69) CUT_SELECT
+    assert_eq (workspace_hit s 40 93) (CUT_SELECT+1)
+    assert_eq (workspace_hit s (_at c 149) (s.bottom+48)) CUT_SEEK
+    assert_eq (workspace_hit s (_at c 51) (s.bottom+70)) (CUT_SELECT+1)
+    assert_eq (workspace_hit s (_at c 51) (h.height-32)) (CUT_SELECT+2)
+    assert_eq (_present s CUT_TITLE) 1
+    assert_eq (_present s CUT_CAPTION) 1
+    assert_eq (_present s CUT_EDIT_TEXT) 1
+    assert_eq (_present s (CUT_PLUS+8)) 1
+    assert_eq (_present s (CUT_MINUS+3)) 0
+    assert_eq (_present s CUT_UNDO) 0
+    // Top and bottom of the copied monitor must not be flipped or swizzled.
+    mid = (s.left+s.right)/2
+    center = (s.bottom+64)/2
+    assert_eq h.pixels[(center-40)*h.stride+mid] 0xff0022ee
+    assert_eq h.pixels[(center+40)*h.stride+mid] 0xffff6600
+    c.selected = 2
+    c.undo = 1
+    assert_eq (cut_draw c) 1
+    assert_eq (_present s CUT_UNDO) 1
+    assert_eq (_present s CUT_EDIT_TEXT) 0
+    assert_eq (_present s (CUT_PLUS+8)) 0
+    assert_eq (_present s (CUT_MINUS+3)) 1
+    assert_eq (_present s (CUT_MINUS+2)) 1
+    c.progress = 30
+    assert_eq (cut_draw c) 1
+    assert_eq s.hits 0
+    studio_close c.preview
+    studio_close h
+  end
+end
+
+test film_waveform_stereo_and_interval_bounds
+  samples = ptr_cast(i16, buf_alloc 24)
+  mem_set samples 0 24
+  samples[0] = 901
+  samples[3] = -32768
+  samples[6] = -512
+  assert_eq (_peak samples 0 1) 901
+  assert_eq (_peak samples 0 2) 32768
+  assert_eq (_peak samples 2 3) 0
+  assert_eq (_peak samples 3 6) 512
+end

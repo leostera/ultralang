@@ -4,7 +4,9 @@ A courier banks past a ringed planet, crosses a broken orbital gate and accelera
 
 The default 960 × 540 view favors responsive playback. Choose **4K** for a 3840 × 2160 rendering of the current shot. A software render at this size can take several simulation ticks. The player advances the clock in fixed 1/60 second steps and draws the most recent pose. **Save PNG** always renders the current shot at 4K without advancing time.
 
-Ultra builds the sky, rotating gate, fractured rocks and courier. A directional light shades the transformed geometry. A second pass uses reciprocal depth and surface tags to add dust, shadows and seams. Antialiasing borrows the finished tag buffer before the camera diffuses highlights. Both resolutions reuse the same sky, poses and flight tracks.
+Ultra builds the ringed planet, dust lanes, rotating gate, fractured rocks and courier procedurally. Each hull section carries its center and taper in the material tag. The lighting pass uses that shape to recover a smooth surface normal for each visible pixel. It shades the canopy, painted metal and turbine housings separately.
+
+The renderer reconstructs positions from reciprocal depth and transforms them back into the courier’s local coordinates. Panel seams, rivets and wear therefore stay attached to the ship as it rolls. Each engine draws a tapered plume along its thrust axis, testing each sample against scene depth. Antialiasing reuses the material buffer before the camera diffuses highlights. Both resolutions share the same sky, poses and flight tracks.
 
 ## Capture all 600 frames at 4K
 

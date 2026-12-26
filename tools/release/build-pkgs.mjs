@@ -4,7 +4,7 @@
  *
  * Builds canonical, deterministic, verifiable USTAR `.tar.gz` packages +
  * `.ultra.json` + `.info` metadata for:
- *   1. `std`          (`lib/**`, excluding `lib/cf/**`)
+ *   1. `std`          (`lib/**`, excluding `lib/cf/**`, plus `pkg/UltraEngine/**`)
  *   2. `ultralang/cf` (`lib/cf/**`, including `glue/worker_shim.mjs`, when present)
  *
  * Implements RFD0039 §3.5 (`h1:` dirhash compatible with Go `dirhash.Hash1`),
@@ -54,7 +54,7 @@ function sha256Raw(buf) {
  * Recursively collect regular files under `srcDir` with relative POSIX paths.
  * Rejects symlinks, FIFOs, sockets, device nodes, absolute paths, and `..`.
  */
-export function collectPackageFiles(srcDir, excludePrefixes = []) {
+export function collectPackageFiles(srcDir, excludePrefixes = [], workspaceLibraries = []) {
   const files = [];
   let totalBytes = 0;
 
@@ -95,6 +95,24 @@ export function collectPackageFiles(srcDir, excludePrefixes = []) {
   }
 
   walk(srcDir, "");
+  // Keep the installed import paths stable without copying the source tree.
+  // Only explicitly selected libraries ship in std. Applications stay separate.
+  if (workspaceLibraries.length) {
+    const pkg = path.join(srcDir, "..", "pkg");
+    const root = fs.lstatSync(pkg, { throwIfNoEntry: false });
+    if (root) {
+      if (!root.isDirectory()) throw new Error("expected a real pkg/ directory");
+      for (const name of workspaceLibraries) {
+        if (!/^[A-Za-z_][A-Za-z_0-9]*$/.test(name)) throw new Error(`invalid library name: ${name}`);
+        if (fs.existsSync(path.join(srcDir, name)) || fs.existsSync(path.join(srcDir, `${name}.ultra`))) {
+          throw new Error(`duplicate library in lib and pkg: ${name}`);
+        }
+        const dir = path.join(pkg, name);
+        if (!fs.lstatSync(dir).isDirectory()) throw new Error(`expected a real pkg/${name} directory`);
+        walk(dir, name);
+      }
+    }
+  }
   files.sort((a, b) => Buffer.compare(Buffer.from(a.rel, "utf8"), Buffer.from(b.rel, "utf8")));
   return { files, totalBytes };
 }
@@ -226,8 +244,8 @@ export function buildDeterministicTarGz(rootPrefix, files) {
   return gzBuf;
 }
 
-function buildOnePackage({ name, relSlug, srcDir, excludePrefixes, version, commit, time, outDir, defaultManifest }) {
-  const { files, totalBytes } = collectPackageFiles(srcDir, excludePrefixes);
+function buildOnePackage({ name, relSlug, srcDir, excludePrefixes, workspaceLibraries, version, commit, time, outDir, defaultManifest }) {
+  const { files, totalBytes } = collectPackageFiles(srcDir, excludePrefixes, workspaceLibraries);
   if (files.length === 0) {
     throw new Error(`package '${name}' has zero files in ${srcDir}`);
   }
@@ -314,6 +332,7 @@ export function buildAllPackages({ root, version, outDir, commit, time }) {
     relSlug: "ultralang-std",
     srcDir: libDir,
     excludePrefixes: ["cf"],
+    workspaceLibraries: ["UltraEngine"],
     version,
     commit,
     time,
@@ -440,6 +459,37 @@ function runSelfTest() {
     if (p1.cf.file_count !== 2) {
       throw new Error(`expected cf to include worker.ultra + glue/worker_shim.mjs (got ${p1.cf.file_count})`);
     }
+    // Moving a library from lib to pkg must preserve the archive byte for byte.
+    const buildFixture = (dir) => buildAllPackages({
+      root: fakeRoot, version: "v0.90", outDir: path.join(tmp, dir),
+      commit: "0".repeat(40), time: "2026-12-25T00:00:00Z",
+    });
+    const oldEngine = path.join(fakeRoot, "lib", "UltraEngine");
+    const engine = path.join(fakeRoot, "pkg", "UltraEngine");
+    fs.mkdirSync(oldEngine);
+    fs.writeFileSync(path.join(oldEngine, "lib.ultra"), "use UltraEngine/core\n");
+    fs.writeFileSync(path.join(oldEngine, "core.ultra"), "const UNIT = 1\n");
+    const before = buildFixture("before");
+    fs.mkdirSync(path.join(fakeRoot, "pkg", "UltraStudio"), { recursive: true });
+    fs.writeFileSync(path.join(fakeRoot, "pkg", "UltraStudio", "main.ultra"), "use UltraEngine\n");
+    fs.renameSync(oldEngine, engine);
+    const after = buildFixture("after");
+    if (before.std.h1 !== after.std.h1 || before.std.tar_sha256 !== after.std.tar_sha256) {
+      throw new Error("workspace package relocation changed std");
+    }
+    const outside = path.join(tmp, "external");
+    fs.renameSync(engine, outside);
+    fs.symlinkSync(outside, engine, "dir");
+    let rejectedRoot = false;
+    try {
+      buildFixture("linked");
+    } catch {
+      rejectedRoot = true;
+    }
+    if (!rejectedRoot) throw new Error("failed to reject a linked workspace package");
+    fs.unlinkSync(engine);
+    fs.renameSync(outside, engine);
+
     // 2. Three-part patch version rejected
     let rejectedPatch = false;
     try {
@@ -492,7 +542,7 @@ function runSelfTest() {
     const s2 = stampStdPinFile(fakePin, p1);
     if (s2.changed) throw new Error("--stamp is not idempotent");
 
-    console.log("build-pkgs.mjs --self-test PASS (determinism, std/cf split, worker_shim.mjs, patch-tag rejection, symlink rejection, --stamp idempotency)");
+    console.log("build-pkgs.mjs --self-test PASS (determinism, std/cf split, workspace relocation, worker_shim.mjs, patch-tag rejection, symlink rejection, --stamp idempotency)");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

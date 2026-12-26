@@ -1,0 +1,276 @@
+use ./view
+use ui/platform/desktop
+
+const DIALOG_PROJECT = 0
+const DIALOG_IMAGE = 1
+const DIALOG_MOVIE = 2
+const DIALOG_FILM = 3
+const DIALOG_CLIP = 4
+
+fn _studio_types (p:UiMacPlatform, kind) effects(io)
+  suffix:str = "uestudio"
+  if kind == DIALOG_IMAGE; suffix = "png"
+  elif kind == DIALOG_MOVIE || kind == DIALOG_CLIP; suffix = "mov"
+  elif kind == DIALOG_FILM; suffix = "ufilm"
+  end
+  cls = ffi_call(p.fn_get_class, "NSArray")
+  first = ui_macos_nsstring p suffix suffix.len
+  ext = ffi_call(p.fn_msg_send, cls, (ffi_call(p.fn_reg_sel, "arrayWithObject:")), first)
+  if kind == DIALOG_CLIP
+    add = ffi_call(p.fn_reg_sel, "arrayByAddingObject:")
+    ext = ffi_call(p.fn_msg_send, ext, add, (ui_macos_nsstring p "mp4" 3))
+    ext = ffi_call(p.fn_msg_send, ext, add, (ui_macos_nsstring p "m4v" 3))
+  end
+  return ext
+
+fn _studio_panel (h:StudioHost, save, kind) -> str effects(io)
+  if h == 0 || h.closed || h.disposed || h.window == 0; return ""; end
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  title:str = "Open Project"
+  name:str = ""
+  if kind == DIALOG_CLIP
+    title = "Import Clip"
+  elif kind == DIALOG_FILM
+    title = if save then "New Film" else "Open Film" end
+    if save; name = "Untitled.ufilm"; end
+  elif kind == DIALOG_MOVIE
+    title = "Export Movie"
+    name = "Scene.mov"
+  elif kind == DIALOG_IMAGE
+    title = "Export Image"
+    name = "Frame.png"
+  elif save
+    title = "Save Project"
+    name = "Untitled.uestudio"
+  end
+  spec = ui_file_dialog_spec_new title title.len
+  if name.len; bytes_push spec.default_name name; end
+  panel = if save then ui_desktop_build_save_panel p spec else ui_desktop_build_open_panel p spec end
+  result = bytes_new 256
+  if panel
+    ext = _studio_types p kind
+    ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "setAllowedFileTypes:")), ext)
+    ok = ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "runModal")))
+    if ok == 1
+      url = ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "URL")))
+      path = ffi_call(p.fn_msg_send, url, (ffi_call(p.fn_reg_sel, "path")))
+      text = ffi_call(p.fn_msg_send, path, p.sel_utf8)
+      if text; bytes_push result text (str_len text); end
+    end
+    ffi_call(p.fn_msg_send, panel, p.sel_release)
+  end
+  bytes_push_u8 result 0
+  ffi_call(p.fn_pool_pop, pool)
+  return bytes_as_ptr result
+
+fn studio_choose (h:StudioHost, save) -> str effects(io)
+  return _studio_panel h save DIALOG_PROJECT
+
+fn studio_choose_image (h:StudioHost) -> str effects(io)
+  return _studio_panel h 1 DIALOG_IMAGE
+
+fn studio_choose_movie (h:StudioHost) -> str effects(io)
+  return _studio_panel h 1 DIALOG_MOVIE
+
+fn studio_choose_film (h:StudioHost, save) -> str effects(io)
+  return _studio_panel h save DIALOG_FILM
+
+fn studio_choose_clip (h:StudioHost) -> str effects(io)
+  return _studio_panel h 0 DIALOG_CLIP
+
+test studio_native_film_filters
+  assert_eq (studio_choose_film 0 1) ""
+  assert_eq (studio_choose_clip 0) ""
+  if ui_macos_available
+    h = studio_host 80 64 1
+    assert_ne h 0
+    assert_eq (studio_choose_film h 0) ""
+    assert_eq (studio_choose_film h 1) ""
+    assert_eq (studio_choose_clip h) ""
+    p = h.platform
+    pool = ffi_call(p.fn_pool_push)
+    count = ffi_call(p.fn_reg_sel, "count")
+    item = ffi_call(p.fn_reg_sel, "objectAtIndex:")
+    for kind in 0..5
+      list = _studio_types p kind
+      n = ffi_call(p.fn_msg_send, list, count)
+      assert_eq n (if kind == DIALOG_CLIP then 3 else 1 end)
+      for i in 0..n
+        obj = ffi_call(p.fn_msg_send, list, item, i)
+        text:str = ffi_call(p.fn_msg_send, obj, p.sel_utf8)
+        if kind == DIALOG_PROJECT; assert_eq text "uestudio"
+        elif kind == DIALOG_IMAGE; assert_eq text "png"
+        elif kind == DIALOG_FILM; assert_eq text "ufilm"
+        elif i == 0; assert_eq text "mov"
+        elif i == 1; assert_eq text "mp4"
+        else; assert_eq text "m4v"
+        end
+      end
+    end
+    ffi_call(p.fn_pool_pop, pool)
+    studio_close h
+  end
+end
+
+// A chooser returns an absolute path. Command-line films may instead
+// have a working-directory-relative path. Only a leaf goes in the edit.
+fn _asset_leaf (path:str) effects(read)
+  if path == 0 || !path.len || path.len > 1023; return -1; end
+  start = if path[0] == '/' then 1 else 0 end
+  for i in start..path.len
+    ch = path[i]
+    if ch < 32 || ch == 127 || ch == 92 || ch == ':'; return -1; end
+    if ch == '/'
+      if i == start || path[start..i] == "." || path[start..i] == ".."; return -1; end
+      start = i+1
+    end
+  end
+  if start == path.len || path[start] == '.' || path.len-start > 512; return -1; end
+  return start
+
+fn _clip_extension (path:str, leaf) -> str effects(read)
+  if leaf < 0 || path.len-leaf <= 4 || path[path.len-4] != '.'; return ""; end
+  at = path.ptr+path.len-3
+  if !(mem_cmp_ci at 3 "mov" 3); return "mov"; end
+  if !(mem_cmp_ci at 3 "mp4" 3); return "mp4"; end
+  if !(mem_cmp_ci at 3 "m4v" 3); return "m4v"; end
+  return ""
+
+test studio_clip_local_names
+  assert_eq (_asset_leaf "/Camera Roll/Test 2.MOV") 13
+  assert_eq (_asset_leaf "Cut.ufilm") 0
+  assert_eq (_asset_leaf "/Cut.ufilm") 1
+  assert_eq (_asset_leaf "") (-1)
+  assert_eq (_asset_leaf "/Camera Roll/") (-1)
+  assert_eq (_asset_leaf "../test.mov") (-1)
+  assert_eq (_asset_leaf "Scenes/../test.mov") (-1)
+  assert_eq (_asset_leaf "/foo//test.mov") (-1)
+  assert_eq (_asset_leaf "/foo/.test.mov") (-1)
+  assert_eq (_asset_leaf "x:foo.mov") (-1)
+  assert_eq (_asset_leaf "x\\foo.mov") (-1)
+  assert_eq (_asset_leaf "x\nfoo.mov") (-1)
+  assert_eq (_clip_extension "/レンズ.MOV" 1) "mov"
+  assert_eq (_clip_extension "intro.Mp4" 0) "mp4"
+  assert_eq (_clip_extension "out.m4V" 0) "m4v"
+  assert_eq (_clip_extension ".mp4" 0) ""
+  assert_eq (_clip_extension "intro.mov.zip" 0) ""
+end
+
+// NSFileManager refuses existing destinations. Keep that guarantee even
+// when a second import claims the same name between the check and copy.
+fn _copy_clip (p:UiMacPlatform, film:str, base, source:str, suffix:str, size) -> str effects(io)
+  cls = ffi_call(p.fn_get_class, "NSFileManager")
+  manager = ffi_call(p.fn_msg_send, cls, (ffi_call(p.fn_reg_sel, "defaultManager")))
+  src = ui_macos_nsstring p source source.len
+  if !manager || !src; return ""; end
+  copy = ffi_call(p.fn_reg_sel, "copyItemAtPath:toPath:error:")
+  target = bytes_new (base+40)
+  for i in 0..8
+    bytes_clear target
+    bytes_push target film base
+    bytes_push target "Clip-"
+    bytes_push_i64 target (clock_ns)
+    bytes_push_u8 target '.'
+    bytes_push target suffix
+    if target.len > 1023; return ""; end
+    if (path_stat target) != -1; continue; end
+    dst = ui_macos_nsstring p (bytes_as_ptr target) target.len
+    if !dst; return ""; end
+    ok = ffi_call(p.fn_msg_send, manager, copy, src, dst, 0)
+    if !(ok&1) || (path_stat target) != size; return ""; end
+    bytes_push_u8 target 0
+    return (bytes_as_ptr target)+base
+  end
+  return ""
+
+fn studio_import_clip (h:StudioHost, film_path:str, source_path:str) -> str effects(io)
+  if h == 0 || h.closed || h.disposed || h.platform == 0; return ""; end
+  base = _asset_leaf film_path
+  if base < 0 || film_path.len-base <= 6; return ""; end
+  if mem_cmp_ci (film_path.ptr+film_path.len-6) 6 ".ufilm" 6; return ""; end
+  leaf = _asset_leaf source_path
+  ext = _clip_extension source_path leaf
+  if !ext.len; return ""; end
+  size = path_stat source_path source_path.len
+  if size <= 0; return ""; end
+  if base == leaf && film_path[0..base] == source_path[0..leaf]
+    // Own the name even if the caller reuses its path buffer.
+    n = source_path.len-leaf
+    name = ptr_cast(u8, buf_alloc (n+1))
+    mem_copy name (source_path.ptr+leaf) n
+    name[n] = 0
+    return name
+  end
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  result = _copy_clip p film_path base source_path ext size
+  ffi_call(p.fn_pool_pop, pool)
+  return result
+
+// Project files are small binary documents. Reject directories, links
+// and oversized inputs before asking the runtime to allocate a copy.
+fn studio_read (path:str) -> bytes effects(io)
+  if !path.len; return 0; end
+  size = path_stat path path.len
+  if size < 0 || size > 67108864; return 0; end
+  return file_read path path.len
+
+// NSData writes to a sibling temporary file before replacing the target.
+fn _studio_atomic (p:UiMacPlatform, path:str, data) effects(io)
+  if !data || !path.len; return 0; end
+  name = ui_macos_nsstring p path path.len
+  if !name; return 0; end
+  sel = ffi_call(p.fn_reg_sel, "writeToFile:atomically:")
+  return ffi_call(p.fn_msg_send, data, sel, name, 1) & 1
+
+fn studio_write (path:str, data:ptr u8, length) effects(io)
+  if !path.len || data == 0 || length < 0 || length > 67108864; return 0; end
+  p = ui_macos_open
+  if p == 0; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  cls = ffi_call(p.fn_get_class, "NSData")
+  sel = ffi_call(p.fn_reg_sel, "dataWithBytes:length:")
+  raw = ffi_call(p.fn_msg_send, cls, sel, data, length)
+  ok = _studio_atomic p path raw
+  ffi_call(p.fn_pool_pop, pool)
+  ui_macos_close p
+  return ok
+
+// Export the native bitmap directly, including the selected backing
+// resolution. The autorelease pool bounds the encoder's working storage.
+fn _studio_export (h:StudioHost, path:str, context) effects(io)
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  ok = 0
+  image = ffi_call(p.fn_cg_bmp_image, context)
+  if image
+    cls = ffi_call(p.fn_get_class, "NSBitmapImageRep")
+    rep = ffi_call(p.fn_msg_send, cls, p.sel_alloc)
+    rep = ffi_call(p.fn_msg_send, rep, (ffi_call(p.fn_reg_sel, "initWithCGImage:")), image)
+    if rep
+      options = ffi_call(p.fn_msg_send, h.core.cls_nsdict, (ffi_call(p.fn_reg_sel, "dictionary")))
+      encode = ffi_call(p.fn_reg_sel, "representationUsingType:properties:")
+      png = ffi_call(p.fn_msg_send, rep, encode, 4, options)
+      ok = _studio_atomic p path png
+      ffi_call(p.fn_msg_send, rep, p.sel_release)
+    end
+    ffi_call(p.fn_cg_img_release, image)
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return ok
+
+fn studio_png (h:StudioHost, path:str) effects(io)
+  if h == 0 || h.disposed || !h.context || !path.len; return 0; end
+  return _studio_export h path h.context
+
+// Export a tightly packed viewport, independent of the window's scale.
+fn studio_bitmap (h:StudioHost, path:str, pixels:ptr u32, width, height) effects(io)
+  if h == 0 || h.disposed || pixels == 0 || !path.len; return 0; end
+  if width < 1 || height < 1 || width > 16384 || height > 16384; return 0; end
+  p = h.platform
+  context = ffi_call(p.fn_cg_bmp_create, pixels, width, height, 8, 4*width, p.cg_colorspace, 0x4001)
+  if !context; return 0; end
+  ok = _studio_export h path context
+  ffi_call(p.fn_cg_ctx_release, context)
+  return ok

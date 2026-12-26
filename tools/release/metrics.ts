@@ -7,7 +7,7 @@
  *   - bench/index (Edition 13 rubric score, T/M/S, wall, compile, rss_geo, array_max_rss,
  *                  empty_elf, suite_elf, tokens, extern, 96/96 exact)
  *   - token_eval (canonical tasks %, program-same-files %, program tokens, lib/** total)
- *   - tests (tests/lang, lib/, tests/compiler pass & file counts)
+ *   - tests (tests/lang, lib/ including pkg/UltraEngine, tests/compiler pass & file counts)
  *   - self_host (S2==S3 bit-identity, ultrac/ultra sizes, self-compile ms & peak RSS KiB)
  *   - targets_all (all 10 --target all binary sizes + wasm-simd128 / wasm-mvp / wasi suite sizes)
  *   - ui (16/16 SW visual reference goldens, ui_bench SW B/frame & median us)
@@ -321,6 +321,29 @@ function walkUltra(dir: string, out: string[] = []): string[] {
   return out.sort();
 }
 
+const engineRoot = "pkg/UltraEngine";
+
+// Preserve the existing release schema. Before relocation the Engine was
+// already counted in lib/. New inventories and source trees have a second root.
+function collectTestCounts(
+  readRoot: (root: string) => { files: number; passed: number },
+  hasEngineRoot: boolean
+): ReleaseMetrics["tests"] {
+  const lang = readRoot("tests/lang");
+  const lib = readRoot("lib");
+  const comp = readRoot("tests/compiler");
+  const engine = hasEngineRoot ? readRoot(engineRoot) : { files: 0, passed: 0 };
+  return {
+    tests_lang_files: lang.files,
+    tests_lang_passed: lang.passed,
+    lib_files: lib.files + engine.files,
+    lib_passed: lib.passed + engine.passed,
+    tests_compiler_files: comp.files,
+    tests_compiler_passed: comp.passed,
+    total_passed: lang.passed + lib.passed + engine.passed + comp.passed,
+  };
+}
+
 function collectTestsFromInventory(invPath: string) {
   const doc = JSON.parse(fs.readFileSync(invPath, "utf8"));
   if ((doc?.totals?.failed_gates ?? 1) !== 0 || (doc?.totals?.observed_fail ?? 1) !== 0) {
@@ -328,24 +351,17 @@ function collectTestsFromInventory(invPath: string) {
   }
   const runs: Array<{ target: string; root_files: number; observed_pass: number; observed_fail: number }> =
     doc.runs ?? [];
+  const findRun = (suffix: string) => runs.find((r) => {
+    const target = r.target.replaceAll("\\", "/").replace(/\/+$/, "");
+    return target === suffix || target.endsWith("/" + suffix);
+  });
   const findRoot = (suffix: string) => {
-    const m = runs.find((r) => r.target === suffix || r.target.endsWith("/" + suffix));
+    const m = findRun(suffix);
     if (!m) fail(`pure-test-inventory missing root '${suffix}'`);
     if (m.observed_fail !== 0) fail(`pure-test-inventory root '${suffix}' had ${m.observed_fail} failures`);
     return { files: requirePos(m.root_files, `tests.${suffix}.files`), passed: requirePos(m.observed_pass, `tests.${suffix}.passed`) };
   };
-  const lang = findRoot("tests/lang");
-  const lib = findRoot("lib");
-  const comp = findRoot("tests/compiler");
-  return {
-    tests_lang_files: lang.files,
-    tests_lang_passed: lang.passed,
-    lib_files: lib.files,
-    lib_passed: lib.passed,
-    tests_compiler_files: comp.files,
-    tests_compiler_passed: comp.passed,
-    total_passed: lang.passed + lib.passed + comp.passed,
-  };
+  return collectTestCounts(findRoot, findRun(engineRoot) !== undefined);
 }
 
 function collectTestsDirect(ultrac: string, repo: string) {
@@ -369,18 +385,7 @@ function collectTestsDirect(ultrac: string, repo: string) {
     }
     return { files: files.length, passed };
   };
-  const lang = runRoot("tests/lang");
-  const lib = runRoot("lib");
-  const comp = runRoot("tests/compiler");
-  return {
-    tests_lang_files: lang.files,
-    tests_lang_passed: lang.passed,
-    lib_files: lib.files,
-    lib_passed: lib.passed,
-    tests_compiler_files: comp.files,
-    tests_compiler_passed: comp.passed,
-    total_passed: lang.passed + lib.passed + comp.passed,
-  };
+  return collectTestCounts(runRoot, fs.existsSync(path.join(repo, engineRoot)));
 }
 
 function collectSelfHost(ultrac: string, ultraOpt: string | null, repo: string, tmp: string) {

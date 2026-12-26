@@ -4,7 +4,7 @@
 
 ## Decision
 
-Keep the shared code under [lib/UltraEngine](../../lib/UltraEngine/). Every layer has a small role. Games own their worlds, physics and rules. Films own their shot lists, subjects and art direction. Either can draw into the same view, or run a headless replay through the same data.
+Keep the shared code under [pkg/UltraEngine](../../pkg/UltraEngine/). Every layer has a small role. Games own their worlds, physics and rules. Films own their shot lists, subjects and art direction. Either can draw into the same view, or run a headless replay through the same data.
 
 The first ten arcade games had independent copies of key state, bitmap type, shape drawing, fixed-step math and frame hashing. A tap could disappear between frames. A keyboard fix in one game left the others behind. The mesh inspector maintained a separate depth buffer that measured distance after projecting everything at a constant scale. Reusing its picker in a camera with perspective would give incorrect occlusion.
 

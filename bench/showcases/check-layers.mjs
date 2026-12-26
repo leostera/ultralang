@@ -4,7 +4,7 @@ import {existsSync, readFileSync, readdirSync} from 'node:fs'
 import {join, posix} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
-const root = fileURLToPath(new URL('../../lib/UltraEngine/', import.meta.url))
+const root = fileURLToPath(new URL('../../pkg/UltraEngine/', import.meta.url))
 const allowed = {
   core: [],
   runtime: ['core','animation','world','render','physics','assets','audio','effects','navigation'],

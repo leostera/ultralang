@@ -1,6 +1,6 @@
 # Native sphere replay
 
-[Run the benchmark](main.ultra) to compare the cost of exhaustive and indexed collision checks over identical 24-tick flights. The [recorded samples](results.csv) support the [physics performance table](../../../lib/UltraEngine/physics/README.md#native-replay-measurements).
+[Run the benchmark](main.ultra) to compare the cost of exhaustive and indexed collision checks over identical 24-tick flights. The [recorded samples](results.csv) support the [physics performance table](../../../pkg/UltraEngine/physics/README.md#native-replay-measurements).
 
 ## Reproduce
 

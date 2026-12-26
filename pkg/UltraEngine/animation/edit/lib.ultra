@@ -1,0 +1,241 @@
+// All edit decisions use zero-based, half-open intervals on one 30 Hz clock.
+const FILM_VIDEO = 1
+const FILM_TITLE = 2
+const FILM_AUDIO = 3
+const FILM_CAPTION = 4
+const FILM_LIMIT = 5400
+
+struct FilmCue
+  kind: i64
+  start: i64
+  frames: i64
+  trim: i64
+  gain: i64
+  fade_in: i64
+  fade_out: i64
+  x: i64
+  y: i64
+  size: i64
+  style: i64
+  rgb: i64
+  value: str
+end
+
+struct Film
+  name: str
+  frames: i64
+  cues: vec
+  count: i64
+end
+
+fn film_get (f:Film, index) -> FilmCue effects(read)
+  if f == 0 || index < 0 || index >= f.count; return 0; end
+  c:FilmCue = vec_get f.cues index
+  return c
+
+fn film_active (c:FilmCue, frame) effects(read)
+  return c != 0 && frame >= c.start && frame < c.start+c.frames
+
+fn film_find (f:Film, kind, frame) effects(read)
+  for i in 0..f.count
+    c = film_get f i
+    if c.kind == kind && (film_active c frame); return i; end
+  end
+  return -1
+
+// Assets live next to the edit. Never interpret arbitrary project strings as
+// absolute paths, parent hops, URLs or commands.
+fn film_asset (name:str) effects(read)
+  if !name.len || name.len > 512 || name[0] == 35; return 0; end
+  n = 0
+  for i in 0..name.len
+    ch = name[i]
+    if ch < 32 || ch == 92 || ch == 58; return 0; end
+    if ch == 47
+      if !n; return 0; end
+      n = 0
+    else
+      if !n && ch == 46; return 0; end
+      n += 1
+    end
+  end
+  return n > 0
+
+fn film_valid (f:Film, c:FilmCue) effects(read)
+  if c == 0 || c.kind < FILM_VIDEO || c.kind > FILM_CAPTION; return 0; end
+  if c.start < 0 || c.frames <= 0 || c.start >= f.frames || c.frames > f.frames-c.start; return 0; end
+  if c.value == 0 || !c.value.len || c.value.len > 512; return 0; end
+  if c.fade_in < 0 || c.fade_out < 0 || c.fade_in > c.frames || c.fade_out > c.frames-c.fade_in; return 0; end
+  if c.kind == FILM_VIDEO || c.kind == FILM_AUDIO
+    if c.trim < 0 || c.trim > 10000000 || c.gain < 0 || c.gain > 4000; return 0; end
+    if c.kind == FILM_VIDEO
+      for i in 0..f.count
+        a = film_get f i
+        if a != c && a.kind == FILM_VIDEO && a.start < c.start+c.frames && c.start < a.start+a.frames; return 0; end
+      end
+      if c.value == "#black" || c.value == "#field" || c.value == "#grid" || c.value == "#orbit"; return 1; end
+    end
+    return film_asset c.value
+  end
+  if c.x < 0 || c.x >= 1920 || c.y < 0 || c.y >= 1080; return 0; end
+  if c.size < 8 || c.size > 128 || c.style < 0 || c.style > 5; return 0; end
+  if c.style == 3 || c.style == 4
+    for i in 0..c.value.len
+      if c.value[i] > 126; return 0; end
+    end
+  end
+  return c.rgb >= 0 && c.rgb <= 16777215
+
+fn film_new (name:str, frames) -> Film effects(alloc)
+  if !name.len || name.len > 62 || frames < 1 || frames > FILM_LIMIT; return 0; end
+  f = alloc Film
+  f.name = name
+  f.frames = frames
+  f.count = 0
+  f.cues = vec_new 256
+  return f
+
+fn film_append (f:Film, c:FilmCue) effects(alloc)
+  if f == 0 || f.count >= 256 || !(film_valid f c); return 0; end
+  vec_push f.cues c
+  f.count += 1
+  return 1
+
+struct FilmReader
+  data: ptr u8
+  length: i64
+  pos: i64
+  failed: i64
+end
+
+fn _read_number (r:FilmReader, sep) effects(write)
+  n = 0
+  digits = 0
+  while r.pos < r.length
+    v = r.data[r.pos]
+    r.pos += 1
+    if v == sep && digits; return n; end
+    if v < 48 || v > 57 || digits >= 8; break; end
+    n = n*10+v-48
+    digits += 1
+  end
+  r.failed = 1
+  return 0
+
+fn _read_label (r:FilmReader) -> str effects(alloc)
+  t = r.pos
+  while r.pos < r.length
+    v = r.data[r.pos]
+    r.pos += 1
+    if v == 10 && r.pos > t+1
+      n = r.pos-t-1
+      b = ptr_cast(u8, buf_alloc (n+1))
+      mem_copy b (r.data+t) n
+      b[n] = 0
+      return b
+    end
+    if v < 32 || r.pos-t > 512; break; end
+  end
+  r.failed = 1
+  return ""
+
+fn film_read (b:bytes) -> Film effects(alloc)
+  if b == 0 || b.len < 14 || b.len > 160000; return 0; end
+  r = alloc FilmReader
+  r.data = ptr_cast(u8, bytes_as_ptr b)
+  if r.data[0..12] != "UltraFilm 1\n"; return 0; end
+  r.pos = 12
+  r.length = b.len
+  r.failed = 0
+  frames = _read_number r 10
+  name = _read_label r
+  f = film_new name frames
+  if f == 0 || r.failed; return 0; end
+  while r.pos < r.length
+    c = alloc FilmCue
+    c.kind = _read_number r 32
+    c.start = _read_number r 32
+    c.frames = _read_number r 32
+    c.fade_in = _read_number r 32
+    c.fade_out = _read_number r 32
+    if c.kind == FILM_VIDEO || c.kind == FILM_AUDIO
+      c.trim = _read_number r 32
+      c.gain = _read_number r 32
+    else
+      c.x = _read_number r 32
+      c.y = _read_number r 32
+      c.size = _read_number r 32
+      c.style = _read_number r 32
+      c.rgb = _read_number r 32
+    end
+    c.value = _read_label r
+    if r.failed || !(film_append f c); return 0; end
+  end
+  return f
+
+fn _field (b:bytes, n) effects(alloc)
+  bytes_push_i64 b n
+  bytes_push_u8 b 32
+  return 1
+
+fn film_write (f:Film) -> bytes effects(alloc)
+  if f == 0; return 0; end
+  b = bytes_new 2048
+  bytes_push b "UltraFilm 1\n"
+  bytes_push_i64 b f.frames
+  bytes_push_u8 b 10
+  bytes_push b f.name
+  bytes_push_u8 b 10
+  for i in 0..f.count
+    c = film_get f i
+    if !(film_valid f c); return 0; end
+    _field b c.kind
+    _field b c.start
+    _field b c.frames
+    _field b c.fade_in
+    _field b c.fade_out
+    if c.kind == FILM_VIDEO || c.kind == FILM_AUDIO
+      _field b c.trim
+      _field b c.gain
+    else
+      _field b c.x
+      _field b c.y
+      _field b c.size
+      _field b c.style
+      _field b c.rgb
+    end
+    bytes_push b c.value
+    bytes_push_u8 b 10
+  end
+  return b
+
+test film_cut_intervals_and_roundtrip
+  b = bytes_new 32
+  bytes_push b "UltraFilm 1\n120\nMy film\n1 0 60 1 2 12 1000 Media/One.mov\n1 60 60 0 0 0 1000 #black\n2 25 60 0 0 0 150 24 1 12345 Test title\n"
+  f = film_read b
+  assert_ne f 0
+  assert_eq (film_find f FILM_VIDEO 59) 0
+  assert_eq (film_find f FILM_VIDEO 60) 1
+  assert_eq (film_find f FILM_VIDEO 120) (-1)
+  copy = film_write f
+  assert_eq copy.len b.len
+  assert_eq (mem_eq (bytes_as_ptr copy) (bytes_as_ptr b) b.len) 1
+  bytes_push b "1 60 1 0 0 0 1000 #grid\n"
+  assert_eq (film_read b) 0
+end
+
+test film_rejects_malformed_cues
+  assert_eq (film_asset "../outside") 0
+  assert_eq (film_asset "Media/../outside") 0
+  assert_eq (film_asset "/outside") 0
+  assert_eq (film_asset "#unknown") 0
+  b = bytes_new 64
+  bytes_push b "UltraFilm 1\n100\nShot\n3 0 80 0 0 0 1000 ../x\n"
+  assert_eq (film_read b) 0
+  bytes_clear b
+  bytes_push b "UltraFilm 1\n100\nShot\n1 0 80 50 31 0 1000 #black\n"
+  assert_eq (film_read b) 0
+  bytes_clear b
+  bytes_push b "UltraFilm 1\n100\nShot\n2 0 10 0 0 100 90"
+  assert_eq (film_read b) 0
+end

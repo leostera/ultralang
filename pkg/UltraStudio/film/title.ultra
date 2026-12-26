@@ -1,0 +1,232 @@
+use ./import
+use ui/platform/macos_ext
+use std/utf8
+
+// Drafts are independent from the film and its undo record. A single
+// commit publishes a new label or a new cue, never a partially typed row.
+fn cut_title_begin (e:EditSession, action) effects(io)
+  c = e.cut
+  s = c.ui
+  if e.confirm || e.draft != 0; return 0; end
+  cut_stop e
+  e.seeking = 0
+  s.redraw = 1
+  a = film_get c.film c.selected
+  if action == CUT_EDIT_TEXT
+    if a == 0 || (a.kind != FILM_TITLE && a.kind != FILM_CAPTION); return 0; end
+  elif c.film.count >= 256
+    c.message = "This timeline is full."
+    return 0
+  end
+  f = ui_field_new
+  if action == CUT_EDIT_TEXT
+    bytes_push f.text a.value
+    ui_field_select_all f
+  end
+  e.draft = f
+  s.focus = action
+  s.hits = 0
+  s.hover = 0
+  c.message = ""
+  return 1
+
+fn _finish (e:EditSession) effects(write)
+  s = e.cut.ui
+  e.draft = 0
+  s.focus = 0
+  s.hits = 0
+  s.hover = 0
+  s.redraw = 1
+  e.cut.message = ""
+  return 1
+
+fn _new_text (c:Cut, kind, value:str) -> FilmCue effects(alloc)
+  a = alloc FilmCue
+  a.kind = kind
+  a.start = c.frame
+  a.frames = min 90 (c.film.frames-c.frame)
+  a.value = value
+  a.x = 0
+  a.y = if kind == FILM_TITLE then 490 else 938 end
+  a.size = if kind == FILM_TITLE then 68 else 42 end
+  a.rgb = 0xf5f6f7
+  a.style = if kind == FILM_TITLE then 1 else 0 end
+  a.fade_in = 0
+  a.fade_out = 0
+  return a
+
+fn _accept (e:EditSession) effects(alloc)
+  c = e.cut
+  s = c.ui
+  b = e.draft.text
+  if !b.len || (mem_count_u8 (bytes_as_ptr b) b.len 32) == b.len
+    c.message = "Enter some text first."
+    return 0
+  end
+  // A film stores a single UTF-8 line per cue. Keep an owned, terminated
+  // copy, since the field and input buffers are reused after confirmation.
+  dst = ptr_cast(u8, buf_alloc (b.len+1))
+  mem_copy dst (bytes_as_ptr b) b.len
+  dst[b.len] = 0
+  value:str = dst
+  action = s.focus
+  selected = c.selected
+  if action == CUT_EDIT_TEXT
+    a = film_get c.film selected
+    if a == 0; return 0; end
+    if a.value == value; return _finish e; end
+    old:str = a.value
+    a.value = value
+    if !(film_valid c.film a)
+      a.value = old
+      c.message = "This animated style requires plain ASCII."
+      return 0
+    end
+    e.previous_text = old
+    if !(film_active a c.frame); c.frame = a.start; end
+  else
+    kind = if action == CUT_TITLE then FILM_TITLE else FILM_CAPTION end
+    a = _new_text c kind value
+    if !(film_append c.film a)
+      c.message = "Could not add a cue here."
+      return 0
+    end
+    vec_push c.sources 0
+    c.selected = c.film.count-1
+    c.scroll = max 0 (c.film.count-(max 1 c.rows))
+  end
+  e.last_key = action
+  e.old_selection = selected
+  e.old_dirty = c.dirty
+  e.old_total = c.film.frames
+  c.undo = 1
+  c.dirty = 1
+  s.render = 1
+  return _finish e
+
+fn _insert (e:EditSession, b:bytes) effects(alloc)
+  if b == 0 || !b.len; return 0; end
+  f = e.draft
+  length = f.text.len-(ui_field_sel_end f)+(ui_field_sel_start f)
+  if length+b.len > 512
+    e.cut.message = "Use at most 512 UTF-8 bytes per cue."
+    return 0
+  end
+  if !(utf8_is_valid b); return 0; end
+  for ch in b
+    if ch < 32 || (ch >= 127 && ch < 160) || (ch >= 0xf700 && ch <= 0xf8ff)
+      e.cut.message = "Use a single line of plain text."
+      return 0
+    end
+  end
+  return ui_field_insert f (bytes_as_ptr b) b.len
+
+fn _title_key (e:EditSession, ev:UiEvent) effects(io)
+  f = e.draft
+  k = ev.key
+  s = e.cut.ui
+  mod = ev.modifiers
+  meta = mod&UI_MOD_META
+  shift = mod&UI_MOD_SHIFT
+  unit = if meta then UI_CARET_LINE elif mod&UI_MOD_ALT then UI_CARET_WORD else UI_CARET_GRAPHEME end
+  e.cut.message = ""
+  if k == UI_KEY_ESCAPE; return _finish e; end
+  if k == UI_KEY_RETURN || k == 76; return _accept e; end
+  if k == UI_KEY_LEFT; return ui_field_move_left f unit shift; end
+  if k == UI_KEY_RIGHT; return ui_field_move_right f unit shift; end
+  if k == UI_KEY_DELETE; return ui_field_backspace f unit; end
+  if k == 117; return ui_field_delete f unit; end
+  if !meta; return _insert e ev.text; end
+  if k == UI_KEY_A; return ui_field_select_all f; end
+  if k == UI_KEY_Z && shift; return ui_field_redo f; end
+  if k == UI_KEY_Z; return ui_field_undo f; end
+  if s.host == 0 || s.host.window == 0; return 0; end
+  p = s.host.platform
+  if k == UI_KEY_V && (ui_macos_clipboard_get_text p s.typed) > 0
+    return _insert e s.typed
+  end
+  if (k == UI_KEY_C || k == UI_KEY_X) && (ui_field_copy f s.typed) > 0
+    if (ui_macos_clipboard_set_text p (bytes_as_ptr s.typed) s.typed.len) == UI_OK && k == UI_KEY_X
+      return ui_field_backspace f UI_CARET_GRAPHEME
+    end
+  end
+  return 0
+
+fn cut_title_event (e:EditSession, ev:UiEvent) effects(io)
+  c = e.cut
+  s = c.ui
+  s.redraw = 1
+  if ev.kind == UI_EVT_CLOSE || ev.kind == UI_EVT_QUIT
+    c.message = "Apply or cancel your text before closing."
+  elif ev.kind == UI_EVT_KEY_DOWN
+    _title_key e ev
+  elif ev.kind == UI_EVT_MOUSE_DOWN || ev.kind == UI_EVT_MOUSE_MOVE
+    action = workspace_hit s (i64_from_f64 ev.x) (i64_from_f64 ev.y)
+    if ev.kind == UI_EVT_MOUSE_MOVE; s.hover = action
+    elif action == ACT_STORE; _accept e
+    elif action == ACT_CANCEL; _finish e
+    end
+  end
+  return -1
+
+fn _width (s:Workspace, text:bytes, n) effects(io)
+  if !n; return 0; end
+  bytes_clear s.buf
+  bytes_push s.buf (bytes_as_ptr text) n
+  bytes_push_u8 s.buf 0
+  return studio_measure s.host 14 0 (bytes_as_ptr s.buf)
+
+fn _input (s:Workspace, f:UiTextField, x, y, width) effects(io)
+  h = s.host
+  p = h.platform
+  pill s x y width 35 DEEP
+  slab s (x+2) (y+33) (width-4) 2 GOLD
+  if !f.text.len
+    label s (x+13) (y+10) FAINT "Type one line of text"
+    return slab s (x+9) (y+8) 1 17 GOLD
+  end
+  caret = _width s f.text f.caret
+  anchor = _width s f.text f.anchor
+  dx = x+9-(max 0 (caret-width+20))
+  clip = dl_sym p.h_cg "CGContextClipToRect"
+  if !clip; return 0; end
+  ffi_call(p.fn_cg_ctx_save, h.context)
+  args = p.iargs
+  rect = p.fargs
+  args[0] = h.context
+  rect[0] = f64_bits (f64_from_i64 ((x+5)*h.scale))
+  rect[1] = f64_bits (f64_from_i64 ((h.height-y-32)*h.scale))
+  rect[2] = f64_bits (f64_from_i64 ((width-10)*h.scale))
+  rect[3] = f64_bits (f64_from_i64 (30*h.scale))
+  ui_macos_call_with_rect p clip args 1 rect
+  slab s (dx+(min caret anchor)) (y+6) (abs (caret-anchor)) 21 0x33557a
+  buffer_label s dx (y+8) 14 0 TEXT f.text
+  slab s (dx+caret) (y+7) 1 19 GOLD
+  ffi_call(p.fn_cg_ctx_restore, h.context)
+  return 1
+
+fn cut_title_draw (e:EditSession) effects(io)
+  c = e.cut
+  s = c.ui
+  s.hits = 0
+  edit = s.focus == CUT_EDIT_TEXT
+  caption = s.focus == CUT_CAPTION
+  if edit; caption = (film_get c.film c.selected).kind == FILM_CAPTION; end
+  heading:str = if caption then (if edit then "Edit caption" else "Add caption" end) elif edit then "Edit title" else "Add title" end
+  width = min 564 s.host.width
+  x = (s.host.width-width)/2
+  y = (s.host.height-173)/2
+  pill s (x-1) (y-1) (width+2) 175 FAINT
+  pill s x y width 173 BAR
+  studio_text s.host (x+17) (y+16) 15 1 TEXT heading
+  number s (x+width-99) (y+18) QUIET e.draft.text.len
+  note s (x+width-73) (y+18) "/ 512 bytes"
+  _input s e.draft (x+17) (y+46) (width-34)
+  if c.message.len
+    label s (x+17) (y+91) GOLD c.message
+  else
+    note s (x+17) (y+91) "Return to apply    ·    Esc to cancel    ·    ⌘A selects all"
+  end
+  button s ACT_CANCEL (x+width-204) (y+125) 79 30 "Cancel" 0
+  button s ACT_STORE (x+width-116) (y+125) 99 30 (if edit then "Apply" else heading end) 1
+  return 1

@@ -1,0 +1,230 @@
+use ui/text/field
+use ./composite
+use ./panel
+use ../movie
+use ../platform/media
+use ../platform/sound
+use UltraEngine/audio/mix
+
+struct CutView
+  frame: StudioHost
+  mask: StudioHost
+  media: StudioMedia
+  source: str
+end
+
+struct EditSession
+  draft: UiTextField
+  previous_text: str
+  cut: Cut
+  monitor: CutView
+  path: str
+  mix: FilmMix
+  player: i64
+  clock: i64
+  origin: i64
+  last_key: i64
+  previous: i64
+  old_total: i64
+  old_dirty: i64
+  old_selection: i64
+  seeking: i64
+  confirm: i64
+  samples_ready: i64
+end
+
+fn film_relative (path:str, leaf:str) -> str effects(alloc)
+  end_at = 0
+  for i in 0..path.len
+    if path[i] == 47; end_at = i+1; end
+  end
+  b = bytes_new (end_at+leaf.len+1)
+  bytes_push b path end_at
+  bytes_push b leaf
+  bytes_push_u8 b 0
+  return bytes_as_ptr b
+
+fn cut_release (v:CutView) effects(io)
+  if v == 0; return 0; end
+  if v.media != 0; media_close v.media; v.media = 0; end
+  studio_close v.frame
+  studio_close v.mask
+  return 1
+
+fn cut_surface (scale) -> CutView effects(io)
+  v = alloc CutView
+  v.frame = studio_host (960*scale) (540*scale) 1
+  v.mask = studio_host (960*scale) (540*scale) 1
+  v.media = 0
+  v.source = ""
+  if v.frame == 0 || v.mask == 0
+    cut_release v
+    return 0
+  end
+  return v
+
+fn cut_sample (e:EditSession, v:CutView, at) effects(io,trap)
+  f = e.cut.film
+  h = v.frame
+  c = film_get f (film_find f FILM_VIDEO at)
+  if c == 0 || c.value[0] == 35
+    cut_background h c at
+  else
+    if v.media == 0 || v.source != c.value
+      if v.media != 0; media_close v.media; end
+      v.media = media_open h (film_relative e.path c.value)
+      v.source = c.value
+    end
+    if v.media == 0 || c.frames+c.trim > v.media.frames || !(media_frame v.media (at-c.start+c.trim))
+      e.cut.message = "Missing media or frame outside the source clip."
+      return 0
+    end
+  end
+  if c != 0; cut_grade h c at; end
+  for i in 0..f.count
+    a = film_get f i
+    if (a.kind == FILM_TITLE || (a.kind == FILM_CAPTION && e.cut.captions)) && (film_active a at)
+      if !(cut_overlay h v.mask a at); e.cut.message = "Cannot draw this title."; return 0; end
+    end
+  end
+  return 1
+
+fn cut_mix (e:EditSession) effects(io,trap)
+  if e.samples_ready; return 1; end
+  c = e.cut
+  f = c.film
+  if e.mix == 0 || e.mix.frames != f.frames
+    e.mix = mix_create f.frames
+  else
+    mix_clear e.mix
+  end
+  if e.mix == 0; return 0; end
+  for i in 0..f.count
+    a = film_get f i
+    if a.kind != FILM_AUDIO; continue; end
+    b:bytes = vec_get c.sources i
+    if b == 0 || !(mix_add e.mix (ptr_cast(u8,bytes_as_ptr b)) b.len a.start a.trim a.frames a.gain a.fade_in a.fade_out)
+      c.message = "Sound exceeds the clip. Check its source or trim."
+      return 0
+    end
+  end
+  mix_finish e.mix
+  e.samples_ready = 1
+  if e.mix.clipped; c.message = "Peak overload. Lower the sound levels before export."; end
+  return 1
+
+fn cut_open (s:Workspace, path:str, f:Film) -> EditSession effects(io,trap)
+  if f == 0 || !path.len; return 0; end
+  e = alloc EditSession
+  c = alloc Cut
+  e.path = path
+  c.ui = s
+  c.film = f
+  c.sources = vec_new 256
+  c.captions = 1
+  c.selected = if f.count then 0 else -1 end
+  c.message = "Space to play     Left and right to step     Shift for ten frames"
+  total = 0
+  for i in 0..f.count
+    a = film_get f i
+    if a.kind == FILM_AUDIO
+      src = film_relative path a.value
+      n = path_stat src src.len
+      if n <= 0 || n%4 || n > 67108864 || n < (a.frames+a.trim)*6400; return 0; end
+      total += n
+      if total > 134217728; return 0; end
+      b = studio_read src
+      if b == 0 || b.len != n; return 0; end
+      vec_push c.sources b
+    else
+      vec_push c.sources 0
+    end
+  end
+  e.cut = c
+  e.monitor = cut_surface 1
+  if e.monitor == 0; return 0; end
+  c.preview = e.monitor.frame
+  return e
+
+fn cut_load (s:Workspace, path:str) -> EditSession effects(io,trap)
+  if !path.len || (path_stat path path.len) > 160000; return 0; end
+  return cut_open s path (film_read (studio_read path))
+
+fn cut_save (e:EditSession) effects(io)
+  b = film_write e.cut.film
+  if b == 0 || !(studio_write e.path (ptr_cast(u8,bytes_as_ptr b)) b.len)
+    e.cut.message = "Could not save the timeline."
+    return 0
+  end
+  e.cut.dirty = 0
+  e.cut.undo = 0
+  e.cut.message = "Saved film project."
+  return 1
+
+fn cut_stop (e:EditSession) effects(io)
+  if e.player; sound_stop e.cut.ui.host e.player; e.player = 0; end
+  e.cut.playing = 0
+  return 1
+
+fn cut_close (e:EditSession) effects(io)
+  if e == 0; return 0; end
+  cut_stop e
+  return cut_release e.monitor
+
+fn _cut_progress (c:Cut, frame) effects(io,trap)
+  h = c.ui.host
+  if h.window == 0; return 1; end
+  if frame%6; return 1; end
+  c.progress = frame+1
+  cut_draw c
+  studio_present h
+  studio_poll h 0
+  while 1
+    ev = studio_event h
+    if ev == 0; break; end
+    if ev.kind == UI_EVT_CLOSE || ev.kind == UI_EVT_QUIT || (ev.kind == UI_EVT_KEY_DOWN && ev.key == UI_KEY_ESCAPE)
+      c.message = "Export cancelled."
+      return 0
+    end
+  end
+  return 1
+
+fn cut_still (e:EditSession, target:str) effects(io,trap)
+  v = cut_surface 2
+  if v == 0; return 0; end
+  ok = (cut_sample e v e.cut.frame) && (studio_png v.frame target)
+  cut_release v
+  return ok
+
+fn cut_render (e:EditSession, target:str) effects(io,trap)
+  c = e.cut
+  if !target.len || target == e.path; return 0; end
+  for i in 0..c.film.count
+    a = film_get c.film i
+    if (a.kind == FILM_VIDEO || a.kind == FILM_AUDIO) && target == (film_relative e.path a.value)
+      c.message = "Choose a new file, separate from the source media."
+      return 0
+    end
+  end
+  cut_stop e
+  if !(cut_mix e) || e.mix.clipped; return 0; end
+  v = cut_surface 2
+  if v == 0; return 0; end
+  m = movie_start v.frame target 1920 1080
+  ok = m != 0
+  c.message = "Rendering movie. Escape cancels."
+  for frame in 0..c.film.frames
+    if !ok; break; end
+    ok = (_cut_progress c frame) && (cut_sample e v frame) && (movie_push m v.frame.pixels)
+  end
+  if ok
+    ok = movie_finish_audio m (ptr_cast(u8,e.mix.samples)) e.mix.length
+  elif m != 0
+    movie_cancel m
+  end
+  c.progress = 0
+  cut_release v
+  if ok; c.message = "Exported 1080p movie with stereo sound."
+  elif c.message == "Rendering movie. Escape cancels."; c.message = "Could not write the movie."
+  end
+  return ok

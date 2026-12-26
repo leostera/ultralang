@@ -1,0 +1,643 @@
+use ./title
+
+// Separate redrawing the controls from sampling a frame. Hover and list
+// scrolling should never seek a movie or interrupt playback.
+fn _refresh (c:Cut) effects(write)
+  c.ui.render = 1
+  c.ui.redraw = 1
+  return 1
+
+fn _seek (c:Cut, frame) effects(write)
+  c.frame = game_clamp frame 0 (c.film.frames-1)
+  return _refresh c
+
+fn _select (c:Cut, index, at) effects(write)
+  a = film_get c.film index
+  if a == 0; return 0; end
+  c.selected = index
+  c.scroll = max 0 (max (index-(max 1 c.rows)+1) (min c.scroll index))
+  return _seek c (if film_active a at then at else a.start end)
+
+fn _jump (c:Cut, direction) effects(write)
+  dest = if direction > 0 then c.film.frames-1 else 0 end
+  for i in 0..c.film.count
+    a = film_get c.film i
+    if a.kind != FILM_VIDEO; continue; end
+    for edge in 0..2
+      at = a.start+edge*a.frames
+      if direction < 0 && at < c.frame; dest = max dest at; end
+      if direction > 0 && at > c.frame; dest = min dest at; end
+    end
+  end
+  i = film_find c.film FILM_VIDEO dest
+  if i >= 0; return _select c i dest; end
+  return _seek c dest
+
+fn _play (e:EditSession) effects(io,trap)
+  c = e.cut
+  if c.playing; return cut_stop e; end
+  if !(cut_mix e); return 0; end
+  if c.frame >= c.film.frames-1; _seek c 0; end
+  h = c.ui.host
+  if e.mix.count && h.window != 0
+    offset = c.frame*6400
+    samples = ptr_cast(u8,e.mix.samples)
+    e.player = sound_play h (samples+offset) (e.mix.length-offset)
+    if !e.player; c.message = "No sound output. Previewing the picture only."; end
+  end
+  e.origin = c.frame
+  e.clock = studio_now
+  c.playing = 1
+  return 1
+
+fn _tick (e:EditSession, now) effects(io)
+  c = e.cut
+  if !c.playing; return 0; end
+  // Derive the playhead from elapsed time. A slow decode drops pictures
+  // without stretching the audio clock.
+  frame = e.origin+((max 0 (now-e.clock))*30)/1000
+  if frame >= c.film.frames
+    cut_stop e
+    return _seek c (c.film.frames-1)
+  end
+  if frame == c.frame; return 0; end
+  return _seek c frame
+
+fn _value (a:FilmCue, field) effects(read)
+  if field == 0; return a.start; end
+  if field == 1; return a.frames; end
+  if field == 2; return a.trim; end
+  if field == 3; return a.gain; end
+  if field == 4; return a.fade_in; end
+  if field == 5; return a.fade_out; end
+  if field == 6; return a.x; end
+  if field == 7; return a.y; end
+  return a.size
+
+fn _assign (a:FilmCue, field, value) effects(write)
+  if field == 0; a.start = value
+  elif field == 1; a.frames = value
+  elif field == 2; a.trim = value
+  elif field == 3; a.gain = value
+  elif field == 4; a.fade_in = value
+  elif field == 5; a.fade_out = value
+  elif field == 6; a.x = value
+  elif field == 7; a.y = value
+  elif field == 8; a.size = value
+  end
+  return 1
+
+fn _fits (e:EditSession, a:FilmCue) effects(io,trap)
+  if a.kind == FILM_AUDIO
+    c = e.cut
+    if c.sources == 0 || c.selected >= c.sources.len; return 0; end
+    src:bytes = vec_get c.sources c.selected
+    return src != 0 && a.trim+a.frames <= src.len/6400
+  end
+  if a.kind != FILM_VIDEO || a.value[0] == 35; return 1; end
+  v = e.monitor
+  if v.media != 0 && v.source == a.value
+    return a.trim+a.frames <= v.media.frames
+  end
+  // The user can select a new cue and make an edit in one event batch,
+  // before a monitor draw has had a chance to open that clip.
+  media = media_open v.frame (film_relative e.path a.value)
+  if media == 0; return 0; end
+  fits = a.trim+a.frames <= media.frames
+  media_close media
+  return fits
+
+fn _step (e:EditSession, action, modifiers) effects(io,trap)
+  c = e.cut
+  a = film_get c.film c.selected
+  if a == 0; return 0; end
+  field = action-(if action >= CUT_MINUS then CUT_MINUS else CUT_PLUS end)
+  if field < 0 || field > 8; return 0; end
+  text = a.kind == FILM_CAPTION || a.kind == FILM_TITLE
+  if (text && (field == 2 || field == 3)) || (!text && field >= 6); return 0; end
+  prev = _value a field
+  delta = if action >= CUT_MINUS then -1 else 1 end
+  if modifiers&UI_MOD_SHIFT; delta *= 10; end
+  if field == 3; delta *= 10; end
+  value = prev+delta
+  if field == 3; value = game_clamp value 0 (if a.kind == FILM_AUDIO then 4000 else 1000 end); end
+  if value == prev; return 0; end
+  _assign a field value
+  if !(film_valid c.film a)
+    _assign a field prev
+    c.message = "Edit outside the allowed range. Check timing, fades and adjacent shots."
+    return 0
+  end
+  if (field == 1 || field == 2) && delta > 0 && !(_fits e a)
+    _assign a field prev
+    c.message = "Edit exceeds the source. Shorten the clip or reduce Source in."
+    return 0
+  end
+  e.last_key = action
+  e.previous = prev
+  e.old_selection = c.selected
+  e.old_dirty = c.dirty
+  e.old_total = c.film.frames
+  c.dirty = 1
+  c.undo = 1
+  if a.kind == FILM_AUDIO; e.samples_ready = 0; end
+  c.message = "Cue updated. Shift-click for a larger step."
+  return _select c c.selected c.frame
+
+fn _undo (e:EditSession) effects(write)
+  c = e.cut
+  f = c.film
+  if !c.undo; return 0; end
+  if e.last_key == CUT_APPEND || e.last_key == CUT_TITLE || e.last_key == CUT_CAPTION
+    if !f.count; return 0; end
+    f.count -= 1
+    vec_trunc f.cues f.count
+    vec_trunc c.sources f.count
+    f.frames = e.old_total
+    if e.last_key == CUT_APPEND; e.samples_ready = 0; end
+  elif e.last_key == CUT_EDIT_TEXT
+    a = film_get f e.old_selection
+    if a == 0; return 0; end
+    a.value = e.previous_text
+  else
+    a = film_get f e.old_selection
+    if a == 0; return 0; end
+    field = e.last_key-(if e.last_key >= CUT_MINUS then CUT_MINUS else CUT_PLUS end)
+    _assign a field e.previous
+    if a.kind == FILM_AUDIO; e.samples_ready = 0; end
+  end
+  c.dirty = e.old_dirty
+  c.undo = 0
+  c.message = "Undid the last edit."
+  c.selected = e.old_selection
+  if c.selected < 0; return _seek c 0; end
+  return _select c c.selected c.frame
+
+// ACT_QUIT remains distinct from zero while a decision is pending.
+fn _leave (e:EditSession, target) effects(io)
+  c = e.cut
+  cut_stop e
+  e.seeking = 0
+  if c.dirty
+    e.confirm = target
+    c.ui.hits = 0
+    c.ui.hover = 0
+    c.ui.redraw = 1
+    c.message = "Discarding loses your unsaved edits."
+    return -1
+  end
+  return if target == ACT_QUIT then 0 else target end
+
+fn _decision (e:EditSession, action) effects(io)
+  c = e.cut
+  target = e.confirm
+  c.ui.redraw = 1
+  if action == ACT_STORE
+    if !(cut_save e); return -1; end
+  elif action != ACT_DROP && action != ACT_CANCEL
+    return -1
+  end
+  c.ui.hits = 0
+  c.ui.hover = 0
+  e.confirm = 0
+  c.message = ""
+  if action == ACT_CANCEL; return -1; end
+  return if target == ACT_QUIT then 0 else target end
+
+fn _confirm (e:EditSession) effects(io)
+  s = e.cut.ui
+  s.hits = 0
+  width = min 382 s.host.width
+  x = (s.host.width-width)/2
+  y = (s.host.height-136)/2
+  pill s (x-1) (y-1) (width+2) 138 FAINT
+  pill s x y width 136 BAR
+  studio_text s.host (x+15) (y+18) 15 1 TEXT "Save changes to this film?"
+  label s (x+15) (y+46) QUIET e.cut.message
+  button s ACT_DROP (x+14) (y+90) 89 30 "Discard" 3
+  button s ACT_CANCEL (x+width-174) (y+90) 76 30 "Cancel" 0
+  button s ACT_STORE (x+width-90) (y+90) 76 30 "Save" 1
+  return 1
+
+// All event handlers return -1 to keep editing. Nonnegative values name
+// the destination requested from the shell, with zero reserved for exit.
+fn _action (e:EditSession, action, modifiers, at) effects(io,trap)
+  c = e.cut
+  if !action; return -1; end
+  if e.confirm; return _decision e action; end
+  if action == ACT_QUIT || action == CUT_HOME || action == CUT_OPEN
+    return _leave e action
+  end
+  c.ui.redraw = 1
+  c.message = ""
+  if action == CUT_PLAY
+    _play e
+    return -1
+  end
+  if action == CUT_CAPTIONS
+    c.captions = !c.captions
+    _refresh c
+    return -1
+  end
+  cut_stop e
+  if action == CUT_TITLE || action == CUT_CAPTION || action == CUT_EDIT_TEXT
+    cut_title_begin e action
+  elif action == CUT_SAVE
+    cut_save e
+  elif action == CUT_UNDO
+    _undo e
+  elif action == CUT_EXPORT
+    path = studio_choose_movie c.ui.host
+    if path.len
+      cut_render e path
+      _refresh c
+    end
+  elif action == CUT_APPEND
+    if cut_import e; _refresh c; end
+  elif action == CUT_PREV || action == CUT_NEXT
+    _jump c (if action == CUT_PREV then -1 else 1 end)
+  elif action >= CUT_SELECT && action < CUT_SELECT+256
+    _select c (action-CUT_SELECT) at
+  elif action >= CUT_PLUS && action < CUT_MINUS+9
+    _step e action modifiers
+  end
+  return -1
+
+fn _key (e:EditSession, key, mods) effects(io,trap)
+  c = e.cut
+  meta = mods&UI_MOD_META
+  if e.confirm
+    if key == UI_KEY_ESCAPE; return _decision e ACT_CANCEL; end
+    if key == UI_KEY_RETURN || (meta && key == UI_KEY_S); return _decision e ACT_STORE; end
+    return -1
+  end
+  action = 0
+  if meta
+    if key == UI_KEY_S; action = CUT_SAVE
+    elif key == UI_KEY_Z; action = CUT_UNDO
+    elif key == UI_KEY_Q; action = ACT_QUIT
+    elif key == UI_KEY_W; action = CUT_HOME
+    elif key == 31; action = CUT_OPEN
+    elif key == 34; action = CUT_APPEND
+    elif key == 14; action = CUT_EXPORT
+    elif key == 17
+      kind = if mods&UI_MOD_SHIFT then FILM_CAPTION else FILM_TITLE end
+      a = film_get c.film c.selected
+      if a != 0 && a.kind == kind && (film_active a c.frame)
+        action = CUT_EDIT_TEXT
+      else
+        action = if kind == FILM_TITLE then CUT_TITLE else CUT_CAPTION end
+      end
+    end
+  elif key == UI_KEY_SPACE; action = CUT_PLAY
+  elif key == UI_KEY_C; action = CUT_CAPTIONS
+  elif key == UI_KEY_ESCAPE
+    e.seeking = 0
+    cut_stop e
+    c.ui.redraw = 1
+  elif key == UI_KEY_LEFT || key == UI_KEY_RIGHT
+    if mods&UI_MOD_ALT
+      action = if key == UI_KEY_LEFT then CUT_PREV else CUT_NEXT end
+    else
+      cut_stop e
+      delta = if mods&UI_MOD_SHIFT then 10 else 1 end
+      _seek c (c.frame+(if key == UI_KEY_LEFT then -delta else delta end))
+    end
+  elif key == 115 || key == 119
+    cut_stop e
+    _seek c (if key == 115 then 0 else c.film.frames-1 end)
+  elif key == UI_KEY_UP || key == UI_KEY_DOWN
+    i = c.selected+(if key == UI_KEY_UP then -1 else 1 end)
+    if i >= 0 && i < c.film.count; action = CUT_SELECT+i; end
+  end
+  return _action e action mods (-1)
+
+fn _frame_at (c:Cut, x) effects(read,trap)
+  dx = max 0 (min (x-c.ruler_x) c.ruler_w)
+  return min (c.film.frames-1) (dx*c.film.frames/(max 1 c.ruler_w))
+
+fn cut_event (e:EditSession, ev:UiEvent) effects(io,trap)
+  c = e.cut
+  s = c.ui
+  if e.draft != 0; return cut_title_event e ev; end
+  if ev.kind == UI_EVT_CLOSE || ev.kind == UI_EVT_QUIT
+    if e.confirm; return -1; end
+    return _leave e ACT_QUIT
+  end
+  if ev.kind == UI_EVT_RESIZE || ev.kind == UI_EVT_REDRAW
+    s.redraw = 1
+    return -1
+  end
+  if ev.kind == UI_EVT_KEY_DOWN; return _key e ev.key ev.modifiers; end
+  x = i64_from_f64 ev.x
+  y = i64_from_f64 ev.y
+  if ev.kind == UI_EVT_MOUSE_MOVE
+    action = workspace_hit s x y
+    if action != s.hover; s.hover = action; s.redraw = 1; end
+  elif ev.kind == UI_EVT_MOUSE_DOWN && ev.button == UI_BTN_LEFT
+    action = workspace_hit s x y
+    if e.confirm; return _decision e action; end
+    if action == CUT_SEEK
+      cut_stop e
+      e.seeking = 1
+      _seek c (_frame_at c x)
+    else
+      at = if y >= s.bottom+63 then _frame_at c x else -1 end
+      return _action e action ev.modifiers at
+    end
+  elif e.seeking && (ev.kind == UI_EVT_MOUSE_DRAG || ev.kind == UI_EVT_MOUSE_UP)
+    _seek c (_frame_at c x)
+    if ev.kind == UI_EVT_MOUSE_UP; e.seeking = 0; end
+  elif !e.confirm && ev.kind == UI_EVT_SCROLL && ev.dy != 0.0
+    if x < s.left && y >= s.top && y < s.bottom
+      step = if ev.dy > 0.0 then -1 else 1 end
+      c.scroll = max 0 (min (c.scroll+step) (c.film.count-c.rows))
+      s.redraw = 1
+    end
+  end
+  return -1
+
+fn _draw (e:EditSession) effects(io,trap)
+  c = e.cut
+  s = c.ui
+  if s.render
+    if !(cut_sample e e.monitor c.frame)
+      cut_stop e
+      h = c.preview
+      studio_rect h 0 0 h.width h.height DEEP
+      studio_text h (h.width/2-70) (h.height/2-12) 18 1 ROSE "Media offline"
+    end
+    s.render = 0
+  end
+  if !(cut_draw c); return 0; end
+  if e.confirm; _confirm e; end
+  if e.draft != 0; cut_title_draw e; end
+  return studio_present s.host
+
+fn cut_loop (e:EditSession, limit) effects(io,trap)
+  if e == 0 || e.cut == 0 || e.cut.ui == 0; return 0; end
+  c = e.cut
+  s = c.ui
+  h = s.host
+  if h == 0 || h.disposed; return 0; end
+  until = (studio_now)+limit
+  s.hover = 0
+  _refresh c
+  while !h.closed
+    now = studio_now
+    if limit && now >= until && !c.dirty && e.draft == 0; break; end
+    _tick e now
+    if s.redraw
+      if !(_draw e)
+        if !c.dirty && e.draft == 0; break; end
+        cut_stop e
+        c.message = "Display unavailable. Resize to retry or use Command-S to save."
+        s.redraw = 0
+      end
+    end
+    if h.window == 0; break; end
+    delay = if c.playing then 6 else 180 end
+    if limit && !c.dirty && e.draft == 0; delay = min delay (max 0 (until-(studio_now))); end
+    studio_poll h delay
+    while 1
+      ev = studio_event h
+      if ev == 0; break; end
+      target = cut_event e ev
+      if target >= 0
+        cut_stop e
+        return target
+      end
+    end
+  end
+  cut_stop e
+  return 0
+
+fn _control_case () -> EditSession effects(alloc,trap)
+  data = bytes_new 256
+  bytes_push data "UltraFilm 1\n90\nCut test\n1 0 30 0 0 0 1000 #black\n1 30 40 0 0 0 900 #orbit\n2 0 50 0 0 0 40 18 1 123 Test\n"
+  e = alloc EditSession
+  c = alloc Cut
+  c.ui = workspace_create 0 0
+  c.film = film_read data
+  c.selected = 0
+  c.rows = 2
+  c.captions = 1
+  c.sources = vec_new 3
+  for i in 0..3
+    vec_push c.sources 0
+  end
+  c.message = ""
+  e.cut = c
+  e.path = ""
+  return e
+
+test film_step_rejects_overlap_and_undo_keeps_previous_dirty_state
+  e = _control_case
+  c = e.cut
+  first = film_get c.film 0
+  assert_eq (_step e (CUT_PLUS+1) 0) 0
+  assert_eq first.frames 30
+  assert_eq c.undo 0
+  assert_eq (_step e (CUT_MINUS+1) UI_MOD_SHIFT) 1
+  assert_eq first.frames 20
+  assert_eq c.dirty 1
+  assert_eq (_step e (CUT_PLUS+4) 0) 1
+  assert_eq first.fade_in 1
+  assert_eq (_step e (CUT_PLUS+1) UI_MOD_SHIFT) 1
+  assert_eq (_step e (CUT_PLUS+1) 0) 0
+  assert_eq (_key e UI_KEY_Z UI_MOD_META) (-1)
+  assert_eq first.frames 20
+  assert_eq c.undo 0
+  assert_eq c.dirty 1
+  assert_eq (_step e (CUT_PLUS+6) 0) 0
+  _select c 2 0
+  assert_eq (_step e (CUT_PLUS+8) UI_MOD_SHIFT) 1
+  assert_eq (film_get c.film 2).size 28
+  assert_eq (_step e (CUT_PLUS+2) 0) 0
+  assert_eq c.scroll 1
+  _select c 0 0
+  assert_eq (_undo e) 1
+  assert_eq c.selected 2
+  assert_eq (film_get c.film 2).size 18
+end
+
+test film_ruler_transport_hover_and_scroll
+  e = _control_case
+  c = e.cut
+  s = c.ui
+  c.ruler_x = 100
+  c.ruler_w = 360
+  s.top = 38
+  s.left = 180
+  s.bottom = 400
+  workspace_box s CUT_SEEK 100 436 360 27
+  workspace_box s CUT_NEXT 300 400 60 30
+  s.render = 0
+  s.redraw = 0
+  cut_event e (ui_event_mouse UI_EVT_MOUSE_MOVE 310.0 410.0 0 0)
+  assert_eq s.hover CUT_NEXT
+  assert_eq s.redraw 1
+  assert_eq s.render 0
+  cut_event e (ui_event_scroll 100.0 100.0 0.0 (-2.0) 0)
+  assert_eq c.scroll 1
+  cut_event e (ui_event_mouse UI_EVT_MOUSE_DOWN 280.0 440.0 0 0)
+  assert_eq e.seeking 1
+  assert_eq c.frame 45
+  cut_event e (ui_event_mouse UI_EVT_MOUSE_DRAG 1000.0 12.0 0 0)
+  assert_eq c.frame 89
+  cut_event e (ui_event_mouse UI_EVT_MOUSE_UP 0.0 0.0 0 0)
+  assert_eq e.seeking 0
+  assert_eq c.frame 0
+  cut_event e (ui_event_mouse UI_EVT_MOUSE_DOWN 310.0 410.0 0 0)
+  assert_eq c.frame 30
+  assert_eq c.selected 1
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_LEFT UI_MOD_SHIFT 0 0)
+  assert_eq c.frame 20
+  _key e UI_KEY_LEFT UI_MOD_ALT
+  assert_eq c.frame 0
+  _key e UI_KEY_C 0
+  assert_eq c.captions 0
+  assert_eq c.dirty 0
+  e.origin = 7
+  e.clock = 1500
+  c.playing = 1
+  _tick e 2000
+  assert_eq c.frame 22
+  _tick e 5000
+  assert_eq c.frame 89
+  assert_eq c.playing 0
+end
+
+test film_dirty_close_is_modal_and_save_failure_keeps_edits
+  e = _control_case
+  c = e.cut
+  assert_eq (_step e (CUT_PLUS+4) 0) 1
+  assert_eq (cut_event e (ui_event_new UI_EVT_CLOSE)) (-1)
+  assert_eq e.confirm ACT_QUIT
+  assert_eq (_key e UI_KEY_RETURN 0) (-1)
+  assert_eq e.confirm ACT_QUIT
+  assert_eq c.dirty 1
+  assert_eq (_key e UI_KEY_Z UI_MOD_META) (-1)
+  assert_eq (film_get c.film 0).fade_in 1
+  _key e UI_KEY_ESCAPE 0
+  assert_eq e.confirm 0
+  assert_eq (_key e 31 UI_MOD_META) (-1)
+  assert_eq e.confirm CUT_OPEN
+  assert_eq (_decision e ACT_CANCEL) (-1)
+  assert_eq e.confirm 0
+  assert_eq (_key e UI_KEY_W UI_MOD_META) (-1)
+  assert_eq e.confirm CUT_HOME
+  assert_eq (_decision e ACT_DROP) CUT_HOME
+  assert_eq e.confirm 0
+  _undo e
+  assert_eq c.dirty 0
+  assert_eq (cut_event e (ui_event_new UI_EVT_QUIT)) 0
+end
+
+test film_audio_edit_respects_pcm_and_invalidates_mix
+  e = _control_case
+  c = e.cut
+  a = alloc FilmCue
+  a.kind = FILM_AUDIO
+  a.value = "Media/Voice.pcm"
+  a.start = 8
+  a.frames = 1
+  a.gain = 850
+  a.trim = 0
+  a.fade_in = 0
+  a.fade_out = 0
+  assert_eq (film_append c.film a) 1
+  pcm = bytes_new 6400
+  for i in 0..6400
+    bytes_push_u8 pcm 0
+  end
+  vec_push c.sources pcm
+  _select c 3 8
+  assert_eq (cut_mix e) 1
+  assert_eq (_step e (CUT_PLUS+2) 0) 0
+  assert_eq a.trim 0
+  assert_eq (_step e (CUT_PLUS+1) 0) 0
+  assert_eq a.frames 1
+  assert_eq e.samples_ready 1
+  assert_eq (_step e (CUT_MINUS+3) 0) 1
+  assert_eq a.gain 840
+  assert_eq e.samples_ready 0
+  assert_eq (cut_mix e) 1
+  assert_eq (_undo e) 1
+  assert_eq e.samples_ready 0
+  assert_eq a.gain 850
+end
+
+test film_add_edit_cancel_and_undo_text
+  e = _control_case
+  c = e.cut
+  c.frame = 81
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 17 UI_MOD_META 0 0)
+  assert_ne e.draft 0
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 "Água" 5)
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RETURN 0 0 0)
+  assert_eq e.draft 0
+  assert_eq c.film.count 4
+  assert_eq c.sources.len 4
+  assert_eq c.selected 3
+  title = film_get c.film 3
+  assert_eq title.kind FILM_TITLE
+  assert_eq title.start 81
+  assert_eq title.frames 9
+  assert_eq title.value "Água"
+  saved = film_read (film_write c.film)
+  assert_ne saved 0
+  assert_eq (film_get saved 3).value "Água"
+  _key e 17 UI_MOD_META
+  assert_eq c.ui.focus CUT_EDIT_TEXT
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 "Lost" 4)
+  cut_event e (ui_event_new UI_EVT_CLOSE)
+  assert_ne e.draft 0
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_ESCAPE 0 0 0)
+  assert_eq title.value "Água"
+  _key e 17 UI_MOD_META
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 "Sky" 3)
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RETURN 0 0 0)
+  assert_eq title.value "Sky"
+  _key e UI_KEY_Z UI_MOD_META
+  assert_eq title.value "Água"
+  assert_eq c.dirty 1
+  _key e 17 (UI_MOD_META|UI_MOD_SHIFT)
+  assert_eq c.ui.focus CUT_CAPTION
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 "Below" 5)
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RETURN 0 0 0)
+  assert_eq c.film.count 5
+  assert_eq (film_get c.film 4).kind FILM_CAPTION
+  _undo e
+  assert_eq c.film.count 4
+  assert_eq c.sources.len 4
+  assert_eq c.selected 3
+end
+
+test film_rejects_unserializable_draft_without_changing_timeline
+  e = _control_case
+  c = e.cut
+  a = film_get c.film 2
+  a.style = 3
+  c.selected = 2
+  _key e 17 UI_MOD_META
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 "É" 2)
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RETURN 0 0 0)
+  assert_ne e.draft 0
+  assert_eq a.value "Test"
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_A UI_MOD_META 0 0)
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 "bad\nline" 8)
+  assert_eq e.draft.text.len 2
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 "ok" 2)
+  excess = bytes_new 513
+  for i in 0..513
+    bytes_push_u8 excess 65
+  end
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN 0 0 (bytes_as_ptr excess) excess.len)
+  assert_eq e.draft.text.len 2
+  cut_event e (ui_event_key UI_EVT_KEY_DOWN UI_KEY_ESCAPE 0 0 0)
+  assert_eq e.draft 0
+  assert_eq c.dirty 0
+  assert_eq c.undo 0
+  assert_eq a.value "Test"
+end

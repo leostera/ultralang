@@ -1,0 +1,228 @@
+// Offline film mixer. Edits are in 30 fps video frames, but fades advance
+// once per 48 kHz stereo sample pair. All buffers are interleaved s16le.
+const MIX_PAIRS = 1600
+const MIX_STRIDE = 6400
+const MIX_MAX_FRAMES = 5400
+comptime assert MIX_PAIRS*30 == 48000
+comptime assert MIX_STRIDE == MIX_PAIRS*4
+
+struct FilmMix
+  frames: i64
+  length: i64
+  sum: ptr i64
+  samples: ptr i16
+  count: i64
+  peak: i64
+  clipped: i64
+end
+
+fn mix_clear (m:FilmMix) effects(write)
+  if m == 0; return 0; end
+  mem_set m.sum 0 (m.length*4)
+  mem_set m.samples 0 m.length
+  m.count = 0
+  m.peak = 0
+  m.clipped = 0
+  return 1
+
+fn mix_create (frames) -> FilmMix effects(alloc)
+  if frames < 1 || frames > MIX_MAX_FRAMES; return 0; end
+  m = alloc FilmMix
+  m.frames = frames
+  m.length = frames*MIX_STRIDE
+  m.sum = ptr_cast(i64, buf_alloc (m.length*4))
+  m.samples = ptr_cast(i16, buf_alloc m.length)
+  mix_clear m
+  return m
+
+// Keep thousandths of a PCM unit in the accumulator, including during
+// fades. A full-length ramp reaches unity on its last stereo pair.
+fn _mix_ramp (sum:ptr i64, dst, src:ptr i16, from, pairs, gain, reverse) effects(write,trap)
+  span = pairs-1
+  for i in 0..pairs
+    scale = gain*(if reverse then span-i else i end)
+    a = dst+2*i
+    b = from+2*i
+    sum[a] += src[b]*scale/span
+    sum[a+1] += src[b+1]*scale/span
+  end
+
+// Read the selected range now. There is no retained pointer to the source.
+// Validate all edits before touching the sum, including partial final input
+// frames and large trim or start values that could overflow an end offset.
+fn mix_add (m:FilmMix, pcm:ptr u8, length, start, trim, frames, gain, fade_in, fade_out) effects(write,trap)
+  if m == 0 || pcm == 0 || length < MIX_STRIDE || (length&3) || length > 2147483647; return 0; end
+  if frames < 1 || frames > m.frames || start < 0 || start > m.frames-frames; return 0; end
+  if trim < 0 || trim > length/MIX_STRIDE-frames; return 0; end
+  if fade_in < 0 || fade_in > frames || fade_out < 0 || fade_out > frames-fade_in; return 0; end
+  // 32768 * 4000 * (2^31 - 1) fits in i64, even before cancellation.
+  if gain < 0 || gain > 4000 || m.count >= 2147483647; return 0; end
+  m.count += 1
+  m.peak = 0
+  m.clipped = 0
+  if !gain; return 1; end
+  src = ptr_cast(i16, pcm)
+  sum = m.sum
+  dst = start*MIX_PAIRS*2
+  from = trim*MIX_PAIRS*2
+  if fade_in
+    _mix_ramp sum dst src from (fade_in*MIX_PAIRS) gain 0
+  end
+  tail = (frames-fade_out)*MIX_PAIRS*2
+  for i in (fade_in*MIX_PAIRS*2)..tail
+    sum[dst+i] += src[from+i]*gain
+  end
+  if fade_out
+    _mix_ramp sum (dst+tail) src (from+tail) (fade_out*MIX_PAIRS) gain 1
+  end
+  return 1
+
+// Round once after summing all clips. Meter the unclamped result, then
+// saturate each channel independently. Repeated finishes are idempotent.
+// Output storage belongs to the mixer until its next finish or clear.
+fn mix_finish (m:FilmMix) -> ptr u8 effects(write)
+  if m == 0; return ptr_cast(u8, 0); end
+  sum = m.sum
+  out = m.samples
+  peak = 0
+  clipped = 0
+  for i in 0..(m.length/2)
+    v = sum[i]
+    value = (v+(if v < 0 then -500 else 500 end))/1000
+    peak = max peak (abs value)
+    if value < -32768 || value > 32767; clipped += 1; end
+    out[i] = max (-32768) (min 32767 value)
+  end
+  m.peak = peak
+  m.clipped = clipped
+  return ptr_cast(u8, out)
+
+fn mix_peak (m:FilmMix) effects(read)
+  if m == 0; return 0; end
+  return m.peak
+
+test film_mix_trim_clock_and_reuse
+  m = mix_create 4
+  assert_eq m.length 25600
+  input = ptr_cast(i16, buf_alloc 19204)
+  mem_set input 0 19204
+  input[3199] = 2304
+  input[3200] = 31234
+  input[3201] = -32768
+  input[9599] = 100
+  input[9600] = 519
+  assert_eq (mix_add m (ptr_cast(u8, input)) 19204 1 1 2 1000 0 0) 1
+  mem_set input 0 19204
+  out = ptr_cast(i16, mix_finish m)
+  assert_eq out[3199] 0
+  assert_eq out[3200] 31234
+  assert_eq out[3201] (-32768)
+  assert_eq out[9599] 100
+  assert_eq out[9600] 0
+  assert_eq (mix_peak m) 32768
+  assert_eq m.clipped 0
+  assert_eq (mix_clear m) 1
+  assert_eq m.count 0
+  assert_eq m.peak 0
+  assert_eq out[3201] 0
+  assert_eq (mix_finish m) (ptr_cast(u8, out))
+  assert_eq m.peak 0
+  input[0] = 4100
+  assert_eq (mix_add m (ptr_cast(u8, input)) 6400 3 0 1 500 0 0) 1
+  mix_finish m
+  assert_eq out[9600] 2050
+end
+
+test film_mix_ramps_and_cuts
+  m = mix_create 4
+  src = ptr_cast(i16, buf_alloc 19200)
+  for i in 0..4800
+    src[i*2] = 1599
+    src[i*2+1] = -3198
+  end
+  raw = ptr_cast(u8, src)
+  assert_eq (mix_add m raw 19200 0 0 3 1000 1 1) 1
+  assert_eq (mix_add m raw 19200 3 2 1 1000 0 0) 1
+  out = ptr_cast(i16, mix_finish m)
+  for i in 0..1600
+    assert_eq out[2*i] i
+    assert_eq out[2*i+1] (-2*i)
+    assert_eq out[2*i+3200] 1599
+    assert_eq out[2*i+6400] (1599-i)
+    assert_eq out[2*i+6401] ((i-1599)*2)
+    assert_eq out[2*i+9601] (-3198)
+  end
+  assert_eq m.peak 3198
+end
+
+test film_mix_overlap_and_headroom
+  m = mix_create 1
+  src = ptr_cast(i16, buf_alloc 6400)
+  mem_set src 0 6400
+  raw = ptr_cast(u8, src)
+  src[0] = 30000
+  src[1] = -30000
+  src[2] = 1
+  src[3] = -1
+  for i in 0..2
+    assert_eq (mix_add m raw 6400 0 0 1 1000 0 0) 1
+  end
+  out = ptr_cast(i16, mix_finish m)
+  assert_eq out[0] 32767
+  assert_eq out[1] (-32768)
+  assert_eq m.peak 60000
+  assert_eq m.clipped 2
+  src[0] = -30000
+  src[1] = 30000
+  src[2] = -1
+  src[3] = 1
+  // Cancellation uses the original sum even after an earlier finish.
+  for i in 0..2
+    assert_eq (mix_add m raw 6400 0 0 1 500 0 0) 1
+  end
+  mix_finish m
+  assert_eq out[0] 30000
+  assert_eq out[1] (-30000)
+  assert_eq out[2] 1
+  assert_eq out[3] (-1)
+  assert_eq m.peak 30000
+  assert_eq m.clipped 0
+  mix_clear m
+  assert_eq (mix_add m raw 6400 0 0 1 4000 0 0) 1
+  mix_finish m
+  assert_eq m.peak 120000
+end
+
+test film_mix_rejects_invalid_edits_atomically
+  assert_eq (mix_create 0) 0
+  assert_eq (mix_create 5401) 0
+  assert_eq (mix_finish 0) 0
+  assert_eq (mix_clear 0) 0
+  m = mix_create 2
+  p = ptr_cast(u8, buf_alloc 12800)
+  mem_set p 0 12800
+  p[0] = 55
+  assert_eq (mix_add m p 12800 0 0 2 1000 0 0) 1
+  mix_finish m
+  huge = 9223372036854775807
+  assert_eq (mix_add 0 p 6400 0 0 1 1000 0 0) 0
+  assert_eq (mix_add m (ptr_cast(u8, 0)) 6400 0 0 1 1000 0 0) 0
+  assert_eq (mix_add m p 6401 0 0 1 1000 0 0) 0
+  assert_eq (mix_add m p 6396 0 0 1 1000 0 0) 0
+  assert_eq (mix_add m p 6400 0 0 0 1000 0 0) 0
+  assert_eq (mix_add m p 6400 0 1 1 1000 0 0) 0
+  assert_eq (mix_add m p 6400 0 huge 1 1000 0 0) 0
+  assert_eq (mix_add m p 6400 0 (-1) 1 1000 0 0) 0
+  assert_eq (mix_add m p 6400 huge 0 1 1000 0 0) 0
+  assert_eq (mix_add m p 6400 (-1) 0 1 1000 0 0) 0
+  assert_eq (mix_add m p 6400 2 0 1 1000 0 0) 0
+  assert_eq (mix_add m p 6400 0 0 1 (-1) 0 0) 0
+  assert_eq (mix_add m p 6400 0 0 1 4001 0 0) 0
+  assert_eq (mix_add m p 6400 0 0 1 1000 huge 0) 0
+  assert_eq (mix_add m p 6400 0 0 1 1000 1 1) 0
+  assert_eq (mix_add m p 6400 0 0 1 1000 0 (-1)) 0
+  assert_eq m.count 1
+  assert_eq m.peak 55
+  mix_finish m
+  assert_eq m.peak 55
+end

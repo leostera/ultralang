@@ -1,0 +1,350 @@
+// Each Photo-JPEG frame is a complete sync sample in its own mdat.
+// Optional stereo audio occupies one final mdat, with no PCM copy here.
+const MOVIE_FPS = 30
+const MOVIE_RATE = 48000
+const MOVIE_STEREO_BYTES = 4
+const MOVIE_PCM_STRIDE = 6400
+const MOVIE_LIMIT = 4294967295
+comptime assert MOVIE_RATE*MOVIE_STEREO_BYTES == MOVIE_FPS*MOVIE_PCM_STRIDE
+
+// Version-zero track durations, chunk offsets and mdat sizes are u32.
+// Bound the count before multiplying, even for callers outside the writer.
+fn movie_pcm_bytes (frames) effects(pure)
+  if frames < 1 || frames > (MOVIE_LIMIT-8)/MOVIE_PCM_STRIDE; return 0; end
+  return frames*MOVIE_PCM_STRIDE
+
+fn _movie_u16 (b:bytes, n) effects(alloc)
+  bytes_push_u8 b ((n >> 8) & 255)
+  bytes_push_u8 b (n & 255)
+
+fn _movie_u32 (b:bytes, n) effects(alloc)
+  _movie_u16 b (n >> 16)
+  _movie_u16 b n
+
+fn _movie_zero (b:bytes, n) effects(alloc)
+  for i in 0..n
+    bytes_push_u8 b 0
+  end
+
+fn _movie_begin (b:bytes, kind:str) effects(alloc)
+  at = b.len
+  _movie_u32 b 0
+  bytes_push b kind
+  return at
+
+fn _movie_end (b:bytes, at) effects(write)
+  n = b.len-at
+  b[at] = (n >> 24) & 255
+  b[at+1] = (n >> 16) & 255
+  b[at+2] = (n >> 8) & 255
+  b[at+3] = n & 255
+
+fn _movie_identity (b:bytes) effects(alloc)
+  _movie_u32 b 65536
+  _movie_zero b 12
+  _movie_u32 b 65536
+  _movie_zero b 12
+  _movie_u32 b 1073741824
+
+fn _movie_handler (b:bytes, component:str, kind:str) effects(alloc)
+  at = _movie_begin b "hdlr"
+  _movie_u32 b 0
+  bytes_push b component
+  bytes_push b kind
+  _movie_zero b 13
+  _movie_end b at
+
+fn _movie_codec (b:bytes, width, height) effects(alloc)
+  stsd = _movie_begin b "stsd"
+  _movie_u32 b 0
+  _movie_u32 b 1
+  jpeg = _movie_begin b "jpeg"
+  _movie_zero b 6
+  _movie_u16 b 1
+  _movie_zero b 4
+  bytes_push b "appl"
+  _movie_u32 b 0
+  _movie_u32 b 1023
+  _movie_u16 b width
+  _movie_u16 b height
+  _movie_u32 b (72 << 16)
+  _movie_u32 b (72 << 16)
+  _movie_u32 b 0
+  _movie_u16 b 1
+  bytes_push_u8 b 10
+  bytes_push b "Photo JPEG"
+  _movie_zero b 21
+  _movie_u16 b 24
+  _movie_u16 b 65535
+  _movie_end b jpeg
+  _movie_end b stsd
+
+fn _movie_pcm_codec (b:bytes) effects(alloc)
+  stsd = _movie_begin b "stsd"
+  _movie_u32 b 0
+  _movie_u32 b 1
+  pcm = _movie_begin b "sowt"
+  _movie_zero b 6
+  _movie_u16 b 1
+  _movie_zero b 8
+  _movie_u16 b 2
+  _movie_u16 b 16
+  _movie_zero b 4
+  _movie_u32 b (MOVIE_RATE << 16)
+  _movie_end b pcm
+  _movie_end b stsd
+
+// One media-clock tick per sample in both tracks. Video uses one
+// sample per chunk. All stereo sample frames share a single chunk.
+fn _movie_run (b:bytes, samples, per_chunk) effects(alloc)
+  stts = _movie_begin b "stts"
+  _movie_u32 b 0
+  _movie_u32 b 1
+  _movie_u32 b samples
+  _movie_u32 b 1
+  _movie_end b stts
+  stsc = _movie_begin b "stsc"
+  _movie_u32 b 0
+  _movie_u32 b 1
+  _movie_u32 b 1
+  _movie_u32 b per_chunk
+  _movie_u32 b 1
+  _movie_end b stsc
+
+fn _movie_pcm_samples (b:bytes, samples, offset) effects(alloc)
+  stbl = _movie_begin b "stbl"
+  _movie_pcm_codec b
+  _movie_run b samples samples
+  stsz = _movie_begin b "stsz"
+  _movie_u32 b 0
+  _movie_u32 b MOVIE_STEREO_BYTES
+  _movie_u32 b samples
+  _movie_end b stsz
+  stco = _movie_begin b "stco"
+  _movie_u32 b 0
+  _movie_u32 b 1
+  _movie_u32 b offset
+  _movie_end b stco
+  _movie_end b stbl
+
+fn _movie_samples (b:bytes, width, height, sizes:vec, header) effects(alloc)
+  stbl = _movie_begin b "stbl"
+  _movie_codec b width height
+  _movie_run b sizes.len 1
+  stsz = _movie_begin b "stsz"
+  _movie_zero b 8
+  _movie_u32 b sizes.len
+  for i in 0..sizes.len
+    _movie_u32 b sizes[i]
+  end
+  _movie_end b stsz
+  stco = _movie_begin b "stco"
+  _movie_u32 b 0
+  _movie_u32 b sizes.len
+  offset = header
+  for i in 0..sizes.len
+    _movie_u32 b (offset+8)
+    offset += 8+sizes[i]
+  end
+  _movie_end b stco
+  _movie_end b stbl
+
+fn movie_header () -> bytes effects(alloc)
+  b = bytes_new 20
+  at = _movie_begin b "ftyp"
+  bytes_push b "qt  "
+  _movie_u32 b 0
+  bytes_push b "qt  "
+  _movie_end b at
+  return b
+
+fn movie_data_header (b:bytes, n) effects(alloc)
+  bytes_clear b
+  _movie_u32 b (8+n)
+  bytes_push b "mdat"
+
+fn _movie_track (b:bytes, width, height, sizes:vec, header, audio_offset) effects(alloc)
+  // tkhd duration uses movie time. mdhd uses the track's own clock.
+  samples = if audio_offset then sizes.len*(MOVIE_RATE/MOVIE_FPS) else sizes.len end
+  trak = _movie_begin b "trak"
+  tkhd = _movie_begin b "tkhd"
+  _movie_u32 b 7
+  _movie_zero b 8
+  _movie_u32 b (if audio_offset then 2 else 1 end)
+  _movie_u32 b 0
+  _movie_u32 b sizes.len
+  _movie_zero b 12
+  _movie_u16 b (if audio_offset then 256 else 0 end)
+  _movie_u16 b 0
+  _movie_identity b
+  _movie_u32 b (width << 16)
+  _movie_u32 b (height << 16)
+  _movie_end b tkhd
+  mdia = _movie_begin b "mdia"
+  mdhd = _movie_begin b "mdhd"
+  _movie_zero b 12
+  _movie_u32 b (if audio_offset then MOVIE_RATE else MOVIE_FPS end)
+  _movie_u32 b samples
+  _movie_zero b 4
+  _movie_end b mdhd
+  _movie_handler b "mhlr" (if audio_offset then "soun" else "vide" end)
+  minf = _movie_begin b "minf"
+  if audio_offset
+    smhd = _movie_begin b "smhd"
+    _movie_zero b 8
+    _movie_end b smhd
+  else
+    vmhd = _movie_begin b "vmhd"
+    _movie_u32 b 1
+    _movie_u16 b 64
+    _movie_zero b 6
+    _movie_end b vmhd
+  end
+  _movie_handler b "dhlr" "alis"
+  dinf = _movie_begin b "dinf"
+  dref = _movie_begin b "dref"
+  _movie_u32 b 0
+  _movie_u32 b 1
+  alias = _movie_begin b "alis"
+  _movie_u32 b 1
+  _movie_end b alias
+  _movie_end b dref
+  _movie_end b dinf
+  if audio_offset
+    _movie_pcm_samples b samples audio_offset
+  else
+    _movie_samples b width height sizes header
+  end
+  _movie_end b minf
+  _movie_end b mdia
+  _movie_end b trak
+
+fn _movie_index (width, height, sizes:vec, header, audio_offset) -> bytes effects(alloc)
+  b = bytes_new (1536+8*sizes.len)
+  moov = _movie_begin b "moov"
+  mvhd = _movie_begin b "mvhd"
+  _movie_zero b 12
+  _movie_u32 b MOVIE_FPS
+  _movie_u32 b sizes.len
+  _movie_u32 b 65536
+  _movie_u16 b 256
+  _movie_zero b 10
+  _movie_identity b
+  _movie_zero b 24
+  _movie_u32 b (if audio_offset then 3 else 2 end)
+  _movie_end b mvhd
+  _movie_track b width height sizes header 0
+  if audio_offset; _movie_track b 0 0 sizes header audio_offset; end
+  _movie_end b moov
+  return b
+
+fn movie_index (width, height, sizes:vec, header) -> bytes effects(alloc)
+  return _movie_index width height sizes header 0
+
+fn movie_index_audio (width, height, sizes:vec, header, video_end) -> bytes effects(alloc)
+  if sizes == 0 || header < 0 || width < 1 || width > 4096 || height < 1 || height > 4096; return 0; end
+  length = movie_pcm_bytes sizes.len
+  if !length || video_end <= header || video_end > MOVIE_LIMIT-8-length; return 0; end
+  at = header
+  for i in 0..sizes.len
+    if sizes[i] <= 0 || sizes[i] > video_end-at-8; return 0; end
+    at += 8+sizes[i]
+  end
+  if at != video_end; return 0; end
+  idx = _movie_index width height sizes header (video_end+8)
+  if video_end+8+length+idx.len > MOVIE_LIMIT; return 0; end
+  return idx
+
+fn _movie_read_u32 (b:bytes, at) effects(read)
+  return (b[at] << 24) | (b[at+1] << 16) | (b[at+2] << 8) | b[at+3]
+
+test movie_sync_sample_offsets
+  header = movie_header
+  assert_eq header.len 20
+  assert_eq (_movie_read_u32 header 0) header.len
+  chunk = bytes_new 8
+  movie_data_header chunk 999
+  assert_eq (_movie_read_u32 chunk 0) 1007
+  assert_eq (_movie_read_u32 chunk 4) 0x6d646174
+  sizes = vec_new 3
+  vec_push sizes 999
+  vec_push sizes 1048576
+  vec_push sizes 400
+  index = movie_index 1920 1080 sizes header.len
+  assert_eq (_movie_read_u32 index 0) index.len
+  assert_eq (_movie_read_u32 index 4) 0x6d6f6f76
+  assert_eq (_movie_read_u32 index 28) 30
+  assert_eq (_movie_read_u32 index 32) 3
+  at = index.len-28
+  assert_eq (_movie_read_u32 index at) 28
+  assert_eq (_movie_read_u32 index (at+4)) 0x7374636f
+  assert_eq (_movie_read_u32 index (at+12)) 3
+  assert_eq (_movie_read_u32 index (at+16)) 28
+  assert_eq (_movie_read_u32 index (at+20)) 1035
+  assert_eq (_movie_read_u32 index (at+24)) 1049619
+end
+
+test movie_pcm_sample_clock_and_chunk
+  sizes = vec_new 2
+  vec_push sizes 503
+  vec_push sizes 88
+  silent = movie_index 160 90 sizes 20
+  video_end = 20+8+503+8+88
+  index = movie_index_audio 160 90 sizes 20 video_end
+  assert_ne index 0
+  assert_eq (_movie_read_u32 index 0) index.len
+  assert_eq (_movie_read_u32 index 32) 2
+  // The video track is unchanged. The next track begins at the old end.
+  video = 8+(_movie_read_u32 silent 8)
+  assert (mem_eq ((bytes_as_ptr index)+video) ((bytes_as_ptr silent)+video) (silent.len-video))
+  at = silent.len
+  assert_eq (_movie_read_u32 index at) (index.len-at)
+  assert_eq (_movie_read_u32 index (at+4)) 0x7472616b
+  track = at+8
+  assert_eq (_movie_read_u32 index (track+20)) 2
+  assert_eq (_movie_read_u32 index (track+28)) 2
+  assert_eq (_movie_read_u32 index (track+44)) (256 << 16)
+  media = track+(_movie_read_u32 index track)+8
+  assert_eq (_movie_read_u32 index (media+20)) 48000
+  assert_eq (_movie_read_u32 index (media+24)) 3200
+  codec = mem_find ((bytes_as_ptr index)+at) (index.len-at) "sowt" 4
+  assert (codec > 0)
+  sample = at+codec-4
+  assert_eq (_movie_read_u32 index (sample+24)) ((2 << 16)|16)
+  assert_eq (_movie_read_u32 index (sample+32)) (48000 << 16)
+  stts = sample+(_movie_read_u32 index sample)
+  assert_eq (_movie_read_u32 index (stts+16)) 3200
+  assert_eq (_movie_read_u32 index (stts+20)) 1
+  stsc = stts+(_movie_read_u32 index stts)
+  assert_eq (_movie_read_u32 index (stsc+20)) 3200
+  stsz = stsc+(_movie_read_u32 index stsc)
+  assert_eq (_movie_read_u32 index (stsz+12)) 4
+  assert_eq (_movie_read_u32 index (stsz+16)) 3200
+  stco = stsz+(_movie_read_u32 index stsz)
+  assert_eq (_movie_read_u32 index (stco+12)) 1
+  assert_eq (_movie_read_u32 index (stco+16)) (video_end+8)
+end
+
+test movie_pcm_limits
+  assert_eq (movie_pcm_bytes 0) 0
+  assert_eq (movie_pcm_bytes (-1)) 0
+  assert_eq (movie_pcm_bytes 1) 6400
+  assert_eq (movie_pcm_bytes 240) 1536000
+  assert_eq (movie_pcm_bytes 671089) 0
+  assert_eq (movie_pcm_bytes 9223372036854775807) 0
+  sizes = vec_new 1
+  assert_eq (movie_index_audio 160 90 sizes 20 20) 0
+  vec_push sizes 23
+  assert_eq (movie_index_audio 160 90 sizes 20 50) 0
+  assert_eq (movie_index_audio 160 90 sizes 20 52) 0
+  index = movie_index_audio 160 90 sizes 20 51
+  assert_ne index 0
+  // Exercise the final byte of the u32 file limit without allocating it.
+  boundary = MOVIE_LIMIT-index.len-6400-8
+  sizes[0] = boundary-28
+  assert_ne (movie_index_audio 160 90 sizes 20 boundary) 0
+  sizes[0] += 1
+  assert_eq (movie_index_audio 160 90 sizes 20 (boundary+1)) 0
+  sizes[0] = 9223372036854775807
+  assert_eq (movie_index_audio 160 90 sizes 20 51) 0
+end

@@ -120,12 +120,12 @@ function testRift() {
   api.web_keys(2n)
   api.web_keys(0n)
   step()
-  assert.equal(api.web_checksum(), 894577266n, 'short right tap leaves the flight demo')
+  assert.equal(api.web_checksum(), 1696529139n, 'short right tap leaves the flight demo')
   const opening = testPhoto(api, address)
   api.web_keys(16n)
   api.web_cancel()
   step()
-  assert.equal(api.web_checksum(), 479940777n, 'focus loss clears pending steering')
+  assert.equal(api.web_checksum(), 836558410n, 'focus loss clears pending steering')
   reset()
 
   // Replay one held drag. Each row gives the inclusive end tick
@@ -144,9 +144,9 @@ function testRift() {
     if (gate === 6) assert(!testPhoto(api, address).equals(opening), 'camera tracks the flight')
   }
   assert.equal(pixel(90, 344), 0xff6e51ff, 'all three hull segments intact')
-  assert.equal(api.web_checksum(), 1339441519n, '18 passes and 7425 points')
+  assert.equal(api.web_checksum(), 1057598298n, '18 passes and 7425 points')
   step()
-  assert.equal(api.web_checksum(), 1339441519n, 'releasing the pointer preserves the result')
+  assert.equal(api.web_checksum(), 1057598298n, 'releasing the pointer preserves the result')
   tapSpace()
   assert.equal(pixel(190, 14), 0xffcf74ff, 'Space restarts at the first ring')
   console.log('UltraRift passed steering cancellation, 4K photos, all 18 gates and restart')

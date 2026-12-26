@@ -4,9 +4,9 @@
 
 ## Decision
 
-Keep the small imports in [RFD 0040](RFD0040-ultra-engine.md) available to existing examples. Add an opt-in [world](../../lib/UltraEngine/world/scene/) and [render pass](../../lib/UltraEngine/render/pipeline/) for projects that need many objects, more than one camera or both real-time simulation and frame-by-frame playback.
+Keep the small imports in [RFD 0040](RFD0040-ultra-engine.md) available to existing examples. Add an opt-in [world](../../pkg/UltraEngine/world/scene/) and [render pass](../../pkg/UltraEngine/render/pipeline/) for projects that need many objects, more than one camera or both real-time simulation and frame-by-frame playback.
 
-A single scene can now drive a game view, a scripted shot and a headless test. A creator can attach a camera to a moving object, move the object with the solver, cut to another camera, then pick the same object on either side of the cut. The [camera-cut test](../../lib/UltraEngine/runtime/play/lib.ultra) exercises that path over 16 frames, including a mesh round trip, perspective texturing, collisions and postprocessing.
+A single scene can now drive a game view, a scripted shot and a headless test. A creator can attach a camera to a moving object, move the object with the solver, cut to another camera, then pick the same object on either side of the cut. The [camera-cut test](../../pkg/UltraEngine/runtime/play/lib.ultra) exercises that path over 16 frames, including a mesh round trip, perspective texturing, collisions and postprocessing.
 
 ## Boundaries
 

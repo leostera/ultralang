@@ -90,12 +90,22 @@ fn uc_set_err2 (ld:UltracLoader, p1, l1, p2, l2) effects(read,write,alloc)
   return uc_set_err2_code ld 1 p1 l1 p2 l2
 end
 
+// Preserve the caller's search root but ignore trailing separators and
+// current-directory components before checking its basename.
+fn _uc_root_len (p, n) effects(read)
+  path = ptr_cast(u8, p)
+  while n > 1
+    if path[n-1] == '/'; n -= 1
+    elif path[n-1] == '.' && path[n-2] == '/'; n -= 1
+    else; break
+    end
+  end
+  return n
+end
+
 fn uc_loader_new (sd_p, sd_l) -> UltracLoader effects(read,write,alloc)
   ld = alloc UltracLoader
-  eff_l = sd_l
-  while eff_l > 1 && (ptr_cast(u8, sd_p)[eff_l - 1]) == '/'
-    eff_l -= 1
-  end
+  eff_l = _uc_root_len sd_p sd_l
   sd = bytes_new 64
   bytes_push sd sd_p eff_l
   ld.std_dir = sd
@@ -527,7 +537,7 @@ fn uc_norm_path (p, l, out:bytes) effects(read,write,alloc)
   return 0
 end
 
-// Canonical `lib:<pkg>[/<subpath>]` key for paths under `<lib_dir>/...` or `.../lib/...`.
+// Canonical library key under a supplied root or the traditional lib/ tree.
 // Handles `<pkg>/<mod>.ultra`, `<pkg>/lib.ultra`, `<pkg>/<submod>/lib.ultra`, and `<pkg>.ultra`.
 fn uc_std_key_ex (sd_p, sd_l, p, l, out:bytes) effects(read,write,alloc)
   bytes_clear out
@@ -773,6 +783,33 @@ fn uc_probe_lib_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes) effec
     end
   end
   return 0
+end
+
+// Only a workspace lib/ directory grants sibling pkg/ discovery. Never
+// extend the search roots of installed, vendored or cached libraries.
+fn _uc_probe_sibling_pkg (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes) effects(read,write,alloc,io)
+  n = _uc_root_len rp rl
+  if ld.had_err || !(uc_basename_eq rp n "lib" 3) || (path_stat rp n) != -2
+    return 0
+  end
+  sibling = bytes_new n
+  bytes_push sibling rp (n-3)
+  bytes_push sibling "pkg"
+  if (path_stat (bytes_as_ptr sibling) sibling.len) != -2; return 0; end
+  return uc_probe_in_root ld (bytes_as_ptr sibling) sibling.len sp_p sp_l out_path 1
+end
+
+fn _uc_probe_workspace (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes) effects(read,write,alloc,io)
+  if (uc_probe_lib_root ld rp rl sp_p sp_l out_path) != 0; return 1; end
+  n = _uc_root_len rp rl
+  if n > 4 && (uc_basename_eq rp n "std" 3) != 0
+    parent = _uc_root_len rp (n-3)
+    if (uc_basename_eq rp parent "lib" 3) != 0
+      if (uc_probe_lib_root ld rp parent sp_p sp_l out_path) != 0; return 1; end
+      return _uc_probe_sibling_pkg ld rp parent sp_p sp_l out_path
+    end
+  end
+  return _uc_probe_sibling_pkg ld rp rl sp_p sp_l out_path
 end
 
 // True when `p[pos..n]` starts with a Windows drive prefix `<alpha>:\` or `<alpha>:/`.
@@ -1768,8 +1805,8 @@ end
 //   3. Bare package `<pkg>[/<subpath>]` (flags-over-env zero-ceremony discovery):
 //      a. Explicit `--lib-dir` — flags ALWAYS win over env vars
 //      b0. Explicit `--vendor` (`./vendor/std/`, h1-verified) — beats ambient env/workspace
-//      b. Silent back-compat `ULTRA_LIB_PATH` / `ULTRA_LIB_DIR` (skipped when explicit `--cache-dir` isolates resolution)
-//      c. Walk ancestor directories from importing file (`basedir`) & CWD looking for `lib/` (skipped with explicit `--cache-dir`)
+//      b. Workspace sibling pkg/, then ULTRA_LIB_PATH / ULTRA_LIB_DIR (skipped with explicit --cache-dir)
+//      c. Walk ancestor directories from importing file & CWD looking for lib/ then pkg/ (skipped with explicit --cache-dir)
 //      c0. Non-`--vendor` `./vendor/std/` and content-addressed cached `std` (verified by ULTRA_STD_H1 / dirhash h1)
 //      c1. Launcher `--default-lib-dir <dir>` fallback (skipped with explicit `--cache-dir`)
 //      c2. Exe-relative installed prefix (skipped with explicit `--cache-dir`)
@@ -1807,6 +1844,9 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
         out_is_std[0] = 1
         return 1
       end
+      // Defer its workspace sibling until after vendor and isolation checks.
+      sd = pdir
+      sdl = pdir.len
     end
   end
 
@@ -1840,6 +1880,10 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
   // (b) Silent back-compat `ULTRA_LIB_PATH` and `ULTRA_LIB_DIR` (`:` or `;` on POSIX; `;` on Windows)
   is_win = uc_host_is_windows
   if allow_ambient != 0
+    if sdl > 0 && (_uc_probe_sibling_pkg ld (bytes_as_ptr sd) sdl sp_p sp_l out_path) != 0
+      out_is_std[0] = 1
+      return 1
+    end
     env_p = env_get "ULTRA_LIB_PATH"
     if env_p != 0 && env_p.len > 0
       ep = bytes_as_ptr env_p
@@ -1848,7 +1892,7 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
       while es < el
         ee = uc_lib_path_entry_end ep el es is_win
         if ee > es
-          if (uc_probe_lib_root ld (ep + es) (ee - es) sp_p sp_l out_path) != 0
+          if (_uc_probe_workspace ld (ep + es) (ee - es) sp_p sp_l out_path) != 0
             out_is_std[0] = 1
             return 1
           end
@@ -1864,7 +1908,7 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
       while ds < dl
         de = uc_lib_path_entry_end dp dl ds is_win
         if de > ds
-          if (uc_probe_lib_root ld (dp + ds) (de - ds) sp_p sp_l out_path) != 0
+          if (_uc_probe_workspace ld (dp + ds) (de - ds) sp_p sp_l out_path) != 0
             out_is_std[0] = 1
             return 1
           end
@@ -1892,7 +1936,7 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
         bytes_push cand_lib cp cl
         bytes_push cand_lib "/lib"
       end
-      if (uc_probe_lib_root ld (bytes_as_ptr cand_lib) cand_lib.len sp_p sp_l out_path) != 0
+      if (_uc_probe_workspace ld (bytes_as_ptr cand_lib) cand_lib.len sp_p sp_l out_path) != 0
         out_is_std[0] = 1
         return 1
       end
@@ -1920,7 +1964,7 @@ fn uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     bytes_clear cand_lib
     bytes_push cand_lib "lib"
     for up in 0..5
-      if (uc_probe_lib_root ld (bytes_as_ptr cand_lib) cand_lib.len sp_p sp_l out_path) != 0
+      if (_uc_probe_workspace ld (bytes_as_ptr cand_lib) cand_lib.len sp_p sp_l out_path) != 0
         out_is_std[0] = 1
         return 1
       end
@@ -2120,6 +2164,8 @@ fn uc_ctx_new (ld:UltracLoader) -> vec effects(read,write,alloc)
   vec_push ctx sd_norm
   // ctx[6] is 1 when the program itself is a file of the library, such as lib/std/str.ultra.
   vec_push ctx 0
+  // ctx[7] indexes only possible pkg/ aliases, separate from logical keys.
+  vec_push ctx (map_new)
   return ctx
 end
 
@@ -2134,6 +2180,33 @@ fn uc_in_library (np, nl) -> i64 effects(read,write,alloc,io)
     bytes_push probe "/std/str.ultra"
     if (path_stat (bytes_as_ptr probe) probe.len) >= 0; return 1; end
   end
+  return 0
+end
+
+// A relative path can contain arbitrary directories named pkg. The suffix
+// only narrows down candidates for the physical identity check. No relative
+// path can reserve a package name just by containing that directory.
+fn _uc_pkg_alias (ld:UltracLoader, candidates, path:bytes) -> bytes effects(read,write,alloc,io)
+  p = bytes_as_ptr path
+  n = path.len
+  if map_has ld.visited_paths p n; return 0; end
+  start = -1
+  if uc_starts p n "pkg/"; start = 0; end
+  for i in 0..n
+    if path[i] == '/' && i+5 <= n && (mem_eq (p+i) "/pkg/" 5); start = i+1; end
+  end
+  if start < 0; return 0; end
+  suffix = n-start
+  paths:vec = map_get_i64 candidates (p+start) suffix 0
+  if paths == 0
+    paths = vec_new 1
+    map_set_i64 candidates (p+start) suffix paths
+  end
+  for i in 0..paths.len
+    other:bytes = paths[i]
+    if uc_same_file_path (bytes_as_ptr other) other.len p n; return other; end
+  end
+  vec_push paths path
   return 0
 end
 
@@ -2155,6 +2228,14 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
 
   skey = bytes_new 64
   has_skey = uc_std_key_ex (bytes_as_ptr sd_norm) sd_norm.len np nl skey
+  // Only a successful library probe can establish a workspace package root.
+  if !has_skey && (map_get_i64 ld.resolution_kinds_by_path np nl 0) == 1
+    root = map_get_ptr ld.resolution_roots_by_path np nl
+    size = map_get_len ld.resolution_roots_by_path np nl
+    if uc_basename_eq root size "pkg" 3
+      has_skey = uc_std_key_ex root size np nl skey
+    end
+  end
   orig_norm:bytes = 0
   if has_skey != 0
     orig_norm = bytes_new nl
@@ -2169,6 +2250,12 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     else
       orig_norm = 0
     end
+  end
+  alias = _uc_pkg_alias ld ctx[7] norm
+  if alias != 0
+    if orig_norm == 0; orig_norm = norm; end
+    np = bytes_as_ptr alias
+    nl = alias.len
   end
   st = map_get_i64 ld.visited_paths np nl 0
   if st == 1
