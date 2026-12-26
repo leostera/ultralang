@@ -1,12 +1,12 @@
 # UltraEngine frame times
 
-![Idle and drag frame times for the 23 UltraEngine examples](frames.svg)
+![Interactive frame times for the two flight cameras](cinematic.svg)
 
-The [raw run at e6f5fb51](results/2026-12-26T09-51-53-773Z-e6f5fb51.json) covers 16,560 warmed frames on an Apple M1 Ultra in headless Chrome 159. The highest 95th percentile across all programs and both modes was 8.2 ms. 0 individual frames exceeded 16.67 ms. Each Wasm module and source file matched its site copy byte for byte. Each idle run agreed with the native replay.
+The table combines the [latest flight run](results/2026-12-26T10-27-36-026Z-763157f1.json) with the [previous measurements for the other 21 examples](results/2026-12-26T09-51-53-773Z-e6f5fb51.json). Both used Chrome 159 on an Apple M1 Ultra. Two of 1,440 new frames exceeded 16.67 ms. A separate video encode was running during part of this measurement. The default cameras keep a smaller working set for interactive play.
 
 | Program | Resolution | Idle p95 | Drag p95 | Frames over budget out of 720 | 120 native ticks, median |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [UltraRift](https://ultra.leostera.dev/examples/ultrarift/) | 640 × 360 | 5.9 ms | 5.9 ms | 0 | 445 ms |
+| [UltraRift](https://ultra.leostera.dev/examples/ultrarift/) | 640 × 360 | 13.5 ms | 13.0 ms | 1 | 1394 ms |
 | [UltraPutt](https://ultra.leostera.dev/examples/ultraputt/) | 640 × 360 | 8.2 ms | 8.2 ms | 0 | 593 ms |
 | [UltraDrift](https://ultra.leostera.dev/examples/ultradrift/) | 640 × 360 | 3.0 ms | 3.2 ms | 0 | 1318 ms |
 | [UltraSwarm](https://ultra.leostera.dev/examples/ultraswarm/) | 640 × 360 | 3.8 ms | 3.5 ms | 0 | 233 ms |
@@ -18,7 +18,7 @@ The [raw run at e6f5fb51](results/2026-12-26T09-51-53-773Z-e6f5fb51.json) covers
 | [UltraVault](https://ultra.leostera.dev/examples/ultravault/) | 640 × 360 | 6.2 ms | 6.7 ms | 0 | 371 ms |
 | [UltraPulse](https://ultra.leostera.dev/examples/ultrapulse/) | 640 × 360 | 2.7 ms | 2.9 ms | 0 | 242 ms |
 | [UltraColony](https://ultra.leostera.dev/examples/ultracolony/) | 640 × 360 | 2.8 ms | 3.0 ms | 0 | 191 ms |
-| [UltraAfterlight](https://ultra.leostera.dev/examples/ultraafterlight/) | 640 × 360 | 6.7 ms | 6.4 ms | 0 | 422 ms |
+| [UltraAfterlight](https://ultra.leostera.dev/examples/ultraafterlight/) | 960 × 540 | 15.0 ms | 15.0 ms | 1 | 2454 ms |
 | [UltraDusk](https://ultra.leostera.dev/examples/ultradusk/) | 640 × 360 | 5.1 ms | 5.3 ms | 0 | 705 ms |
 | [UltraSilk](https://ultra.leostera.dev/examples/ultrasilk/) | 576 × 324 | 4.8 ms | 5.3 ms | 0 | 560 ms |
 | [UltraGlass](https://ultra.leostera.dev/examples/ultraglass/) | 640 × 360 | 1.9 ms | 1.9 ms | 0 | 429 ms |
@@ -33,6 +33,17 @@ The [raw run at e6f5fb51](results/2026-12-26T09-51-53-773Z-e6f5fb51.json) covers
 The table measures the simulation and Canvas submission. It excludes startup, device audio and display latency. The native column includes process startup. Fresh executable launch times vary on this host, so these numbers should not be interpreted as a direct runtime comparison.
 
 UltraAfterlight samples the first two seconds in idle mode and scrubs through multiple shots in drag mode. UltraPutt shows the aiming preview while the pointer is held. The separate [playthrough tests](../../sites/ultra.leostera.dev/src/graphics/tests/arcade.mjs) exercise release, impact, finishing and restart. Run `node bench/showcases/check-layers.mjs` to verify the library dependency graph.
+
+## 4K cameras
+
+The [4K run](uhd-763157f1.json) sampled 36 frames of each flight at 3840 × 2160. Each measurement includes 16 fixed ticks, the final draw and the Canvas upload. The player can advance simulation without drawing intermediate frames. These software renders suit shot inspection. The 4K60 recordings use every tick and are encoded offline.
+
+| Program | Median | p95 |
+| --- | ---: | ---: |
+| UltraRift | 284.1 ms | 373.2 ms |
+| UltraAfterlight | 193.9 ms | 220.9 ms |
+
+With the Chrome and Playwright settings below, run `node bench/showcases/uhd.mjs > uhd.json`. This verifies camera dimensions, capture bytes, stable memory and a return to the original frame. The [baseline chart](frames.svg) shows all 23 original cameras before these two upgrades.
 
 ## UltraLensing optimization
 

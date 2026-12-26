@@ -7,9 +7,9 @@ async function surface(canvas, slug) {
   if (!response.ok) throw new Error('Wasm download failed: ' + response.status)
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer())
   const sim = instance.exports
-  const pixels = sim.web_start()
-  const width = canvas.width = Number(sim.web_width())
-  const height = canvas.height = Number(sim.web_height())
+  let pixels = sim.web_start()
+  let width = canvas.width = Number(sim.web_width())
+  let height = canvas.height = Number(sim.web_height())
   const context = canvas.getContext('2d', {alpha: false})
   let view
   function present() {
@@ -19,10 +19,17 @@ async function surface(canvas, slug) {
     }
     context.putImageData(view, 0, 0)
   }
-  return {sim, pixels, width, height, present}
+  function resize(scale) {
+    pixels = sim.web_resize(scale)
+    width = canvas.width = Number(sim.web_width())
+    height = canvas.height = Number(sim.web_height())
+    view = null
+    present()
+  }
+  return {sim, get pixels() {return pixels}, present, resize}
 }
 
-function animate(tick, present, counter) {
+function animate(tick, present, counter, maxTicks = 2) {
   const tickMs = 1000 / 60
   let elapsed = 0, last = null, animation, frames = 0, start = 0
   function update(now) {
@@ -33,7 +40,7 @@ function animate(tick, present, counter) {
       elapsed = tickMs / 2
     }
     // Bound catch-up after a stall. Never advance the physics with a larger dt.
-    elapsed += Math.max(0, Math.min(now - last, 2 * tickMs))
+    elapsed += Math.max(0, Math.min(now - last, maxTicks * tickMs))
     last = now
     if (elapsed >= tickMs) {
       while (elapsed >= tickMs) {
@@ -71,7 +78,10 @@ export async function preview(link, signal) {
 
 export async function mount(root, slug) {
   const canvas = root.querySelector('canvas')
-  const {sim, pixels, width, height, present} = await surface(canvas, slug)
+  const player = await surface(canvas, slug)
+  const {sim, present} = player
+  const deferred = sim.web_step && sim.web_draw
+  let uhd = false
   const button = key => root.querySelector('[data-' + key + ']')
   const toggle = button('play')
   const reset = button('reset')
@@ -87,7 +97,7 @@ export async function mount(root, slug) {
   if (sim.web_input || sim.web_sheet || sim.web_trace || sim.web_audio) {
     const {connect} = await import('./simulation-io.js')
     audio = connect(root, sim, reset, () => {
-      sim.web_frame(pixels, -1n, -1n, 0n)
+      sim.web_frame(player.pixels, -1n, -1n, 0n)
       present()
     })
   }
@@ -99,9 +109,16 @@ export async function mount(root, slug) {
   const edges = []
   function tick() {
     const edge = edges.shift()
-    if (edge) sim.web_frame(pixels, ...edge)
-    else sim.web_frame(pixels, x, y, down)
+    const input = edge || [x, y, down]
+    if (deferred) sim.web_step(...input)
+    else sim.web_frame(player.pixels, ...input)
     audio?.()
+  }
+  // Keep flight and film time on the 60 Hz clock. A slow 4K camera
+  // only needs to shade the final pose from each animation callback.
+  function draw() {
+    if (deferred) sim.web_draw()
+    present()
   }
   function sendKeys() {
     let mask = 0
@@ -136,12 +153,13 @@ export async function mount(root, slug) {
   function schedule() {
     stop?.()
     toggle.textContent = playing ? 'Pause' : 'Play'
-    counter.value = playing ? width + ' × ' + height : 'Paused'
+    counter.value = playing ? canvas.width + ' × ' + canvas.height : 'Paused'
     if (playing && visible && !document.hidden) {
-      stop = animate(tick, present, counter)
+      stop = animate(tick, draw, counter, uhd ? 30 : 2)
     } else clearInput()
   }
   function locate(event) {
+    const {width, height} = canvas
     const bounds = canvas.getBoundingClientRect()
     x = BigInt(Math.max(0, Math.min(width - 1, Math.floor((event.clientX - bounds.left) * width / bounds.width))))
     y = BigInt(Math.max(0, Math.min(height - 1, Math.floor((event.clientY - bounds.top) * height / bounds.height))))
@@ -177,7 +195,7 @@ export async function mount(root, slug) {
     poster = false
     sim.web_reset()
     if (sim.web_keys) canvas.focus({preventScroll:true})
-    sim.web_frame(pixels, x, y, down)
+    sim.web_frame(player.pixels, x, y, down)
     present()
     schedule()
   })
@@ -186,11 +204,52 @@ export async function mount(root, slug) {
   canvas.before(screen)
   screen.append(canvas)
   bindFullscreen(root, full, {focus: sim.web_keys ? canvas : full, game: !!sim.web_keys})
-  button('save').addEventListener('click', () => {
+  const save = button('save')
+  if (sim.web_resize && sim.web_4k_scale) {
+    const quality = document.createElement('button')
+    quality.type = 'button'
+    quality.textContent = '4K'
+    quality.title = 'Render at 3840 × 2160. Switch off for faster playback.'
+    quality.setAttribute('aria-pressed', 'false')
+    quality.addEventListener('click', () => {
+      clearInput()
+      uhd = !uhd
+      player.resize(uhd ? sim.web_4k_scale() : 1n)
+      quality.setAttribute('aria-pressed', String(uhd))
+      schedule()
+      if (playing && sim.web_keys) canvas.focus({preventScroll:true})
+    })
+    save.before(quality)
+  }
+  if (sim.web_photo) {
+    save.title = 'Save a 3840 × 2160 PNG'
+    // Keep a held steering key active when clicking the shutter.
+    save.addEventListener('mousedown', event => {
+      if (document.activeElement === canvas) event.preventDefault()
+    })
+  }
+  save.addEventListener('click', () => {
     const link = document.createElement('a')
     link.download = slug + '.png'
-    link.href = canvas.toDataURL('image/png')
-    link.click()
+    if (!sim.web_photo) {
+      link.href = canvas.toDataURL('image/png')
+      link.click()
+      return
+    }
+    // Ultra renders a separate image. Read memory after the first allocation,
+    // which may grow it, and leave the live canvas and simulation untouched.
+    const address = sim.web_photo()
+    const photo = document.createElement('canvas')
+    const w = photo.width = Number(sim.web_photo_width())
+    const h = photo.height = Number(sim.web_photo_height())
+    const rgba = new Uint8ClampedArray(sim.memory.buffer, Number(address), w * h * 4)
+    photo.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0)
+    photo.toBlob(blob => {
+      if (!blob) { counter.value = 'PNG export failed'; return }
+      link.href = URL.createObjectURL(blob)
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 5000)
+    }, 'image/png')
   })
   document.addEventListener('visibilitychange', () => { release(); schedule() })
   motion.addEventListener('change', () => { if (motion.matches) { playing = false; schedule() } })
@@ -200,7 +259,7 @@ export async function mount(root, slug) {
   }).observe(canvas)
   // A paused film should open on its poster shot, before playback fades in.
   if (poster) sim.web_seek(270n)
-  else sim.web_frame(pixels, x, y, down)
+  else sim.web_frame(player.pixels, x, y, down)
   present()
   root.querySelector('fieldset').disabled = false
   schedule()
