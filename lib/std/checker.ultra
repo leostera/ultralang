@@ -210,6 +210,14 @@ struct UltraChecker
   val:i64           // slot of the last statement's value, or -1
   val_from:i64      // operations val_from..val_to only select the value of the last block
   val_to:i64
+  // Transactions and the functions that are not pure: a call of one is followed as if its body stood there
+  call_map:i64
+  call_from:vec     // offset of the header line, its number, how many parameters it has
+  call_line:vec
+  call_argc:vec
+  calls:vec         // the calls being followed, outermost first
+  cond_base:i64     // the conditions before this one are the caller's
+  in_tx:i64         // 1 while a called transaction is followed
   // Soundness & lint state (div/rem/mod/overflow traps, incomplete fn tracking,
   // dead_tx bitset, vacuous inv lint, deadlock detection)
   eval_trap:i64
@@ -341,6 +349,13 @@ fn __chk_new () -> UltraChecker effects(write,alloc)
   ch.val = -1
   ch.val_from = 0
   ch.val_to = 0
+  ch.call_map = map_new
+  ch.call_from = vec_new 16
+  ch.call_line = vec_new 16
+  ch.call_argc = vec_new 16
+  ch.calls = vec_new 4
+  ch.cond_base = 0
+  ch.in_tx = 0
 
   ch.reg_count = 0
   ch.reg_map = map_new
@@ -1008,6 +1023,22 @@ fn __chk_parse_paren_args (ch:UltraChecker, lp_pos, close_p, argc, out_args:vec)
   ch.tok_end = saved_end
   ch.tok_pos = close_p + 1
   return 0
+
+// Slots of the arguments that follow the name at p, written `f a b` or `f(a, b)`.
+fn __chk_parse_args (ch:UltraChecker, p, argc) -> vec effects(read,write,alloc,trap)
+  out = vec_new (argc + 1)
+  close_p = __chk_match_paren_call ch (p + 1) argc
+  if close_p > 0
+    __chk_parse_paren_args ch (p + 1) close_p argc out
+    return out
+  end
+  ch.tok_pos = p + 1
+  for _j in 0..argc
+    vec_push out (__chk_parse_primary ch)
+    if ch.status == -1; break; end
+  end
+  return out
+end
 
 fn __chk_parse_primary (ch:UltraChecker) effects(read,write,alloc,trap)
   if ch.status == -1
@@ -1787,24 +1818,15 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
   fid_d = map_get_i64 ch.fn_map tp tl -1
   if fid_d >= 0
     argc_d = vec_get ch.fn_param_cnt fid_d
-    tmp_ad = vec_new (argc_d + 1)
-    cp_d = __chk_match_paren_call ch (p + 1) argc_d
-    if cp_d > 0
-      if (__chk_parse_paren_args ch (p + 1) cp_d argc_d tmp_ad) < 0; return -1; end
-    else
-      ch.tok_pos = p + 1
-      for _jd in 0..argc_d
-        aslot_d = __chk_parse_primary ch
-        if ch.status == -1; return -1; end
-        vec_push tmp_ad aslot_d
-      end
-    end
+    tmp_ad = __chk_parse_args ch p argc_d
+    if ch.status == -1; return -1; end
     ast_d = ch.op_args.len
     for jd in 0..argc_d
       vec_push ch.op_args (vec_get tmp_ad jd)
     end
     return __chk_emit ch 24 fid_d ast_d argc_d
   end
+  if (map_has ch.call_map tp tl) != 0; return __chk_follow ch (map_get_i64 ch.call_map tp tl -1) p; end
 
   return __chk_err_tok ch "unknown identifier in expression" p
 
@@ -3073,13 +3095,30 @@ fn __chk_assign (ch:UltraChecker, np, nl, slot) effects(read,write,alloc)
     ch.val = __chk_narrow ch slot (map_get_i64 ch.widths np nl 0)
     __chk_set_var ch np nl ch.val
   end
+  if (__chk_drops_value ch) != 0; ch.val = -1; end
   return 0
+end
+
+// Whether the body being parsed gives its value to a caller, as opposed to being a transaction of the model.
+fn __chk_has_caller (ch:UltraChecker) effects(read)
+  return if ch.in_fn_mode != 0 || ch.calls.len > 0 then 1 else 0 end
+end
+
+// 1 in a called transaction at a statement whose value no enclosing block takes. There an assignment
+// has no value, and the transaction that ends with it returns 1.
+fn __chk_drops_value (ch:UltraChecker) effects(read)
+  if ch.in_tx == 0; return 0; end
+  for i in 0..ch.blks.len
+    b:ChkBlk = vec_get ch.blks i
+    if b.used != 0; return 0; end
+  end
+  return 1
 end
 
 // Slot of the condition to be here when no earlier `return` ran, or -1 when that is certain.
 fn __chk_ret_cond (ch:UltraChecker) effects(read,write,alloc)
   acc = -1
-  for i in 0..ch.cond_slot.len
+  for i in ch.cond_base..ch.cond_slot.len
     if (vec_get ch.cond_ret i) != 0; continue; end
     s = vec_get ch.cond_slot i
     if (vec_get ch.cond_neg i) != 0; s = __chk_emit4 ch 7 3 s 0 0; end
@@ -3090,7 +3129,7 @@ end
 
 fn __chk_return (ch:UltraChecker, slot) effects(read,write,alloc)
   if ch.gone != 0 || ch.status == -1; return 0; end
-  if ch.in_fn_mode != 0
+  if (__chk_has_caller ch) != 0
     vec_push ch.ret_cond (__chk_ret_cond ch)
     vec_push ch.ret_val slot
   end
@@ -3098,21 +3137,38 @@ fn __chk_return (ch:UltraChecker, slot) effects(read,write,alloc)
   return 0
 end
 
-// `guard c`: a transaction is abandoned when c is false, and a function returns 0.
-fn __chk_guard (ch:UltraChecker, c, at) effects(read,write,alloc,trap)
-  ch.val = -1
+// Slot + 1 of the condition under which operation `i` writes state, 0 when it always does, or -1 when it never does.
+fn __chk_write_cond (ch:UltraChecker, i) effects(read)
+  k = vec_get ch.op_kind i
+  if k == 4 || k == 12 || k == 15 || k == 16 || k == 21; return vec_get ch.op_c i; end
+  if k == 11 || k == 17; return vec_get ch.op_d i; end
+  return if k == 23 then (vec_get ch.op_b i) else -1 end
+end
+
+// `guard c`: a transaction is abandoned when c is false, and a function returns 0. The operations of c
+// start at `made`, and `wrote` tells whether something was written before them.
+fn __chk_guard (ch:UltraChecker, c, at, made, wrote) effects(read,write,alloc,trap)
   if ch.status == -1; return 0; end
-  if ch.in_fn_mode == 0
-    if ch.wrote != 0; return __chk_err_tok ch "a failed guard keeps the writes above it, so guards come before the first write" at; end
-    __chk_emit ch 5 c (__chk_cond ch) 0
-    return 0
+  if (__chk_has_caller ch) == 0
+    if wrote != 0; return __chk_err_tok ch "a failed guard keeps the writes above it, so guards come before the first write" at; end
+    // What a call in the condition wrote stays: the transaction then ends here instead of being abandoned.
+    go = c
+    n = ch.op_kind.len
+    for i in made..n
+      w = if ch.wrote != 0 then (__chk_write_cond ch i) else -1 end
+      if w >= 0; go = if w == 0 then (__chk_emit4 ch 1 1 0 0 0) else (__chk_emit4 ch 8 21 go (w - 1) 0) end; end
+    end
+    __chk_emit ch 5 go (__chk_cond ch) 0
+    if go == c; return 0; end
   end
   if ch.gone != 0; return 0; end
   n = ch.cond_slot.len
-  __chk_cond_push ch c 1 0
-  vec_push ch.ret_cond (__chk_ret_cond ch)
-  vec_push ch.ret_val (__chk_emit4 ch 1 0 0 0 0)
-  __chk_cond_cut ch n
+  if (__chk_has_caller ch) != 0
+    __chk_cond_push ch c 1 0
+    vec_push ch.ret_cond (__chk_ret_cond ch)
+    vec_push ch.ret_val (__chk_emit4 ch 1 0 0 0 0)
+    __chk_cond_cut ch n
+  end
   __chk_cond_push ch c 0 1
   ch.partly = 1
   return 0
@@ -3236,8 +3292,9 @@ end
 fn __chk_join (ch:UltraChecker, b:ChkBlk, has_else, np, nl) effects(read,write,alloc)
   acc = -1
   old = if nl > 0 then (map_get_i64 ch.cur_param_map np nl -1) else -1 end
+  none = if nl == 0 then (__chk_drops_value ch) else 0 end
   if has_else == 0
-    if old < 0; old = __chk_emit4 ch 1 0 0 0 0; end
+    if old < 0; old = __chk_emit4 ch 1 none 0 0 0; end
     acc = old
   end
   i = b.conds.len
@@ -3246,8 +3303,7 @@ fn __chk_join (ch:UltraChecker, b:ChkBlk, has_else, np, nl) effects(read,write,a
     if (vec_get b.ends i) == 0; continue; end
     v = if nl > 0 then (__chk_arm_sets b i np nl) else (vec_get b.vals i) end
     if v < 0
-      if nl == 0; return -1; end
-      if old < 0; old = __chk_emit4 ch 1 0 0 0 0; end
+      if old < 0; old = __chk_emit4 ch 1 none 0 0 0; end
       v = old
     end
     if acc < 0
@@ -3293,14 +3349,16 @@ fn __chk_close_block (ch:UltraChecker, b:ChkBlk) effects(read,write,alloc,trap)
     end
     if seen == 0; __chk_set_var ch np nl (__chk_join ch b has_else np nl); end
   end
-  needed = ch.in_fn_mode
+  needed = __chk_has_caller ch
   for i in 0..ch.blks.len
     outer:ChkBlk = vec_get ch.blks i
     if outer.used != 0; needed = 1; end
   end
-  if b.used == 1
+  if b.used == 1 && (__chk_drops_value ch) == 0
     ch.val = map_get_i64 ch.cur_param_map b.name b.name_len -1
-  elif needed != 0
+    // The arms have written a register; its value is what this statement leaves.
+    if ch.val < 0 && needed != 0; ch.val = __chk_emit4 ch 3 (map_get_i64 ch.reg_map b.name b.name_len 0) 0 0 0; end
+  elif needed != 0 && b.used != 1
     // Dropped again when another statement follows the block.
     from = ch.op_kind.len
     ch.val = __chk_join ch b has_else 0 0
@@ -3418,7 +3476,11 @@ fn __chk_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
     if en == next; return __chk_return ch (__chk_emit4 ch 1 0 0 0 0); end
     return __chk_value ch next en 2 0 0
   end
-  if (__chk_tok_eq ch st "guard" 5) != 0 && en > next; return __chk_guard ch (__chk_whole_expr ch next en) st; end
+  if (__chk_tok_eq ch st "guard" 5) != 0 && en > next
+    made = ch.op_kind.len
+    wrote = ch.wrote
+    return __chk_guard ch (__chk_whole_expr ch next en) st made wrote
+  end
   if (__chk_tok_eq ch st "while" 5) != 0 || (__chk_tok_eq ch st "for" 3) != 0; return __chk_err_tok ch "the model checker does not follow loops" st; end
   if (__chk_tok_eq ch st "reg_set" 7) != 0 && ch.in_fn_mode == 0
     if en < st + 3; return __chk_err ch "incomplete reg_set" 18; end
@@ -3426,7 +3488,7 @@ fn __chk_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
     if ridx < 0; return __chk_err ch "unknown register in reg_set" 27; end
     v = __chk_whole_expr ch (st + 2) en
     if ch.status != -1; __chk_emit ch 4 ridx v (__chk_cond ch); end
-    ch.val = v
+    ch.val = if (__chk_drops_value ch) != 0 then -1 else v end
     return 0
   end
   if (__chk_tok_kind ch st) != 1 || en < st + 3; return __chk_value ch st en 0 0 0; end
@@ -3455,13 +3517,11 @@ fn __chk_stmt (ch:UltraChecker, st, en) effects(read,write,alloc,trap)
     from += 1
   end
   if bop == 0; return __chk_value ch st en 0 0 0; end
-  cur = map_get_i64 ch.cur_param_map np nl -1
-  if cur < 0
-    ridx = if ch.in_fn_mode == 0 then (map_get_i64 ch.reg_map np nl -1) else -1 end
-    if ridx < 0; return __chk_err_tok ch "compound assignment to unknown name" st; end
-    cur = __chk_emit ch 3 ridx 0 0
-  end
+  // Like the compiled program, `x += f y` reads x after the call, which may have changed it.
+  ridx = if ch.in_fn_mode == 0 && (map_has ch.cur_param_map np nl) == 0 then (map_get_i64 ch.reg_map np nl -1) else -1 end
+  if ridx < 0 && (map_has ch.cur_param_map np nl) == 0; return __chk_err_tok ch "compound assignment to unknown name" st; end
   rhs = __chk_whole_expr ch from en
+  cur = if ridx < 0 then (map_get_i64 ch.cur_param_map np nl -1) else (__chk_emit ch 3 ridx 0 0) end
   if ch.status != -1; __chk_assign ch np nl (__chk_emit ch 8 bop cur rhs); end
   return 0
 end
@@ -3479,22 +3539,27 @@ fn __chk_body_line (ch:UltraChecker, from) effects(read,write,alloc,trap)
   return 0
 end
 
-// Makes the function's value its last operation.
-fn __chk_fn_value (ch:UltraChecker) effects(read,write,alloc,trap)
+// Slot of what the body returns: the value of its last statement, or of the `return` that ran, and
+// `empty` when no statement has a value.
+fn __chk_result (ch:UltraChecker, empty) effects(read,write,alloc)
   n = ch.ret_val.len
   v = ch.val
   if ch.gone != 0
     n -= 1
     v = vec_get ch.ret_val n
   elif v < 0
-    if ch.op_kind.len > ch.cur_op_start; return __chk_err ch "the last statement has no value" 31; end
-    v = __chk_emit4 ch 1 0 0 0 0
+    v = __chk_emit4 ch 1 empty 0 0 0
   end
   while n > 0
     n -= 1
     v = __chk_emit4 ch 6 (vec_get ch.ret_cond n) (vec_get ch.ret_val n) v 0
   end
-  v = __chk_narrow ch v ch.ret_width
+  return __chk_narrow ch v ch.ret_width
+end
+
+// Makes the function's value its last operation.
+fn __chk_fn_value (ch:UltraChecker) effects(read,write,alloc,trap)
+  v = __chk_result ch 0
   made = ch.op_kind.len - ch.cur_op_start
   if made == 0 || v != ch.cur_param_cnt + made - 1; __chk_emit4 ch 2 v 0 0 0; end
   return 0
@@ -3536,6 +3601,12 @@ fn __chk_begin_fn (ch:UltraChecker, stop) effects(read,write,alloc,trap)
   vec_set ch.fn_op_start fid ch.cur_op_start
   vec_set ch.fn_op_count fid 0
   vec_set ch.fn_valid fid 1
+  return __chk_fn_params ch stop 0
+end
+
+// Gives the parameters of the function header on this line, which ends at token `stop`, the slots in
+// `args`, or the first slots when that is 0.
+fn __chk_fn_params (ch:UltraChecker, stop, args:vec) effects(read,write,alloc,trap)
   i = 0
   p = 3
   while p < stop && (__chk_tok_eq ch p ")" 1) == 0
@@ -3547,7 +3618,7 @@ fn __chk_begin_fn (ch:UltraChecker, stop) effects(read,write,alloc,trap)
     np = __chk_tok_ptr ch p
     nl = __chk_tok_len ch p
     map_set_i64 ch.widths np nl w
-    map_set_i64 ch.cur_param_map np nl (__chk_narrow ch i w)
+    map_set_i64 ch.cur_param_map np nl (__chk_narrow ch (if args == 0 then i else (vec_get args i) end) w)
     i += 1
     p = if (__chk_tok_eq ch q "," 1) != 0 then q + 1 else q end
   end
@@ -3557,6 +3628,150 @@ fn __chk_begin_fn (ch:UltraChecker, stop) effects(read,write,alloc,trap)
     if ch.ret_width == 1; return __chk_err_tok ch "the model checker does not follow values of this type" (p + 2); end
   end
   return 0
+end
+
+// ---- Calls of transactions and of functions that use state ----
+
+// How many parameters the header on this line has.
+fn __chk_header_argc (ch:UltraChecker) effects(read)
+  if ch.tok_end < 5 || (__chk_tok_eq ch 2 "(" 1) == 0 || (__chk_tok_eq ch 3 ")" 1) != 0; return 0; end
+  n = 1
+  depth = 0
+  for i in 2..ch.tok_end
+    if (__chk_tok_eq ch i "(" 1) != 0
+      depth += 1
+    elif (__chk_tok_eq ch i ")" 1) != 0
+      depth -= 1
+      if depth == 0; break; end
+    elif depth == 1 && (__chk_tok_eq ch i "," 1) != 0
+      n += 1
+    end
+  end
+  return n
+end
+
+// Notes the transaction or function whose header is on this line, at `from` in the source.
+fn __chk_note_call (ch:UltraChecker, from) effects(read,write,alloc)
+  np = __chk_tok_ptr ch 1
+  nl = __chk_tok_len ch 1
+  // Two of the same name: a call does not say which.
+  map_set_i64 ch.call_map np nl (if (map_has ch.call_map np nl) != 0 then -1 else ch.call_from.len end)
+  vec_push ch.call_from from
+  vec_push ch.call_line ch.cur_line
+  vec_push ch.call_argc (__chk_header_argc ch)
+  return 0
+end
+
+// Reads the tokens of the line at `from`. Returns where the next line starts.
+fn __chk_line_at (ch:UltraChecker, from) effects(read,write,alloc)
+  sp = bytes_as_ptr ch.src_buf
+  n = ch.src_buf.len
+  le = from
+  while le < n && (sp[le]) != 10; le += 1; end
+  __chk_tokenize_slice ch from le
+  return le + 1
+end
+
+// Gives the parameters of the transaction header on this line the slots in `args`. A call with an
+// argument outside its range does nothing and returns 0.
+fn __chk_tx_args (ch:UltraChecker, args:vec) effects(read,write,alloc,trap)
+  pair = vec_new 2
+  vec_push pair 0
+  vec_push pair 0
+  ok = -1
+  p = 3
+  for i in 0..args.len
+    a = vec_get args i
+    if (__chk_tok_eq ch (p + 1) ":" 1) != 0
+      map_set_i64 ch.cur_param_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) a
+      p += 2
+    end
+    ch.tok_pos = p
+    if (__chk_parse_range ch pair) == 0; return __chk_err ch "invalid tx parameter range" 26; end
+    p = ch.tok_pos + 1
+    lo = vec_get pair 0
+    hi = vec_get pair 1
+    op = a - ch.cur_param_cnt + ch.cur_op_start
+    if op >= ch.cur_op_start && (vec_get ch.op_kind op) == 1 && (vec_get ch.op_a op) >= lo && (vec_get ch.op_a op) <= hi; continue; end
+    if lo > 0 - 9223372036854775807 - 1
+      least = __chk_emit4 ch 1 lo 0 0 0
+      c = __chk_emit4 ch 8 14 a least 0
+      ok = if ok < 0 then c else (__chk_emit4 ch 8 20 ok c 0) end
+    end
+    if hi < 9223372036854775807
+      most = __chk_emit4 ch 1 hi 0 0 0
+      c = __chk_emit4 ch 8 12 a most 0
+      ok = if ok < 0 then c else (__chk_emit4 ch 8 20 ok c 0) end
+    end
+  end
+  if ok >= 0; __chk_guard ch ok 0 0 0; end
+  return 0
+end
+
+// Adds the body of the transaction or function whose header is at `from`, called with `args`.
+// Returns the slot of its result.
+fn __chk_called_body (ch:UltraChecker, from, args:vec) effects(read,write,alloc,trap)
+  next = __chk_line_at ch from
+  stop = __chk_header_end ch
+  is_tx = __chk_tok_eq ch 0 "tx" 2
+  ch.in_tx = is_tx
+  if is_tx != 0; __chk_tx_args ch args; else; __chk_fn_params ch stop args; end
+  if ch.status == -1; return -1; end
+  done = if stop + 1 < ch.tok_end then (__chk_body_line ch (stop + 1)) else 0 end
+  while done == 0 && ch.status != -1 && next < ch.src_buf.len
+    ch.cur_line += 1
+    next = __chk_line_at ch next
+    if ch.tok_end == 0; continue; end
+    if (__chk_decl_kind ch) != 0; break; end
+    done = __chk_body_line ch 0
+  end
+  if ch.status == -1; return -1; end
+  if ch.blks.len > 0
+    b:ChkBlk = vec_get ch.blks (ch.blks.len - 1)
+    ch.cur_line = b.line
+    return __chk_err ch "this block has no `end`" 23
+  end
+  // Without a value, a transaction returns 1 and a function 0.
+  return __chk_result ch is_tx
+end
+
+// The call at token p of `id`, a transaction or a function that is not pure. It is followed as if its
+// body stood here, so what it reads, writes and returns is exact.
+fn __chk_follow (ch:UltraChecker, id, p) effects(read,write,alloc,trap)
+  if id < 0; return __chk_err_tok ch "more than one function has this name" p; end
+  if ch.in_fn_mode != 0; return __chk_err_tok ch "a pure function calls one that is not" p; end
+  args = __chk_parse_args ch p (vec_get ch.call_argc id)
+  if ch.status == -1; return -1; end
+  for i in 0..ch.calls.len
+    if (vec_get ch.calls i) == id; return __chk_err_tok ch "the model checker does not follow recursion" p; end
+  end
+  if ch.op_kind.len > 1000000; return __chk_err_tok ch "the model is too large for the model checker at this call" p; end
+
+  off = ch.tok_off; lens = ch.tok_len; kinds = ch.tok_kind; vals = ch.tok_val; pos = ch.tok_pos; stop = ch.tok_end
+  line = ch.cur_line; params = ch.cur_param_map; widths = ch.widths; ret_width = ch.ret_width; blks = ch.blks
+  set_name = ch.set_name; set_len = ch.set_len; set_old = ch.set_old; ret_cond = ch.ret_cond; ret_val = ch.ret_val
+  gone = ch.gone; partly = ch.partly; wrote = ch.wrote; val = ch.val; base = ch.cond_base; in_tx = ch.in_tx
+  ch.tok_off = vec_new 32; ch.tok_len = vec_new 32; ch.tok_kind = vec_new 32; ch.tok_val = vec_new 32
+  ch.cur_param_map = map_new; ch.widths = map_new; ch.ret_width = 0; ch.blks = vec_new 4
+  ch.set_name = vec_new 8; ch.set_len = vec_new 8; ch.set_old = vec_new 8; ch.ret_cond = vec_new 4; ch.ret_val = vec_new 4
+  ch.gone = 0; ch.partly = 0; ch.wrote = 0; ch.val = -1; ch.val_to = 0; ch.cond_base = ch.cond_slot.len
+  ch.cur_line = vec_get ch.call_line id
+  vec_push ch.calls id
+  r = __chk_called_body ch (vec_get ch.call_from id) args
+  vec_pop ch.calls
+  __chk_cond_cut ch ch.cond_base
+  writes = ch.wrote
+  ch.tok_off = off; ch.tok_len = lens; ch.tok_kind = kinds; ch.tok_val = vals; ch.tok_pos = pos; ch.tok_end = stop
+  ch.cur_line = line; ch.cur_param_map = params; ch.widths = widths; ch.ret_width = ret_width; ch.blks = blks
+  ch.set_name = set_name; ch.set_len = set_len; ch.set_old = set_old; ch.ret_cond = ret_cond; ch.ret_val = ret_val
+  ch.gone = gone; ch.partly = partly; ch.val = val; ch.val_to = 0; ch.cond_base = base; ch.in_tx = in_tx
+  ch.wrote = if wrote != 0 || writes != 0 then 1 else 0 end
+  if ch.status == -1; return -1; end
+  if ch.body == 0 && writes != 0
+    ch.wrote = 0
+    return __chk_err_tok ch "only a transaction may write state" p
+  end
+  return r
 end
 
 // ---- Transaction header & body parser ----
@@ -3994,6 +4209,7 @@ fn checker_parse (src_ptr, src_len) -> UltraChecker effects(read,write,alloc,tra
         continue
       end
       if (__chk_is_tx_decl ch) != 0 || (__chk_is_skip_decl ch) != 0
+        if (__chk_tok_eq ch 0 "tx" 2) != 0 || (__chk_tok_eq ch 0 "fn" 2) != 0; __chk_note_call ch ls; end
         section = 3
         continue
       end

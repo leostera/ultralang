@@ -1,0 +1,60 @@
+// The model checker follows a transaction that calls another one, or a function that uses registers.
+
+use std/checker
+
+fn _model (src:str) -> UltraChecker effects(alloc,trap)
+  ch:UltraChecker = checker_parse src.ptr src.len
+  if ch.status != -1; checker_run ch 1000; end
+  return ch
+end
+
+// The number of states, or -1 when the model has an error or breaks an invariant.
+fn _states (src:str) effects(alloc,trap)
+  ch = _model src
+  return if ch.status != -1 && (checker_ok ch) == 1 then (checker_states ch) else -1 end
+end
+
+fn _error (src:str) -> bytes effects(alloc,trap)
+  ch = _model src
+  return ch.err_buf
+end
+
+test a_transaction_calls_a_helper
+  bank = "state S\nreg a 0..9 5\nreg b 0..9 0\nfn take (n) effects(state)\n  guard a >= n\n  a -= n\n  return 1\nend\ntx MOVE (n:1..9) effects(state)\n  guard b + n <= 9\n  guard take n\n  b += n\nend\n"
+  assert_eq (_states (fmt "{bank}inv total a + b == 5\n")) 6
+  // A helper that is declared after its caller, and an amount that is lost on the way.
+  assert_eq (_states "state S\nreg a 0..9 5\nreg b 0..9 0\ntx MOVE (n:1..9) effects(state)\n  guard take n\n  b += n - 1\nend\nfn take (n) effects(state)\n  guard a >= n\n  a -= n\n  return 1\nend\ninv total a + b == 5\n") -1
+end
+
+test a_transaction_calls_a_transaction
+  // An argument outside its range and a failed guard both return 0 and change nothing.
+  add = "state S\nreg a 0..9 0\nreg ok 0..1 0\ntx ADD (n:0..3) effects(state)\n  guard a + n <= 4\n  a += n\n  return 1\nend\n"
+  assert_eq (_states (fmt "{add}tx TWICE (n:0..9) effects(state)\n  ok = ADD n && ADD n\nend\ninv small a <= 4 && ok <= 1\n")) 10
+  // Every transaction is a step of its own, also when another one calls it.
+  assert_eq (_states "state S\nreg a 0..9 5\nreg b 0..9 0\ntx TAKE (n:0..9) effects(state)\n  guard a >= n\n  a -= n\n  return 1\nend\ntx MOVE (n:0..9) effects(state)\n  guard TAKE n\n  b += n\nend\ninv total a + b == 5\n") -1
+end
+
+test a_guard_whose_call_wrote_keeps_the_write
+  // `bump` writes and returns 0: MOVE ends there, and what was written stays.
+  src = "state S\nreg a 0..3 0\nreg b 0..1 0\nfn bump () effects(state)\n  if a < 3; a += 1; end\n  0\nend\ntx MOVE () effects(state)\n  guard bump\n  b = 1\nend\n"
+  assert_eq (_states (fmt "{src}inv never b == 0\n")) 4
+  // A transaction that ends with an assignment has succeeded, also when it stores 0.
+  assert_eq (_states "state S\nreg a 0..3 3\nreg b 0..1 0\ntx CLEAR () effects(state)\n  guard a > 0\n  a = 0\nend\ntx MOVE () effects(state)\n  guard CLEAR\n  b = 1\nend\ninv never b == 0\n") -1
+  // Without a write, a failed guard abandons the transaction: nothing can happen here.
+  assert (_error (fmt "{src}inv never b == 0\n")) == ""
+  assert (_error "state S\nreg a 0..3 0\nfn bump () effects(state)\n  a += 1\n  1\nend\ntx MOVE () effects(state)\n  bump\n  guard a < 3\nend\n") == "line 9: a failed guard keeps the writes above it, so guards come before the first write: 'guard'"
+end
+
+test a_property_calls_a_function_that_reads_registers
+  src = "state S\nreg a 0..9 0\nreg b 0..9 0\nfn free () effects(state)\n  9 - a - b\nend\ntx A () effects(state)\n  guard free > 0\n  a += 1\nend\ntx B () effects(state)\n  guard free > 0\n  b += 1\nend\n"
+  assert_eq (_states (fmt "{src}inv room free () >= 0\n")) 55
+  assert_eq (_states (fmt "{src}inv room free () >= 1\n")) -1
+  assert (_error "state S\nreg a 0..9 0\nfn up () effects(state)\n  a += 1\nend\ninv i up () >= 0\n") == "line 6: only a transaction may write state: 'up'"
+end
+
+test what_is_not_followed_is_an_error_at_its_line
+  loop = "state S\nreg a 0..9 0\nfn sum (n) effects(state)\n  for i in 0..n\n    a += i\n  end\nend\ntx A () effects(state)\n  sum 2\nend\n"
+  assert (_error loop) == "line 4: the model checker does not follow loops: 'for'"
+  again = "state S\nreg a 0..9 0\nfn down (n) effects(state)\n  if n > 0; down (n - 1); end\n  a = n\nend\ntx A () effects(state)\n  down 2\nend\n"
+  assert (_error again) == "line 4: the model checker does not follow recursion: 'down'"
+end

@@ -147,7 +147,6 @@ struct __UComp
   test_name_off: i64
   test_name_len: i64
   test_count: i64
-  tx_map: i64
   reg_id_map: i64
   reg_names: i64
   reg_name_off: i64
@@ -421,6 +420,7 @@ struct __UComp
   fn_param_rng: vec     // per parameter: where its range starts in rng_vals, or -1
   rng_vals: i64         // lo and hi of each range
   tx_guards_on: i64     // 1 in the body of a transaction
+  tx_fns: vec           // the ids of the transactions
   tx_guards: i64        // per guard in a transaction: function, first op, op after its exit, line
   lin_names: i64
   lin_name_off: i64
@@ -5317,6 +5317,15 @@ fn __u_bind_text (c:__UComp, lp, ll, lslot, rhs, k, sid) effects(read,write,allo
 
 // 1 when the current statement calls something for its effect: any call but one that only makes
 // a value, such as `fmt "{x}"` or `vec_new`.
+// 1 when slot s holds the result of a transaction that the last instruction called.
+fn __u_is_tx_result (c:__UComp, s) -> i64 effects(read)
+  code:vec = c.code; txs:vec = c.tx_fns; n = code.len
+  if n < 4 || code[n - 4] != 29 || code[n - 3] != s; return 0; end
+  for i in 0..txs.len
+    if txs[i] == code[n - 2]; return 1; end
+  end
+  return 0
+
 fn __u_is_effect_call (c:__UComp) effects(read)
   if (__u_tok_kind c 0) != 1; return 0; end
   p = __u_tok_ptr c 0; l = __u_tok_len c 0
@@ -10086,24 +10095,6 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     if fid >= 0
       return __u_parse_fn_call c end_pos fid pos
     end
-    tx_ar = map_get_i64 c.tx_map np nl -1
-    if tx_ar >= 0
-      c.tpos = pos + 1
-      for ai in 0..tx_ar
-        if c.tpos >= end_pos
-          __u_err c "wrong number of arguments in tx call" 36
-          return 0
-        end
-        __u_parse_atom c end_pos
-        if c.had_err != 0
-          return 0
-        end
-      end
-      dst = __u_alloc_tmp c
-      __u_emit c 1 dst 0 0
-      c.last_expr_kind = 0; c.last_str_id = -1
-      return dst
-    end
     if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_kind c (pos + 2)) == 1
       em = bytes_new 64
       bytes_push em "unknown protocol '"
@@ -10986,7 +10977,8 @@ fn __u_open_if (c:__UComp, start_i, assign_slot, do_ret) effects(read,write,allo
   cfa:vec = c.cf_aux
   res_s = if assign_slot >= 0 then assign_slot else (__u_alloc_tmp c) end
   if assign_slot < 0
-    __u_emit c 1 res_s 0 0
+    none = if do_ret == 0 then (__u_no_value c c.cf_kind.len) else 0 end
+    __u_emit c 1 res_s (if none > 0 then 1 else 0 end) 0
   end
   fjs = vec_new 4
   cv_if:vec = c.code
@@ -11637,7 +11629,8 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
     end
   end
   res_s = __u_alloc_tmp c
-  __u_emit c 1 res_s 0 0
+  none = if assign_slot == -1 then (__u_no_value c c.cf_kind.len) else 0 end
+  __u_emit c 1 res_s (if none > 0 then 1 else 0 end) 0
   mk_v:vec = c.m_kind
   meid_v:vec = c.m_eid
   mwild_v:vec = c.m_wild
@@ -11951,7 +11944,8 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
   c.stmt_val = 1
   if depth > cfs.len; return 0; end
   d = depth - 1
-  c.stmt_val = vec_get c.cf_bare d
+  // `x = if ..` is an assignment, not a value.
+  c.stmt_val = if cfnl[d] != 0 then 0 else (vec_get c.cf_bare d) end
   k = cfr[d]
   if cfnl[d] < 0
     if (__u_is_object_kind k) != 0 || (__u_is_float_kind k) != 0; return __u_err_assign c 23 k; end
@@ -11974,15 +11968,23 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
   if cfs[d] == 0 && want == 0; __u_check_undeclared_return c k; end
   return 0
 
-fn __u_branch_slot (c:__UComp, depth) effects(read,write,alloc)
-  if c.in_main == 0 || c.prev_stmt_val != 0; return c.last_slot; end
+// What a statement without a value leaves inside `depth` open blocks: 1 in a transaction, which has
+// then succeeded, 0 in `main`, and -1 where there is no such rule.
+fn __u_no_value (c:__UComp, depth) effects(read)
+  if c.tx_guards_on == 0 && c.in_main == 0; return -1; end
   cfs:vec = c.cf_stmt
-  if cfs.len < depth; return c.last_slot; end
+  if cfs.len < depth; return -1; end
   for i in 0..depth
-    if cfs[i] == 0; return c.last_slot; end
+    if cfs[i] == 0; return -1; end
   end
+  return c.tx_guards_on
+
+fn __u_branch_slot (c:__UComp, depth) effects(read,write,alloc)
+  if c.prev_stmt_val != 0; return c.last_slot; end
+  v = __u_no_value c depth
+  if v < 0; return c.last_slot; end
   zs = __u_alloc_tmp c
-  __u_emit c 1 zs 0 0
+  __u_emit c 1 zs v 0
   return zs
 
 fn __u_emit_call (c:__UComp, bid, a, b) effects(read,write,alloc)
@@ -14803,7 +14805,6 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   end
   end
 
-  is_tx_stmt = if (__u_tok_kind c 0) == 1 && (map_has c.tx_map (__u_tok_ptr c 0) (__u_tok_len c 0)) != 0 then 1 else 0 end
   must_use_io_p = 0
   must_use_io_l = 0
   if (__u_tok_kind c 0) == 1
@@ -14830,8 +14831,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     __u_err_tok c "unexpected trailing tokens in expression" 40 c.tpos
     return 0
   end
-  // The byte count io_write returns is not an exit status.
-  c.stmt_val = if (__u_tok_eq c 0 "io_write" 8) != 0 then 0 elif (__u_is_effect_call c) != 0 then 1 else 2 end
+  // The byte count io_write returns is not an exit status, nor is the 1 of a transaction.
+  c.stmt_val = if (__u_tok_eq c 0 "io_write" 8) != 0 || (c.in_main != 0 && (__u_is_tx_result c es) != 0) then 0 elif (__u_is_effect_call c) != 0 then 1 else 2 end
   c.val_k = c.last_expr_kind; c.val_sid = c.last_str_id
   if (__u_is_result_kind c.last_expr_kind) != 0
     c.res_line = c.cur_line
@@ -14854,13 +14855,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     __u_err_bytes c em
     return 0
   end
-  if is_tx_stmt != 0
-    ztx = __u_alloc_tmp c
-    __u_emit c 1 ztx 0 0
-    c.last_slot = ztx
-  else
-    c.last_slot = es
-  end
+  c.last_slot = es
   return 0
 
 fn __u_parse_fn_hdr (c:__UComp, fill_locals) effects(read,write,alloc,trap)
@@ -17989,6 +17984,10 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
         end
       end
     end
+    if c.tx_guards_on != 0 && c.stmt_val == 0
+      slot = __u_alloc_tmp c
+      __u_emit c 1 slot 1 0
+    end
     slot = __u_emit_narrow c slot c.cur_fn_ret_kind
   end
   pc = __u_emit c 30 slot 0 0
@@ -19350,7 +19349,6 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.test_name_off = vec_new 16
   c.test_name_len = vec_new 16
   c.test_count = 0
-  c.tx_map = map_new
   c.reg_id_map = map_new
   c.reg_names = bytes_new 128
   c.reg_name_off = vec_new 16
@@ -19428,6 +19426,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.fn_is_pure = vec_new 32
   c.fn_fiber = vec_new 8
   c.fiber_defer = vec_new 8
+  c.tx_fns = vec_new 8
   c.fiber_step = -1
   c.fiber_fid = -1
   c.cf_fj_pc = vec_new 16
@@ -19982,9 +19981,9 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
         __u_err c "duplicate function definition" 29
         return c
       end
-      map_set_i64 c.tx_map fnp fnl tx_ar
       fid = c.fn_count
       __u_sym_set c c.fn_map fnp fnl fid
+      vec_push c.tx_fns fid
       fm_tx:vec = c.fn_mod; fip_tx:vec = c.fn_is_pure; fik_tx:vec = c.fn_is_kernel; fisr_tx:vec = c.fn_isr_vec; frec_tx:vec = c.fn_reclaim_attr
       vec_push fm_tx c.cur_mod; vec_push fip_tx 0; vec_push fik_tx 0; vec_push fisr_tx (-1); vec_push frec_tx 0
       fb:bytes = c.fn_names
