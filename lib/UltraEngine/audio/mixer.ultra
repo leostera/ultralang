@@ -1,0 +1,263 @@
+use UltraEngine/core/math/turns
+
+// Interleaved signed 16-bit PCM. The caller owns the source buffer.
+// A frame holds either one sample or a pair ordered left, right.
+struct AudioClip
+  samples: ptr i16
+  frames: i64
+  channels: i64
+  rate: i64
+end
+
+struct AudioVoice
+  id: i64
+  clip: AudioClip
+  phase: i64
+  speed: i64
+  looping: i64
+  gain: i64
+  x: i64
+  y: i64
+  z: i64
+  radius: i64
+  left: i64
+  right: i64
+end
+
+struct AudioMixer
+  rate: i64
+  capacity: i64
+  block_frames: i64
+  voices: vec
+  active: i64
+  master: i64
+  x: i64
+  y: i64
+  z: i64
+  cosine: i64
+  sine: i64
+  sum: ptr i64
+  samples: ptr i16
+  frames: i64
+  clipped: i64
+end
+
+const AUDIO_UNITY = 1024
+const AUDIO_LIMIT = 67108864
+const AUDIO_MAX_ID = 2147483647
+
+fn audio_clip (samples:ptr i16, frames, channels, rate) -> AudioClip effects(alloc)
+  if samples == 0 || frames < 1 || frames > 16777216; return 0; end
+  if rate < 8000 || rate > 192000 || (channels != 1 && channels != 2); return 0; end
+  clip = alloc AudioClip
+  clip.samples = samples
+  clip.frames = frames
+  clip.channels = channels
+  clip.rate = rate
+  return clip
+
+fn audio_create (rate, capacity, block_frames) -> AudioMixer effects(alloc)
+  if rate < 8000 || rate > 192000 || capacity < 1 || capacity > 256; return 0; end
+  if block_frames < 1 || block_frames > 65536; return 0; end
+  m = alloc AudioMixer
+  m.rate = rate
+  m.capacity = capacity
+  m.block_frames = block_frames
+  m.master = AUDIO_UNITY
+  m.voices = vec_new capacity
+  m.active = 0
+  m.x = 0
+  m.y = 0
+  m.z = 0
+  m.cosine = AUDIO_UNITY
+  m.sine = 0
+  m.sum = ptr_cast(i64, buf_alloc (block_frames*16))
+  m.samples = ptr_cast(i16, buf_alloc (block_frames*4))
+  m.frames = 0
+  m.clipped = 0
+  for i in 0..capacity
+    v = alloc AudioVoice
+    v.clip = 0
+    v.id = i+256
+    vec_push m.voices v
+  end
+  return m
+
+// IDs are scoped to one mixer. The low byte selects a voice. Retire a
+// slot before its generation can wrap and redirect a stale control.
+fn _voice (m:AudioMixer, id) -> AudioVoice effects(read)
+  if m == 0 || id < 256 || id > AUDIO_MAX_ID || (id&255) >= m.capacity; return 0; end
+  v:AudioVoice = vec_get m.voices (id&255)
+  if v.id != id || v.clip == 0; return 0; end
+  return v
+
+fn _release (m:AudioMixer, v:AudioVoice) effects(write)
+  v.clip = 0
+  v.id += 256
+  m.active -= 1
+  return 1
+
+fn audio_play (m:AudioMixer, clip:AudioClip, looping, gain) effects(write)
+  if m == 0 || clip == 0 || gain < 0 || gain > 4096; return 0; end
+  if looping != 0 && looping != 1; return 0; end
+  for i in 0..m.capacity
+    v:AudioVoice = vec_get m.voices i
+    if v.clip != 0 || v.id > AUDIO_MAX_ID; continue; end
+    v.clip = clip
+    v.phase = 0
+    v.speed = AUDIO_UNITY
+    v.looping = looping
+    v.gain = gain
+    v.radius = 0
+    m.active += 1
+    return v.id
+  end
+  return 0
+
+fn audio_active (m:AudioMixer, id) effects(read)
+  return (_voice m id) != 0
+
+fn audio_stop (m:AudioMixer, id) effects(write)
+  v = _voice m id
+  if v == 0; return 0; end
+  return _release m v
+
+fn audio_master (m:AudioMixer, gain) effects(write)
+  if m == 0 || gain < 0 || gain > 4096; return 0; end
+  m.master = gain
+  return 1
+
+fn audio_gain (m:AudioMixer, id, gain) effects(write)
+  v = _voice m id
+  if v == 0 || gain < 0 || gain > 4096; return 0; end
+  v.gain = gain
+  return 1
+
+fn audio_rate (m:AudioMixer, id, speed) effects(write)
+  v = _voice m id
+  if v == 0 || speed < 0 || speed > 8192; return 0; end
+  v.speed = speed
+  return 1
+
+fn audio_cursor (m:AudioMixer, id) effects(read,trap)
+  v = _voice m id
+  if v == 0; return -1; end
+  return v.phase/(m.rate*AUDIO_UNITY)
+
+fn audio_seek (m:AudioMixer, id, frame) effects(write)
+  v = _voice m id
+  if v == 0 || frame < 0 || frame >= v.clip.frames; return 0; end
+  v.phase = frame*m.rate*AUDIO_UNITY
+  return 1
+
+fn _inside (x, y, z) effects(pure)
+  return (min x (min y z)) >= -AUDIO_LIMIT && (max x (max y z)) <= AUDIO_LIMIT
+
+// Y points up. At zero yaw the listener faces +Z and +X is right.
+fn audio_listener (m:AudioMixer, x, y, z, yaw) effects(write)
+  if m == 0 || !(_inside x y z); return 0; end
+  m.x = x
+  m.y = y
+  m.z = z
+  m.cosine = game_cos yaw
+  m.sine = game_sin yaw
+  return 1
+
+fn audio_position (m:AudioMixer, id, x, y, z, radius) effects(write)
+  v = _voice m id
+  if v == 0 || radius < 0 || radius > AUDIO_LIMIT || !(_inside x y z); return 0; end
+  v.x = x
+  v.y = y
+  v.z = z
+  v.radius = radius
+  return 1
+
+// Compute block-constant gains once per voice. Distance attenuates both
+// ears. The direction projected onto listener right attenuates the far ear.
+fn _gains (m:AudioMixer, v:AudioVoice) effects(write)
+  v.left = v.gain
+  v.right = v.gain
+  if v.radius == 0; return 1; end
+  x = v.x-m.x
+  y = v.y-m.y
+  z = v.z-m.z
+  square = x*x+y*y+z*z
+  if !square; return 1; end
+  if square >= v.radius*v.radius
+    v.left = 0
+    v.right = 0
+    return 0
+  end
+  distance = sqrt (f64_from_i64 square)
+  volume = (f64_from_i64 v.gain)*(1.0-distance/(f64_from_i64 v.radius))
+  pan = (f64_from_i64 (x*m.cosine-z*m.sine))/(1024.0*distance)
+  peak = i64_from_f64 (volume+0.5)
+  v.left = game_clamp (i64_from_f64 (volume*(1.0-pan)+0.5)) 0 peak
+  v.right = game_clamp (i64_from_f64 (volume*(1.0+pan)+0.5)) 0 peak
+  return 1
+
+fn _interpolate (p:ptr i16, a, b, fraction, units) effects(read,trap)
+  if !fraction; return p[a]; end
+  return (p[a]*(units-fraction)+p[b]*fraction)/units
+
+// phase / units is the exact source frame, even at 44100 to 48000 Hz.
+// Preserve its remainder across blocks, rate changes and loop boundaries.
+fn _accumulate (m:AudioMixer, v:AudioVoice, frames) effects(write,trap)
+  clip = v.clip
+  samples = clip.samples
+  units = m.rate*AUDIO_UNITY
+  period = clip.frames*units
+  step = clip.rate*v.speed
+  phase = v.phase
+  sum = m.sum
+  _gains m v
+  for i in 0..frames
+    if v.left || v.right
+      index = phase/units
+      fraction = phase-index*units
+      next = index+1
+      if next == clip.frames
+        next = if v.looping then 0 else index end
+      end
+      a = index*clip.channels
+      b = next*clip.channels
+      left = _interpolate samples a b fraction units
+      right = left
+      if clip.channels == 2
+        right = _interpolate samples (a+1) (b+1) fraction units
+        if v.radius
+          left = (left+right)/2
+          right = left
+        end
+      end
+      sum[i*2] += left*v.left
+      sum[i*2+1] += right*v.right
+    end
+    phase += step
+    if phase >= period
+      if !v.looping; return _release m v; end
+      phase %= period
+    end
+  end
+  v.phase = phase
+  return 1
+
+// Mix into a wide accumulator, then apply the master gain and saturate
+// once. Opposite signals can cancel regardless of voice order.
+fn audio_mix (m:AudioMixer, frames) effects(write,trap)
+  if m == 0 || frames < 1 || frames > m.block_frames; return 0; end
+  for i in 0..(frames*2)
+    m.sum[i] = 0
+  end
+  for i in 0..m.capacity
+    v:AudioVoice = vec_get m.voices i
+    if v.clip != 0 && v.speed; _accumulate m v frames; end
+  end
+  m.frames = frames
+  m.clipped = 0
+  for i in 0..(frames*2)
+    sample = (m.sum[i]*m.master)/1048576
+    if sample > 32767 || sample < -32768; m.clipped += 1; end
+    m.samples[i] = game_clamp sample (-32768) 32767
+  end
+  return frames

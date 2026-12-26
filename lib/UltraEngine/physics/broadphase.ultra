@@ -1,0 +1,173 @@
+use UltraEngine/physics/bodies
+
+// One row per lower body ID. The full row sentinel means "check every
+// higher ID". Crowded scenes never silently lose a possible contact.
+const PHYSICS_ROW = 32
+
+struct PhysicsSweep
+  capacity: i64
+  count: i64
+  fallbacks: i64
+  refreshes: i64
+  order: ptr i32
+  sizes: ptr i32
+  pairs: ptr u16
+  x0: ptr f64
+  y0: ptr f64
+  z0: ptr f64
+  x1: ptr f64
+  y1: ptr f64
+  z1: ptr f64
+end
+
+fn physics_broadphase (capacity) -> PhysicsSweep effects(alloc)
+  s = alloc PhysicsSweep
+  n = game_clamp capacity 1 1024
+  s.capacity = n
+  s.count = 0
+  s.fallbacks = 0
+  s.refreshes = 0
+  s.order = ptr_cast(i32, buf_alloc (n*4))
+  s.sizes = ptr_cast(i32, buf_alloc (n*4))
+  s.pairs = ptr_cast(u16, buf_alloc (n*PHYSICS_ROW*2))
+  s.x0 = array f64 n
+  s.y0 = array f64 n
+  s.z0 = array f64 n
+  s.x1 = array f64 n
+  s.y1 = array f64 n
+  s.z1 = array f64 n
+  return s
+
+// The entire straight path through the remaining tick, including the
+// surface. Pad by one scene unit for roundoff at tangency. Endpoints can
+// lie well outside the world before the next reflection.
+fn _sweep_box (s:PhysicsSweep, p:Physics3D, i, left:f64) effects(write)
+  r = f64_from_i64 (p.radius[i]+1)
+  x = p.px[i]
+  y = p.py[i]
+  z = p.pz[i]
+  dx = p.dx[i]*left
+  dy = p.dy[i]*left
+  dz = p.dz[i]*left
+  s.x0[i] = x-r
+  s.x1[i] = x+r
+  s.y0[i] = y-r
+  s.y1[i] = y+r
+  s.z0[i] = z-r
+  s.z1[i] = z+r
+  if dx < 0.0; s.x0[i] += dx; else s.x1[i] += dx; end
+  if dy < 0.0; s.y0[i] += dy; else s.y1[i] += dy; end
+  if dz < 0.0; s.z0[i] += dz; else s.z1[i] += dz; end
+
+// Store each pair once, ordered by ID to match the exhaustive solver's
+// simultaneous collision rules even if the spatial sort reverses.
+fn _sweep_add (s:PhysicsSweep, p:Physics3D, i, j) effects(write)
+  a = min i j
+  b = max i j
+  n = s.sizes[a]
+  if n < 0 || (!p.mass[a] && !p.mass[b]); return 0; end
+  if s.x1[a] < s.x0[b] || s.x1[b] < s.x0[a]; return 0; end
+  if s.y1[a] < s.y0[b] || s.y1[b] < s.y0[a]; return 0; end
+  if s.z1[a] < s.z0[b] || s.z1[b] < s.z0[a]; return 0; end
+  base = a*PHYSICS_ROW
+  k = n
+  while k > 0 && s.pairs[base+k-1] > b
+    k -= 1
+  end
+  if k > 0 && s.pairs[base+k-1] == b; return 0; end
+  if n == PHYSICS_ROW
+    s.sizes[a] = -1
+    s.fallbacks += 1
+    return 0
+  end
+  while n > k
+    s.pairs[base+n] = s.pairs[base+n-1]
+    n -= 1
+  end
+  s.pairs[base+k] = b
+  s.sizes[a] += 1
+  return 1
+
+// Prefer the axis with the largest spread relative to total interval
+// length. This also works for flat worlds and long narrow corridors.
+fn _sweep_score (lo:ptr f64, hi:ptr f64, n) -> f64 effects(read)
+  low = lo[0]
+  high = hi[0]
+  total = 0.0
+  for i in 0..n
+    if lo[i] < low; low = lo[i]; end
+    if hi[i] > high; high = hi[i]; end
+    total += hi[i]-lo[i]
+  end
+  return (high-low)/total
+
+// Rebuild once per tick, keeping only the previous sort order as a hint.
+fn physics_sweep_begin (s:PhysicsSweep, p:Physics3D) effects(write)
+  n = p.count
+  s.fallbacks = 0
+  s.refreshes = 0
+  if n > s.capacity
+    s.fallbacks = n
+    return 0
+  end
+  for i in 0..n
+    if n != s.count; s.order[i] = i; end
+    s.sizes[i] = 0
+    _sweep_box s p i 1.0
+  end
+  s.count = n
+  if n < 2; return 1; end
+  lo = s.x0
+  hi = s.x1
+  x = _sweep_score lo hi n
+  y = _sweep_score s.y0 s.y1 n
+  z = _sweep_score s.z0 s.z1 n
+  if y > x && y >= z
+    lo = s.y0
+    hi = s.y1
+  elif z > x && z > y
+    lo = s.z0
+    hi = s.z1
+  end
+  order = s.order
+  for i in 1..n
+    body = order[i]
+    key = lo[body]
+    j = i
+    while j > 0 && lo[order[j-1]] > key
+      order[j] = order[j-1]
+      j -= 1
+    end
+    order[j] = body
+  end
+  for i in 0..n
+    a = order[i]
+    limit = hi[a]
+    for j in (i+1)..n
+      b = order[j]
+      if lo[b] > limit; break; end
+      _sweep_add s p a b
+    end
+  end
+  return 1
+
+// An impact or separation changes at most two paths. All other paths are
+// subsets of their previous boxes. Retain old pairs as harmless extras.
+fn physics_sweep_refresh (s:PhysicsSweep, p:Physics3D, i, left:f64) effects(write)
+  if p.count != s.count || i < 0 || i >= p.count; return 0; end
+  if !p.mass[i] || s.fallbacks == s.count; return 0; end
+  // A heavily penetrated cluster can move O(n²) centers during the
+  // separation passes. Limit index maintenance to O(n²) work as well.
+  if s.refreshes >= 4*s.count
+    for j in 0..s.count
+      s.sizes[j] = -1
+    end
+    s.fallbacks = s.count
+    return 0
+  end
+  s.refreshes += 1
+  _sweep_box s p i left
+  for j in 0..p.count
+    if j != i; _sweep_add s p i j; end
+  end
+  return 1

@@ -1,0 +1,296 @@
+use UltraEngine/world/scene
+
+// UESN version 1 restores local transforms onto a matching live hierarchy.
+// For a portable subtree that can spawn entities, see
+// [prefabs](../../../world/prefab/README.md).
+//
+// Little-endian header (8 bytes): "UESN", u16 version, u16 entity count.
+// Each 22-byte preorder record stores a one-based u16 parent row (0 for
+// roots), an i64 mesh key (-1 for groups), then six signed i16 values in
+// x, y, z, yaw, pitch, roll order. Channels accept -30000 through 30000
+// inclusive, preserving signed angles and multiple turns. A file contains
+// at most 65535 entities. Identical siblings are identified by their order.
+const SNAPSHOT_MAGIC = 0x4e534555
+const SNAPSHOT_VERSION = 1
+const SNAPSHOT_HEADER = 8
+const SNAPSHOT_STRIDE = 22
+const SNAPSHOT_LIMIT = 30000
+
+struct EditorSnapshot
+  data: ptr u8
+  size: i64
+  capacity: i64
+end
+
+// The host can fill up to capacity bytes at data. Keep both fields fixed.
+// size records the last successful save or load. Pass the actual input
+// length to snapshot_apply, independent of the previous value of size.
+fn snapshot_create (w:World) -> EditorSnapshot effects(alloc)
+  if w == 0; return 0; end
+  s = alloc EditorSnapshot
+  s.capacity = SNAPSHOT_HEADER + SNAPSHOT_STRIDE*w.capacity
+  s.data = ptr_cast(u8, buf_alloc s.capacity)
+  s.size = 0
+  return s
+
+fn _put (data:ptr u8, at, width, value) effects(write)
+  for i in 0..width
+    data[at+i] = value & 255
+    value >>= 8
+  end
+
+fn _get (data:ptr u8, at, width) effects(read)
+  v = 0
+  for i in 0..width
+    v |= data[at+i] << (8*i)
+  end
+  return v
+
+fn _channel (data:ptr u8, at) effects(read)
+  v = _get data at 2
+  return if v >= 32768 then v-65536 else v end
+
+fn _valid (v) effects(pure)
+  return v >= -SNAPSHOT_LIMIT && v <= SNAPSHOT_LIMIT
+
+// Follow the same preorder as world_at without even rebuilding the
+// world's traversal cache on rejected loads. Ascending only reads parent
+// rows we already wrote or matched against that exact walk. No file value
+// is used as an entity handle.
+fn _records (data:ptr u8, w:World, save) effects(write)
+  id = world_first w 0
+  parent = 0
+  for i in 0..w.count
+    n:WorldNode = vec_get w.slots (id & w.mask)
+    at = SNAPSHOT_HEADER + i*SNAPSHOT_STRIDE
+    if save
+      _put data at 2 parent
+      _put data (at+2) 8 n.mesh
+      _put data (at+10) 2 n.x
+      _put data (at+12) 2 n.y
+      _put data (at+14) 2 n.z
+      _put data (at+16) 2 n.yaw
+      _put data (at+18) 2 n.pitch
+      _put data (at+20) 2 n.roll
+    else
+      if (_get data at 2) != parent || (_get data (at+2) 8) != n.mesh; return 0; end
+      for k in 0..6
+        if !(_valid (_channel data (at+10+k*2))); return 0; end
+      end
+    end
+    child = world_first w id
+    if child
+      parent = i+1
+      id = child
+    else
+      while parent && !(world_next w id)
+        id = world_parent w id
+        parent = _get data (SNAPSHOT_HEADER+(parent-1)*SNAPSHOT_STRIDE) 2
+      end
+      id = world_next w id
+    end
+  end
+  return 1
+
+// Check all local values before replacing even the first byte. Cached
+// world-space poses may be stale and cannot reconstruct local angles.
+fn snapshot_save (s:EditorSnapshot, w:World) effects(write)
+  if s == 0 || w == 0 || s.data == 0; return 0; end
+  length = SNAPSHOT_HEADER + w.count*SNAPSHOT_STRIDE
+  if length > s.capacity; return 0; end
+  for i in 1..(w.capacity+1)
+    n:WorldNode = vec_get w.slots i
+    if !n.active; continue; end
+    if !(_valid n.x) || !(_valid n.y) || !(_valid n.z); return 0; end
+    if !(_valid n.yaw) || !(_valid n.pitch) || !(_valid n.roll); return 0; end
+  end
+  _put s.data 0 4 SNAPSHOT_MAGIC
+  _put s.data 4 2 SNAPSHOT_VERSION
+  _put s.data 6 2 w.count
+  _records s.data w 1
+  s.size = length
+  return length
+
+// Verify the whole file before committing. Length arithmetic uses the
+// destination world's bounded count, never a count supplied by the file.
+// After success, reset editor history and call world_update before drawing.
+fn snapshot_apply (s:EditorSnapshot, w:World, length) effects(write)
+  if s == 0 || w == 0 || s.data == 0; return 0; end
+  if length > s.capacity || length != SNAPSHOT_HEADER + w.count*SNAPSHOT_STRIDE; return 0; end
+  data = s.data
+  if (_get data 0 4) != SNAPSHOT_MAGIC || (_get data 4 2) != SNAPSHOT_VERSION; return 0; end
+  if (_get data 6 2) != w.count || !(_records data w 0); return 0; end
+  for i in 0..w.count
+    id = world_at w i
+    at = SNAPSHOT_HEADER + i*SNAPSHOT_STRIDE + 10
+    x = _channel data at
+    y = _channel data (at+2)
+    z = _channel data (at+4)
+    yaw = _channel data (at+6)
+    pitch = _channel data (at+8)
+    roll = _channel data (at+10)
+    world_set w id x y z yaw pitch roll
+  end
+  s.size = length
+  return 1
+
+test snapshot_nested_roundtrip_after_handle_reuse
+  w = world_create 6
+  root = world_spawn w 0
+  far = world_spawn w 0
+  arm = world_spawn w root
+  lamp = world_spawn w arm
+  side = world_spawn w root
+  world_set_mesh w lamp 17
+  world_set_mesh w side 4294967300
+  world_set_mesh w far 0
+  world_set w root 100 0 0 1024 0 0
+  world_set w arm 0 0 30 0 0 0
+  world_set w lamp 0 9 5 (-23) 20475 (-4097)
+  world_set w side (-30000) 30000 11 30000 (-30000) 27
+  world_set w far 7 (-19) 0 0 0 0
+  saved = snapshot_create w
+  size = snapshot_save saved w
+  assert_eq size (8+22*5)
+  assert_eq saved.size size
+  assert_eq (_get saved.data 8 2) 0
+  assert_eq (_get saved.data 30 2) 1
+  assert_eq (_get saved.data 52 2) 2
+  assert_eq (_get saved.data 74 2) 1
+  assert_eq (_get saved.data 96 2) 0
+  // A different pool with recycled generations and a different creation
+  // order must receive identical records, including the unmeshed parents.
+  v = world_create 11
+  old = world_spawn v 0
+  for i in 0..6
+    temp = world_spawn v old
+    world_despawn v temp
+  end
+  world_despawn v old
+  carrier = world_spawn v 0
+  assert_ne old carrier
+  mount = world_spawn v carrier
+  light = world_spawn v mount
+  sibling = world_spawn v carrier
+  last = world_spawn v 0
+  world_set_mesh v light 17
+  world_set_mesh v sibling 4294967300
+  world_set_mesh v last 0
+  input = snapshot_create v
+  mem_copy input.data saved.data size
+  assert_eq input.size 0
+  assert_eq (snapshot_apply input v size) 1
+  assert_eq input.size size
+  assert_eq (world_update v) 5
+  pose = world_pose v light
+  assert_eq pose.x 135
+  assert_eq pose.y 9
+  assert_eq pose.z 0
+  assert_eq (world_at v 4) last
+  assert_eq (snapshot_apply input v size) 1
+  assert_eq (world_update v) 0
+  assert_eq (snapshot_save input v) size
+  assert (mem_eq input.data saved.data size)
+end
+
+test snapshot_rejects_changed_layout
+  w = world_create 4
+  root = world_spawn w 0
+  arm = world_spawn w root
+  tip = world_spawn w arm
+  world_set_mesh w arm 4
+  world_set_mesh w tip 7
+  s = snapshot_create w
+  length = snapshot_save s w
+  world_set w root 99 0 0 0 0 0
+  // Move the last node without changing the preorder or the mesh keys.
+  world_attach w tip root
+  assert_eq w.reorder 1
+  assert_eq (snapshot_apply s w length) 0
+  assert_eq w.reorder 1
+  assert_eq (world_parent w tip) root
+  world_attach w tip arm
+  world_set_mesh w tip 8
+  assert_eq (snapshot_apply s w length) 0
+  assert_eq (world_mesh w tip) 8
+  world_set_mesh w tip 7
+  extra = world_spawn w 0
+  assert_eq (snapshot_apply s w length) 0
+  world_despawn w extra
+  world_update w
+  pose = world_pose w root
+  assert_eq pose.x 99
+  assert_eq (snapshot_apply s w length) 1
+  world_update w
+  assert_eq pose.x 0
+end
+
+test snapshot_rejects_bad_bytes_atomically
+  w = world_create 3
+  root = world_spawn w 0
+  leaf = world_spawn w root
+  original = snapshot_create w
+  length = snapshot_save original w
+  s = snapshot_create w
+  mem_copy s.data original.data length
+  world_set w root 72 0 0 0 0 0
+  world_update w
+  assert_eq (snapshot_apply s w (-1)) 0
+  assert_eq (snapshot_apply s w 9223372036854775807) 0
+  assert_eq (snapshot_apply s w (length+1)) 0
+  for n in 0..length
+    assert_eq (snapshot_apply s w n) 0
+  end
+  for offset in 0..8
+    s.data[offset] ^= 1
+    assert_eq (snapshot_apply s w length) 0
+    s.data[offset] ^= 1
+  end
+  // The last row cannot be its own parent or point past the buffer.
+  row = SNAPSHOT_HEADER+SNAPSHOT_STRIDE
+  _put s.data row 2 2
+  assert_eq (snapshot_apply s w length) 0
+  _put s.data row 2 65535
+  assert_eq (snapshot_apply s w length) 0
+  _put s.data row 2 1
+  _put s.data (length-2) 2 (-32768)
+  assert_eq (snapshot_apply s w length) 0
+  _put s.data (length-2) 2 30001
+  assert_eq (snapshot_apply s w length) 0
+  assert_eq s.size 0
+  assert_eq (world_update w) 0
+  pose = world_pose w root
+  assert_eq pose.x 72
+  // A failed save also preserves all bytes from the previous valid file.
+  world_set w leaf 0 0 0 0 0 (-30001)
+  assert_eq (snapshot_save original w) 0
+  assert_eq original.size length
+  _put s.data (length-2) 2 0
+  assert (mem_eq original.data s.data length)
+end
+
+test snapshot_empty_and_deep
+  empty = world_create 0
+  small = snapshot_create empty
+  assert_eq small.capacity 8
+  assert_eq (snapshot_save small empty) 8
+  assert_eq (snapshot_apply small empty 8) 1
+  w = world_create 513
+  leaf = 0
+  for i in 0..512
+    leaf = world_spawn w leaf
+  end
+  last = world_spawn w 0
+  world_set w leaf 1 2 3 4 5 6
+  assert_eq (snapshot_save small w) 0
+  assert_eq (snapshot_apply small w (8+513*22)) 0
+  assert_eq (snapshot_apply small empty 8) 1
+  s = snapshot_create w
+  assert_eq (snapshot_save s w) s.capacity
+  world_set w leaf 0 0 0 0 0 0
+  assert_eq (snapshot_apply s w s.size) 1
+  world_update w
+  pose = world_pose w leaf
+  assert_eq pose.z 3
+  assert_eq (world_at w 512) last
+end

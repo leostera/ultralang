@@ -1,0 +1,153 @@
+use UltraEngine/physics/step
+
+// Compare the fractional end states too. A difference in impact order can
+// be smaller than a world unit and disappear during the final rounding.
+fn _same_motion (a:Physics3D, b:Physics3D) effects(read)
+  if a.count != b.count || a.tick != b.tick || a.contacts != b.contacts || a.clipped != b.clipped; return 0; end
+  for i in 0..a.count
+    if a.x[i] != b.x[i] || a.y[i] != b.y[i] || a.z[i] != b.z[i]; return 0; end
+    if a.vx[i] != b.vx[i] || a.vy[i] != b.vy[i] || a.vz[i] != b.vz[i]; return 0; end
+    if a.px[i] != b.px[i] || a.py[i] != b.py[i] || a.pz[i] != b.pz[i]; return 0; end
+    if a.dx[i] != b.dx[i] || a.dy[i] != b.dy[i] || a.dz[i] != b.dz[i]; return 0; end
+  end
+  return 1
+
+// A sparse 3D swarm. Every eighth body aims at its neighbor. Stride
+// through the grid in a permuted order to decouple IDs from position.
+fn _swarm (n) -> Physics3D effects(alloc)
+  p = physics_create n
+  p.bounce = 930
+  for i in 0..n
+    cell = (i*173) & (n-1)
+    x = (cell&15)*500
+    y = ((cell>>4)&7)*500
+    z = (cell>>7)*500
+    id = physics_sphere p x y z 50 1
+    vx = ((game_scatter i) >> 10)-32
+    vy = ((game_scatter (i+113)) >> 10)-32
+    vz = ((game_scatter (i+221)) >> 10)-32
+    if (cell&7) < 2
+      vx = if cell&1 then -32 else 32 end
+      vy = 0
+      vz = 0
+    end
+    physics_velocity p id vx vy vz
+  end
+  return p
+
+// A compact record of each replay for comparisons across machines.
+// Exact equality of both integer and fractional states is checked separately.
+fn _digest (p:Physics3D, hash) effects(read)
+  h = ((hash*33) ^ p.contacts) & 0x7fffffff
+  for i in 0..p.count
+    h = ((h*33) ^ p.x[i]) & 0x7fffffff
+    h = ((h*33) ^ p.y[i]) & 0x7fffffff
+    h = ((h*33) ^ p.z[i]) & 0x7fffffff
+    h = ((h*33) ^ p.vx[i]) & 0x7fffffff
+    h = ((h*33) ^ p.vy[i]) & 0x7fffffff
+    h = ((h*33) ^ p.vz[i]) & 0x7fffffff
+  end
+  return h
+
+// Run 0 warms up each size. Alternate which solver goes first. Only the
+// simulation calls are timed. A failed comparison exits before printing
+// the affected row, so always check the process exit status.
+fn main () effects(io)
+  println "bodies,run,ticks,exhaustive_ns,indexed_ns,contacts,fallback_rows,clipped_ticks,digest"
+  for level in 0..3
+    n = 256 << level
+    expected = 0
+    for sample in 0..6
+      a = _swarm n
+      b = _swarm n
+      if a.count != n || b.count != n; return 1; end
+      s = physics_broadphase n
+      contacts = 0
+      exhaustive_ns = 0
+      indexed_ns = 0
+      clipped = 0
+      fallbacks = 0
+      digest = 5381
+      for i in 0..24
+        if sample&1
+          start = clock_ns
+          physics_step_indexed b s
+          split = clock_ns
+          physics_step a
+          stop = clock_ns
+          indexed_ns += split-start
+          exhaustive_ns += stop-split
+        else
+          start = clock_ns
+          physics_step a
+          split = clock_ns
+          physics_step_indexed b s
+          stop = clock_ns
+          exhaustive_ns += split-start
+          indexed_ns += stop-split
+        end
+        if !(_same_motion a b) || a.tick != i+1; return 2; end
+        digest = _digest a digest
+        contacts += b.contacts
+        clipped += b.clipped
+        fallbacks += s.fallbacks
+      end
+      if sample == 0; expected = digest; end
+      if digest != expected || contacts == 0 || clipped != 0 || fallbacks != 0; return 3; end
+      println "{n},{sample},24,{exhaustive_ns},{indexed_ns},{contacts},{fallbacks},{clipped},{digest}"
+    end
+  end
+  return 0
+
+// Exercise overflow, clipping and contact cascades in worlds containing
+// static bodies, coincident centers and velocities up to the scene limit.
+test physics_adversarial_replay
+  s = physics_broadphase 48
+  clips = 0
+  fallbacks = 0
+  contacts = 0
+  for seed in 0..384
+    a = physics_create 48
+    b = physics_create 48
+    for pass in 0..2
+      p = if pass then b else a end
+      p.bounce = (seed&7)*146
+      p.gravity = ((seed>>2)&7)-3
+      edge = if seed%4 == 0 then 1000000 else 500 end
+      physics_bounds p (-edge) (-edge) (-edge) edge edge edge
+      for i in 0..(4+(game_scatter seed)%44)
+        k = i*379+seed*31761
+        x = ((game_scatter k)-32768)*edge/32768
+        y = ((game_scatter (k+1))-32768)*edge/32768
+        z = ((game_scatter (k+2))-32768)*edge/32768
+        r = (game_scatter (k+3))%130+1
+        m = (game_scatter (k+4))%13
+        if seed%7 == 0; m = (game_scatter (k+5))%2; end
+        if seed%8 == 3; r = 195; end
+        if seed%17 == 1; x = 1; end
+        if seed%21 == 2; z = 0; end
+        if seed%23 == 0; x = 0; z = 0; end
+        if seed%19 == 3; x = 0; y = 0; z = 0; end
+        assert_eq (physics_sphere p x y z r m) i
+        speed = if seed%5 == 2 then 1000000 else 600 end
+        vx = ((game_scatter (k+6))-32768)*speed/32768
+        vy = ((game_scatter (k+7))-32768)*speed/32768
+        vz = ((game_scatter (k+8))-32768)*speed/32768
+        physics_velocity p i vx vy vz
+      end
+    end
+    for t in 0..16
+      physics_step a
+      physics_step_indexed b s
+      clips += a.clipped
+      contacts += a.contacts
+      fallbacks += s.fallbacks
+      if !(_same_motion a b)
+        println "mismatch seed={seed} t={t} N={a.count} contacts={a.contacts}/{b.contacts} fallback={s.fallbacks}"
+        assert 0
+      end
+    end
+  end
+  assert (clips > 0 && fallbacks > 0 && contacts > 0)
+  println "6144 steps, contacts={contacts}, clipped={clips}, fallback rows={fallbacks}"
+end

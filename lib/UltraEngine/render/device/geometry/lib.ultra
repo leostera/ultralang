@@ -1,0 +1,179 @@
+use UltraEngine/render/pipeline/paint
+use UltraEngine/render/color
+
+// A slot is a draw with one set of material parameters. Smooth geometry
+// shares indices. Flat geometry splits corners at every face boundary.
+struct DeviceMesh
+  model: Mesh
+  paint: MeshPaint
+  points: ptr u32
+  triangles: ptr u32
+  sums: ptr f64
+  count: i64
+  faces: i64
+  smooth: i64
+  metallic: i64
+  roughness: i64
+  emission: i64
+  casts: i64
+  revision: i64
+end
+
+fn device_float (x:f64) effects(pure)
+  return f32_bits (__f32_from_f64 x)
+
+fn device_scalar (x) effects(pure)
+  return device_float (f64_from_i64 x)
+
+fn device_surface (d:DeviceMesh, metallic, roughness, emission, casts) effects(write)
+  if d == 0 || metallic < 0 || metallic > 1024 || roughness < 0 || roughness > 1024; return 0; end
+  if emission < 0 || emission > 16384 || casts < 0 || casts > 1; return 0; end
+  d.metallic = metallic
+  d.roughness = roughness
+  d.emission = emission
+  d.casts = casts
+  return 1
+
+fn _corner (d:DeviceMesh, index, vertex, ink) effects(write)
+  out = d.points
+  xyz = d.model.xyz
+  k = index*9
+  out[k] = device_scalar xyz[vertex*3]
+  out[k+1] = device_scalar xyz[vertex*3+1]
+  out[k+2] = device_scalar xyz[vertex*3+2]
+  out[k+6] = 0
+  out[k+7] = 0
+  if d.paint != 0
+    out[k+6] = device_float ((f64_from_i64 d.paint.uv[vertex*2])/65536.0)
+    out[k+7] = device_float ((f64_from_i64 d.paint.uv[vertex*2+1])/65536.0)
+  end
+  out[k+8] = ink
+  return 1
+
+fn _normal (out:ptr u32, k, x:f64, y:f64, z:f64) effects(write)
+  square = x*x+y*y+z*z
+  if square == 0.0
+    out[k+3] = 0
+    out[k+4] = device_float 1.0
+    out[k+5] = 0
+    return 0
+  end
+  inv = 1.0/(sqrt square)
+  out[k+3] = device_float (x*inv)
+  out[k+4] = device_float (y*inv)
+  out[k+5] = device_float (z*inv)
+  return 1
+
+// Refresh a fixed topology in place. Verify all indices before writing.
+// Smooth shading requires one base color. UV seams can use split vertices.
+fn device_refresh (d:DeviceMesh) effects(write)
+  if d == 0; return 0; end
+  m = d.model
+  if m.faces != d.faces || m.vertices == 0; return 0; end
+  if d.smooth && m.vertices != d.count; return 0; end
+  if d.paint != 0 && d.paint.count < m.vertices; return 0; end
+  indices = m.indices
+  for i in 0..m.faces
+    if d.smooth && m.colors[i] != m.colors[0]; return 0; end
+    for c in 0..3
+      vertex = indices[i*3+c]
+      if vertex < 0 || vertex >= m.vertices; return 0; end
+    end
+  end
+  xyz = m.xyz
+  sums = d.sums
+  if d.smooth
+    for j in 0..(m.vertices*3)
+      sums[j] = 0.0
+    end
+  end
+  for i in 0..m.faces
+    a = indices[i*3]*3
+    b = indices[i*3+1]*3
+    c = indices[i*3+2]*3
+    dx = xyz[b]-xyz[a]
+    dy = xyz[b+1]-xyz[a+1]
+    dz = xyz[b+2]-xyz[a+2]
+    ex = xyz[c]-xyz[a]
+    ey = xyz[c+1]-xyz[a+1]
+    ez = xyz[c+2]-xyz[a+2]
+    nx = f64_from_i64 (dy*ez-dz*ey)
+    ny = f64_from_i64 (dz*ex-dx*ez)
+    nz = f64_from_i64 (dx*ey-dy*ex)
+    for j in 0..3
+      k = i*3+j
+      src = indices[k]
+      if d.smooth
+        d.triangles[k] = src
+        sums[src*3] = sums[src*3]+nx
+        sums[src*3+1] = sums[src*3+1]+ny
+        sums[src*3+2] = sums[src*3+2]+nz
+      else
+        d.triangles[k] = k
+        _corner d k src (hud_ink m.colors[i])
+        _normal d.points (k*9) nx ny nz
+      end
+    end
+  end
+  if d.smooth
+    for i in 0..m.vertices
+      _corner d i i (hud_ink m.colors[0])
+      _normal d.points (i*9) sums[i*3] sums[i*3+1] sums[i*3+2]
+    end
+  end
+  d.revision += 1
+  return 1
+
+fn device_mesh (model:Mesh, paint:MeshPaint, smooth) -> DeviceMesh effects(alloc)
+  empty:DeviceMesh = 0
+  if model == 0 || model.faces < 1 || (smooth != 0 && smooth != 1); return empty; end
+  if paint != 0 && paint.count < model.vertices; return empty; end
+  if smooth
+    for i in 1..model.faces
+      if model.colors[i] != model.colors[0]; return empty; end
+    end
+  end
+  d = alloc DeviceMesh
+  d.model = model
+  d.paint = paint
+  d.smooth = smooth
+  d.faces = model.faces
+  d.count = if smooth then model.vertices else 3*model.faces end
+  d.points = ptr_cast(u32, buf_alloc (d.count*36))
+  d.triangles = ptr_cast(u32, buf_alloc (d.faces*12))
+  d.sums = ptr_cast(f64, 0)
+  if smooth; d.sums = ptr_cast(f64, buf_alloc (d.count*24)); end
+  d.revision = 0
+  device_surface d 0 650 0 1
+  if !(device_refresh d); return empty; end
+  return d
+
+test device_buffers_and_material_seams
+  m = mesh_create 4 2
+  mesh_vertex m 0 0 10
+  mesh_vertex m 20 0 10
+  mesh_vertex m 0 20 10
+  mesh_vertex m 20 20 10
+  mesh_face m 0 1 2 0xabcdef 0
+  mesh_face m 2 1 3 0xabcdef 0
+  mat = paint_create (texture_create 2 1) 4 0
+  paint_uv mat 1 (-32768) 65536
+  smooth = device_mesh m mat 1
+  assert_eq smooth.count 4
+  assert_eq smooth.points[5] 0x3f800000
+  assert_eq smooth.points[15] 0xbf000000
+  assert_eq smooth.points[16] 0x3f800000
+  assert_eq smooth.points[17] 0xffefcdab
+  assert_eq smooth.triangles[3] 2
+  assert_eq (device_surface smooth 600 1025 0 1) 0
+  assert_eq smooth.metallic 0
+  m.colors[1] = 0xffffff
+  assert_eq (device_refresh smooth) 0
+  assert_eq smooth.revision 1
+  assert_eq (device_mesh m mat 1) 0
+  flat = device_mesh m mat 0
+  assert_eq flat.count 6
+  assert_eq flat.points[35] 0xffffffff
+  assert_eq (device_refresh flat) 1
+  assert_eq flat.revision 2
+end

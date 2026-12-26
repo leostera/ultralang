@@ -1,0 +1,109 @@
+use UltraEngine/effects/particles
+use UltraEngine/world/scene/hierarchy
+
+// Allocate one world node per particle slot at setup. Reusing a slot
+// reuses its picking handle. The pool's dense order can change freely.
+struct ParticleScene
+  world: World
+  pool: ParticlePool
+  parent: i64
+  mesh: i64
+  ids: ptr i32
+  yaw: i64
+  pitch: i64
+  roll: i64
+  stale: i64
+  released: i64
+end
+
+// The world generation and parent must both match. Recycled slots and
+// nodes explicitly reparented by the application are outside our control.
+fn particles_entity (links:ParticleScene, slot) effects(read)
+  if links == 0 || links.released || slot < 0 || slot >= links.pool.capacity; return 0; end
+  id = links.ids[slot]
+  if !(world_valid links.world id); return 0; end
+  if (world_parent links.world id) != links.parent; return 0; end
+  return id
+
+fn particles_spin (links:ParticleScene, yaw, pitch, roll) effects(write)
+  if links == 0 || links.released; return 0; end
+  links.yaw = yaw & 4095
+  links.pitch = pitch & 4095
+  links.roll = roll & 4095
+  return 1
+
+// Publish after simulation and before world_update or a renderer pass.
+// Missing handles are counted, never automatically replaced.
+fn particles_sync (links:ParticleScene) effects(write)
+  if links == 0 || links.released; return -1; end
+  p = links.pool
+  w = links.world
+  visible = 0
+  links.stale = 0
+  for slot in 0..p.capacity
+    id = particles_entity links slot
+    if !id
+      links.stale += 1
+    elif p.life[slot]
+      age = p.ticks-p.birth[slot]
+      x = particles_units p.x[slot]
+      y = particles_units p.y[slot]
+      z = particles_units p.z[slot]
+      world_set w id x y z ((age*links.yaw) & 4095) ((age*links.pitch) & 4095) ((age*links.roll) & 4095)
+      if (world_mesh w id) != links.mesh; world_set_mesh w id links.mesh; end
+      visible += 1
+    elif (world_mesh w id) != WORLD_NO_MESH
+      world_set_mesh w id WORLD_NO_MESH
+    end
+  end
+  return visible
+
+fn particles_attach (w:World, p:ParticlePool, parent, mesh_key) -> ParticleScene effects(alloc)
+  if w == 0 || p == 0 || mesh_key < 0; return 0; end
+  if parent && !(world_valid w parent); return 0; end
+  if w.capacity-w.count < p.capacity; return 0; end
+  links = alloc ParticleScene
+  links.world = w
+  links.pool = p
+  links.parent = parent
+  links.mesh = mesh_key
+  links.ids = ptr_cast(i32, buf_alloc (4*p.capacity))
+  links.released = 0
+  particles_spin links 0 0 0
+  for i in 0..p.capacity
+    id = world_spawn w parent
+    if !id
+      // Retired world generations can leave fewer free nodes than the
+      // capacity suggests. Release only nodes allocated by this call.
+      for j in 0..i
+        world_despawn w links.ids[j]
+      end
+      return 0
+    end
+    links.ids[i] = id
+  end
+  particles_sync links
+  return links
+
+// Explicitly rebuild a missing slot from a free world node. No mutation
+// of the old generation, even if it now belongs to another object.
+fn particles_repair (links:ParticleScene, slot) effects(write)
+  if links == 0 || links.released || slot < 0 || slot >= links.pool.capacity; return 0; end
+  if particles_entity links slot; return 0; end
+  id = world_spawn links.world links.parent
+  if id; links.ids[slot] = id; end
+  return id
+
+// Never remove application-owned children as a side effect of teardown.
+fn particles_detach (links:ParticleScene) effects(write)
+  if links == 0 || links.released; return 0; end
+  for i in 0..links.pool.capacity
+    id = particles_entity links i
+    if id && (world_first links.world id); return 0; end
+  end
+  for i in 0..links.pool.capacity
+    id = particles_entity links i
+    if id; world_despawn links.world id; end
+  end
+  links.released = 1
+  return 1

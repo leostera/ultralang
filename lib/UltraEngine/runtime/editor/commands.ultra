@@ -1,0 +1,172 @@
+use UltraEngine/world/scene
+
+const EDIT_TRANSFORM = 1
+const EDIT_MESH = 2
+const EDIT_HIERARCHY = 3
+
+struct EditState
+  parent: i64
+  next: i64
+  mesh: i64
+  x: i64
+  y: i64
+  z: i64
+  yaw: i64
+  pitch: i64
+  roll: i64
+end
+
+struct EditCommand
+  entity: i64
+  kind: i64
+  before: EditState
+  after: EditState
+end
+
+// Cursor separates applied commands from the redo suffix. Pending holds
+// a candidate outside the ring so failed operations preserve both sides.
+struct Editor
+  world: World
+  capacity: i64
+  history: vec
+  first: i64
+  count: i64
+  cursor: i64
+  pending: EditCommand
+end
+
+fn editor_reset (e:Editor) effects(write)
+  e.first = 0
+  e.count = 0
+  e.cursor = 0
+  return 1
+
+fn _command () -> EditCommand effects(alloc)
+  c = alloc EditCommand
+  c.before = alloc EditState
+  c.after = alloc EditState
+  return c
+
+fn editor_create (w:World, capacity) -> Editor effects(alloc)
+  if w == 0; return 0; end
+  e = alloc Editor
+  e.world = w
+  e.capacity = game_clamp capacity 0 65535
+  e.history = vec_new (max 1 e.capacity)
+  e.pending = _command
+  for i in 0..e.capacity
+    vec_push e.history (_command)
+  end
+  editor_reset e
+  return e
+
+fn _slot (e:Editor, offset) effects(read)
+  i = e.first+offset
+  return if i >= e.capacity then i-e.capacity else i end
+
+fn _matches (n:WorldNode, value:EditState) effects(read)
+  if n.x != value.x || n.y != value.y || n.z != value.z; return 0; end
+  return n.yaw == value.yaw && n.pitch == value.pitch && n.roll == value.roll
+
+// Compare only the property this command will replace. Local coordinates
+// also require the same parent. Hierarchy commands preserve sibling order.
+fn _apply (w:World, c:EditCommand, undo) effects(write)
+  id = c.entity
+  if !(world_valid w id); return 0; end
+  src = c.before
+  dst = c.after
+  if undo
+    src = c.after
+    dst = c.before
+  end
+  if c.kind == EDIT_MESH
+    if (world_mesh w id) != src.mesh || src.mesh == dst.mesh; return 0; end
+    return world_set_mesh w id dst.mesh
+  end
+  if (world_parent w id) != src.parent; return 0; end
+  if c.kind == EDIT_TRANSFORM
+    n:WorldNode = vec_get w.slots (id & w.mask)
+    if !(_matches n src) || (_matches n dst); return 0; end
+    return world_set w id dst.x dst.y dst.z dst.yaw dst.pitch dst.roll
+  end
+  if (world_next w id) != src.next; return 0; end
+  if src.parent == dst.parent && src.next == dst.next; return 0; end
+  return world_attach_before w id dst.parent dst.next
+
+fn _commit (e:Editor) effects(write)
+  if !(_apply e.world e.pending 0); return 0; end
+  index = _slot e e.cursor
+  ring:vec = e.history
+  old:EditCommand = ring[index]
+  ring[index] = e.pending
+  e.pending = old
+  if e.cursor == e.capacity
+    e.first = _slot e 1
+  else
+    e.cursor += 1
+  end
+  e.count = e.cursor
+  return 1
+
+fn editor_transform (e:Editor, id, x, y, z, yaw, pitch, roll) effects(write)
+  w = e.world
+  if !e.capacity || !(world_valid w id); return 0; end
+  c = e.pending
+  c.entity = id
+  c.kind = EDIT_TRANSFORM
+  n:WorldNode = vec_get w.slots (id & w.mask)
+  from = c.before
+  to = c.after
+  from.parent = world_parent w id
+  from.x = n.x
+  from.y = n.y
+  from.z = n.z
+  from.yaw = n.yaw
+  from.pitch = n.pitch
+  from.roll = n.roll
+  to.parent = from.parent
+  to.x = x
+  to.y = y
+  to.z = z
+  to.yaw = yaw
+  to.pitch = pitch
+  to.roll = roll
+  return _commit e
+
+fn editor_mesh (e:Editor, id, key) effects(write)
+  if !e.capacity || !(world_valid e.world id); return 0; end
+  c = e.pending
+  c.kind = EDIT_MESH
+  c.entity = id
+  c.before.mesh = world_mesh e.world id
+  c.after.mesh = key
+  return _commit e
+
+fn editor_place (e:Editor, id, parent, next) effects(write)
+  if !e.capacity || !(world_valid e.world id); return 0; end
+  c = e.pending
+  c.kind = EDIT_HIERARCHY
+  c.entity = id
+  c.before.parent = world_parent e.world id
+  c.before.next = world_next e.world id
+  c.after.parent = parent
+  c.after.next = next
+  return _commit e
+
+fn editor_reparent (e:Editor, id, parent) effects(write)
+  if (world_parent e.world id) == parent; return 0; end
+  return editor_place e id parent 0
+
+fn editor_undo (e:Editor) effects(write)
+  if !e.cursor; return 0; end
+  c:EditCommand = vec_get e.history (_slot e (e.cursor-1))
+  if !(_apply e.world c 1); return 0; end
+  e.cursor -= 1
+  return 1
+
+fn editor_redo (e:Editor) effects(write)
+  if e.cursor == e.count; return 0; end
+  c:EditCommand = vec_get e.history (_slot e e.cursor)
+  if !(_apply e.world c 0); return 0; end
+  e.cursor += 1
+  return 1

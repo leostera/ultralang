@@ -1,0 +1,282 @@
+use UltraEngine/render/device/geometry
+use UltraEngine/render/mesh
+use UltraEngine/world/scene
+
+// Per-view instance storage, borrowed meshes and a zero-attachment camera.
+// Resources persist. A frame rewrites only transforms and draw ranges.
+struct Device
+  camera: Scene3D
+  sun: Pose
+  slots: i64
+  capacity: i64
+  meshes: ptr i64
+  table: ptr u32
+  instances: ptr u32
+  view: ptr u32
+  order: ptr i32
+  count: i64
+  calls: i64
+  faces: i64
+  error: i64
+end
+
+const DEVICE_BUDGET = 1
+const DEVICE_BINDING = 2
+const DEVICE_VIEWPORT = 3
+
+fn _unit (x) -> f64 effects(pure)
+  return (f64_from_i64 x)/1024.0
+
+// Write a column-major matrix row including its translation.
+fn _row (p:ptr u32, i, a:f64, b:f64, c:f64, x, y, z, k:f64, bias:f64) effects(write)
+  p[i] = device_float (a*k)
+  p[i+4] = device_float (b*k)
+  p[i+8] = device_float (c*k)
+  p[i+12] = device_float (bias-(a*(f64_from_i64 x)+b*(f64_from_i64 y)+c*(f64_from_i64 z))*k)
+  return 1
+
+fn _perspective (d:Device, width, height) effects(write)
+  p = d.view
+  v = d.camera
+  sy = _unit v.syaw
+  cy = _unit v.cyaw
+  sp = _unit v.spitch
+  cp = _unit v.cpitch
+  sr = _unit v.sroll
+  cr = _unit v.croll
+  scale = f64_from_i64 (v.focal*2)
+  _row p 0 (cy*cr-sy*sp*sr) (cp*sr) (0.0-sy*cr-cy*sp*sr) v.x v.y v.z (scale/(f64_from_i64 width)) 0.0
+  _row p 1 (0.0-cy*sr-sy*sp*cr) (cp*cr) (sy*sr-cy*sp*cr) v.x v.y v.z (scale/(f64_from_i64 height)) 0.0
+  near = f64_from_i64 SCENE_NEAR
+  far = f64_from_i64 SCENE_FAR
+  _row p 2 (sy*cp) sp (cy*cp) v.x v.y v.z ((far+near)/(far-near)) ((0.0-2.0*far*near)/(far-near))
+  _row p 3 (sy*cp) sp (cy*cp) v.x v.y v.z 1.0 0.0
+  p[32] = device_scalar v.x
+  p[33] = device_scalar v.y
+  p[34] = device_scalar v.z
+  return 1
+
+// Aim the light along its local +Z. The shadow cube is centered at
+// (x,y,z), with the given half extent. Strength and exposure are Q10.
+fn device_sun (d:Device, x, y, z, radius, yaw, pitch, strength, exposure) effects(write)
+  if radius <= 0 || radius > 16777216 || strength < 0 || strength > 65536; return 0; end
+  if exposure <= 0 || exposure > 16384; return 0; end
+  pose_set d.sun x y z yaw pitch 0
+  basis = d.sun.basis
+  p = d.view
+  k = 1.0/(f64_from_i64 radius)
+  for j in 0..3
+    a = j*3
+    _row p (16+j) (_unit basis[a]) (_unit basis[a+1]) (_unit basis[a+2]) x y z k 0.0
+    p[36+j] = device_float (_unit (-basis[6+j]))
+  end
+  _row p 19 0.0 0.0 0.0 0 0 0 0.0 1.0
+  p[35] = device_float (_unit exposure)
+  p[39] = device_float (_unit strength)
+  return 1
+
+// Linear scene units. Fog color is display RGB. The last two inputs
+// control ambient and specular sky intensity in Q10 independently.
+fn device_air (d:Device, rgb, start, stop, density, ambient, specular) effects(write)
+  if rgb < 0 || rgb > 0xffffff || start < 0 || start >= stop || stop > SCENE_FAR; return 0; end
+  if density < 0 || density > 1024 || ambient < 0 || ambient > 4096 || specular < 0 || specular > 4096; return 0; end
+  p = d.view
+  p[40] = device_float ((f64_from_i64 (rgb >> 16))/255.0)
+  p[41] = device_float ((f64_from_i64 ((rgb >> 8)&255))/255.0)
+  p[42] = device_float ((f64_from_i64 (rgb&255))/255.0)
+  p[43] = device_float (_unit density)
+  p[44] = device_scalar start
+  p[45] = device_scalar stop
+  p[46] = device_float (_unit ambient)
+  p[47] = device_float (_unit specular)
+  return 1
+
+fn device_create (slots, capacity) -> Device effects(alloc)
+  empty:Device = 0
+  if slots < 1 || slots > 65536 || capacity < 1 || capacity > 65535; return empty; end
+  d = alloc Device
+  d.slots = slots
+  d.capacity = capacity
+  d.meshes = ptr_cast(i64, buf_alloc (slots*8))
+  d.table = ptr_cast(u32, buf_alloc (slots*48))
+  d.instances = ptr_cast(u32, buf_alloc (capacity*64))
+  d.view = ptr_cast(u32, buf_alloc 192)
+  d.order = ptr_cast(i32, buf_alloc (capacity*4))
+  d.sun = pose_create
+  d.count = 0
+  d.faces = 0
+  d.calls = 0
+  d.error = 0
+  for i in 0..slots
+    d.meshes[i] = 0
+    for k in 0..12
+      d.table[i*12+k] = 0
+    end
+  end
+  v = alloc Scene3D
+  v.width = 0
+  v.height = 0
+  v.pixels = ptr_cast(u32, 0)
+  v.depth = ptr_cast(i32, 0)
+  v.ids = ptr_cast(i32, 0)
+  v.vertices = ptr_cast(i64, 0)
+  v.clipped = ptr_cast(i64, 0)
+  d.camera = v
+  scene_begin v 0 0 0 0 0 0 512
+  device_air d 0 0 4096 0 1024 1024
+  device_sun d 0 0 0 4096 512 (-512) 4096 1024
+  return d
+
+fn device_bind (d:Device, key, resource:DeviceMesh) effects(write)
+  if key < 0 || key >= d.slots || resource == 0; return 0; end
+  d.meshes[key] = resource
+  return 1
+
+// Buffer addresses are part of the Wasm32 bridge only. Native callers
+// access the same resources directly via device_resource.
+fn device_resource (d:Device, key) -> DeviceMesh effects(read)
+  if key < 0 || key >= d.slots; return 0; end
+  ref:DeviceMesh = d.meshes[key]
+  return ref
+
+fn _describe (d:Device, key, index) effects(write)
+  r:DeviceMesh = d.meshes[key]
+  data = d.table
+  b = key*12
+  data[b] = r.points
+  data[b+1] = r.count
+  data[b+2] = r.triangles
+  data[b+3] = r.faces*3
+  data[b+4] = 0
+  data[b+5] = 0
+  data[b+6] = 0
+  if r.paint != 0
+    t = r.paint.texture
+    data[b+4] = t.pixels
+    data[b+5] = t.width
+    data[b+6] = t.height
+  end
+  data[b+7] = r.revision
+  data[b+8] = r
+  data[b+9] = r.casts
+  data[b+10] = index
+  return 1
+
+fn _instance_row (out:ptr u32, k, m:ptr i64, i, pos) effects(write)
+  out[k] = device_float (_unit m[i])
+  out[k+1] = device_float (_unit m[i+3])
+  out[k+2] = device_float (_unit m[i+6])
+  out[k+3] = device_scalar pos
+  return 1
+
+fn _record (d:Device, p:Pose, id, key) effects(write)
+  r:DeviceMesh = d.meshes[key]
+  slot = key*12+11
+  k = (d.table[slot-1]+d.table[slot])*16
+  d.table[slot] += 1
+  out = d.instances
+  _instance_row out k p.basis 0 p.x
+  _instance_row out (k+4) p.basis 1 p.y
+  _instance_row out (k+8) p.basis 2 p.z
+  out[k+12] = device_float (_unit r.metallic)
+  out[k+13] = device_float (_unit r.roughness)
+  out[k+14] = device_float (_unit r.emission)
+  out[k+15] = id
+  return 1
+
+fn _abort_frame (d:Device, reason) effects(write)
+  d.count = 0
+  d.faces = 0
+  d.calls = 0
+  d.error = reason
+  for i in 0..d.slots
+    d.table[12*i+11] = 0
+  end
+  return -1
+
+// Stable counting sort by resource. Include off-camera casters so a
+// shadow survives when the object casting it leaves the picture.
+fn device_frame (d:Device, w:World, width, height) effects(write)
+  if width < 1 || height < 1 || width > 16384 || height > 16384
+    return _abort_frame d DEVICE_VIEWPORT
+  end
+  d.count = 0
+  d.calls = 0
+  d.faces = 0
+  d.error = 0
+  world_update w
+  _perspective d width height
+  for i in 0..d.slots
+    d.table[i*12+11] = 0
+  end
+  for i in 0..w.count
+    id = world_at w i
+    key = world_mesh w id
+    if key < 0; continue; end
+    r = device_resource d key
+    if r == 0; return _abort_frame d DEVICE_BINDING; end
+    if d.count >= d.capacity; return _abort_frame d DEVICE_BUDGET; end
+    d.order[d.count] = id
+    d.count += 1
+    d.table[key*12+11] += 1
+  end
+  cursor = 0
+  for i in 0..d.slots
+    n = d.table[i*12+11]
+    if n == 0; continue; end
+    _describe d i cursor
+    d.calls += 1
+    d.faces += n*d.table[i*12+3]/3
+    d.table[i*12+11] = 0
+    cursor += n
+  end
+  for i in 0..d.count
+    id = d.order[i]
+    _record d (world_pose w id) id (world_mesh w id)
+  end
+  return d.count
+
+test device_ranges_and_recovery
+  m = mesh_create 8 12
+  mesh_box m 0 0 0 20 30 40 0xff4422 0
+  plain:MeshPaint = 0
+  r = device_mesh m plain 0
+  d = device_create 2 3
+  device_bind d 1 r
+  w = world_create 4
+  a = world_spawn w 0
+  b = world_spawn w 0
+  c = world_spawn w 0
+  world_set_mesh w a 1
+  world_set_mesh w b 0
+  world_set_mesh w c 1
+  world_set w a 42 0 320 0 0 0
+  assert_eq (device_frame d w 640 360) (-1)
+  assert_eq d.error DEVICE_BINDING
+  assert_eq d.table[23] 0
+  device_bind d 0 r
+  assert_eq (device_frame d w 640 360) 3
+  assert_eq d.calls 2
+  assert_eq d.faces 36
+  assert_eq d.table[11] 1
+  assert_eq d.table[22] 1
+  assert_eq d.table[23] 2
+  assert_eq d.instances[15] b
+  assert_eq d.instances[31] a
+  assert_eq d.instances[47] c
+  assert_eq d.instances[19] (device_scalar 42)
+  assert_eq (device_air d 0xffffff 0 0 500 512 512) 0
+  assert_eq (device_air d 0xff0000 25 500 300 1024 1024) 1
+  assert_eq d.view[40] (device_scalar 1)
+  assert_eq d.view[41] 0
+  assert_eq d.view[11] (device_scalar 1)
+  assert_eq (device_sun d 0 0 0 0 0 0 0 0) 0
+  world_set_mesh w (world_spawn w 0) 0
+  assert_eq (device_frame d w 640 360) (-1)
+  assert_eq d.error DEVICE_BUDGET
+  assert_eq d.calls 0
+  assert_eq d.table[23] 0
+  world_despawn w c
+  assert_eq (device_frame d w 640 360) 3
+  assert_eq d.error 0
+end

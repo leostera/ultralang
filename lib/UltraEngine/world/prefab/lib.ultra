@@ -1,0 +1,291 @@
+use UltraEngine/world/scene
+
+// A prefab owns a portable snapshot. Preorder depth replaces parent IDs,
+// which would be invalid in a different world or after recycling a slot.
+struct Prefab
+  count: i64
+  data: ptr u8
+end
+
+const PREFAB_HEADER = 8
+const PREFAB_STRIDE = 58
+const PREFAB_VERSION = 1
+
+fn _put (dst:ptr u8, at, width, value) effects(write)
+  for i in 0..width
+    dst[at+i] = value & 255
+    value >>= 8
+  end
+  return at+width
+
+fn _get (src:ptr u8, at, width) effects(read)
+  value = 0
+  for i in 0..width
+    value |= src[at+i] << (8*i)
+  end
+  return value
+
+fn prefab_size (p:Prefab) effects(read)
+  if p == 0 || p.count < 1 || p.count > 65535; return 0; end
+  return PREFAB_HEADER+PREFAB_STRIDE*p.count
+
+// UPFB v1. Validate the entire tree before allocating or spawning.
+// The first node is the only root. Depth can increase by one at most.
+fn prefab_valid (src:ptr u8, length) effects(read)
+  if src == 0 || length < PREFAB_HEADER; return 0; end
+  if (_get src 0 4) != 0x42465055 || (_get src 4 2) != PREFAB_VERSION; return 0; end
+  count = _get src 6 2
+  if !count || length != PREFAB_HEADER+PREFAB_STRIDE*count; return 0; end
+  depth = 0
+  for i in 0..count
+    at = PREFAB_HEADER+PREFAB_STRIDE*i
+    next = _get src at 2
+    if (next == 0) != (i == 0) || next > depth+1; return 0; end
+    if (_get src (at+2) 8) < WORLD_NO_MESH; return 0; end
+    depth = next
+  end
+  return 1
+
+fn prefab_load (src:ptr u8, length) -> Prefab effects(alloc)
+  if !(prefab_valid src length); return 0; end
+  p = alloc Prefab
+  p.count = _get src 6 2
+  p.data = ptr_cast(u8, buf_alloc length)
+  mem_copy p.data src length
+  return p
+
+fn prefab_write (p:Prefab, dst:ptr u8, capacity) effects(write)
+  n = prefab_size p
+  if !n || dst == 0 || n > capacity; return 0; end
+  if !(prefab_valid p.data n); return 0; end
+  mem_copy dst p.data n
+  return n
+
+// Pass a null output to measure just the selected subtree. Walk up via
+// parent links after the last child, stopping before the root's siblings.
+fn _capture (w:World, root, dst:ptr u8) effects(write)
+  count = 0
+  id = root
+  depth = 0
+  while 1
+    if dst != 0
+      node:WorldNode = vec_get w.slots (id & w.mask)
+      cursor = _put dst (PREFAB_HEADER+count*PREFAB_STRIDE) 2 depth
+      cursor = _put dst cursor 8 node.mesh
+      cursor = _put dst cursor 8 node.x
+      cursor = _put dst cursor 8 node.y
+      cursor = _put dst cursor 8 node.z
+      cursor = _put dst cursor 8 node.yaw
+      cursor = _put dst cursor 8 node.pitch
+      _put dst cursor 8 node.roll
+    end
+    count += 1
+    child = world_first w id
+    if child
+      depth += 1
+      id = child
+      continue
+    end
+    while id != root && !(world_next w id)
+      depth -= 1
+      id = world_parent w id
+    end
+    if id == root; return count; end
+    id = world_next w id
+  end
+  return count
+
+fn prefab_capture (w:World, root) -> Prefab effects(alloc)
+  if w == 0 || !(world_valid w root); return 0; end
+  p = alloc Prefab
+  empty = ptr_cast(u8, 0)
+  p.count = _capture w root empty
+  p.data = ptr_cast(u8, buf_alloc (prefab_size p))
+  _put p.data 0 4 0x42465055
+  _put p.data 4 2 PREFAB_VERSION
+  _put p.data 6 2 p.count
+  _capture w root p.data
+  return p
+
+// Capacity minus count includes retired slots. Check the actual free
+// list so a rejected instance consumes neither nodes nor generations.
+fn prefab_instance (p:Prefab, w:World, parent) effects(write)
+  if p == 0 || w == 0 || !(prefab_valid p.data (prefab_size p)); return 0; end
+  if parent != 0 && !(world_valid w parent); return 0; end
+  free = w.free
+  for i in 0..p.count
+    if !free; return 0; end
+    slot:WorldNode = vec_get w.slots free
+    free = slot.next
+  end
+  src = p.data
+  root = 0
+  last = 0
+  depth = 0
+  for i in 0..p.count
+    at = PREFAB_HEADER+i*PREFAB_STRIDE
+    next = _get src at 2
+    if next > depth; parent = last; end
+    while depth > next
+      parent = world_parent w parent
+      depth -= 1
+    end
+    depth = next
+    last = world_spawn w parent
+    if i == 0; root = last; end
+    world_set_mesh w last (_get src (at+2) 8)
+    x = _get src (at+10) 8
+    y = _get src (at+18) 8
+    z = _get src (at+26) 8
+    yaw = _get src (at+34) 8
+    pitch = _get src (at+42) 8
+    roll = _get src (at+50) 8
+    world_set w last x y z yaw pitch roll
+  end
+  return root
+
+test prefab_instances_borrow_no_handles
+  w = world_create 8
+  old = world_spawn w 0
+  root = world_spawn w old
+  arm = world_spawn w root
+  tail = world_spawn w root
+  lamp = world_spawn w arm
+  bulb = world_spawn w lamp
+  spare = world_spawn w old
+  world_set w old 999 0 0 0 0 0
+  world_set w root 10 20 30 1024 0 0
+  world_set w arm 0 0 12 0 0 0
+  world_set_mesh w bulb 12
+  world_set_mesh w tail 13
+  world_set_mesh w spare 14
+  model = prefab_capture w root
+  assert_eq model.count 5
+  world_despawn w old
+  assert_eq (prefab_capture w root) 0
+  dst = world_create 11
+  rig = world_spawn dst 0
+  world_set_position dst rig 100 0 0
+  a = prefab_instance model dst rig
+  b = prefab_instance model dst 0
+  assert_ne a b
+  assert_eq dst.count 11
+  assert_eq (world_parent dst a) rig
+  assert_eq (world_parent dst b) 0
+  first = world_first dst a
+  second = world_next dst first
+  assert_eq (world_mesh dst second) 13
+  assert_eq (world_next dst second) 0
+  assert_eq (world_mesh dst (world_first dst (world_first dst first))) 12
+  world_update dst
+  pos = world_pose dst first
+  assert_eq pos.x 122
+  assert_eq pos.y 20
+  assert_eq pos.z 30
+  world_despawn dst a
+  assert_eq (world_valid dst b) 1
+  assert_eq (world_mesh dst (world_next dst (world_first dst b))) 13
+  assert_eq (prefab_instance model dst a) 0
+  assert_eq dst.count 6
+
+test prefab_portable_roundtrip
+  w = world_create 4
+  a = world_spawn w 0
+  b = world_spawn w a
+  world_set w a (-1025) 80 3000000000 (-16385) 7 99999
+  world_set_mesh w b 4294967296
+  p = prefab_capture w a
+  n = prefab_size p
+  assert_eq n 124
+  dst = ptr_cast(u8, buf_alloc (n+1))
+  dst[0] = 42
+  assert_eq (prefab_write p dst (n-1)) 0
+  assert_eq dst[0] 42
+  assert_eq (prefab_write p dst n) n
+  assert_eq dst[0] 85
+  assert_eq dst[1] 80
+  assert_eq dst[2] 70
+  assert_eq dst[3] 66
+  assert_eq dst[4] 1
+  assert_eq dst[6] 2
+  assert_eq dst[18] 255
+  assert_eq dst[19] 251
+  assert_eq dst[25] 255
+  assert_eq dst[66] 1
+  assert_eq dst[72] 1
+  loaded = prefab_load dst n
+  dst[19] = 0
+  copy = prefab_instance loaded w 0
+  assert_eq (world_mesh w (world_first w copy)) 4294967296
+  again = prefab_capture w copy
+  assert_eq (mem_eq p.data again.data n) 1
+
+test prefab_rejects_invalid_records_before_mutation
+  w = world_create 3
+  a = world_spawn w 0
+  world_spawn w a
+  p = prefab_capture w a
+  n = prefab_size p
+  dst = ptr_cast(u8, buf_alloc (n+1))
+  prefab_write p dst n
+  for i in 0..n
+    assert_eq (prefab_valid dst i) 0
+  end
+  assert_eq (prefab_valid dst (n+1)) 0
+  for i in 0..10
+    old = dst[i]
+    dst[i] = 255
+    assert_eq (prefab_load dst n) 0
+    dst[i] = old
+  end
+  dst[66] = 0
+  assert_eq (prefab_load dst n) 0
+  dst[66] = 2
+  assert_eq (prefab_load dst n) 0
+  dst[66] = 1
+  dst[68] = 254
+  assert_eq (prefab_load dst n) 0
+  assert_eq (prefab_instance p w a) 0
+  assert_eq w.count 2
+  assert_eq (world_spawn w 0) 3
+  target = world_create 2
+  p.data[66] = 2
+  assert_eq (prefab_instance p target 0) 0
+  assert_eq target.count 0
+  assert_eq (world_spawn target 0) 1
+end
+
+test prefab_deep_branch_and_retired_slot
+  w = world_create 1026
+  root = world_spawn w 0
+  leaf = root
+  for i in 0..1024
+    leaf = world_spawn w leaf
+    world_set_position w leaf 0 1 0
+  end
+  world_spawn w root
+  p = prefab_capture w root
+  assert_eq p.count 1026
+  world_despawn w root
+  copy = prefab_instance p w 0
+  assert_ne copy root
+  assert_eq (world_update w) 1026
+  deepest = world_pose w (world_at w 1024)
+  assert_eq deepest.y 1024
+  assert_eq (world_parent w (world_at w 1025)) copy
+
+  // Retire slot one. The pool now has two unused slots but only one
+  // reusable slot. A failed two-node placement must preserve that slot.
+  pool = world_create 32768
+  for i in 0..32768
+    world_despawn pool (world_spawn pool 0)
+  end
+  for i in 0..32766
+    world_spawn pool 0
+  end
+  pair = prefab_capture w (world_at w 1023)
+  assert_eq pair.count 2
+  assert_eq (prefab_instance pair pool 0) 0
+  assert_eq pool.count 32766
+  assert_eq (world_spawn pool 0) 32768
+end

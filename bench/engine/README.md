@@ -2,6 +2,8 @@
 
 This benchmark asks how much time an indexed scene saves while producing the same image and pick results. The frame code is [Ultra](scene.ultra). [Node](run.mjs) times an import-free WebAssembly build and checks the output. The second harness measures [WebGL2](gpu.mjs) in Chrome using the same Wasm file.
 
+The [Observatory workload](foundry/) measures retained, textured geometry and dynamic shadows. Separate benchmarks cover [skinning](skin/) and [indexed collision checks](physics/). Each includes source, host details and recorded samples.
+
 ## Reproduce
 
 From a clean checkout with the verified compiler and Node 26 on PATH, use a fresh output directory. The native executable should run in the project's [native confinement](../../tools/ultraboot/ci/README.md).

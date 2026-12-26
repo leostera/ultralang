@@ -1,0 +1,86 @@
+use UltraEngine/animation/skeleton/rig
+
+// A joint maps rest model space to posed model space. The first nine
+// inverse entries hold the adjugate of the quantized rest basis. Keeping
+// its determinant allows exact cancellation at rest, even after many
+// rounded parent rotations. A transpose would introduce a scale error.
+const SKIN_ONE = 1048576
+const SKIN_ORIGIN_LIMIT = 134217728
+
+struct SkinPalette
+  rig: Skeleton
+  inverse: ptr i64
+  matrix: ptr i64
+end
+
+fn _skin_pose_valid (p:Pose) effects(read)
+  if p.x < -SKIN_ORIGIN_LIMIT || p.x > SKIN_ORIGIN_LIMIT; return 0; end
+  if p.y < -SKIN_ORIGIN_LIMIT || p.y > SKIN_ORIGIN_LIMIT; return 0; end
+  if p.z < -SKIN_ORIGIN_LIMIT || p.z > SKIN_ORIGIN_LIMIT; return 0; end
+  for i in 0..9
+    if p.basis[i] < -2048 || p.basis[i] > 2048; return 0; end
+  end
+  return 1
+
+fn _skin_inverse (dst:ptr i64, i, p:Pose) effects(write)
+  if !(_skin_pose_valid p); return 0; end
+  m = p.basis
+  dst[i] = m[4]*m[8]-m[7]*m[5]
+  dst[i+1] = m[6]*m[5]-m[3]*m[8]
+  dst[i+2] = m[3]*m[7]-m[6]*m[4]
+  dst[i+3] = m[7]*m[2]-m[1]*m[8]
+  dst[i+4] = m[0]*m[8]-m[6]*m[2]
+  dst[i+5] = m[6]*m[1]-m[0]*m[7]
+  dst[i+6] = m[1]*m[5]-m[4]*m[2]
+  dst[i+7] = m[3]*m[2]-m[0]*m[5]
+  dst[i+8] = m[0]*m[4]-m[3]*m[1]
+  dst[i+9] = m[0]*dst[i]+m[3]*dst[i+3]+m[6]*dst[i+6]
+  return dst[i+9] > 0
+
+fn skin_palette (rig:Skeleton) -> SkinPalette effects(alloc)
+  if rig == 0 || !rig.count; return 0; end
+  p = alloc SkinPalette
+  p.rig = rig
+  p.inverse = ptr_cast(i64, buf_alloc (rig.count*80))
+  p.matrix = ptr_cast(i64, buf_alloc (rig.count*96))
+  for i in 0..rig.count
+    joint = skeleton_bone rig i
+    if !(_skin_inverse p.inverse (i*10) joint.bind); return 0; end
+  end
+  rig.sealed = 1
+  return p
+
+fn skin_round (value, scale) effects(trap)
+  half = scale >> 1
+  return if value < 0 then (value-half)/scale else (value+half)/scale end
+
+// Three rows of four coefficients per joint. Compose the translations
+// around the rotation so a joint turns about its own bind-space origin.
+fn skin_matrices (p:SkinPalette) effects(write,trap)
+  dst = p.matrix
+  inv = p.inverse
+  for i in 0..p.rig.count
+    joint = skeleton_bone p.rig i
+    rest = joint.bind
+    pose = joint.pose
+    if !(_skin_pose_valid pose); return 0; end
+    m = pose.basis
+    k = 10*i
+    det = inv[k+9]
+    for row in 0..3
+      index = 12*i+4*row
+      for col in 0..3
+        j = k+col
+        product = m[row]*inv[j]+m[row+3]*inv[j+3]+m[row+6]*inv[j+6]
+        factor = skin_round (product*SKIN_ONE) det
+        // Bound the later sum of four weighted affine transforms.
+        if factor < -2*SKIN_ONE || factor > 2*SKIN_ONE; return 0; end
+        dst[index+col] = factor
+      end
+      origin = pose.x
+      if row == 1; origin = pose.y; end
+      if row == 2; origin = pose.z; end
+      dst[index+3] = origin*SKIN_ONE - dst[index]*rest.x - dst[index+1]*rest.y - dst[index+2]*rest.z
+    end
+  end
+  return 1

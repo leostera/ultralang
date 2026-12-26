@@ -1,0 +1,240 @@
+use UltraEngine/core/replay
+
+// At 60 Hz, positions in 1/3600 units and velocities in 1/60 units
+// retain integer accelerations in world units per second squared.
+const PARTICLE_UNIT = ENGINE_HZ*ENGINE_HZ
+const PARTICLE_LIMIT = 1048576
+const PARTICLE_MAX_LIFE = 36000
+
+struct ParticlePool
+  capacity: i64
+  count: i64
+  ticks: i64
+  born: i64
+  dropped: i64
+  impacts: i64
+  seed: i64
+  carry: i64
+  rate: i64
+  shortest: i64
+  longest: i64
+  origin_x: i64
+  origin_y: i64
+  origin_z: i64
+  launch_x: i64
+  launch_y: i64
+  launch_z: i64
+  spread: i64
+  ax: i64
+  ay: i64
+  az: i64
+  drag: i64
+  floor_y: i64
+  bounce: i64
+  order: ptr u16
+  birth: ptr i64
+  life: ptr u16
+  x: ptr i64
+  y: ptr i64
+  z: ptr i64
+  vx: ptr i64
+  vy: ptr i64
+  vz: ptr i64
+end
+
+// Keep the authored configuration. Restore slot order as well as the
+// random stream, so a reset replicates even the picking IDs of a replay.
+fn particles_reset (p:ParticlePool, seed) effects(write)
+  if p == 0; return 0; end
+  p.ticks = 0
+  p.count = 0
+  p.born = 0
+  p.dropped = 0
+  p.impacts = 0
+  p.carry = 0
+  p.seed = seed & 0xffffffff
+  for i in 0..p.capacity
+    p.order[i] = i
+    p.life[i] = 0
+  end
+  return 1
+
+fn particles_create (capacity, seed) -> ParticlePool effects(alloc)
+  if capacity < 1 || capacity > 65535; return 0; end
+  p = alloc ParticlePool
+  p.capacity = capacity
+  p.order = ptr_cast(u16, buf_alloc (2*capacity))
+  p.life = ptr_cast(u16, buf_alloc (2*capacity))
+  p.birth = ptr_cast(i64, buf_alloc (8*capacity))
+  p.x = ptr_cast(i64, buf_alloc (8*capacity))
+  p.y = ptr_cast(i64, buf_alloc (8*capacity))
+  p.z = ptr_cast(i64, buf_alloc (8*capacity))
+  p.vx = ptr_cast(i64, buf_alloc (8*capacity))
+  p.vy = ptr_cast(i64, buf_alloc (8*capacity))
+  p.vz = ptr_cast(i64, buf_alloc (8*capacity))
+  p.origin_x = 0
+  p.origin_y = 0
+  p.origin_z = 0
+  p.launch_x = 0
+  p.launch_y = 0
+  p.launch_z = 0
+  p.spread = 0
+  p.ax = 0
+  p.ay = 0
+  p.az = 0
+  p.drag = 0
+  p.floor_y = 0
+  p.bounce = -1
+  p.shortest = ENGINE_HZ
+  p.longest = ENGINE_HZ
+  p.rate = 0
+  particles_reset p seed
+  return p
+
+fn _particle_vector (x, y, z) effects(pure)
+  if x < -PARTICLE_LIMIT || x > PARTICLE_LIMIT; return 0; end
+  if y < -PARTICLE_LIMIT || y > PARTICLE_LIMIT; return 0; end
+  return z >= -PARTICLE_LIMIT && z <= PARTICLE_LIMIT
+
+fn particles_origin (p:ParticlePool, x, y, z) effects(write)
+  if p == 0 || !(_particle_vector x y z); return 0; end
+  p.origin_x = x*PARTICLE_UNIT
+  p.origin_y = y*PARTICLE_UNIT
+  p.origin_z = z*PARTICLE_UNIT
+  return 1
+
+// Each component gets an independent offset in [-spread, spread].
+fn particles_velocity (p:ParticlePool, x, y, z, spread) effects(write)
+  if p == 0 || !(_particle_vector x y z); return 0; end
+  if spread < 0 || spread > PARTICLE_LIMIT; return 0; end
+  p.launch_x = x
+  p.launch_y = y
+  p.launch_z = z
+  p.spread = spread
+  return 1
+
+fn particles_lifetime (p:ParticlePool, shortest, longest) effects(write)
+  if p == 0 || shortest < 1 || longest < shortest || longest > PARTICLE_MAX_LIFE; return 0; end
+  p.shortest = shortest
+  p.longest = longest
+  return 1
+
+// Constant acceleration and per-tick drag affect every live particle.
+// Negative Y acceleration gives gravity. Drag 1024 stops all motion.
+fn particles_forces (p:ParticlePool, x, y, z, drag) effects(write)
+  if p == 0 || !(_particle_vector x y z) || drag < 0 || drag > 1024; return 0; end
+  p.ax = x
+  p.ay = y
+  p.az = z
+  p.drag = drag
+  return 1
+
+fn particles_floor (p:ParticlePool, y, bounce) effects(write)
+  if p == 0 || y < -PARTICLE_LIMIT || y > PARTICLE_LIMIT; return 0; end
+  if bounce < -1 || bounce > 1024; return 0; end
+  p.floor_y = y*PARTICLE_UNIT
+  p.bounce = bounce
+  return 1
+
+// Stop continuous emission by setting zero. Existing particles live on.
+fn particles_rate (p:ParticlePool, per_second) effects(write)
+  if p == 0 || per_second < 0 || per_second > p.capacity*ENGINE_HZ; return 0; end
+  p.rate = per_second
+  if !per_second; p.carry = 0; end
+  return 1
+
+fn particles_slot (p:ParticlePool, index) effects(read)
+  if p == 0 || index < 0 || index >= p.count; return -1; end
+  return p.order[index]
+
+fn particles_age (p:ParticlePool, slot) effects(read)
+  if p == 0 || slot < 0 || slot >= p.capacity || !p.life[slot]; return -1; end
+  return p.ticks-p.birth[slot]
+
+fn particles_units (position) effects(pure)
+  half = PARTICLE_UNIT/2
+  if position < 0; return (position-half)/PARTICLE_UNIT; end
+  return (position+half)/PARTICLE_UNIT
+
+// Consume four samples per accepted birth, independent of the chosen
+// lifetime range or spread. Dropped births consume no random numbers.
+fn _particle_random (p:ParticlePool, span) effects(write)
+  p.seed = (1664525*p.seed+1013904223) & 0xffffffff
+  return (p.seed*span) >> 32
+
+fn particles_burst (p:ParticlePool, amount) effects(write)
+  if p == 0 || amount < 0 || amount > 2147483647; return -1; end
+  n = min amount (p.capacity-p.count)
+  p.dropped += amount-n
+  p.born += n
+  span = 2*p.spread+1
+  y = p.origin_y
+  if p.bounce >= 0; y = max y p.floor_y; end
+  for i in p.count..(p.count+n)
+    slot = p.order[i]
+    p.birth[slot] = p.ticks
+    p.life[slot] = p.shortest+(_particle_random p (p.longest-p.shortest+1))
+    p.x[slot] = p.origin_x
+    p.y[slot] = y
+    p.z[slot] = p.origin_z
+    p.vx[slot] = (p.launch_x-p.spread+(_particle_random p span))*ENGINE_HZ
+    p.vy[slot] = (p.launch_y-p.spread+(_particle_random p span))*ENGINE_HZ
+    p.vz[slot] = (p.launch_z-p.spread+(_particle_random p span))*ENGINE_HZ
+  end
+  p.count += n
+  return n
+
+fn _particle_move (p:ParticlePool, slot) effects(write)
+  keep = 1024-p.drag
+  vx = (p.vx[slot]+p.ax)*keep/1024
+  vy = (p.vy[slot]+p.ay)*keep/1024
+  vz = (p.vz[slot]+p.az)*keep/1024
+  previous = p.y[slot]
+  y = previous+vy
+  if p.bounce >= 0 && y <= p.floor_y
+    penetration = p.floor_y-y
+    y = p.floor_y
+    if vy < 0
+      if previous > p.floor_y || p.vy[slot] < 0; p.impacts += 1; end
+      vy = -vy*p.bounce/1024
+      // A rebound smaller than next tick's gravity would chatter.
+      if vy <= -p.ay
+        vy = 0
+      elif previous > p.floor_y
+        y += penetration*p.bounce/1024
+      end
+    end
+  end
+  p.vx[slot] = vx
+  p.vy[slot] = vy
+  p.vz[slot] = vz
+  p.x[slot] += vx
+  p.y[slot] = y
+  p.z[slot] += vz
+  return 1
+
+// Advance existing particles before births. A life of N is visible at
+// ages 0 through N-1. Swap each expired slot with the live tail and
+// process its replacement before advancing the traversal.
+fn particles_tick (p:ParticlePool) effects(write)
+  if p == 0; return -1; end
+  p.ticks += 1
+  i = 0
+  while i < p.count
+    slot = p.order[i]
+    if p.ticks-p.birth[slot] >= p.life[slot]
+      p.count -= 1
+      p.life[slot] = 0
+      p.order[i] = p.order[p.count]
+      p.order[p.count] = slot
+    else
+      _particle_move p slot
+      i += 1
+    end
+  end
+  p.carry += p.rate
+  if p.carry >= ENGINE_HZ
+    particles_burst p (p.carry/ENGINE_HZ)
+    p.carry %= ENGINE_HZ
+  end
+  return p.count

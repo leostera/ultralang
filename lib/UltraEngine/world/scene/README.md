@@ -32,6 +32,8 @@ end
 
 `world_parent w id` gives the parent handle or zero for a root. `world_attach w id parent` moves a subtree to the end of the new parent's children. `world_detach w id` makes the subtree a root. Both preserve local coordinates, so the object's world position can change. Reattaching to the same parent preserves order. Invalid handles and cycles return zero without changing the scene.
 
+Use `world_attach_before w id parent next` to choose the insertion position, even within one sibling list. Pass a different child of the target parent as `next`, or zero to move to the end. Pass zero for `parent` to order roots.
+
 `world_despawn w id` removes the entire subtree. Detach children first to keep them. A handle belongs to one world and fits in a positive signed 32-bit picking tag. Use `world_valid w id` on stored selections. Each reused slot advances its generation, and a slot retires before the generation could wrap.
 
 Structural edits rebuild the traversal list once on the next `world_at` or `world_update`. Traversal, invalidation and subtree removal use iterative walks suitable for deep hierarchies.

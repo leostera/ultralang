@@ -1,0 +1,143 @@
+use UltraEngine/render/device/shading/terms
+
+// Compose Cook-Torrance specular, diffuse energy conservation, a sky
+// gradient and a filmic shoulder in linear space. Scalar parameters are
+// shared by all fragments of an instance.
+fn _square (s:Shading, a) effects(alloc)
+  return shade_mul s a a
+
+fn _fresnel (s:Shading, base, cosine, one) effects(alloc)
+  x = shade_sub s one cosine
+  fifth = shade_mul s (_square s (_square s x)) x
+  return shade_add s base (shade_mul s (shade_sub s one base) fifth)
+
+fn _smith (s:Shading, cosine, k, one) effects(alloc)
+  return shade_div s cosine (shade_add s (shade_mul s cosine (shade_sub s one k)) k)
+
+fn _filmic (s:Shading, rgb, zero, one) effects(alloc)
+  x = shade_mul s rgb (shade_symbol s 1 "uEye.w")
+  a = shade_symbol s 1 "2.51"
+  b = shade_symbol s 1 "0.03"
+  c = shade_symbol s 1 "2.43"
+  d = shade_symbol s 1 "0.59"
+  e = shade_symbol s 1 "0.14"
+  top = shade_mul s x (shade_add s (shade_mul s x a) b)
+  bottom = shade_add s (shade_mul s x (shade_add s (shade_mul s x c) d)) e
+  return shade_sqrt s (shade_clamp s (shade_div s top bottom) zero one)
+
+fn _brdf (s:Shading) effects(alloc)
+  zero = shade_symbol s 1 "0.0"
+  one = shade_symbol s 1 "1.0"
+  pi = shade_symbol s 1 "3.14159265"
+  albedo = _square s (shade_mul s (shade_symbol s 3 "tint") (shade_symbol s 3 "texel"))
+  n = shade_unit s (shade_symbol s 3 "normal")
+  l = shade_unit s (shade_symbol s 3 "uSun.xyz")
+  eye = shade_symbol s 3 "uEye.xyz"
+  v = shade_unit s (shade_sub s eye (shade_symbol s 3 "world"))
+  h = shade_unit s (shade_add s v l)
+  metal = shade_symbol s 1 "surface.x"
+  rough = shade_clamp s (shade_symbol s 1 "surface.y") (shade_symbol s 1 "0.08") one
+  emit = shade_symbol s 1 "surface.z"
+  nl = shade_clamp s (shade_dot s n l) zero one
+  nv = shade_clamp s (shade_dot s n v) (shade_symbol s 1 "0.001") one
+  nh = shade_clamp s (shade_dot s n h) zero one
+  vh = shade_clamp s (shade_dot s v h) zero one
+
+  // Trowbridge-Reitz normal distribution with Schlick-GGX masking.
+  a2 = _square s (_square s rough)
+  term = shade_add s one (shade_mul s (_square s nh) (shade_sub s a2 one))
+  dist = shade_div s a2 (shade_mul s pi (_square s term))
+  k = shade_mul s (_square s (shade_add s rough one)) (shade_symbol s 1 "0.125")
+  geom = shade_mul s (_smith s nv k one) (_smith s nl k one)
+  f0 = shade_mix s (shade_symbol s 3 "vec3(0.04)") albedo metal
+  f = _fresnel s f0 vh one
+  denom = shade_add s (shade_mul s (shade_symbol s 1 "4.0") (shade_mul s nl nv)) (shade_symbol s 1 "0.0001")
+  spec = shade_mul s f (shade_div s (shade_mul s dist geom) denom)
+  diffuse = shade_mul s albedo (shade_sub s one metal)
+  lambert = shade_div s (shade_mul s diffuse (shade_sub s one f)) pi
+  light = shade_mul s (shade_symbol s 3 "vec3(1.0,0.84,0.63)") (shade_symbol s 1 "uSun.w")
+  power = shade_mul s nl (shade_symbol s 1 "visibility")
+  direct = shade_mul s light (shade_mul s power (shade_add s lambert spec))
+
+  // The environment is analytic. Rough surfaces receive a broad sky
+  // reflection while smooth metal keeps a narrow horizon highlight.
+  up = shade_symbol s 3 "vec3(0.0,1.0,0.0)"
+  ny = shade_dot s n up
+  ry = shade_sub s (shade_mul s (shade_add s nv nv) ny) (shade_dot s v up)
+  half = shade_symbol s 1 "0.5"
+  low = shade_symbol s 3 "vec3(0.018,0.014,0.011)"
+  high = shade_symbol s 3 "vec3(0.34,0.53,0.75)"
+  sky = shade_mix s low high (shade_mul s half (shade_add s one ny))
+  horizon = shade_div s one (shade_add s one (shade_mul s (_square s ry) (shade_symbol s 1 "50.0")))
+  reflection = shade_mix s low high (shade_clamp s (shade_add s half ry) zero one)
+  strip = shade_mul s (shade_sub s one rough) (shade_mul s horizon (shade_symbol s 3 "vec3(1.15,1.45,1.65)"))
+  observed = _fresnel s f0 nv one
+  fill = shade_mul s (shade_mul s diffuse sky) (shade_symbol s 1 "uRange.z")
+  sheen = shade_mul s (shade_mul s observed (shade_add s reflection strip)) (shade_symbol s 1 "uRange.w")
+  ambient = shade_add s fill sheen
+  result = shade_add s direct (shade_add s ambient (shade_mul s albedo emit))
+  fog = shade_mul s (shade_symbol s 1 "haze") (shade_symbol s 1 "uAir.w")
+  return shade_result s (shade_mix s (_filmic s result zero one) (shade_symbol s 3 "uAir.rgb") fog)
+
+fn _header (out:bytes) effects(alloc)
+  bytes_push out "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+  return 1
+
+// Fixed vertex interface. Each instance supplies the three affine rows,
+// material parameters and its signed world handle.
+fn device_vertex (shadow) -> bytes effects(alloc)
+  out = bytes_new 1200
+  _header out
+  bytes_push out "layout(location=0) in vec3 localPos;\n"
+  bytes_push out "layout(location=4) in vec4 a;\nlayout(location=5) in vec4 b;\nlayout(location=6) in vec4 c;\n"
+  bytes_push out "uniform mat4 uLight;\n"
+  if !shadow
+    bytes_push out "layout(location=1) in vec3 N;\nlayout(location=2) in vec2 UV;\nlayout(location=3) in vec4 color;\n"
+    bytes_push out "layout(location=7) in vec3 params;\nlayout(location=8) in int entity;\nuniform mat4 uView;\n"
+    bytes_push out "out vec3 world,normal,tint,shadowPos;\nout vec2 uv;\nflat out vec3 surface;\nflat out int id;\n"
+  end
+  bytes_push out "void main(){\nvec4 p=vec4(localPos,1.0);\nvec4 q=vec4(dot(a,p),dot(b,p),dot(c,p),1.0);\n"
+  if shadow
+    bytes_push out "gl_Position=uLight*q;\n"
+  else
+    bytes_push out "gl_Position=uView*q;\nworld=q.xyz;\nnormal=vec3(dot(a.xyz,N),dot(b.xyz,N),dot(c.xyz,N));\n"
+    bytes_push out "shadowPos=(uLight*q).xyz*0.5+0.5;\ntint=color.rgb;\nuv=UV;\nsurface=params;\nid=entity;\n"
+  end
+  bytes_push out "}\n"
+  return out
+
+fn device_fragment (shadow) -> bytes effects(alloc)
+  s = shading_create
+  out = s.text
+  _header out
+  if shadow
+    bytes_push out "void main(){}\n"
+    return out
+  end
+  bytes_push out "in vec3 world,normal,tint,shadowPos;\nin vec2 uv;\nflat in vec3 surface;\nflat in int id;\n"
+  bytes_push out "uniform vec4 uEye,uSun,uAir,uRange;\nuniform sampler2D uColor;\nuniform highp sampler2DShadow uShadow;\n"
+  bytes_push out "layout(location=0) out vec4 pixel;\nlayout(location=1) out int pick;\n"
+  bytes_push out "void main(){\npick=id;\nfloat haze=smoothstep(uRange.x,uRange.y,distance(world,uEye.xyz));\nvec3 texel=texture(uColor,uv).rgb;\nfloat visibility=1.0;\n"
+  bytes_push out "if(all(greaterThan(shadowPos,vec3(0)))&&all(lessThan(shadowPos,vec3(1)))){\n"
+  bytes_push out "vec2 dx=vec2(0.5)/vec2(textureSize(uShadow,0));\nvisibility=0.0;\n"
+  for i in 0..4
+    bytes_push out "visibility+=0.25*texture(uShadow,shadowPos+vec3("
+    if !(i&1); bytes_push out "-"; end
+    bytes_push out "dx.x,"
+    if !(i&2); bytes_push out "-"; end
+    bytes_push out "dx.y,-0.00018));\n"
+  end
+  bytes_push out "}\n"
+  if !(_brdf s); return 0; end
+  bytes_push out "}\n"
+  return out
+
+test device_programs
+  lit = device_fragment 0
+  depth = device_fragment 1
+  vertex = device_vertex 0
+  assert_eq (lit.len > 1000) 1
+  assert_eq (depth.len < 128) 1
+  assert_eq (vertex.len > 400) 1
+  assert_eq (lit[0]) 35
+end

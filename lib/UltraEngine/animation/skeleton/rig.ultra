@@ -1,0 +1,124 @@
+use UltraEngine/world/space/pose
+
+// Joint indices are stable and parent-first. A negative-one parent starts
+// a root. Local translations use model units, rotations use turns / 4096.
+const SKELETON_LIMIT = 256
+const SKELETON_DEPTH = 64
+const SKELETON_TRANSLATION = 1048576
+
+struct SkeletonJoint
+  parent: i64
+  depth: i64
+  rest: ptr i64
+  local: ptr i64
+  bind: Pose
+  pose: Pose
+end
+
+struct Skeleton
+  capacity: i64
+  count: i64
+  sealed: i64
+  joints: vec
+end
+
+fn skeleton_create (capacity) -> Skeleton effects(alloc)
+  if capacity < 1 || capacity > SKELETON_LIMIT; return 0; end
+  rig = alloc Skeleton
+  rig.capacity = capacity
+  rig.count = 0
+  rig.sealed = 0
+  rig.joints = vec_new capacity
+  return rig
+
+fn skeleton_bone (rig:Skeleton, index) -> SkeletonJoint effects(read)
+  if rig == 0 || index < 0 || index >= rig.count; return 0; end
+  joint:SkeletonJoint = vec_get rig.joints index
+  return joint
+
+fn skeleton_pose (rig:Skeleton, index) -> Pose effects(read)
+  joint = skeleton_bone rig index
+  if joint == 0; return 0; end
+  return joint.pose
+
+fn skeleton_translation_valid (x, y, z) effects(pure)
+  if x < -SKELETON_TRANSLATION || x > SKELETON_TRANSLATION; return 0; end
+  if y < -SKELETON_TRANSLATION || y > SKELETON_TRANSLATION; return 0; end
+  return z >= -SKELETON_TRANSLATION && z <= SKELETON_TRANSLATION
+
+// Compose from local channels each time, so scrubbing never depends on
+// the previous sample. Rest and current poses have separate storage.
+fn _joint_compose (rig:Skeleton, joint:SkeletonJoint, bind) effects(write)
+  p = joint.pose
+  values = joint.local
+  if bind
+    p = joint.bind
+    values = joint.rest
+  end
+  if joint.parent < 0
+    return pose_set p values[0] values[1] values[2] values[3] values[4] values[5]
+  end
+  parent = skeleton_bone rig joint.parent
+  origin = if bind then parent.bind else parent.pose end
+  return pose_child origin p values[0] values[1] values[2] values[3] values[4] values[5]
+
+fn _joint_channels (dst:ptr i64, x, y, z, yaw, pitch, roll) effects(write)
+  dst[0] = x
+  dst[1] = y
+  dst[2] = z
+  dst[3] = yaw
+  dst[4] = pitch
+  dst[5] = roll
+  return 1
+
+// A clip or skin fixes the topology. Reject cycles, missing parents and
+// excessive depth before allocating a pair of poses for the new joint.
+fn skeleton_joint (rig:Skeleton, parent, x, y, z, yaw, pitch, roll) effects(alloc)
+  if rig == 0 || rig.sealed || rig.count >= rig.capacity; return -1; end
+  if parent < -1 || parent >= rig.count; return -1; end
+  if !(skeleton_translation_valid x y z); return -1; end
+  depth = 1
+  if parent >= 0
+    ancestor = skeleton_bone rig parent
+    depth += ancestor.depth
+    if depth > SKELETON_DEPTH; return -1; end
+  end
+  joint = alloc SkeletonJoint
+  joint.parent = parent
+  joint.depth = depth
+  joint.rest = ptr_cast(i64, buf_alloc 48)
+  joint.local = ptr_cast(i64, buf_alloc 48)
+  joint.bind = pose_create
+  joint.pose = pose_create
+  _joint_channels joint.rest x y z yaw pitch roll
+  _joint_channels joint.local x y z yaw pitch roll
+  _joint_compose rig joint 1
+  _joint_compose rig joint 0
+  index = rig.count
+  vec_push rig.joints joint
+  rig.count += 1
+  return index
+
+// Batch procedural edits to local transforms, then call skeleton_update.
+fn skeleton_local (rig:Skeleton, index, x, y, z, yaw, pitch, roll) effects(write)
+  joint = skeleton_bone rig index
+  if joint == 0 || !(skeleton_translation_valid x y z); return 0; end
+  return _joint_channels joint.local x y z yaw pitch roll
+
+fn skeleton_update (rig:Skeleton) effects(write)
+  if rig == 0 || !rig.count; return 0; end
+  for i in 0..rig.count
+    joint = skeleton_bone rig i
+    _joint_compose rig joint 0
+  end
+  return 1
+
+fn skeleton_rest (rig:Skeleton) effects(write)
+  if rig == 0; return 0; end
+  for i in 0..rig.count
+    joint = skeleton_bone rig i
+    for k in 0..6
+      joint.local[k] = joint.rest[k]
+    end
+  end
+  return skeleton_update rig

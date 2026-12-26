@@ -2,6 +2,22 @@
 
 Build a fixed-step game or sample a short film at a specific frame. The library is written in Ultra. Each example owns the simulation, artwork and framebuffer. The browser sends controls, requests frames and presents pixels.
 
+## Edit and render an instrument
+
+[Build the Observatory editor](../../bench/engine/foundry/README.md) to inspect an animated scene in a browser. Orbit, click an object, move it, save the local pose and reopen it. The same Ultra scene drives a frame-indexed film capture. See [RFD 0042](../../docs/rfds/RFD0042-retained-scenes.md) for the device boundary and remaining work.
+
+| Goal | Start here |
+| --- | --- |
+| Reuse geometry and draw many instances | [Device meshes, materials and shadows](render/device/) |
+| Build cylinders and tori | [Surface generation](render/mesh/#turn-a-profile-around-the-y-axis) |
+| Instance a saved subtree | [Prefabs](world/prefab/) |
+| Reverse edits and restore a pose | [Editor commands](runtime/editor/) |
+| Blend two clips and deform an actor | [Skeleton](animation/skeleton/) and [mesh skinning](runtime/play/skin/) |
+| Solve a large set of moving spheres | [Indexed physics](physics/#accelerate-larger-scenes) |
+| Route through a changing level | [Grid navigation](navigation/) |
+| Emit a timed burst of sparks | [Particle pools](effects/) |
+| Mix a sound at a moving position | [Spatial audio](audio/) |
+
 ## Where to start
 
 | Goal | Import | Read a working example |
@@ -76,7 +92,7 @@ Start with [a pickable indexed box](render/pipeline/). The [camera-cut test](run
 
 For a game, advance the solver only on fixed ticks. For a film, sample the desired frame with `sequence_seek`. Call `sequence_view` to begin the selected camera and `render_world` to submit the scene. Use separate entities for bodies and animated attachments so two systems never overwrite the same translation. Seeking a camera does not rewind the simulation.
 
-The [capability map](../../docs/rfds/RFD0041-ultra-engine-runtime.md) describes current limits and the [scene benchmark](../../bench/engine/) compares both software paths with the GPU stream.
+The [initial capability map](../../docs/rfds/RFD0041-ultra-engine-runtime.md) describes current limits and the [scene benchmark](../../bench/engine/) compares both software paths with the GPU stream.
 
 ## Check a change
 

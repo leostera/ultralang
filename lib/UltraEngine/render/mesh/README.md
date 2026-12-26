@@ -31,3 +31,12 @@ fn mesh_demo (view:Scene3D) effects(read,write,alloc,trap)
 `mesh_draw view pose model scratch` returns the submitted face count, zero for an empty or rejected object, or −1 if the scratch capacity is too small. It restores the scene tag. It uses the same clipper, depth and picking buffers as `scene_tri`.
 
 Each draw resets `scratch.culled` (whole-object rejection), `transformed` (shared vertices), `submitted` (source faces) and `triangles` (raster submissions after clipping, including occluded triangles). Neither visibility nor drawing allocates memory.
+
+## Turn a profile around the Y axis
+
+Import `UltraEngine/render/mesh/revolve` for [torus and cylinder generation](revolve/lib.ultra). Both calls append to an existing mesh and return 1 on success. They leave prior geometry and bounds intact on rejection.
+
+- `mesh_torus m x y z radius tube segments sides rgb tag` uses `segments * sides` vertices and twice as many faces. It joins both seams. The major radius must exceed the tube radius.
+- `mesh_cylinder m x y z radius half_height segments rgb tag` reserves `4 * segments + 2` vertices and `4 * segments` faces. Its cap rings are separate from its smooth side.
+
+Positions are integer world units. A small radius with too many segments can collapse two vertices or turn a face inward. Both cases reject the build. Increase the modeling scale or reduce the subdivision count.

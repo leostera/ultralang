@@ -1,0 +1,134 @@
+use UltraEngine/runtime/play/skin/palette
+use UltraEngine/render/mesh/data
+
+const SKIN_INFLUENCES = 4
+const SKIN_MAX_WEIGHT = 1024
+
+struct Skin
+  palette: SkinPalette
+  mesh: Mesh
+  staging: Mesh
+  rest: ptr i64
+  indices: ptr u16
+  weights: ptr u16
+end
+
+fn _skin_source_valid (m:Mesh) effects(read)
+  if m == 0 || m.vertices < 3 || m.faces < 1; return 0; end
+  if m.vertices > m.vertex_capacity || m.vertices > MESH_VERTEX_LIMIT; return 0; end
+  if m.faces > m.face_capacity || m.faces > MESH_FACE_LIMIT; return 0; end
+  for i in 0..(3*m.vertices)
+    x = m.xyz[i]
+    if x < -MESH_COORD_LIMIT || x > MESH_COORD_LIMIT; return 0; end
+  end
+  for i in 0..m.faces
+    k = i*3
+    if !(mesh_triangle_valid m m.indices[k] m.indices[k+1] m.indices[k+2]); return 0; end
+    if !(mesh_material_valid m.colors[i] m.tags[i]); return 0; end
+  end
+  return 1
+
+// Snapshot both geometry and materials. The output Mesh handle stays
+// stable across updates, so it can remain bound to a renderer.
+fn skin_create (rig:Skeleton, source:Mesh) -> Skin effects(alloc)
+  if !(_skin_source_valid source); return 0; end
+  palette = skin_palette rig
+  if palette == 0; return 0; end
+  skin = alloc Skin
+  skin.palette = palette
+  n = source.vertices
+  skin.mesh = mesh_create n source.faces
+  skin.staging = mesh_create n 1
+  skin.rest = ptr_cast(i64, buf_alloc (24*n))
+  skin.indices = ptr_cast(u16, buf_alloc (2*SKIN_INFLUENCES*n))
+  skin.weights = ptr_cast(u16, buf_alloc (2*SKIN_INFLUENCES*n))
+  for i in 0..(SKIN_INFLUENCES*n)
+    skin.weights[i] = 0
+  end
+  for i in 0..n
+    k = 3*i
+    for j in 0..3
+      skin.rest[k+j] = source.xyz[k+j]
+    end
+    mesh_vertex skin.mesh source.xyz[k] source.xyz[k+1] source.xyz[k+2]
+  end
+  for i in 0..source.faces
+    k = 3*i
+    mesh_face skin.mesh source.indices[k] source.indices[k+1] source.indices[k+2] source.colors[i] source.tags[i]
+  end
+  return skin
+
+// Replace an existing influence or use a free slot. Zero removes it.
+// All positive weights are relative. A vertex with no weights stays put.
+fn skin_weight (s:Skin, vertex, joint, weight) effects(write)
+  if s == 0 || vertex < 0 || vertex >= s.mesh.vertices; return 0; end
+  if joint < 0 || joint >= s.palette.rig.count; return 0; end
+  if weight < 0 || weight > SKIN_MAX_WEIGHT; return 0; end
+  start = vertex*SKIN_INFLUENCES
+  empty = -1
+  for i in start..(start+SKIN_INFLUENCES)
+    if !s.weights[i]
+      if empty < 0; empty = i; end
+    elif s.indices[i] == joint
+      s.weights[i] = weight
+      return 1
+    end
+  end
+  if empty < 0 || !weight; return 0; end
+  s.indices[empty] = joint
+  s.weights[empty] = weight
+  return 1
+
+fn _skin_vertex (s:Skin, vertex) effects(write,trap)
+  at = 3*vertex
+  x = s.rest[at]
+  y = s.rest[at+1]
+  z = s.rest[at+2]
+  total = 0
+  tx = 0
+  ty = 0
+  tz = 0
+  start = vertex*SKIN_INFLUENCES
+  m = s.palette.matrix
+  for i in start..(start+SKIN_INFLUENCES)
+    weight = s.weights[i]
+    if !weight; continue; end
+    j = 12*s.indices[i]
+    tx += weight*(m[j]*x+m[j+1]*y+m[j+2]*z+m[j+3])
+    ty += weight*(m[j+4]*x+m[j+5]*y+m[j+6]*z+m[j+7])
+    tz += weight*(m[j+8]*x+m[j+9]*y+m[j+10]*z+m[j+11])
+    total += weight
+  end
+  if total
+    scale = total*SKIN_ONE
+    x = skin_round tx scale
+    y = skin_round ty scale
+    z = skin_round tz scale
+  end
+  return mesh_vertex s.staging x y z
+
+// Publish positions and recomputed bounds together. If any vertex is out
+// of range or a triangle collapses, retain the entire previous mesh.
+fn skin_update (s:Skin) effects(write,trap)
+  if s == 0 || !(skin_matrices s.palette); return 0; end
+  out = s.mesh
+  stage = s.staging
+  mesh_clear stage
+  for i in 0..out.vertices
+    if (_skin_vertex s i) < 0; return 0; end
+  end
+  a = out.indices
+  for i in 0..out.faces
+    k = i*3
+    if !(mesh_triangle_valid stage a[k] a[k+1] a[k+2]); return 0; end
+  end
+  old = out.xyz
+  out.xyz = stage.xyz
+  stage.xyz = old
+  out.min_x = stage.min_x
+  out.min_y = stage.min_y
+  out.min_z = stage.min_z
+  out.max_x = stage.max_x
+  out.max_y = stage.max_y
+  out.max_z = stage.max_z
+  return 1

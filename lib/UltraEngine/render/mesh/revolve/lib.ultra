@@ -1,0 +1,245 @@
+use UltraEngine/render/mesh/data
+
+// An angle is a ratio of integers rather than a rounded tick on the
+// animation clock. Fold to the first quadrant and evaluate sine through
+// degree 15. Quantize only the final position to keep large rings smooth.
+fn _ring_sine (phase, steps) -> f64 effects(pure)
+  if phase >= 4*steps; phase -= 4*steps; end
+  negative = phase >= 2*steps
+  if negative; phase -= 2*steps; end
+  if phase > steps; phase = 2*steps-phase; end
+  angle = 1.5707963267948966*(f64_from_i64 phase)/(f64_from_i64 steps)
+  x = angle*angle
+  p = -7.647163731819816e-13
+  p = 1.6059043836821613e-10 + x*p
+  p = -2.505210838544172e-8 + x*p
+  p = 2.7557319223985893e-6 + x*p
+  p = -0.0001984126984126984 + x*p
+  p = 0.008333333333333333 + x*p
+  p = -0.16666666666666666 + x*p
+  value = angle*(1.0+x*p)
+  return if negative then -value else value end
+
+fn _ring_round (value:f64) effects(pure)
+  return i64_from_f64 (if value < 0.0 then value-0.5 else value+0.5 end)
+
+fn _ring (m:Mesh, x, y, z, radius:f64, segments) effects(write)
+  for i in 0..segments
+    dx = _ring_round (radius*(_ring_sine (4*i+segments) segments))
+    dz = _ring_round (radius*(_ring_sine (4*i) segments))
+    if (mesh_vertex m (x+dx) y (z+dz)) < 0; return 0; end
+  end
+  return 1
+
+// A small rounded ring can fold over without collapsing an edge. Reject
+// any triangle whose normal turns away from its analytic patch normal.
+fn _ring_faces_out (m:Mesh, face, nx:f64, ny:f64, nz:f64) effects(read)
+  a = 3*m.indices[3*face]
+  b = 3*m.indices[3*face+1]
+  c = 3*m.indices[3*face+2]
+  p = m.xyz
+  ux = p[b]-p[a]
+  uy = p[b+1]-p[a+1]
+  uz = p[b+2]-p[a+2]
+  vx = p[c]-p[a]
+  vy = p[c+1]-p[a+1]
+  vz = p[c+2]-p[a+2]
+  dx = f64_from_i64 (uy*vz-uz*vy)
+  dy = f64_from_i64 (uz*vx-ux*vz)
+  dz = f64_from_i64 (ux*vy-uy*vx)
+  return dx*nx+dy*ny+dz*nz > 0.0
+
+// Adjacent strips share every vertex. The next row and then increasing
+// azimuth define outward winding. Wrap indices to close the last seam.
+fn _ring_strip (m:Mesh, first, next, segments, row, sides, rgb, tag) effects(write)
+  radial = 1.0
+  ny = 0.0
+  if sides
+    radial = _ring_sine (4*row+2+sides) sides
+    ny = _ring_sine (4*row+2) sides
+  end
+  for i in 0..segments
+    j = if i+1 == segments then 0 else i+1 end
+    if !(mesh_face m (first+i) (next+i) (first+j) rgb tag); return 0; end
+    if !(mesh_face m (first+j) (next+i) (next+j) rgb tag); return 0; end
+    nx = radial*(_ring_sine (4*i+2+segments) segments)
+    nz = radial*(_ring_sine (4*i+2) segments)
+    if !(_ring_faces_out m (m.faces-2) nx ny nz); return 0; end
+    if !(_ring_faces_out m (m.faces-1) nx ny nz); return 0; end
+  end
+  return 1
+
+// A hard cap needs a second copy of its perimeter. The side vertices
+// then accumulate only radial normals and the cap stays perfectly flat.
+fn _ring_cap (m:Mesh, first, x, y, z, top, segments, rgb, tag) effects(write)
+  center = mesh_vertex m x y z
+  edge = center+1
+  for i in 0..segments
+    k = 3*(first+i)
+    mesh_vertex m m.xyz[k] y m.xyz[k+2]
+  end
+  for i in 0..segments
+    a = edge+i
+    b = if i+1 == segments then edge else a+1 end
+    if top
+      if !(mesh_face m center b a rgb tag); return 0; end
+    elif !(mesh_face m center a b rgb tag)
+      return 0
+    end
+  end
+  return 1
+
+fn _ring_surface (m:Mesh, x, y, z, radius, tube, half, segments, sides, rgb, tag) effects(write)
+  start = m.vertices
+  r = f64_from_i64 radius
+  if !tube
+    if !(_ring m x (y-half) z r segments); return 0; end
+    if !(_ring m x (y+half) z r segments); return 0; end
+    if !(_ring_strip m start (start+segments) segments 0 0 rgb tag); return 0; end
+    if !(_ring_cap m start x (y-half) z 0 segments rgb tag); return 0; end
+    return _ring_cap m (start+segments) x (y+half) z 1 segments rgb tag
+  end
+  width = f64_from_i64 tube
+  for row in 0..sides
+    span = r+width*(_ring_sine (4*row+sides) sides)
+    dy = _ring_round (width*(_ring_sine (4*row) sides))
+    current = m.vertices
+    if !(_ring m x (y+dy) z span segments); return 0; end
+    if row && !(_ring_strip m (current-segments) current segments (row-1) sides rgb tag); return 0; end
+  end
+  return _ring_strip m (m.vertices-segments) start segments (sides-1) sides rgb tag
+
+fn _ring_build (m:Mesh, x, y, z, radius, tube, half, segments, sides, rgb, tag) effects(write)
+  if m == 0 || !(mesh_material_valid rgb tag); return 0; end
+  if segments < 3 || segments > 4096; return 0; end
+  if radius < 1 || radius > MESH_COORD_LIMIT || half < 1 || half > MESH_COORD_LIMIT; return 0; end
+  span = radius+tube
+  if x < span-MESH_COORD_LIMIT || x > MESH_COORD_LIMIT-span; return 0; end
+  if z < span-MESH_COORD_LIMIT || z > MESH_COORD_LIMIT-span; return 0; end
+  if y < half-MESH_COORD_LIMIT || y > MESH_COORD_LIMIT-half; return 0; end
+  v = m.vertices
+  f = m.faces
+  nv = if tube then segments*sides else 4*segments+2 end
+  nf = if tube then 2*nv else 4*segments end
+  if v+nv > m.vertex_capacity || f+nf > m.face_capacity; return 0; end
+  // Even within capacity, integer rounding can collapse a small facet.
+  // Only append to unused slots until all faces have passed validation.
+  xmin = m.min_x
+  ymin = m.min_y
+  zmin = m.min_z
+  xmax = m.max_x
+  ymax = m.max_y
+  zmax = m.max_z
+  if _ring_surface m x y z radius tube half segments sides rgb tag; return 1; end
+  m.vertices = v
+  m.faces = f
+  m.min_x = xmin
+  m.min_y = ymin
+  m.min_z = zmin
+  m.max_x = xmax
+  m.max_y = ymax
+  m.max_z = zmax
+  return 0
+
+// Revolve around Y. The major radius reaches the center of the tube.
+// Reserve segments*sides vertices and twice that many triangles.
+fn mesh_torus (m:Mesh, x, y, z, radius, tube, segments, sides, rgb, tag) effects(write)
+  if sides < 3 || sides > 4096 || tube < 1 || tube >= radius; return 0; end
+  return _ring_build m x y z radius tube tube segments sides rgb tag
+
+// The cylinder extends half_height above and below Y. Reserve
+// 4*segments+2 vertices and 4*segments triangles including the caps.
+fn mesh_cylinder (m:Mesh, x, y, z, radius, half_height, segments, rgb, tag) effects(write)
+  return _ring_build m x y z radius 0 half_height segments 0 rgb tag
+
+test revolve_torus_both_seams_and_winding
+  m = mesh_create 63 126
+  assert_eq (mesh_torus m 17 (-92) 36 100 23 9 7 0xccaaff 8) 1
+  assert_eq m.vertices 63
+  assert_eq m.faces 126
+  assert_eq m.max_x 140
+  for row in 0..7
+    nxz = _ring_sine (4*row+2+7) 7
+    ny = _ring_sine (4*row+2) 7
+    for i in 0..9
+      nx = nxz*(_ring_sine (4*i+2+9) 9)
+      nz = nxz*(_ring_sine (4*i+2) 9)
+      face = 2*(9*row+i)
+      assert (_ring_faces_out m face nx ny nz)
+      assert (_ring_faces_out m (face+1) nx ny nz)
+      assert_eq m.tags[face] 8
+      assert_eq m.colors[face+1] 0xccaaff
+    end
+  end
+  // Every directed edge, including both wrapped seams, has a twin.
+  for i in 0..378
+    next = if i%3 == 2 then i-2 else i+1 end
+    a = m.indices[i]
+    b = m.indices[next]
+    matches = 0
+    for j in 0..378
+      k = if j%3 == 2 then j-2 else j+1 end
+      if m.indices[j] == b && m.indices[k] == a; matches += 1; end
+    end
+    assert_eq matches 1
+  end
+end
+
+test revolve_cylinder_flat_caps_and_shared_sides
+  m = mesh_create 34 32
+  assert_eq (mesh_cylinder m 7 (-8) 2 17 5 8 0x4477ff 71) 1
+  assert_eq m.vertices 34
+  assert_eq m.faces 32
+  assert_eq m.min_x (-10)
+  assert_eq m.max_x 24
+  assert_eq m.min_y (-13)
+  assert_eq m.max_y (-3)
+  assert_eq m.min_z (-15)
+  assert_eq m.max_z 19
+  for i in 0..8
+    nx = _ring_sine (4*i+2+8) 8
+    nz = _ring_sine (4*i+2) 8
+    assert (_ring_faces_out m (2*i) nx 0.0 nz)
+    assert (_ring_faces_out m (2*i+1) nx 0.0 nz)
+    assert (_ring_faces_out m (16+i) 0.0 (-1.0) 0.0)
+    assert (_ring_faces_out m (24+i) 0.0 1.0 0.0)
+    for j in 0..3
+      assert_eq m.xyz[3*i+j] m.xyz[3*(17+i)+j]
+      assert_eq m.xyz[3*(8+i)+j] m.xyz[3*(26+i)+j]
+    end
+  end
+  for i in 0..48
+    assert (m.indices[i] < 16)
+    assert (m.indices[48+i] >= 16)
+  end
+end
+
+test revolve_budget_and_rounding_are_atomic
+  m = mesh_create 256 416
+  assert_eq (mesh_cylinder m 0 0 0 12 18 8 0xf5ae30 4) 1
+  assert_eq (mesh_torus m 200 210 220 12 1 8 24 0x774466 7) 0
+  // Nonzero triangle area alone missed a folded inside face here.
+  assert_eq (mesh_torus m 200 210 220 7 1 3 6 1 0) 0
+  assert_eq (mesh_cylinder m 120 210 150 1 7 32 0x224688 9) 0
+  assert_eq m.vertices 34
+  assert_eq m.faces 32
+  assert_eq m.max_x 12
+  assert_eq m.min_y (-18)
+  assert_eq m.max_z 12
+  assert_eq m.tags[31] 4
+  assert_eq (mesh_torus m 0 0 0 24 24 8 8 0 0) 0
+  assert_eq (mesh_torus m 0 0 0 24 6 2 8 0 0) 0
+  assert_eq (mesh_torus m 0 0 0 24 6 4096 4096 0 0) 0
+  assert_eq (mesh_cylinder m MESH_COORD_LIMIT 0 0 3 3 5 0 0) 0
+  assert_eq (mesh_cylinder m 0 0 0 3 3 5 0x1000000 0) 0
+  assert_eq (mesh_torus m 0 0 0 84 24 16 12 0xddaabb 9) 1
+  assert_eq m.vertices 226
+  assert_eq m.faces 416
+  for i in 96..(3*416)
+    assert (m.indices[i] >= 34 && m.indices[i] < 226)
+  end
+  assert_eq m.min_x (-108)
+  assert_eq m.max_y 24
+  assert_eq (mesh_cylinder m 0 0 0 3 3 5 0 0) 0
+  assert_eq m.faces 416
+end

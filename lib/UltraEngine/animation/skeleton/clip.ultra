@@ -1,0 +1,115 @@
+use UltraEngine/animation/skeleton/rig
+use UltraEngine/animation/tracks/scalar
+
+struct JointMotion
+  duration: i64
+  x: Track
+  y: Track
+  z: Track
+  yaw: Track
+  pitch: Track
+  roll: Track
+end
+
+struct SkeletonClip
+  rig: Skeleton
+  duration: i64
+  motions: vec
+  scratch: ptr i64
+end
+
+// A sparse clip stores only authored tracks. Unanimated channels come
+// from the local rest pose, never from a previous playback position.
+fn skeleton_clip (rig:Skeleton, duration) -> SkeletonClip effects(alloc)
+  if rig == 0 || !rig.count || duration < 1; return 0; end
+  clip = alloc SkeletonClip
+  clip.rig = rig
+  clip.duration = duration
+  clip.scratch = ptr_cast(i64, buf_alloc 48)
+  clip.motions = vec_new rig.count
+  for i in 0..rig.count
+    vec_push clip.motions 0
+  end
+  rig.sealed = 1
+  return clip
+
+fn skeleton_track (clip:SkeletonClip, index, capacity) -> JointMotion effects(alloc)
+  if clip == 0 || index < 0 || index >= clip.rig.count; return 0; end
+  slots:vec = clip.motions
+  if slots[index] || capacity < 1 || capacity > 65536; return 0; end
+  m = alloc JointMotion
+  m.duration = clip.duration
+  m.x = track_create capacity
+  m.y = track_create capacity
+  m.z = track_create capacity
+  m.yaw = track_create capacity
+  m.pitch = track_create capacity
+  m.roll = track_create capacity
+  slots[index] = m
+  return m
+
+// Keys specify absolute local transforms. Keep the six channels in sync
+// by validating timing, capacity and curve with the first channel.
+fn skeleton_key (m:JointMotion, frame, x, y, z, yaw, pitch, roll, curve) effects(write)
+  if m == 0 || frame > m.duration || !(skeleton_translation_valid x y z); return 0; end
+  if !(track_key m.x frame x curve); return 0; end
+  track_key m.y frame y curve
+  track_key m.z frame z curve
+  track_key m.yaw frame yaw curve
+  track_key m.pitch frame pitch curve
+  track_key m.roll frame roll curve
+  return 1
+
+fn _joint_sample (m:JointMotion, frame, rest:ptr i64, out:ptr i64) effects(write,trap)
+  if m == 0 || !m.x.count
+    for i in 0..6
+      out[i] = rest[i]
+    end
+    return 1
+  end
+  out[0] = track_sample m.x frame
+  out[1] = track_sample m.y frame
+  out[2] = track_sample m.z frame
+  out[3] = track_sample m.yaw frame
+  out[4] = track_sample m.pitch frame
+  out[5] = track_sample m.roll frame
+  return 1
+
+fn skeleton_sample (clip:SkeletonClip, frame) effects(write,trap)
+  if clip == 0; return 0; end
+  rig = clip.rig
+  for i in 0..rig.count
+    joint = skeleton_bone rig i
+    m:JointMotion = vec_get clip.motions i
+    _joint_sample m frame joint.rest joint.local
+  end
+  return skeleton_update rig
+
+// Clips retain any authored revolutions. Only the crossfade between
+// sampled rotations takes the shorter arc on each local axis.
+fn _joint_mix (a, b, weight, angle) effects(pure)
+  if angle
+    start = a & 4095
+    delta = (b-a) & 4095
+    if delta > 2048 || (delta == 2048 && b < a); delta -= 4096; end
+    return (start+((delta*weight+512) >> 10)) & 4095
+  end
+  return (a*(1024-weight)+b*weight+512) >> 10
+
+fn skeleton_blend (a:SkeletonClip, frame_a, b:SkeletonClip, frame_b, weight) effects(write,trap)
+  if a == 0 || b == 0 || a.rig != b.rig; return 0; end
+  if weight < 0 || weight > 1024; return 0; end
+  if !weight; return skeleton_sample a frame_a; end
+  if weight == 1024; return skeleton_sample b frame_b; end
+  rig = a.rig
+  for i in 0..rig.count
+    joint = skeleton_bone rig i
+    first:JointMotion = vec_get a.motions i
+    second:JointMotion = vec_get b.motions i
+    _joint_sample first frame_a joint.rest joint.local
+    _joint_sample second frame_b joint.rest b.scratch
+    for k in 0..6
+      joint.local[k] = _joint_mix joint.local[k] b.scratch[k] weight (k >= 3)
+    end
+  end
+  return skeleton_update rig
