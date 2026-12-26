@@ -21,12 +21,22 @@ This embeds both Metal kernels inside the binary, launches `nbody_tile_force` on
 
 ## Emit and Run on WebGPU (WGSL)
 
+The browser runner reads the checked-in `nbody.wgsl`. From the repository root,
+emit to a fresh file and compare it to the shader the runner uses. Both
+`ultra` and `ultrac` support this command.
+
 ```sh
-ultrac build --target wgsl --lib-dir lib examples/gpu_nbody/main.ultra -o examples/gpu_nbody/nbody.wgsl
-deno run --unstable-webgpu --allow-read examples/gpu_nbody/web/run.js
+out=$(mktemp -d)
+ultra build --target wgsl --lib-dir lib examples/gpu_nbody/main.ultra -o "$out/nbody.wgsl"
+cmp "$out/nbody.wgsl" examples/gpu_nbody/nbody.wgsl
 ```
 
-Or open `examples/gpu_nbody/web/index.html` over a local HTTP server in a WebGPU-enabled browser.
+Run the WebGPU example with Deno or open `examples/gpu_nbody/web/index.html`
+over a local HTTP server in a WebGPU-enabled browser.
+
+```sh
+deno run --unstable-webgpu --allow-read examples/gpu_nbody/web/run.js
+```
 
 ## Emit Verified CUDA PTX & Standalone Metal MSL
 

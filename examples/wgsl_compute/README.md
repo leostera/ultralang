@@ -12,12 +12,15 @@ Single-source UltraLang GPU compute kernel (`vec_fma_f32`) compiled directly to 
 
 ### 1. Emit WGSL via `ultrac` or `ultra`
 
-```sh
-ultrac build --target wgsl --lib-dir lib examples/wgsl_compute/main.ultra \
-  -o examples/wgsl_compute/vec_fma.wgsl
-```
+The browser runner reads the checked-in `vec_fma.wgsl`. From the repository root,
+emit to a fresh file and compare it to the shader the runner uses. Both
+`ultra` and `ultrac` support this command.
 
-(You can also run `ultra build --target wgsl --lib-dir lib examples/wgsl_compute/main.ultra -o examples/wgsl_compute/vec_fma.wgsl`.)
+```sh
+out=$(mktemp -d)
+ultra build --target wgsl --lib-dir lib examples/wgsl_compute/main.ultra -o "$out/vec_fma.wgsl"
+cmp "$out/vec_fma.wgsl" examples/wgsl_compute/vec_fma.wgsl
+```
 
 ### 2. Run the native host binary
 

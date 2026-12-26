@@ -166,7 +166,11 @@ build_one_example() {
     local board="${spec%%:*}"
     local fmt="${spec##*:}"
     local out_img="$out_dir/${name}.${fmt}"
-    if ! "$ULTRAC_BIN" build --native --board "$board" --format "$fmt" --lib-dir "$lib_path" "$main_file" -o "$out_img" >"$log" 2>&1 || [[ ! -s "$out_img" ]]; then
+    # The bare-metal emitter also accepts declarations the model checker rejects.
+    # Exercise both paths so every firmware example works with `ultra check`.
+    if ! "$ULTRAC_BIN" check "$main_file" --lib-dir "$lib_path" >"$log" 2>&1 ||
+       ! "$ULTRAC_BIN" build --native --board "$board" --format "$fmt" --lib-dir "$lib_path" "$main_file" -o "$out_img" >>"$log" 2>&1 ||
+       [[ ! -s "$out_img" ]]; then
       rc=1
     fi
     echo "$rc" >"$status_file"
@@ -377,8 +381,22 @@ EOF
     exit 1
   fi
 
+  # Case 5: a valid board build alone must not mask invalid model syntax.
+  mkdir -p "$st_dir/bad_reg/examples/mcu_timer"
+  cat >"$st_dir/bad_reg/examples/mcu_timer/main.ultra" <<'EOF'
+// --board mps2-an385
+reg ticks 0
+fn main () effects(state)
+  return reg_get ticks
+EOF
+  if run_guard_on_root "$st_dir/bad_reg" "$lib_abs" >/dev/null 2>&1; then
+    echo "check-examples-build self-test FAIL: invalid register unexpectedly passed" >&2
+    rm -rf "$st_dir"
+    exit 1
+  fi
+
   rm -rf "$st_dir"
-  echo "check-examples-build self-test PASS (4/4 cases verified)"
+  echo "check-examples-build self-test PASS (5/5 cases verified)"
 }
 
 if [[ "$SELF_TEST" -ne 0 ]]; then
