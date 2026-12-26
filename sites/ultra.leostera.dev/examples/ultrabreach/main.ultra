@@ -1,0 +1,595 @@
+// UltraBreach · break three reactor shields and keep the ball in play.
+// Fixed 60 Hz simulation. CPU renderer, no imported assets or services.
+const W = 640
+const H = 360
+const COLS = 12
+const ROWS = 8
+const CELLS = 96
+
+struct Game
+  pixels: ptr u32
+  sky: ptr u32
+  mode: i64
+  ticks: i64
+  age: i64
+  keys: i64
+  held: i64
+  last_keys: i64
+  material: ptr i32
+  pulse: ptr i32
+  burst: ptr i32
+  trail: ptr i32
+  paddle: i64
+  lives: i64
+  score: i64
+  stage: i64
+  remaining: i64
+  bx: i64
+  by: i64
+  vx: i64
+  vy: i64
+end
+
+reg session 0..2147483647 0
+
+fn web_width () effects(pure)
+  return W
+
+fn web_height () effects(pure)
+  return H
+
+fn _bound (x, lo, hi) effects(pure)
+  return min hi (max lo x)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  return if (phase & 2048) == 0 then y else -y end
+
+fn _scatter (key) effects(pure)
+  k = (key * 179424673 + 34877) & 0x7fffffff
+  return (k ^ (k >> 13) ^ (k >> 21)) & 65535
+
+// Palette literals are 0xRRGGBB, framebuffer bytes are R, G, B, A.
+fn _ink (c) effects(pure)
+  return 0xff000000 | ((c & 255) << 16) | (c & 65280) | (c >> 16)
+
+fn _mix (a, b, amount) effects(pure)
+  k = _bound amount 0 256
+  red = ((a >> 16) * (256 - k) + (b >> 16) * k) >> 8
+  green = ((a & 65280) * (256 - k) + (b & 65280) * k) >> 8
+  blue = ((a & 255) * (256 - k) + (b & 255) * k) >> 8
+  return (red << 16) | (green & 65280) | blue
+
+fn _span (p:ptr u32, x, right, y, rgb) effects(write)
+  if y < 0 || y >= H; return 0; end
+  first = max 0 x
+  last = min W right
+  value = _ink rgb
+  for i in first..last
+    p[y * W + i] = value
+  end
+  return 0
+
+fn _box (p:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min H (y + h))
+    _span p x (x + w) row color
+  end
+end
+
+fn _beam (p:ptr u32, x, y, dx, dy, thick, color) effects(write,trap)
+  steps = max 1 (max (abs dx) (abs dy))
+  for t in 0..(steps + 1)
+    xx = x + dx * t / steps
+    _span p xx (xx + thick) (y + dy * t / steps) color
+  end
+end
+
+// A compact additive falloff for the road lights and the streaks
+// reflected in the road. Integer channel clamping keeps the bloom local.
+fn _glow (p:ptr u32, cx, cy, rx, ry, color) effects(read,write,trap)
+  for y in (max 0 (cy - ry))..(min H (cy + ry + 1))
+    dy = (y - cy) * 256 / ry
+    for x in (max 0 (cx - rx))..(min W (cx + rx + 1))
+      dx = (x - cx) * 256 / rx
+      weight = 256 - ((dx * dx + dy * dy) >> 8)
+      if weight <= 0; continue; end
+      weight = (weight * weight) >> 8
+      i = y * W + x
+      c = p[i]
+      r = min 255 ((c & 255) + ((weight * (color >> 16)) >> 8))
+      g = min 255 (((c >> 8) & 255) + ((weight * ((color >> 8) & 255)) >> 8))
+      b = min 255 (((c >> 16) & 255) + ((weight * (color & 255)) >> 8))
+      p[i] = 0xff000000 | (b << 16) | (g << 8) | r
+    end
+  end
+end
+
+// Seven rows of five bits each. The top-left pixel is bit 34.
+fn _glyph (ch) effects(pure)
+  if ch == 'J'; return 0x1c4210a4c; end
+  if ch == 'Q'; return 0x3a318d64d; end
+  if ch == 'Z'; return 0x7c222221f; end
+  if ch == '+'; return 0x0084f9080; end
+  if ch == '!'; return 0x108421004; end
+  if ch == '0'; return 0x3a33ae62e; end
+  if ch == '1'; return 0x11842108e; end
+  if ch == '2'; return 0x78217421f; end
+  if ch == '3'; return 0x78217043e; end
+  if ch == '4'; return 0x8ca97c42; end
+  if ch == '5'; return 0x7e10f043e; end
+  if ch == '6'; return 0x3a10f462e; end
+  if ch == '7'; return 0x7c2222108; end
+  if ch == '8'; return 0x3a317462e; end
+  if ch == '9'; return 0x3a317842e; end
+  if ch == 'A'; return 0x3a31fc631; end
+  if ch == 'B'; return 0x7a31f463e; end
+  if ch == 'C'; return 0x3e108420f; end
+  if ch == 'D'; return 0x7a318c63e; end
+  if ch == 'E'; return 0x7e10f421f; end
+  if ch == 'F'; return 0x7e10f4210; end
+  if ch == 'G'; return 0x3e10bc62f; end
+  if ch == 'H'; return 0x4631fc631; end
+  if ch == 'I'; return 0x38842108e; end
+  if ch == 'K'; return 0x4654c5251; end
+  if ch == 'L'; return 0x42108421f; end
+  if ch == 'M'; return 0x4775ac631; end
+  if ch == 'N'; return 0x4739ace71; end
+  if ch == 'O'; return 0x3a318c62e; end
+  if ch == 'P'; return 0x7a31f4210; end
+  if ch == 'R'; return 0x7a31f5251; end
+  if ch == 'S'; return 0x3e107043e; end
+  if ch == 'T'; return 0x7c8421084; end
+  if ch == 'U'; return 0x46318c62e; end
+  if ch == 'V'; return 0x46318a944; end
+  if ch == 'W'; return 0x4631ad6aa; end
+  if ch == 'X'; return 0x462a22a31; end
+  if ch == 'Y'; return 0x462a21084; end
+  if ch == '.'; return 0xc6; end
+  if ch == ':'; return 0xc6018c0; end
+  if ch == '-'; return 0xf8000; end
+  if ch == '/'; return 0x42222210; end
+  return 0
+
+fn _letter (p:ptr u32, x, y, scale, color, ch) effects(write)
+  bits = _glyph ch
+  for i in 0..35
+    if ((bits >> (34 - i)) & 1) != 0
+      _box p (x + (i % 5) * scale) (y + (i / 5) * scale) scale scale color
+    end
+  end
+end
+
+fn _label (p:ptr u32, x, y, scale, color, text:ptr u8) effects(read,write)
+  i = 0
+  while text[i] != 0
+    _letter p (x + i * scale * 6) y scale color text[i]
+    i += 1
+  end
+end
+
+fn _number (p:ptr u32, x, y, scale, color, value, digits) effects(write)
+  n = value
+  for i in 0..digits
+    _letter p (x + (digits - i - 1) * scale * 6) y scale color (48 + n % 10)
+    n /= 10
+  end
+end
+
+fn _disk (p:ptr u32, x, y, radius, c) effects(write)
+  for j in 0..(radius * 2 + 1)
+    dy = j - radius
+    dx = i64_from_f64 (sqrt (f64_from_i64 (radius * radius - dy * dy)))
+    _span p (x - dx) (x + dx + 1) (y + dy) c
+  end
+end
+
+fn _backdrop (s:Game, p:ptr u32) effects(read,write)
+  sky = s.sky
+  for i in 0..(W * H)
+    p[i] = sky[i]
+  end
+end
+
+fn _banner (p:ptr u32, text:ptr u8, n, c) effects(read,write)
+  x = 320 - n * 6
+  _box p (x - 12) 307 (24 + 12 * n) 34 0x0a0b1d
+  _box p (x - 12) 307 2 34 c
+  _box p (x + 10 + 12 * n) 307 2 34 c
+  _label p x 317 2 c text
+end
+
+fn _build (s:Game) effects(read,write,alloc,trap)
+  s.material = ptr_cast(i32, buf_alloc (CELLS * 4))
+  s.pulse = ptr_cast(i32, buf_alloc (CELLS * 4))
+  s.burst = ptr_cast(i32, buf_alloc (CELLS * 4))
+  s.trail = ptr_cast(i32, buf_alloc (18 * 4))
+  p = s.sky
+  for y in 0..H
+    _span p 0 W y (_mix 0x21173e 0x080819 (y * 2))
+    if y % 18 == 0; _span p 49 591 y 0x171435; end
+  end
+  for i in 0..31
+    _box p (49 + i * 18) 38 1 322 0x151435
+  end
+  for edge in 0..2
+    x = 38 + edge * 555
+    tint = if edge == 0 then 0x28edff else 0xff308c end
+    _box p x 34 9 326 0x241544
+    _box p (x + 3) 36 2 324 tint
+    for i in 0..11
+      _box p (x - 2) (36 + i * 32) 13 11 0x15142c
+      _box p x (38 + i * 32) 9 4 0x5a4383
+      _box p (x + 3) (39 + i * 32) 3 2 tint
+    end
+  end
+  _box p 42 33 556 2 0x8771ab
+end
+
+fn _serve (s:Game) effects(read,write)
+  s.paddle = 320
+  s.bx = 320 * 256
+  s.by = 275 * 256
+  s.vx = 577
+  s.vy = -830
+  for i in 0..18
+    s.trail[i] = 320 + (275 << 10)
+  end
+end
+
+// Cell values encode both material and remaining impacts. Concrete starts
+// at 3, fractures to 2 and then exposes glass. A charged cell is 4.
+fn _wall (s:Game) effects(read,write)
+  s.remaining = 0
+  for i in 0..CELLS
+    row = i / COLS
+    col = i % COLS
+    distance = abs (2 * col - 11)
+    kind = 1
+    if (row + distance / 2 + s.stage) % 5 == 2; kind = 3; end
+    if (row + distance / 2) % 5 == 3 || (row == 4 && distance <= 3)
+      kind = 4
+    end
+    if (row + distance / 2 + s.stage) % 6 == 0 || (row == 7 && distance > 7)
+      kind = 0
+    end
+    s.material[i] = kind
+    if kind != 0; s.remaining += 1; end
+    s.pulse[i] = 0
+    s.burst[i] = 0
+  end
+  _serve s
+end
+
+fn _reset (s:Game) effects(read,write)
+  s.stage = 1
+  s.lives = 3
+  s.score = 0
+  _wall s
+end
+
+fn _strike (s:Game, index, lightning) effects(read,write)
+  kind = s.material[index]
+  if kind == 0; return 0; end
+  if kind == 2 || kind == 3
+    s.material[index] = kind - 1
+    s.score += 5
+    return 1
+  end
+  s.material[index] = 0
+  s.burst[index] = 25
+  s.remaining -= 1
+  s.score += if lightning then 30 else 10 end
+  if kind == 4
+    for i in 0..CELLS
+      horizontal = abs (i % COLS - index % COLS)
+      vertical = abs (i / COLS - index / COLS)
+      if horizontal + vertical <= 2 && s.material[i] != 0 && s.pulse[i] == 0
+        s.pulse[i] = 6
+      end
+    end
+  end
+  return 1
+
+// Each substep is shorter than the ball radius. Resolve along the axis
+// that crossed the expanded brick first. The paddle sets the exit angle.
+fn _bounce (s:Game) effects(read,write)
+  for step in 0..4
+    ox = s.bx >> 8
+    oy = s.by >> 8
+    s.bx += s.vx / 4
+    s.by += s.vy / 4
+    x = s.bx >> 8
+    y = s.by >> 8
+    if x < 52; s.vx = abs s.vx; end
+    if x > 587; s.vx = -(abs s.vx); end
+    if y < 40; s.vy = abs s.vy; end
+    if s.vy > 0 && oy < 288 && y >= 288 && (abs (x - s.paddle)) <= 53
+      delta = x - s.paddle
+      s.vx = delta * 22
+      if (abs s.vx) < 130; s.vx = 130; end
+      s.vy = -1110 - s.stage * 80 + (abs delta) * 9
+    end
+    if y >= 42 && y < 199
+      col = _bound ((x - 57) / 44) 0 11
+      row = _bound ((y - 46) / 19) 0 7
+      k = row * COLS + col
+      if s.material[k] != 0
+        if (ox < col * 44 + 57 || ox >= col * 44 + 101) && oy >= row * 19 + 46 && oy < row * 19 + 65
+          s.vx = -s.vx
+        else
+          s.vy = -s.vy
+        end
+        _strike s k 0
+        break
+      end
+    end
+  end
+end
+
+fn _advance (s:Game, x, y, down, pressed, edges) effects(read,write)
+  if s.mode >= 2; return 0; end
+  goal = s.paddle
+  if s.mode == 0
+    goal = (s.bx >> 8) + (_wave (s.age * 24)) / 37
+  elif (s.keys & 3) != 0
+    goal += ((s.keys & 2) / 2 - (s.keys & 1)) * 10
+  elif x >= 0
+    goal = x
+  end
+  s.paddle = _bound goal 97 542
+  for i in 0..CELLS
+    if s.burst[i] > 0; s.burst[i] -= 1; end
+    if s.pulse[i] > 0
+      s.pulse[i] -= 1
+      if s.pulse[i] == 0; _strike s i 1; end
+    end
+  end
+  s.trail[s.ticks % 18] = (s.bx >> 8) + ((s.by >> 8) << 10)
+  _bounce s
+  if s.remaining == 0
+    if s.stage < 3
+      s.stage += 1
+      _wall s
+    elif s.mode == 0
+      _reset s
+    else
+      s.mode = 2
+    end
+  elif s.by > 354 * 256
+    s.lives -= 1
+    if s.lives == 0
+      if s.mode == 0; _reset s; else s.mode = 3; end
+    else
+      _serve s
+    end
+  end
+  return 0
+
+fn _shard (p:ptr u32, x, y, kind, flash) effects(read,write,trap)
+  base = 0x1261a6
+  edge = 0x69ffff
+  if kind == 4
+    base = 0xa01154
+    edge = 0xff5587
+    _glow p (x + 20) (y + 8) 39 23 0x850038
+  elif kind >= 2
+    base = 0x443a72
+    edge = 0xffbd5c
+  end
+  if flash > 0; base = 0xf9edd9; edge = 0xfffdf5; end
+  _box p (x + 1) y 39 16 base
+  _box p x (y + 2) 41 11 base
+  _box p (x + 2) y 37 2 edge
+  _box p x (y + 2) 2 10 edge
+  _box p (x + 39) (y + 2) 1 11 edge
+  _box p (x + 3) (y + 14) 35 1 edge
+  if kind == 1
+    _box p (x + 2) (y + 3) 37 4 0x249aec
+    _beam p (x + 12) (y + 2) (-8) 10 4 0x5de1ff
+    _beam p (x + 16) (y + 2) (-8) 10 1 0x9ef8ff
+  elif kind == 4
+    _beam p (x + 20) (y + 2) (-5) 6 5 0xffffc5
+    _beam p (x + 21) (y + 7) (-5) 6 5 0xfffdb8
+  else
+    _box p (x + 5) (y + 5) 30 6 0x261d50
+    for k in 0..kind
+      _box p (x + 8 + k * 9) (y + 6) 6 4 edge
+    end
+    if kind == 2
+      _beam p (x + 29) y (-5) 8 2 0x0b0823
+      _beam p (x + 24) (y + 8) 6 8 2 0x0b0823
+    end
+  end
+end
+
+fn _render (s:Game, p:ptr u32) effects(read,write,trap)
+  _backdrop s p
+  for i in 0..CELLS
+    x = 58 + i % COLS * 44
+    y = 46 + i / COLS * 19
+    if s.material[i] != 0
+      _shard p x y s.material[i] s.pulse[i]
+    elif s.burst[i] > 0
+      t = 25 - s.burst[i]
+      _glow p (x + 20) (y + 8) 41 36 (_mix 0xed3263 0 (t * 11))
+      for j in 0..18
+        r = _scatter (j * 193 + i * 41)
+        dx = (r & 63) - 31
+        dy = ((r >> 6) & 63) - 34
+        _box p (x + 20 + dx * t / 13) (y + 8 + (dy + t / 2) * t / 12) 3 2 (_mix 0xfff7ba 0xff2671 (t * 11))
+      end
+    end
+  end
+  cx = s.paddle
+  _glow p cx 293 88 24 0x154787
+  _box p (cx - 50) 295 100 8 0x803c91
+  _box p (cx - 46) 292 92 8 0x27badd
+  _box p (cx - 43) 292 86 3 0xc2ffff
+  _box p (cx - 31) 296 62 5 0x222259
+  for j in 0..11
+    _box p (cx - 27 + j * 5) 297 3 3 0x16ccfa
+  end
+  for j in 0..2
+    _box p (cx - 49 + j * 88) 291 10 12 0xff4787
+    _box p (cx - 48 + j * 88) 292 8 3 0xffd2a8
+  end
+  for i in 0..18
+    pos = s.trail[(s.ticks + i + 1) % 18]
+    _disk p (pos & 1023) (pos >> 10) (i / 5 + 1) (_mix 0x372059 0xf6c231 (i * 15))
+  end
+  x = s.bx >> 8
+  y = s.by >> 8
+  _glow p x y 26 26 0xff9034
+  _disk p x y 5 0xffb535
+  _disk p x y 4 0xffffde
+  _label p 48 13 1 0x67eeff "SCORE"
+  _number p 87 10 2 0xffefe6 s.score 6
+  _label p 272 13 1 0x67eeff "REACTOR"
+  _number p 328 10 2 0xffefe6 s.stage 2
+  _label p 482 13 1 0x67eeff "LIVES"
+  for i in 0..s.lives
+    _disk p (535 + i * 19) 16 5 0xff5380
+    _disk p (534 + i * 19) 15 2 0xffd0a9
+  end
+  if s.mode == 0; _banner p "PRESS TO PLAY" 13 0x8effff; end
+  if s.mode == 2; _banner p "CORE BREACHED" 13 0x8effff; end
+  if s.mode == 3; _banner p "TRY AGAIN" 9 0xff578f; end
+end
+
+fn _restart (s:Game, mode) effects(read,write,trap)
+  s.mode = mode
+  s.age = 0
+  _reset s
+end
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get session) == 0; return 0; end
+  s:Game = reg_get session
+  s.keys = 0
+  s.ticks = 0
+  s.held = 0
+  s.last_keys = 0
+  _restart s 0
+  _render s s.pixels
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get session) == 0
+    r = alloc Game
+    r.pixels = ptr_cast(u32, buf_alloc (W * H * 4))
+    r.sky = ptr_cast(u32, buf_alloc (W * H * 4))
+    _build r
+    reg_set session r
+  end
+  s:Game = reg_get session
+  web_reset
+  return s.pixels
+
+fn web_keys (mask) effects(state,write)
+  if (reg_get session) == 0; return 0; end
+  s:Game = reg_get session
+  s.keys = mask & 63
+  return 1
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get session) == 0 || pixels == 0; return 0; end
+  s:Game = reg_get session
+  s.ticks += 1
+  pressed = down != 0 && s.held == 0
+  edges = s.keys & (s.last_keys ^ 63)
+  if (edges & 32) != 0 || (s.mode == 0 && (pressed || edges != 0)) || (s.mode >= 2 && (pressed || (edges & 4) != 0))
+    _restart s 1
+  end
+  s.age += 1
+  _advance s (_bound x (-1) 639) (_bound y (-1) 359) (down != 0) pressed edges
+  s.held = down != 0
+  s.last_keys = s.keys
+  _render s pixels
+  return s.ticks
+
+fn web_checksum () effects(read,state)
+  if (reg_get session) == 0; return 0; end
+  s:Game = reg_get session
+  pixels = s.pixels
+  checksum = 5381
+  for i in 0..(W * H)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraBreach frames={count} checksum={digest}"
+  return 0
+
+test breach_fixed_step
+  p = web_start
+  initial = web_checksum
+  for i in 0..60
+    assert_eq (web_frame p (-1) (-1) 0) (i + 1)
+  end
+  demo = web_checksum
+  assert_ne initial demo
+  web_reset
+  assert_eq (web_checksum) initial
+  for i in 0..60
+    web_frame p (-1) (-1) 0
+  end
+  assert_eq (web_checksum) demo
+  assert_eq (web_frame p 280 125 1) 61
+  s:Game = reg_get session
+  assert_eq s.mode 1
+  web_keys 32
+  assert_eq (web_frame p 639 359 0) 62
+  assert_eq s.age 1
+  web_reset
+  assert_eq s.mode 0
+end
+
+test breach_materials
+  web_start
+  s:Game = reg_get session
+  s.material[0] = 4
+  s.material[1] = 4
+  s.material[2] = 1
+  s.material[3] = 1
+  s.material[12] = 3
+  _strike s 0 0
+  assert_eq s.pulse[1] 6
+  assert_eq s.pulse[3] 0
+  for i in 0..15
+    _advance s 0 0 0 0 0
+  end
+  assert_eq s.material[3] 0
+  assert (s.material[12] > 0)
+  assert (s.material[12] < 3)
+  web_reset
+end
+
+test breach_paddle
+  web_start
+  s:Game = reg_get session
+  s.bx = 344 * 256
+  s.by = 287 * 256
+  s.vy = 850
+  _bounce s
+  assert (s.vy < 0)
+  assert (s.vx > 0)
+end

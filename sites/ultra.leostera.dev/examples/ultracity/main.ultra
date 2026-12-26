@@ -1,0 +1,559 @@
+// UltraCity · walk a rainy avenue under the last train.
+// World coordinates count 1/128 m. Elevations and lateral offsets use
+// the same pinhole projection, including the moving cars and railway.
+
+const WIDTH = 640
+const HEIGHT = 360
+const FOCUS = 336
+const WALL = 944
+
+struct Scene
+  image: ptr u32
+  sky: ptr u32
+  windows: ptr u8
+  tick: i64
+  travel: i64
+  speed: i64
+  side: i64
+  look: i64
+  pitch: i64
+  center: i64
+  horizon: i64
+  eye: i64
+end
+
+reg surf 0..2147483647 0
+
+fn web_width () effects(pure)
+  return WIDTH
+
+fn web_height () effects(pure)
+  return HEIGHT
+
+fn _rgb (r, g, b) effects(pure)
+  return 0xff000000 | (min 255 (max 0 r)) | ((min 255 (max 0 g)) << 8) | ((min 255 (max 0 b)) << 16)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  q = 1024 - ((x * x) >> 10)
+  q -= (q * (1024 - q) * 230) >> 20
+  return if (phase & 2048) != 0 then -q else q end
+
+fn _mix (a, b, t) effects(pure)
+  v = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8
+  u = ((a & 0xff00) * (256 - t) + (b & 0xff00) * t) >> 8
+  return 0xff000000 | (v & 0xff00ff) | (u & 0xff00)
+
+fn _hash (key) effects(pure)
+  a = (key * 2654435761) & 0xffffffff
+  b = (a ^ (a >> 16)) * 1597334677
+  return (b ^ (b >> 16)) & 65535
+
+fn _add (a, c, t) effects(pure)
+  r = (a & 255) + (((c & 255) * t) >> 8)
+  g = ((a >> 8) & 255) + ((((c >> 8) & 255) * t) >> 8)
+  b = ((a >> 16) & 255) + ((((c >> 16) & 255) * t) >> 8)
+  return _rgb r g b
+
+fn _glow (dst:ptr u32, x, y, radius, c, gain) effects(read,write,trap)
+  rr = radius * radius
+  for row in (max 0 (y - radius))..(min HEIGHT (y + radius + 1))
+    for col in (max 0 (x - radius))..(min WIDTH (x + radius + 1))
+      d = (x - col) * (x - col) + (y - row) * (y - row)
+      if d >= rr; continue; end
+      k = row * WIDTH + col
+      dst[k] = _add dst[k] c ((rr - d) * gain / (rr + d * 13))
+    end
+  end
+end
+
+fn _box (dst:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min HEIGHT (y + h))
+    for col in (max 0 x)..(min WIDTH (x + w))
+      dst[row * WIDTH + col] = color
+    end
+  end
+end
+
+fn _line (dst:ptr u32, x0, y0, x1, y1, color) effects(write,trap)
+  n = max 1 (max (abs (x1 - x0)) (abs (y1 - y0)))
+  for t in 0..(n + 1)
+    x = x0 + ((x1 - x0) * t / n)
+    y = y0 + ((y1 - y0) * t / n)
+    if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
+      dst[y * WIDTH + x] = color
+    end
+  end
+end
+
+// Build a parallax layer of distant towers with cold glass, scattered
+// office lights and red obstruction lamps. The foreground moves faster.
+fn _init (s:Scene) effects(read,write,alloc,trap)
+  sky = ptr_cast(u32, buf_alloc (896 * 384 * 4))
+  s.sky = sky
+  lights = ptr_cast(u8, buf_alloc 65536)
+  s.windows = lights
+  for i in 0..65536
+    lights[i] = (_hash i) >> 8
+  end
+  for y in 0..192
+    base = _mix (_rgb 6 7 34) (_rgb 133 61 149) (y * 4 / 3)
+    for x in 0..896
+      r = x - 452
+      b = y - 33
+      glow = 199000 / (1100 + r * r + b * b)
+      if r * r + b * b <= 315; glow += 122; end
+      k = y * 896 + x
+      sky[k] = _add base (_rgb 170 186 252) (glow + (lights[k & 65535] >> 5))
+    end
+  end
+  for layer in 0..3
+    for i in 0..62
+      h = _hash (i + 992 * layer)
+      x = h % 876
+      y = 27 + layer * 34 + ((h >> 8) % 63)
+      w = 7 + ((h >> 3) & 15)
+      if (abs (x - 452)) < 24; y += 29; end
+      if y > 184; continue; end
+      color = _mix (_rgb 55 35 105) (_rgb 8 17 52) (layer * 104)
+      for z in (y - 13)..y
+        sky[z * 896 + x + (w >> 1)] = color
+      end
+      sky[(y - 13) * 896 + x + (w >> 1)] = _rgb 255 37 118
+      for row in y..192
+        for u in 0..w
+          shade = _mix color (_rgb 148 70 178) (max 0 (row - 64))
+          k = row * 896 + x + u
+          if u % 3 != 0 && row % 4 == 0 && lights[k & 65535] > 169
+            shade = _mix shade (_rgb 255 149 192) 168
+          end
+          sky[k] = shade
+        end
+      end
+    end
+  end
+end
+
+fn _reset (s:Scene) effects(write)
+  s.travel = 0
+  s.speed = 4
+  s.side = 0
+  s.look = 0
+  s.pitch = 0
+  s.eye = 220
+  s.center = 320
+  s.horizon = 167
+end
+
+fn _step (s:Scene, x, y, down) effects(read,write,trap)
+  look = (_wave (s.tick * 3)) >> 6
+  pitch = 0
+  if x >= 0
+    look = (x - 320) / 4
+    pitch = (180 - y) / 6
+  end
+  s.look += (look - s.look) / 6
+  s.pitch += (pitch - s.pitch) / 6
+  s.side += (look * 4 - s.side) / 18
+  if down
+    s.speed = min 22 (s.speed + 1)
+  else
+    s.speed = max 4 (s.speed - 1)
+  end
+  s.travel += s.speed
+  s.eye = 220 + ((_wave (s.travel * 6)) >> 7)
+  s.center = 320 - s.look
+  s.horizon = 167 + s.pitch
+end
+
+fn _neon (index) effects(pure)
+  if (index & 3) == 0; return _rgb 21 213 255; end
+  if (index & 3) == 1; return _rgb 250 25 126; end
+  if (index & 3) == 2; return _rgb 244 116 42; end
+  return _rgb 131 75 255
+
+// Intersect a ray through each screen column with the nearest wall.
+// Its depth sets the address in a procedural facade and the haze amount.
+fn _avenue (s:Scene, p:ptr u32) effects(read,write,trap)
+  lights = s.windows
+  for x in 0..WIDTH
+    lateral = x - s.center
+    d = abs lateral
+    if d < 15; continue; end
+    wall = if lateral < 0 then WALL + s.side else WALL - s.side end
+    z = wall * FOCUS / d
+    front = z + s.travel
+    lot = front >> 10
+    u = front & 1023
+    seed = _hash (lot + (if lateral < 0 then 730 else 991 end))
+    top = max 0 (s.horizon - (1444 + (seed & 255) * 17) * d / wall)
+    base = min HEIGHT (s.horizon + s.eye * d / wall)
+    color = _neon (seed >> 5)
+    texture = _mix (_rgb 8 10 28) color 24
+    side = if u > 935 then _rgb 7 7 21 else texture end
+    fog = min 218 (z >> 6)
+    window = (u >> 6) + (seed & 32767)
+    light = if (seed & 1) then _rgb 105 210 242 else _rgb 245 139 104 end
+    for y in top..base
+      height = s.eye + (s.horizon - y) * wall / d
+      level = height >> 8
+      v = height & 255
+      col = side
+      if u < 944
+        if v < 16; col = _rgb 6 9 20; end
+        if (u & 63) < 7; col = _rgb 23 25 48; end
+        if v > 66 && v < 188 && (u & 63) > 12
+          strength = lights[(window + level * 813) & 65535]
+          if strength < 170; strength = 28; end
+          if v > 153; strength = strength >> 1; end
+          col = _mix texture light strength
+        end
+        if height < 347 && u > 33
+          shade = (lights[(window + 715) & 65535] >> 3) + 65
+          col = _mix texture color shade
+          if u > 109 && u < 718
+            if height < 176 && height > 31 && (height % 49) > 12 && (u & 31) >= 7
+              col = _mix col color ((lights[(u >> 4) + (height / 48) * 141] >> 2) + 36)
+            end
+            if height > 248 && height < 254; col = color; end
+          end
+          if (u & 127) < 9 || height < 24 || (height & 127) < 7; col = _rgb 6 10 29; end
+          if height > 282; col = _rgb 9 8 26; end
+          if height > 285 && height < 301; col = color; end
+          if height > 321 && height < 326; col = color; end
+        end
+        if u > 918 || (v < 9 && level % 6 == 2); col = color; end
+      end
+      p[y * WIDTH + x] = _mix col (_rgb 113 70 156) fog
+    end
+  end
+end
+
+// Elevated railway deck, train cars, lights and support beams all
+// share one perspective scale and pass overhead as the camera advances.
+fn _railway (s:Scene, p:ptr u32, z) effects(read,write,trap)
+  if z < 600 || z > 13500; return 0; end
+  center = s.center - s.side * FOCUS / z
+  half = WALL * FOCUS / z
+  base = s.horizon - 500 * FOCUS / z
+  height = 316 * FOCUS / z
+  if base < 0; return 0; end
+  bridge = _rgb 10 13 34
+  steel = _rgb 66 68 113
+  lamp = _rgb 253 187 95
+  _box p (center - half) (base - height) (half * 2) 1 steel
+  _box p (center - half) base (half * 2) (height >> 1) bridge
+  _box p (center - half) base (half * 2) 2 steel
+  _box p (center - half) (base + (height >> 1)) (half * 2) 1 (_rgb 36 153 185)
+  for x in (max 0 (center - half))..(min WIDTH (center + half))
+    u = ((x - center) * z / FOCUS + s.tick * 17 + 8192) & 1023
+    if u < 36; continue; end
+    _box p x (base - height) 1 height (_rgb 39 53 86)
+    _box p x (base - height + 1) 1 2 (_rgb 138 160 175)
+    _box p x (base - height / 4) 1 2 (_rgb 250 64 62)
+    if u > 110 && u < 952 && (u & 127) > 17
+      _box p x (base - height * 3 / 4) 1 (height * 2 / 5) lamp
+      _box p x (base - height * 3 / 4) 1 1 (_rgb 255 253 218)
+      p_x = (u & 127) - 47 - ((_hash (u >> 7)) >> 11)
+      if (abs p_x) < 23
+        shoulder = if (abs p_x) < 14 then 37 else 49 end
+        _box p x (base - height * 32 / 100 - height * 9 / shoulder) 1 (height * 9 / shoulder) bridge
+      end
+    end
+  end
+  for i in 0..8
+    u = center + (i - 4) * half / 4
+    _line p u (base + 2) (u + half / 4) (base + (height >> 1)) steel
+    if (i & 1) == 1
+      _glow p u (base - height / 2) height lamp 57
+      _box p (u - 2) (base + height / 2) 5 2 (_rgb 124 235 255)
+      _glow p u (base + height / 2) 12 (_rgb 44 203 255) 148
+    end
+  end
+  return 1
+
+// Reflect the skyline into puddles. The more oblique the viewing angle,
+// the stronger the reflected light. Broken white paint recedes in depth.
+fn _rain_road (s:Scene, p:ptr u32) effects(read,write,trap)
+  for y in (s.horizon + 1)..HEIGHT
+    d = y - s.horizon
+    z = FOCUS * s.eye / d
+    offset = ((_hash (y + (s.tick >> 2))) & 15) - 8
+    for x in 0..WIDTH
+      u = (x - s.center) * s.eye / d + s.side
+      if (abs u) >= WALL; continue; end
+      k = y * WIDTH + x
+      hash = _hash (k + s.travel / 8)
+      rough = (hash >> 9)
+      v = max 0 (s.horizon - d + offset + (rough >> 3))
+      col = max 0 (min 639 (x + (rough >> 4) - 4))
+      c = p[v * WIDTH + col]
+      color = _mix (_rgb 5 12 30) c (54 + rough)
+      splash = _neon ((z + s.travel) / 1200 + (if u < 0 then 1 else 0 end))
+      shine = max 0 ((abs u) - 416)
+      color = _add color splash ((shine * rough) >> 11)
+      if (abs u) > 657
+        color = _mix color (_rgb 14 22 44) 110
+        if (u & 127) < 5 || ((z + s.travel) & 127) < 5; color = _rgb 8 14 22; end
+      end
+      if (abs ((abs u) - 650)) < 10
+        color = _mix color (_rgb 130 163 211) 129
+      end
+      if (abs u) < 9 && ((z + s.travel) & 511) < 295
+        color = _mix color (_rgb 235 163 75) (56 + rough)
+      end
+      if (abs u) < 611 && ((z + s.travel) & 4095) < 235 && (u & 127) < 78
+        color = _mix color (_rgb 190 209 222) (47 + rough)
+      end
+      p[k] = color
+    end
+  end
+end
+
+fn _lamp (p:ptr u32, x, y, w, c) effects(read,write,trap)
+  _glow p x y (w * 2 + 5) c 141
+  _box p (x - (w >> 2)) y (max 2 (w >> 1)) (max 1 (w >> 3)) c
+  _box p (x - (w >> 3)) y (max 1 (w >> 2)) 1 0xffffffff
+  for j in 1..(max 1 (w * 6))
+    pos = y + w / 2 + j
+    if pos < 0 || pos >= HEIGHT; continue; end
+    spread = ((_hash (j + x)) & 7) - 3
+    strength = 151 - (j * 151 / (w * 6))
+    for col in (max 0 (x - (w >> 2) + spread))..(min WIDTH (x + (w >> 2) + spread))
+      k = pos * WIDTH + col
+      p[k] = _add p[k] c strength
+    end
+  end
+end
+
+fn _traffic (s:Scene, p:ptr u32, z, lane) effects(read,write,trap)
+  if z < 369; return 0; end
+  x = s.center + (lane * 301 - s.side) * FOCUS / z
+  w = max 3 (121 * FOCUS / z)
+  y = s.horizon + s.eye * FOCUS / z
+  if x < -w || x > WIDTH + w || y > HEIGHT + w; return 0; end
+  body = if lane == 1 then _rgb 34 30 64 else _rgb 11 37 62 end
+  dark = _rgb 5 8 21
+  roof = _rgb 98 114 153
+  _box p (x - w) (y - w * 2 / 3) (w * 2) (w * 2 / 3) dark
+  for j in 0..(w / 2)
+    a = (w * 2 / 3) + j / 2
+    _box p (x - a) (y - w + j) (a * 2) 1 body
+    _box p (x - a + 2) (y - w + j) (a * 2 - 4) 1 dark
+  end
+  _box p (x - w * 2 / 3) (y - w) (w * 4 / 3) (max 1 (w / 13)) roof
+  _box p (x - w) (y - w / 2) (w * 2) (max 1 (w / 3)) body
+  _box p (x - w / 5) (y - w / 3) (2 * w / 5) (max 1 (w / 8)) roof
+  _box p (x - w) (y - w / 6) (w * 2) (w / 6) (_rgb 10 11 22)
+  _box p (x - w * 13 / 16) (y - w / 16) (w / 4) (w / 7) dark
+  _box p (x + w * 9 / 16) (y - w / 16) (w / 4) (w / 7) dark
+  _box p (x - w) (y - w * 9 / 16) (w * 2) 1 roof
+  _box p (x - w / 2) (y - w * 7 / 8) (w * 5 / 6) 1 (_rgb 51 47 91)
+  _box p (x - w) (y - w * 5 / 8) (w / 8) (w / 14) roof
+  _box p (x + 7 * w / 8) (y - w * 5 / 8) (w / 8) (w / 14) roof
+  if lane == 1
+    _box p (x - w / 3) (y - (w >> 1)) (w * 2 / 3) (max 1 (w / 20)) (_rgb 224 21 38)
+  else
+    for j in 0..3
+      _box p (x - w / 3) (y - w * 2 / 5 + j * w / 13) (w * 2 / 3) 1 dark
+    end
+  end
+  lights = if lane == 1 then _rgb 255 12 42 else _rgb 149 204 255 end
+  _lamp p (x - w * 2 / 3) (y - w / 2) (max 2 w) lights
+  _lamp p (x + w * 2 / 3) (y - w / 2) (max 2 w) lights
+  return 1
+
+fn _sign (s:Scene, p:ptr u32, z, side, id) effects(read,write,trap)
+  if z < 470; return 0; end
+  x = s.center + (side * 740 - s.side) * FOCUS / z
+  w = max 2 (75 * FOCUS / z)
+  if x < -w || x > WIDTH + w; return 0; end
+  y = s.horizon - 195 * FOCUS / z
+  top = y - 7 * w
+  c = _neon id
+  outer = x + side * w
+  _box p (min outer (x + w * 3 * side)) (top + w) (2 * w) (max 1 (w / 6)) (_rgb 23 25 48)
+  _box p (min outer (x + w * 3 * side)) (y - w) (2 * w) (max 1 (w / 6)) (_rgb 35 35 58)
+  _box p (x - w) top (2 * w) (7 * w) c
+  _box p (x - w + 2) (top + 2) (2 * w - 4) (7 * w - 4) (_rgb 9 8 31)
+  _box p (x + side * w) top 2 (7 * w) c
+  _glow p x (top + w * 2) (w * 3) c 94
+  _glow p x (top + w * 5) (w * 3) c 88
+  for j in 0..3
+    cy = top + (j * 2 + 1) * w + (w >> 1)
+    a = w * 3 / 5
+    thick = max 1 (w / 8)
+    if (id + j) % 4 == 0
+      _box p (x - a) (cy - a) (2 * a) thick c
+      _box p (x - a) (cy + a) (2 * a) thick c
+      _box p x (cy - a) thick (2 * a) c
+      _box p (x - a) cy (2 * a) thick c
+    elif (id + j) % 4 == 1
+      for offset in 0..thick
+        _line p (x - a + offset) (cy - a) (x + a + offset) (cy + a) c
+        _line p (x + a + offset) (cy - a) (x - a + offset) (cy + a) c
+      end
+    elif (id + j) % 4 == 2
+      for u in 0..thick
+        _line p (x + u) (cy - a) (x + a + u) (cy + a) c
+        _line p (x + u) (cy - a) (x - a + u) (cy + a) c
+      end
+      _box p (x - a) (cy + a) (a * 2) thick c
+    else
+      for u in 0..48
+        px = x + ((_wave (u * 85)) * a >> 10)
+        py = cy + ((_wave (u * 85 + 1024)) * a >> 10)
+        _box p px py thick thick c
+      end
+    end
+  end
+  return 1
+
+fn _rain (s:Scene, p:ptr u32) effects(read,write,trap)
+  for i in 0..676
+    h = _hash i
+    speed = 3 + (h & 7)
+    t = (s.tick * speed + h) % 384
+    x = ((_hash (i + 224) + t / 6 + s.travel / 11) % 650) - 5
+    for j in 0..speed
+      y = t - j
+      u = x - (j >> 2)
+      if y < 0 || y >= HEIGHT || u < 0 || u >= WIDTH; continue; end
+      k = y * WIDTH + u
+      p[k] = _mix p[k] (_rgb 172 210 245) (speed * 8 - 13)
+    end
+  end
+end
+
+fn _render (s:Scene, p:ptr u32) effects(read,write,trap)
+  sky = s.sky
+  for y in 0..HEIGHT
+    v = min 191 (max 0 (y + 167 - s.horizon))
+    for x in 0..WIDTH
+      p[y * WIDTH + x] = sky[v * 896 + x + 128 + s.look]
+    end
+  end
+  _avenue s p
+  _rain_road s p
+  train = 7010 - ((s.travel + 4440) % 7000)
+  _railway s p (train + 7000)
+  for i in 0..6
+    z = 600 + (5 - i) * 1200 + 1180 - ((s.travel + 470) % 1200)
+    lot = (s.travel + 470) / 1200 + 8 - i
+    if train > z && train <= z + 1200; _railway s p train; end
+    _sign s p z (-1) ((lot + 2) & 3)
+    _sign s p (z + 278) 1 ((lot + 1) & 3)
+    if i == 5 && train <= z; _railway s p train; end
+  end
+  for i in 0..6
+    depth = (5 - i) * 1980
+    _traffic s p (depth + 2060 - ((s.travel + s.tick * 15 + 110) % 1980)) (-1)
+    _traffic s p (depth + 230 + ((s.tick * 12 - s.travel + 2111) & 2047)) 1
+  end
+  _rain s p
+end
+
+fn web_reset () -> i64 effects(read,write,state,trap)
+  if (reg_get surf) == 0; return 0; end
+  s:Scene = reg_get surf
+  s.tick = 0
+  _reset s
+  _render s s.image
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get surf) == 0
+    state = alloc Scene
+    state.image = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+    _init state
+    reg_set surf state
+  end
+  scene:Scene = reg_get surf
+  web_reset
+  return scene.image
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,state,trap)
+  if (reg_get surf) == 0 || pixels == 0; return 0; end
+  s:Scene = reg_get surf
+  s.tick += 1
+  if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
+    _step s x y down
+  else
+    _step s (-1) (-1) 0
+  end
+  _render s pixels
+  return s.tick
+
+fn _digest (pixels:ptr u32) effects(read)
+  checksum = 5381
+  for i in 0..(WIDTH * HEIGHT)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = _digest pixels
+  println "UltraCity frames={count} checksum={digest}"
+  return 0
+
+// Full-frame checksum for headless hosts, including benchmark harnesses.
+fn web_checksum () -> i64 effects(read,state)
+  if (reg_get surf) == 0; return 0; end
+  s:Scene = reg_get surf
+  return _digest s.image
+
+test city_fixed_step_replay
+  p = web_start
+  assert_eq (web_width) 640
+  assert_eq (web_height) 360
+  assert_eq (web_checksum) 1835446329
+  for i in 0..60
+    assert_eq (web_frame p (-1) (-1) 0) (i + 1)
+  end
+  assert_eq (web_checksum) 86364557
+  web_frame p 0 359 1
+  web_frame p 639 0 1
+  assert_ne (web_checksum) 86364557
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) 1835446329
+  web_frame p 640 360 1
+  assert_eq (web_checksum) 805713396
+end
+
+test city_heading_and_speed
+  p = web_start
+  s:Scene = reg_get surf
+  for i in 0..20
+    web_frame p 0 0 1
+  end
+  assert_eq s.speed 22
+  assert s.center > 320
+  assert s.horizon > 167
+  assert s.side < 0
+  assert s.travel > 80
+  web_reset
+  for i in 0..20
+    web_frame p 639 359 0
+  end
+  assert_eq s.speed 4
+  assert s.center < 320
+  assert s.horizon < 167
+  assert s.side > 0
+  assert_eq s.travel 80
+end

@@ -1,0 +1,884 @@
+// UltraColony · Winter watch at the head of the frozen fjord.
+// Simulation and framebuffer advance at 60 fixed steps per second.
+const W = 640
+const H = 360
+const DAY = 720
+const FISH = 0
+const LOG = 1
+const FIRE = 2
+const CREW = 4
+
+struct Game
+  pixels: ptr u32
+  ticks: i64
+  keys: i64
+  last_keys: i64
+  held: i64
+  started: i64
+  time: i64
+  status: i64
+  village:ptr u32
+  job:ptr i32
+  road:ptr i32
+  dist:ptr i32
+  inbound:ptr i32
+  work:ptr i32
+  load:ptr i32
+  food:ptr i32
+  focus:i64
+  heat:i64
+  wood:i64
+  meals:i64
+  hungry:i64
+  paused:i64
+  night:i64
+  storm:i64
+  gain:i64
+  bonus:i64
+end
+
+reg game 0..2147483647 0
+
+fn web_width () effects(pure)
+  return W
+
+fn web_height () effects(pure)
+  return H
+
+fn _bound (x, lo, hi) effects(pure)
+  return min hi (max lo x)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  return if (phase & 2048) == 0 then y else -y end
+
+fn _scatter (key) effects(pure)
+  k = (key * 179424673 + 34877) & 0x7fffffff
+  return (k ^ (k >> 13) ^ (k >> 21)) & 65535
+
+// Palette literals are 0xRRGGBB, framebuffer bytes are R, G, B, A.
+fn _ink (c) effects(pure)
+  return 0xff000000 | ((c & 255) << 16) | (c & 65280) | (c >> 16)
+
+fn _mix (a, b, amount) effects(pure)
+  k = _bound amount 0 256
+  red = ((a >> 16) * (256 - k) + (b >> 16) * k) >> 8
+  green = ((a & 65280) * (256 - k) + (b & 65280) * k) >> 8
+  blue = ((a & 255) * (256 - k) + (b & 255) * k) >> 8
+  return (red << 16) | (green & 65280) | blue
+
+fn _span (p:ptr u32, x, right, y, rgb) effects(write)
+  if y < 0 || y >= H; return 0; end
+  first = max 0 x
+  last = min W right
+  value = _ink rgb
+  for i in first..last
+    p[y * W + i] = value
+  end
+  return 0
+
+fn _box (p:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min H (y + h))
+    _span p x (x + w) row color
+  end
+end
+
+fn _beam (p:ptr u32, x, y, dx, dy, thick, color) effects(write,trap)
+  steps = max 1 (max (abs dx) (abs dy))
+  for t in 0..(steps + 1)
+    xx = x + dx * t / steps
+    _span p xx (xx + thick) (y + dy * t / steps) color
+  end
+end
+
+// A compact additive falloff for lamps and highlights.
+fn _glow (p:ptr u32, cx, cy, rx, ry, color) effects(read,write,trap)
+  for y in (max 0 (cy - ry))..(min H (cy + ry + 1))
+    dy = (y - cy) * 256 / ry
+    for x in (max 0 (cx - rx))..(min W (cx + rx + 1))
+      dx = (x - cx) * 256 / rx
+      weight = 256 - ((dx * dx + dy * dy) >> 8)
+      if weight <= 0; continue; end
+      weight = (weight * weight) >> 8
+      i = y * W + x
+      c = p[i]
+      r = min 255 ((c & 255) + ((weight * (color >> 16)) >> 8))
+      g = min 255 (((c >> 8) & 255) + ((weight * ((color >> 8) & 255)) >> 8))
+      b = min 255 (((c >> 16) & 255) + ((weight * (color & 255)) >> 8))
+      p[i] = 0xff000000 | (b << 16) | (g << 8) | r
+    end
+  end
+end
+
+// Seven rows of five bits each. The top-left pixel is bit 34.
+fn _glyph (ch) effects(pure)
+  if ch == '0'; return 0x3a33ae62e; end
+  if ch == '1'; return 0x11842108e; end
+  if ch == '2'; return 0x78217421f; end
+  if ch == '3'; return 0x78217043e; end
+  if ch == '4'; return 0x8ca97c42; end
+  if ch == '5'; return 0x7e10f043e; end
+  if ch == '6'; return 0x3a10f462e; end
+  if ch == '7'; return 0x7c2222108; end
+  if ch == '8'; return 0x3a317462e; end
+  if ch == '9'; return 0x3a317842e; end
+  if ch == 'A'; return 0x3a31fc631; end
+  if ch == 'B'; return 0x7a31f463e; end
+  if ch == 'C'; return 0x3e108420f; end
+  if ch == 'D'; return 0x7a318c63e; end
+  if ch == 'E'; return 0x7e10f421f; end
+  if ch == 'F'; return 0x7e10f4210; end
+  if ch == 'G'; return 0x3e10bc62f; end
+  if ch == 'H'; return 0x4631fc631; end
+  if ch == 'J'; return 0x1c210c62e; end
+  if ch == 'Q'; return 0x3a318d64d; end
+  if ch == 'Z'; return 0x7c222221f; end
+  if ch == '+'; return 0x84f9080; end
+  if ch == 'I'; return 0x38842108e; end
+  if ch == 'K'; return 0x4654c5251; end
+  if ch == 'L'; return 0x42108421f; end
+  if ch == 'M'; return 0x4775ac631; end
+  if ch == 'N'; return 0x4739ace71; end
+  if ch == 'O'; return 0x3a318c62e; end
+  if ch == 'P'; return 0x7a31f4210; end
+  if ch == 'R'; return 0x7a31f5251; end
+  if ch == 'S'; return 0x3e107043e; end
+  if ch == 'T'; return 0x7c8421084; end
+  if ch == 'U'; return 0x46318c62e; end
+  if ch == 'V'; return 0x46318a944; end
+  if ch == 'W'; return 0x4631ad6aa; end
+  if ch == 'X'; return 0x462a22a31; end
+  if ch == 'Y'; return 0x462a21084; end
+  if ch == '.'; return 0xc6; end
+  if ch == ':'; return 0xc6018c0; end
+  if ch == '-'; return 0xf8000; end
+  if ch == '/'; return 0x42222210; end
+  return 0
+
+fn _letter (p:ptr u32, x, y, scale, color, ch) effects(write)
+  bits = _glyph ch
+  for i in 0..35
+    if ((bits >> (34 - i)) & 1) != 0
+      _box p (x + (i % 5) * scale) (y + (i / 5) * scale) scale scale color
+    end
+  end
+end
+
+fn _label (p:ptr u32, x, y, scale, color, text:ptr u8) effects(read,write)
+  i = 0
+  while text[i] != 0
+    _letter p (x + i * scale * 6) y scale color text[i]
+    i += 1
+  end
+end
+
+fn _pair (p:ptr u32, x, y, scale, color, value) effects(write)
+  _letter p x y scale color (48 + value / 10 % 10)
+  _letter p (x + 6 * scale) y scale color (48 + value % 10)
+end
+
+fn _disk (p:ptr u32, x, y, r, c) effects(write)
+  for j in (-r)..(r + 1)
+    reach = i64_from_f64 (sqrt (f64_from_i64 (r * r - j * j)))
+    _span p (x - reach) (x + reach + 1) (y + j) c
+  end
+end
+
+fn _name (i) -> ptr u8 effects(read)
+  if i == 0; return ptr_cast(u8, "EIRA"); end
+  if i == 1; return ptr_cast(u8, "FINN"); end
+  if i == 2; return ptr_cast(u8, "LARS"); end
+  return ptr_cast(u8, "MOSS")
+
+fn _task (j) -> ptr u8 effects(read)
+  if j == FISH; return ptr_cast(u8, "FISH"); end
+  if j == LOG; return ptr_cast(u8, "LOG"); end
+  return ptr_cast(u8, "STOKE")
+
+fn _coat (i) effects(pure)
+  if i == 0; return 0xf68e53; end
+  if i == 1; return 0x65ecd0; end
+  if i == 2; return 0xffdf75; end
+  return 0xff8ba7
+
+fn _length (job) effects(pure)
+  if job == FIRE; return 96; end
+  return 154
+
+// Three switchbacks connect the lodge to each job site. Workers and
+// the trail renderer both sample this piecewise linear route.
+fn _road (job, d, axis) effects(trap)
+  a = 230
+  b = 189
+  c = 128
+  e = 74
+  if job == LOG
+    b = 278
+    c = 336
+    e = 399
+  elif job == FIRE
+    b = 267
+    c = 299
+    e = 346
+  end
+  if axis
+    a = 207
+    b = 235
+    c = 217
+    e = 262
+    if job == LOG
+      b = 181
+      c = 198
+      e = 164
+    elif job == FIRE
+      b = 228
+      c = 218
+      e = 254
+    end
+  end
+  n = _length job
+  t = 3 * d
+  if t < n; return a + (b - a) * t / n; end
+  if t < 2 * n; return b + (c - b) * (t - n) / n; end
+  return c + (e - c) * (t - 2 * n) / n
+
+// A reassigned worker returns to the lodge along the existing trail.
+// Deliver a load before eating, so a hungry fisher can feed the camp.
+fn _arrive (s:Game, i) effects(read,write)
+  if s.load[i] > 0
+    if s.road[i] == LOG
+      s.wood = min 99 (s.wood + s.load[i])
+      s.bonus = 1
+    else
+      s.meals = min 99 (s.meals + s.load[i])
+      s.bonus = 2
+    end
+    s.gain = 36
+    s.load[i] = 0
+  end
+  if s.food[i] <= 61 && s.meals > 0
+    s.meals -= 1
+    s.food[i] = min 100 (s.food[i] + 30)
+  end
+  s.inbound[i] = 0
+  s.road[i] = s.job[i]
+  s.work[i] = 0
+  return 0
+
+fn _worker (s:Game, i) effects(read,write)
+  if (s.time + 4 * i) % 18 == 17; s.food[i] -= 1; end
+  if s.road[i] != s.job[i]; s.inbound[i] = 1; end
+  if s.food[i] < 19 && s.meals && s.load[i] == 0; s.inbound[i] = 1; end
+  if s.inbound[i]
+    if s.dist[i] > 0; s.dist[i] -= 1; end
+    if s.dist[i] == 0; _arrive s i; end
+    return 0
+  end
+  task = s.road[i]
+  if s.dist[i] < (_length task)
+    s.dist[i] += 1
+    return 0
+  end
+  s.work[i] += 1
+  if task == FIRE
+    if s.work[i] >= 64
+      if s.wood && s.heat < 89
+        s.wood -= 1
+        s.heat = min 100 (s.heat + 23)
+        s.bonus = 3
+        s.gain = 36
+        s.inbound[i] = 1
+      elif s.food[i] < 35
+        s.inbound[i] = 1
+      end
+    end
+  elif s.work[i] >= (if s.storm then 134 else 85 end)
+    s.load[i] = if task == FISH then 2 else 1 end
+    s.inbound[i] = 1
+  end
+  return 0
+
+// Hunger, cooling and walking share a 60 Hz clock. Every third night
+// brings a blizzard, with a shorter interval between heat losses.
+fn _winter (s:Game) effects(read,write,trap)
+  turn = s.time
+  s.night = (turn % DAY) >= 366
+  s.storm = s.night && ((turn / DAY) % 3 == 2)
+  interval = if s.night then 11 else 18 end
+  if s.storm; interval = 6; end
+  if turn % interval == 0; s.heat -= 1; end
+  if s.gain; s.gain -= 1; end
+  s.hungry = 0
+  for i in 0..CREW
+    _worker s i
+    if s.food[i] < 30; s.hungry += 1; end
+    if s.food[i] <= 0
+      s.status = 3
+      s.focus = i
+      return 0
+    end
+  end
+  if s.heat <= 0; s.status = 2
+  elif turn + 1 >= DAY * 6; s.status = 1; end
+  return 0
+
+fn _assign (s:Game, task) effects(read,write)
+  s.job[s.focus] = task
+  s.started = 1
+  return 1
+
+fn _play (s:Game, x, y, tap, pressed) effects(read,write,trap)
+  if pressed & 8; s.focus = (s.focus + 3) % CREW; end
+  if pressed & 16; s.focus = (s.focus + 1) % CREW; end
+  if pressed & 1; _assign s ((s.job[s.focus] + 2) % 3); end
+  if pressed & 2; _assign s ((s.job[s.focus] + 1) % 3); end
+  if (pressed & 4) || (tap && y >= 315 && x >= 486)
+    if s.started; s.paused = 1 - s.paused
+    else; s.started = 1; end
+  elif tap && y >= 315
+    _assign s (min 2 (x / 162))
+  elif tap && x >= 486 && y >= 68 && y < 220
+    s.focus = (y - 68) / 38
+  elif tap && x < 486 && y >= 40
+    best = 10000
+    for i in 0..CREW
+      dx = (_road s.road[i] s.dist[i] 0) - x
+      dy = (_road s.road[i] s.dist[i] 1) - y
+      if dx * dx + dy * dy < best
+        best = dx * dx + dy * dy
+        s.focus = i
+      end
+    end
+  end
+  if s.started && !s.paused
+    _winter s
+  end
+  return 0
+
+// Dark fir branches, snow on the upper boughs, a cool cast shadow.
+fn _pine (p:ptr u32, x, y, h, far) effects(write)
+  _box p (x - 2) (y - h / 2) 4 (h / 2) 0x1c2740
+  for n in 0..3
+    cut = 2 - n
+    base = y - h / 6 - cut * h / 5
+    for j in 0..(h * 2 / 5)
+      w = (j * (5 + n) + 6) / 14
+      yy = base + j - h * 2 / 5
+      a = if far then 0x273e61 else 0x0c2337 end
+      b = if far then 0x355072 else 0x154255 end
+      _span p (x - w) x yy b
+      _span p x (x + w + 1) yy a
+      if !far && (j < 3 || j % 7 == 3)
+        _span p (x - w) (x - w / 3 + 1) yy 0x8db1c8
+        _span p (x + w / 3) (x + w) yy 0x3a7084
+      end
+    end
+  end
+  return 0
+
+fn _cabin (p:ptr u32, x, y, size, furnace) effects(read,write,trap)
+  half = size / 2
+  eave = y - size / 2
+  ridge = eave - half
+  for j in 0..10
+    _span p (x - half + j) (x + half + j + 1) (y + j) 0x547997
+  end
+  _box p (x - half) eave size half 0x451f29
+  _box p (x - half + 2) (eave + 2) (size - 4) (half - 3) 0x83402d
+  for j in 0..(half / 4)
+    _box p (x - half) (eave + j * 4) size 1 0x4b2e37
+  end
+  _box p (x + half / 2) (ridge - 1) 7 half 0x502d3a
+  _box p (x + half / 2 - 1) (ridge - 3) 9 3 0xe6eafa
+  for j in 0..(half + 5)
+    _span p (x - j) (x + j + 1) (ridge + j) 0x68362c
+    _span p (x - j - 1) (x - j + 4) (ridge + j) 0xedf8ff
+    _span p (x + j - 3) (x + j + 2) (ridge + j) 0x9bb9d9
+    if j > 0
+      _box p (x - j - 4) (ridge + j) 4 2 0xbddae9
+      _box p (x + j + 2) (ridge + j) 3 2 0x708fb3
+    end
+  end
+  _box p (x - 6) (y - 18) 12 18 0x261e30
+  _box p (x - 4) (y - 16) 8 15 (if furnace then 0xff902a else 0x512e2e end)
+  for side in 0..2
+    xx = x + (if side then 1 else -1 end) * (half - 8)
+    _box p (xx - 4) (y - 14) 9 10 0x28223a
+    _box p (xx - 3) (y - 13) 7 8 0xffcb70
+    _box p xx (y - 13) 1 8 0x81352c
+    _box p (xx - 3) (y - 10) 7 1 0x81352c
+    _glow p xx (y - 10) 17 17 0x81350b
+  end
+  _disk p x (eave - 6) 4 0x21172f
+  _disk p x (eave - 6) 3 0xffd383
+  return 0
+
+// Build the fjord panorama once. Snow, smoke, footsteps, lamps and
+// the residents are drawn over this stable layer at display time.
+fn _landscape (p:ptr u32) effects(read,write,trap)
+  for y in 40..315
+    color = _mix 0x0c1541 0x6478a4 ((y - 40) * 3)
+    if y > 140; color = _mix 0xbdd4ea 0x7fa2c1 (y - 133); end
+    _span p 0 486 y color
+  end
+  for x in 0..486
+    yy = 53 + (_wave (x * 17)) / 84 + (_wave (x * 41)) / 192
+    for j in 0..40
+      amt = (40 - j) * (5 + (_wave (x * 77)) / 340)
+      _span p x (x + 1) (yy + j) (_mix 0x304977 0x58deb8 amt)
+    end
+  end
+  for i in 0..100
+    hash = _scatter i
+    _box p (hash % 486) (40 + (hash >> 5) % 54) 1 1 0xd6faff
+  end
+  _glow p 403 68 38 37 0x5d82a2
+  _disk p 403 68 13 0xfff5d9
+  for layer in 0..2
+    for x in 0..486
+      profile = (_wave (x * 31 + layer * 481)) / 55 + (_wave (x * 77 + layer * 200)) / 122
+      top = 108 + layer * 17 + profile + (_scatter x) % 4
+      _span p x (x + 1) top 0xc3d4ec
+      for j in 1..(148 - top)
+        color = if layer then 0x314d71 else 0x486189 end
+        if j < 9 + (_wave (x * 120)) / 169; color = 0x829cc3; end
+        _span p x (x + 1) (top + j) color
+      end
+    end
+  end
+  for i in 0..61
+    _pine p (i * 8) (142 + (_scatter i) % 12) (22 + (_scatter (i + 41)) % 27) 1
+  end
+  for j in 0..124
+    k = _scatter (j + 81)
+    x = k % 474
+    y = 160 + (k >> 3) % 148
+    _span p x (x + (k % 7) + 1) y 0xc1dced
+  end
+  // Broken ice along the western bay.
+  for y in 198..315
+    right = 97 + (y - 266) / 2 + (_wave (y * 84)) / 108
+    _span p 0 right y (_mix 0x1b5479 0x65aec8 (y - 184))
+    _span p right (right + 3) y 0xd1edfa
+    x = (_scatter y) % (right - 16)
+    _span p x (x + (_scatter x) % 14) y 0x619eb7
+  end
+  for j in 0..3
+    n = _length j
+    for d in 0..n
+      x = _road j d 0
+      y = _road j d 1
+      _box p (x - 5) (y - 3) 11 7 0x7093ae
+      _box p (x - 4) (y - 2) 9 5 0x93b3c8
+      if d % 6 == 0; _box p x y 2 2 0x547693; end
+    end
+  end
+  for i in 0..14
+    _box p (51 + i * 5) 255 4 14 0x744337
+    _box p (51 + i * 5) 255 4 2 0xd4deec
+  end
+  _box p 53 255 65 2 0xb69370
+  _box p 53 267 65 2 0x573336
+  for i in 0..8
+    _pine p (7 + i * 19) (161 + (_scatter i) % 36) (33 + (_scatter (i + 45)) % 43) 0
+  end
+  for i in 0..6
+    _pine p (385 + i * 19) (139 + (_scatter i) % 19) (26 + (_scatter (i + 45)) % 42) 0
+  end
+  _pine p 92 207 49 0
+  _pine p 192 169 47 0
+  _pine p 155 193 68 0
+  _pine p 291 158 33 0
+  _pine p 364 173 45 0
+  _cabin p 230 195 64 0
+  _cabin p 315 173 40 0
+  _cabin p 177 281 43 0
+  _cabin p 346 242 47 1
+  for i in 0..16
+    x = 389 + (i % 5) * 20
+    y = 197 + i * 6
+    _pine p x y (25 + (_scatter i) % 40) 0
+  end
+  for i in 0..15
+    _pine p (129 + i * 17) (307 + (_scatter i) % 27) (39 + (_scatter (i + 92)) % 29) 0
+  end
+  for i in 0..6
+    _box p (408 + i * 4) 163 13 6 0x5e332e
+    _disk p (408 + i * 4) 165 3 0xbb7650
+  end
+  return 0
+
+fn _reset (s:Game) effects(read,write)
+  s.focus = 1
+  s.heat = 73
+  s.wood = 2
+  s.meals = 4
+  s.night = 0
+  s.hungry = 0
+  s.storm = 0
+  s.paused = 0
+  s.gain = 0
+  s.bonus = 0
+  for i in 0..CREW
+    s.job[i] = i % 2
+    s.road[i] = s.job[i]
+    s.dist[i] = 35 + (i * 81) % 109
+    s.inbound[i] = 0
+    s.work[i] = 0
+    s.load[i] = 0
+    s.food[i] = 88 - i * 6
+  end
+  return 0
+
+fn _portrait (p:ptr u32, x, y, i, tick, carrying) effects(read,write)
+  c = _coat i
+  _box p (x - 7) y 16 3 0x507597
+  _box p (x - 4) (y - 4) 3 (5 + (tick / 8) % 2) 0x181733
+  _box p (x + 1) (y - 4) 3 (5 - (tick / 8) % 2) 0x181733
+  _box p (x - 6) (y - 11) 12 8 0x182439
+  _box p (x - 4) (y - 11) 8 7 c
+  _box p (x - 5) (y - 17) 10 7 0x3c2635
+  _box p (x - 3) (y - 15) 7 5 0xffbd87
+  _box p (x + 1) (y - 14) 1 2 0x10172a
+  _box p (x - 4) (y - 21) 8 5 c
+  _box p (x - 1) (y - 23) 3 3 0xf7e1c8
+  _box p (x - 6) (y - 18) 12 3 0x1f2341
+  _box p (x - 5) (y - 18) 10 2 c
+  if carrying
+    _box p (x - 9) (y - 14) 6 10 0x743c29
+    _box p (x - 9) (y - 12) 6 2 0xffc654
+  end
+  return 0
+
+fn _scene (s:Game, p:ptr u32) effects(read,write,trap)
+  t = s.ticks
+  sky = s.village
+  dusk = if s.night then 92 else 0 end
+  for y in 40..315
+    for x in 0..486
+      k = y * W + x
+      source = sky[k]
+      if dusk
+        r = ((source & 255) * 129) >> 8
+        g = (((source >> 8) & 255) * 155) >> 8
+        b = (((source >> 16) & 255) * 203) >> 8
+        source = 0xff100500 + r + (g << 8) + (b << 16)
+      end
+      p[k] = source
+    end
+  end
+  for i in 0..5
+    x = 33 + i * 96 + (_wave (i * 445 + t * 8)) / 25
+    y = 63 + (_wave (i * 711 + t * 12)) / 87
+    _glow p x y 52 22 0x04312d
+  end
+  for i in 0..3
+    x = if i == 0 then 249 else if i == 1 then 329 else 360 end end
+    y = if i == 0 then 128 else if i == 1 then 130 else 192 end end
+    for j in 0..5
+      age = (t / 3 + 9 * j) % 45
+      dx = age / 3 + (_wave (age * 106 + t * 10)) / 313
+      _disk p (x + dx) (y - age) (2 + age / 15) (_mix 0xb7bdc9 0x425677 (age * 5))
+    end
+  end
+  _glow p 231 188 47 37 0x573000
+  _glow p 345 235 35 37 0x84380f
+  _glow p 178 275 35 29 0x482701
+  for i in 0..9
+    x = 20 + (_scatter i) % 46
+    y = 236 + (i * 13) % 66
+    _span p x (x + 7 + (_wave (i * 754 + t * 21)) / 182) y 0x90d9e9
+  end
+  for i in 0..12
+    age = (t + i * 4) % 28
+    x = 346 + (_wave (t * 52 + i * 831)) / 238
+    _box p x (240 - age) 2 2 0xffdc76
+  end
+  _box p 48 275 53 13 0x142b42
+  _label p 55 278 1 0xb1f0ee "FISH"
+  _box p 385 173 47 13 0x142b42
+  _label p 395 176 1 0xffcf8c "LOG"
+  _box p 323 265 56 13 0x142b42
+  _label p 334 268 1 0xffbe77 "STOKE"
+  focus = s.focus
+  job = s.road[focus]
+  homeward = s.inbound[focus]
+  n = _length job
+  for j in 0..n
+    if homeward && j > s.dist[focus]; continue; end
+    if !homeward && j < s.dist[focus]; continue; end
+    if (j + (if homeward then t / 5 else -(t / 5) end)) % 7 == 0
+      x = _road job j 0
+      y = _road job j 1
+      _disk p x y 2 0x1c3f59
+      _disk p x y 1 0xffde86
+    end
+  end
+  for j in 0..CREW
+    i = (j + focus + 1) % CREW
+    dx = if i % 2 then 4 else -4 end
+    x = (_road s.road[i] s.dist[i] 0) + dx
+    y = (_road s.road[i] s.dist[i] 1) + (i % 3) * 3
+    _portrait p x y i t s.load[i]
+    if i == focus
+      for k in 0..5
+        _box p (x - k) (y - 26 - k) (2 * k + 1) 1 0xffdc64
+      end
+      _box p (x - 15) (y - 45) 31 13 0x10243d
+      _label p (x - 12) (y - 42) 1 0xffdf8d (_name i)
+    end
+  end
+  flakes = if s.storm then 490 else 114 end
+  for i in 0..flakes
+    k = _scatter (i + 343)
+    speed = 1 + i % 3
+    drift = if s.storm then t * speed * 2 else t * speed / 6 end
+    x = (k + drift) % 484
+    y = 40 + ((k >> 6) + t * speed / 4) % 274
+    _box p x y (if s.storm then 4 else 1 end) (1 + i % 2) 0xd8f0fb
+  end
+  return 0
+
+fn _inspector (s:Game, p:ptr u32) effects(read,write,trap)
+  _box p 486 40 154 275 0x101c33
+  _label p 500 50 1 0x9ebed5 "CREW / FOOD"
+  for i in 0..CREW
+    y = 68 + i * 38
+    if i == s.focus
+      _box p 491 y 145 35 0x263d53
+      _box p 491 y 2 35 (_coat i)
+    end
+    _label p 500 (y + 5) 2 (_coat i) (_name i)
+    _label p 579 (y + 9) 1 0xe4e6e2 (_task s.job[i])
+    _box p 500 (y + 24) 124 4 0x3a4961
+    _box p 500 (y + 24) (124 * s.food[i] / 100) 4 (if s.food[i] < 35 then 0xff775d else 0x7cc3ae end)
+  end
+  _box p 500 225 122 1 0x28394e
+  i = s.focus
+  _label p 500 238 1 0xfad488 "ROUTE"
+  if s.inbound[i]
+    _label p 555 238 1 0xfff6e7 "LODGE"
+  elif s.work[i] > 0
+    if s.road[i] == FIRE && s.wood == 0; _label p 555 238 1 0xff8064 "NO WOOD"
+    else; _label p 555 238 1 0xb4fbc9 "WORKING"; end
+  else
+    _label p 555 238 1 0xfff6e7 (_task s.road[i])
+  end
+  _label p 500 256 1 0x96bbd4 "CARGO"
+  _pair p 555 256 1 0xfff1d9 s.load[i]
+  _label p 500 275 1 0x96bbd4 "FOOD"
+  if s.food[i] == 100; _label p 555 275 1 0xfff1d9 "100"
+  else; _pair p 555 275 1 0xfff1d9 s.food[i]; end
+  _label p 500 292 1 0x96bbd4 "TRIP"
+  len_trip = _length s.road[i]
+  _box p 555 293 67 5 0x33435a
+  _box p 555 293 (67 * s.dist[i] / len_trip) 5 (_coat i)
+  return 0
+
+fn _render (s:Game, p:ptr u32) effects(read,write,trap)
+  _scene s p
+  _inspector s p
+  _box p 0 0 W 40 0x0a1429
+  _box p 0 315 W 45 0x0a1429
+  _label p 12 13 2 0xe7f3ff (if s.night then "NIGHT" else "DAY" end)
+  _letter p 78 13 2 0xffe6a6 (49 + min 5 (s.time / DAY))
+  _label p 90 13 2 0x92a7bc "/6"
+  _box p 12 32 103 2 0x314761
+  _box p 12 32 (103 * (s.time % DAY) / DAY) 2 0xd8e2fa
+  _label p 137 13 2 0xffb878 "HEAT"
+  _box p 195 15 100 10 0x332738
+  _box p 195 15 s.heat 10 (if s.heat < 31 then 0xff515a else 0xff984a end)
+  _label p 321 13 2 0xbdd2d9 "WOOD"
+  _pair p 377 13 2 0xffe6bc s.wood
+  _label p 429 13 2 0xbdd2d9 "MEALS"
+  _pair p 499 13 2 0xffe6bc s.meals
+  if s.gain
+    if s.bonus == 1; _box p 375 30 27 2 0xffdf85
+    elif s.bonus == 2; _box p 497 30 27 2 0x95f4da
+    else; _box p 197 30 93 2 0xffac43; end
+  end
+  stoking = 0
+  for i in 0..CREW
+    if s.job[i] == FIRE; stoking = 1; end
+  end
+  if !stoking; _label p 540 15 1 0xffae74 "ASSIGN STOKE"
+  elif s.storm; _label p 540 15 1 0xff7866 "BLIZZARD"
+  elif s.hungry; _label p 540 15 1 0xff7866 "HUNGRY"
+  elif s.wood == 0; _label p 540 15 1 0xffae74 "CUT WOOD"
+  elif s.meals == 0; _label p 540 15 1 0xffae74 "NEED MEALS"
+  else; _label p 540 15 1 0x7ed5d9 "STORMS 3/6"; end
+  for i in 0..3
+    x = 9 + i * 162
+    active = s.job[s.focus] == i
+    _box p x 322 151 31 (if active then 0x256265 else 0x233551 end)
+    _label p (x + 14) 325 2 (if active then 0x85f3db else 0xe3ecf4 end) (_task i)
+    count = 0
+    for j in 0..CREW
+      if s.job[j] == i; count += 1; end
+    end
+    _letter p (x + 119) 325 2 (if count then 0xf5cb87 else 0xda796c end) (48 + count)
+  end
+  _label p 23 343 1 0x9edbe5 "2 MEALS"
+  _label p 185 343 1 0x9edbe5 "1 WOOD"
+  _label p 347 343 1 0x9edbe5 "1 WOOD / 23 HEAT"
+  _box p 496 322 135 31 0x89462d
+  if !s.started; _label p 531 331 2 0xffe6b8 "START"
+  elif s.paused; _label p 529 331 2 0xffe6b8 "RESUME"
+  else; _label p 531 331 2 0xffe6b8 "PAUSE"; end
+  if s.status
+    _box p 78 128 336 88 0x0a1429
+    if s.status == 1; _label p 104 149 2 0x93f5d0 "FIRST LIGHT OF SPRING"
+    elif s.status == 2; _label p 104 149 2 0xff8275 "THE FIRE WENT OUT"
+    else; _label p 104 149 2 0xff8275 "THE PANTRY RAN DRY"; end
+    _label p 105 188 1 0xb6cee5 "TAP OR PRESS R TO TRY AGAIN"
+  end
+  return 0
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.ticks = 0
+  s.keys = 0
+  s.last_keys = 0
+  s.held = 0
+  s.started = 0
+  s.status = 0
+  s.time = 0
+  _reset s
+  _render s s.pixels
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get game) == 0
+    app = alloc Game
+    app.pixels = ptr_cast(u32, buf_alloc (W * H * 4))
+    app.village = ptr_cast(u32, buf_alloc (W * H * 4))
+    app.job = ptr_cast(i32, buf_alloc (CREW * 4))
+    app.road = ptr_cast(i32, buf_alloc (CREW * 4))
+    app.dist = ptr_cast(i32, buf_alloc (CREW * 4))
+    app.inbound = ptr_cast(i32, buf_alloc (CREW * 4))
+    app.work = ptr_cast(i32, buf_alloc (CREW * 4))
+    app.load = ptr_cast(i32, buf_alloc (CREW * 4))
+    app.food = ptr_cast(i32, buf_alloc (CREW * 4))
+    _landscape app.village
+    reg_set game app
+  end
+  s:Game = reg_get game
+  web_reset
+  return s.pixels
+
+fn web_keys (mask) effects(state,write)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.keys = mask & 63
+  return 1
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get game) == 0 || pixels == 0; return 0; end
+  s:Game = reg_get game
+  pressed = s.keys & (s.keys ^ s.last_keys)
+  tap = down && !s.held && x >= 0 && y >= 0 && x < W && y < H
+  if (pressed & 32) || (s.status != 0 && (tap || (pressed & 4)))
+    _reset s
+    s.started = 0
+    s.status = 0
+    s.time = 0
+  elif s.status == 0
+    _play s x y tap pressed
+    if s.started && !s.paused; s.time += 1; end
+  end
+  s.held = down
+  s.last_keys = s.keys
+  s.ticks += 1
+  _render s pixels
+  return s.ticks
+
+fn web_checksum () effects(read,state)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  pixels = s.pixels
+  checksum = 5381
+  for i in 0..(W * H)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraColony frames={count} checksum={digest}"
+  return 0
+
+test colony_first_trip
+  p = web_start
+  s:Game = reg_get game
+  web_keys 2
+  web_frame p (-1) (-1) 0
+  assert_eq s.job[1] FIRE
+  assert_eq s.inbound[1] 1
+  assert_eq (web_reset) 1
+  assert_eq s.wood 2
+end
+
+test colony_winter_and_supply
+  web_start
+  s:Game = reg_get game
+  // Finn tends the fire. Reassign Lars to cut wood on the third day.
+  _assign s FIRE
+  for i in 0..4320
+    if i == 1440
+      s.focus = 2
+      _assign s LOG
+    end
+    s.time = i
+    _winter s
+    if i < 4319; assert_eq s.status 0; end
+  end
+  assert_eq s.status 1
+  assert (s.heat > 0)
+  assert (s.food[0] > 0 && s.food[1] > 0 && s.food[2] > 0 && s.food[3] > 0)
+  web_reset
+  // With nobody tending the fire, wood alone cannot sustain the camp.
+  for i in 0..1440
+    s.time = i
+    _winter s
+    if s.status; break; end
+  end
+  assert_eq s.status 2
+end
+
+test colony_pause_and_inspect
+  p = web_start
+  s:Game = reg_get game
+  web_frame p 562 335 1
+  web_frame p (-1) (-1) 0
+  web_keys 4
+  web_frame p (-1) (-1) 0
+  assert_eq s.paused 1
+  old_time = s.time
+  web_keys 0
+  web_frame p 538 160 1
+  assert_eq s.focus 2
+  assert_eq old_time s.time
+  web_frame p (-1) (-1) 0
+  web_frame p 220 345 1
+  assert_eq s.job[2] LOG
+  assert_eq old_time s.time
+  assert_eq s.ticks 6
+end

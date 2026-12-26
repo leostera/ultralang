@@ -117,7 +117,12 @@ done
 
 echo "==> [5/6] Generating /examples & all subpages via pure-UltraLang src/examples_gen.ultra (use web/html)"
 mkdir -p "$SITE_DIR/examples"
-labs=(ultradrift ultradusk ultrasilk ultralensing ultraflux)
+labs=(
+  ultraswarm ultrabreach ultraburrow ultrasiege ultraorbit ultrafoundry ultravault ultrapulse ultracolony
+  ultrascope ultrapixel ultramesh ultrareplay
+  ultraglass ultraember ultraocean ultracity
+  ultradrift ultradusk ultrasilk ultralensing ultraflux
+)
 for slug in \
   ultrac ultra ultraboot \
   ultragrep ultrashasum ultrawc ultragzip ultratar ultrajq ultraawk ultrafind ultrased ultrasort ultradiff ultracsv \
@@ -230,7 +235,7 @@ for runtime in bun node; do
       const fs = require("node:fs");
       const directory = process.argv[1] + "/../examples";
       const examples = fs.readdirSync(directory, {withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>"examples/"+d.name+".wasm");
-      if (examples.length !== 36) throw Error("Expected a module per example page");
+      if (examples.length !== 53) throw Error("Expected a module per example page");
       // Keep the browser boundary auditable. Standalone examples need no
       // host functions. CLI modules can only ask for the WASI calls we serve.
       const wasi = new Set([
@@ -294,6 +299,7 @@ done
 
 if command -v node >/dev/null 2>&1; then
   node "$SITE_DIR/src/graphics/tests/simulations.mjs"
+  node "$SITE_DIR/src/graphics/tests/studio.mjs"
   node "$SITE_DIR/src/graphics/tests/frame-clock.mjs"
 fi
 

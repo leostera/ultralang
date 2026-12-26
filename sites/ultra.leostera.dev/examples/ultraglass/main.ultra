@@ -1,0 +1,376 @@
+// UltraGlass · tune a three-color optical lock.
+const WIDTH = 640
+const HEIGHT = 360
+
+struct Scene
+  image: ptr u32
+  room: ptr u32
+  tick: i64
+  turn: i64
+  channel: i64
+  charge: i64
+  pulse: i64
+  target: i64
+end
+
+reg surf 0..2147483647 0
+
+fn web_width () effects(pure)
+  return WIDTH
+
+fn web_height () effects(pure)
+  return HEIGHT
+
+fn _rgb (r, g, b) effects(pure)
+  return 0xff000000 | (min 255 (max 0 r)) | ((min 255 (max 0 g)) << 8) | ((min 255 (max 0 b)) << 16)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  q = 1024 - ((x * x) >> 10)
+  q -= (q * (1024 - q) * 230) >> 20
+  return if (phase & 2048) != 0 then -q else q end
+
+fn _mix (a, b, t) effects(pure)
+  v = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8
+  u = ((a & 0xff00) * (256 - t) + (b & 0xff00) * t) >> 8
+  return 0xff000000 | (v & 0xff00ff) | (u & 0xff00)
+
+fn _hash (key) effects(pure)
+  a = (key * 2654435761) & 0xffffffff
+  b = (a ^ (a >> 16)) * 1597334677
+  return (b ^ (b >> 16)) & 65535
+
+fn _add (a, c, t) effects(pure)
+  r = (a & 255) + (((c & 255) * t) >> 8)
+  g = ((a >> 8) & 255) + ((((c >> 8) & 255) * t) >> 8)
+  b = ((a >> 16) & 255) + ((((c >> 16) & 255) * t) >> 8)
+  return _rgb r g b
+
+fn _glow (dst:ptr u32, x, y, radius, c, gain) effects(read,write,trap)
+  rr = radius * radius
+  for row in (max 0 (y - radius))..(min HEIGHT (y + radius + 1))
+    for col in (max 0 (x - radius))..(min WIDTH (x + radius + 1))
+      d = (x - col) * (x - col) + (y - row) * (y - row)
+      if d >= rr; continue; end
+      k = row * WIDTH + col
+      dst[k] = _add dst[k] c ((rr - d) * gain / (rr + d * 13))
+    end
+  end
+end
+
+fn _box (dst:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min HEIGHT (y + h))
+    for col in (max 0 x)..(min WIDTH (x + w))
+      dst[row * WIDTH + col] = color
+    end
+  end
+end
+
+fn _line (dst:ptr u32, x0, y0, x1, y1, color) effects(write,trap)
+  n = max 1 (max (abs (x1 - x0)) (abs (y1 - y0)))
+  for t in 0..(n + 1)
+    x = x0 + ((x1 - x0) * t / n)
+    y = y0 + ((y1 - y0) * t / n)
+    if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
+      dst[y * WIDTH + x] = color
+    end
+  end
+end
+
+fn _spectrum (i) effects(pure)
+  if i < 8; return _rgb 255 (i * 31) 12; end
+  if i < 16; return _rgb (255 - (i - 8) * 30) 255 ((i - 8) * 7); end
+  if i < 24; return _rgb 9 255 (61 + (i - 16) * 24); end
+  if i < 32; return _rgb 16 (255 - (i - 24) * 28) 255; end
+  return _rgb (26 + (i - 32) * 24) 23 255
+
+fn _init (s:Scene) effects(read,write,alloc,trap)
+  room = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+  s.room = room
+  for y in 0..HEIGHT
+    for x in 0..WIDTH
+      k = y * WIDTH + x
+      r = x - 280
+      d = 62000 + r * r + (y - 182) * (y - 182)
+      noise = (_hash k) >> 13
+      light = max 0 (6800000 / d + noise - 46)
+      if (x & 63) == 0 || (y & 63) == 0; light += 5; end
+      if (x & 63) < 3 && (y & 63) < 3; light += 19; end
+      room[k] = _rgb (3 + (light >> 3)) (4 + (light >> 1)) (11 + light)
+    end
+  end
+  for y in 0..300
+    amp = abs (y - 142)
+    if amp > 42; continue; end
+    w = 28 - amp / 3
+    _box room 0 y w 1 (_rgb 15 26 43)
+    _box room w y 1 1 (_rgb 65 93 122)
+  end
+  _box room 23 131 29 23 (_rgb 5 8 16)
+  _box room 50 132 3 21 (_rgb 104 172 216)
+  _box room 6 139 46 7 (_rgb 21 54 79)
+  _box room 575 42 2 249 (_rgb 51 72 92)
+  for i in 0..41
+    w = if i % 5 == 0 then 9 else 3 end
+    _box room 580 (45 + 6 * i) w 1 (_rgb 60 96 122)
+  end
+end
+
+fn _reset (s:Scene) effects(write)
+  s.turn = 0
+  s.channel = 0
+  s.charge = 0
+  s.pulse = 0
+  s.target = 138
+end
+
+// This thin-prism approximation maps incidence to deviation. Keep the
+// same spectral coordinates in the light renderer and the detector.
+fn _aim (turn, band) effects(pure)
+  return 172 + ((turn * 101) >> 8) + ((band - 20) * 3)
+
+fn _band (i) effects(pure)
+  return if i == 0 then 22 else if i == 1 then 4 else 36 end end
+
+fn _step (s:Scene, x, y, down) effects(read,write,trap)
+  turn = (_wave (s.tick * 5)) >> 4
+  if x >= 0; turn = min 216 (max (-216) ((y - 180) * 3 / 2)); end
+  s.turn += (turn - s.turn) / 4
+  if s.pulse > 0; s.pulse -= 1; return 0; end
+  miss = abs ((_aim s.turn (_band s.channel)) - s.target)
+  if down && miss <= 9
+    s.charge += 1
+    if s.charge == 24
+      s.charge = 0
+      s.pulse = 32
+      s.channel = (s.channel + 1) % 3
+      s.target = if s.channel == 1 then 177 else if s.channel == 2 then 180 else 138 end end
+    end
+  else
+    s.charge = max 0 (s.charge - 2)
+  end
+  return 1
+
+fn _crossing (x0, y0, x1, y1, y) effects(trap)
+  return x0 + (x1 - x0) * (y - y0) / (y1 - y0)
+
+// Rasterize a narrow beam with a fractional center, additive core and halo.
+fn _ray (p:ptr u32, x0, y0, x1, y1, c, strength) effects(read,write,trap)
+  if x1 <= x0; return 0; end
+  slope = ((y1 - y0) << 8) / (x1 - x0)
+  for x in x0..(x1 + 1)
+    fy = (y0 << 8) + slope * (x - x0)
+    y = fy >> 8
+    if y < 7 || y >= HEIGHT - 7; continue; end
+    for z in (-6)..7
+      d = ((z << 8) - (fy & 255)) >> 4
+      i = (y + z) * WIDTH + x
+      t = (strength * 208) / (196 + d * d)
+      p[i] = _add p[i] c t
+    end
+  end
+  return 1
+
+// Glass edges pick up sharp highlights as the prism turns.
+fn _edge (p:ptr u32, ax, ay, bx, by, color) effects(write,trap)
+  _line p ax ay bx by color
+  _line p (ax + 2) ay (bx + 2) by (_rgb 83 136 181)
+  _line p (ax + 7) (ay - 3) (bx + 7) (by - 3) (_rgb 77 111 135)
+  _line p (ax + 10) (ay - 5) (bx + 10) (by - 5) (_rgb 156 204 218)
+end
+
+fn _prism (s:Scene, p:ptr u32) effects(read,write,trap)
+  angle = s.turn
+  ax = 256 + ((_wave angle) * 121 >> 10)
+  ay = 160 - ((_wave (angle + 1024)) * 121 >> 10)
+  bx = 256 + ((_wave (angle - 1365)) * 121 >> 10)
+  by = 160 - ((_wave (angle - 341)) * 121 >> 10)
+  cx = 256 + ((_wave (angle + 1365)) * 121 >> 10)
+  cy = 160 - ((_wave (angle + 2389)) * 121 >> 10)
+  for y in ay..(max by cy)
+    left = if y < by then _crossing ax ay bx by y else _crossing bx by cx cy y end
+    right = if y < cy then _crossing ax ay cx cy y else _crossing bx by cx cy y end
+    for x in left..right
+      edge = min (x - left) (right - x)
+      r = 1450 / (edge + 11)
+      stripe = (x + y / 3) & 127
+      if stripe < 18; r += 20; end
+      if stripe < 4; r += 23; end
+      k = y * WIDTH + x
+      p[k] = _add p[k] (_rgb 123 191 218) r
+    end
+  end
+  _edge p ax ay bx by (_rgb 151 227 255)
+  _edge p ax ay cx cy (_rgb 243 227 216)
+  _edge p bx by cx cy (_rgb 175 224 255)
+  enter = _crossing ax ay bx by 142
+  _ray p 52 142 enter 142 (_rgb 236 247 255) 370
+  _glow p 52 142 39 (_rgb 87 140 255) 240
+  _glow p enter 142 65 (_rgb 127 195 255) 230
+  // The lower tip occludes the right face at extreme tilt. Clamp the
+  // exit to the visible facet, then trace all colors to the sensor plane.
+  for band in 0..41
+    dest = _aim angle band
+    out_y = min (cy - 2) (142 + ((dest - 142) >> 3))
+    out_x = _crossing ax ay cx cy out_y
+    color = _spectrum band
+    _ray p enter 142 out_x out_y color 10
+    _ray p out_x out_y 575 dest color 153
+    _glow p 575 dest 17 color 52
+  end
+  _glow p ax ay 32 (_rgb 140 207 255) 166
+  _glow p bx by 23 (_rgb 121 211 255) 130
+  _glow p cx cy 26 (_rgb 255 201 168) 165
+end
+
+fn _sensor (s:Scene, p:ptr u32) effects(read,write,trap)
+  y = s.target
+  c = _spectrum (_band s.channel)
+  ray_y = _aim s.turn (_band s.channel)
+  _glow p 575 y 45 c (60 + s.charge * 4)
+  _box p 572 (ray_y - 1) 8 3 0xffffffff
+  _box p 578 (ray_y - 3) 2 7 0xffffffff
+  if (abs (ray_y - y)) <= 9; _glow p 575 ray_y 21 0xffffffff 144; end
+  for i in 0..24
+    a = i * 4096 / 24
+    x1 = 575 + ((_wave a) * 18 >> 10)
+    y1 = y - ((_wave (a + 1024)) * 18 >> 10)
+    lit = if i < s.charge then 0xffffffff else c end
+    _box p x1 y1 3 3 lit
+  end
+  _box p 591 (y - 3) 35 7 (_rgb 5 14 21)
+  _box p 594 (y - 1) 29 3 c
+  for i in 0..3
+    shade = _spectrum (_band i)
+    _box p (259 + i * 44) 280 38 2 (_rgb 33 57 72)
+    if i <= s.channel
+      _box p (259 + i * 44) 280 38 2 shade
+      _glow p (278 + i * 44) 281 18 shade 54
+    end
+  end
+  if s.pulse > 0
+    _glow p 575 y (120 - s.pulse * 3) 0xffffffff (s.pulse * 12)
+    if s.channel == 0; _glow p 269 152 (220 - s.pulse * 4) 0xffffffff (s.pulse * 7); end
+  end
+end
+
+fn _render (s:Scene, p:ptr u32) effects(read,write,trap)
+  room = s.room
+  for i in 0..(WIDTH * 300)
+    p[i] = room[i]
+  end
+  _prism s p
+  _sensor s p
+  for i in 0..340
+    x = (_hash (i + 4)) % WIDTH
+    y = ((_hash i) + s.tick * (1 + i % 3) / 12) % 300
+    _glow p x y (1 + i % 3) (_rgb 183 215 255) (24 + i % 87)
+  end
+  for y in 300..HEIGHT
+    for x in 0..WIDTH
+      r = (_hash (y * WIDTH + x)) & 15
+      k = y * WIDTH + x
+      p[k] = _mix room[k] p[(297 - (y - 300) * 3 - r) * WIDTH + x] (32 + r * 5)
+    end
+  end
+end
+
+fn web_reset () -> i64 effects(read,write,state,trap)
+  if (reg_get surf) == 0; return 0; end
+  s:Scene = reg_get surf
+  s.tick = 0
+  _reset s
+  _render s s.image
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get surf) == 0
+    state = alloc Scene
+    state.image = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+    _init state
+    reg_set surf state
+  end
+  scene:Scene = reg_get surf
+  web_reset
+  return scene.image
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,state,trap)
+  if (reg_get surf) == 0 || pixels == 0; return 0; end
+  s:Scene = reg_get surf
+  s.tick += 1
+  if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
+    _step s x y down
+  else
+    _step s (-1) (-1) 0
+  end
+  _render s pixels
+  return s.tick
+
+fn _digest (pixels:ptr u32) effects(read)
+  checksum = 5381
+  for i in 0..(WIDTH * HEIGHT)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = _digest pixels
+  println "UltraGlass frames={count} checksum={digest}"
+  return 0
+
+// Full-frame checksum for headless hosts, including benchmark harnesses.
+fn web_checksum () -> i64 effects(read,state)
+  if (reg_get surf) == 0; return 0; end
+  s:Scene = reg_get surf
+  return _digest s.image
+
+test glass_fixed_step_replay
+  p = web_start
+  assert_eq (web_width) 640
+  assert_eq (web_height) 360
+  assert_eq (web_checksum) 227654027
+  for i in 0..60
+    assert_eq (web_frame p (-1) (-1) 0) (i + 1)
+  end
+  assert_eq (web_checksum) 237607146
+  web_frame p 0 359 1
+  web_frame p 639 0 1
+  assert_ne (web_checksum) 237607146
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) 227654027
+  web_frame p 640 360 1
+  assert_eq (web_checksum) 227654027
+end
+
+test glass_capture_sequence
+  p = web_start
+  s:Scene = reg_get surf
+  for i in 0..80
+    web_frame p 320 112 1
+  end
+  assert_eq s.channel 1
+  for i in 0..80
+    web_frame p 320 270 1
+  end
+  assert_eq s.channel 2
+  for i in 0..80
+    web_frame p 320 112 1
+  end
+  assert_eq s.channel 0
+end

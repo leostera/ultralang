@@ -1,0 +1,306 @@
+// UltraMesh. The native replay and interactive Wasm view share all rendering.
+use ui/plot
+
+const WIDTH = 768
+const HEIGHT = 432
+const COUNT = 331776
+
+struct Studio
+  panel: Plot
+  tick: i64
+  xyz: ptr i32
+  depth: ptr i32
+  face: ptr i32
+  yaw: i64
+  pitch: i64
+  paused: i64
+  wire: i64
+  selected: i64
+  lastX: i64
+  lastY: i64
+  held: i64
+end
+
+reg studio 0..2147483647 0
+
+fn web_width () effects(pure)
+  return WIDTH
+
+fn web_height () effects(pure)
+  return HEIGHT
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  y -= (y * (1024 - y) * 230) >> 20
+  return if (phase & 2048) == 0 then y else -y end
+
+fn _reset (s:Studio) effects(write)
+  s.yaw = 0
+  s.pitch = 360
+  s.paused = 0
+  s.wire = 0
+  s.selected = 145
+  s.held = 0
+  return 1
+
+// A closed corrugated torus. Rotate each point into view space once.
+fn _vertices (s:Studio) effects(read,write,trap)
+  v = s.xyz
+  cp = _wave (s.pitch + 1024)
+  sp = _wave s.pitch
+  for i in 0..64
+    t = i * 64
+    sn = _wave (t+s.yaw)
+    cs = _wave (t+s.yaw+1024)
+    for j in 0..16
+      u = j*256 + 2*t
+      r = 48 + ((_wave (u*4 + t*4)) / 125)
+      radius = 118 + ((_wave (u+1024)) * r >> 10) + ((_wave (t*5)) >> 6)
+      z = ((_wave u) * r >> 10) + ((_wave (t*3)) >> 4)
+      y = radius * sn >> 10
+      k = (i*16+j)*3
+      v[k] = radius * cs >> 10
+      v[k+1] = (y*cp - z*sp) >> 10
+      v[k+2] = (y*sp + z*cp) >> 10
+    end
+  end
+  return 1
+
+fn _vertex (id, corner) effects(pure)
+  a = id >> 1
+  b = (a+16) & 1023
+  c = (a & 1008) | ((a+1)&15)
+  if corner == 0; return a; end
+  if corner == 1; return if id&1 then (c+16)&1023 else b end; end
+  return if id&1 then c else (c+16)&1023 end
+
+fn _number (p:Plot, x, y, value, ink) effects(read,write,trap)
+  left = plot_count p x y ink (abs value)
+  if value < 0; plot_text p (left-8) y ink "-"; end
+  return 1
+
+fn _measure (s:Studio, x, y, z, row, ink) effects(read,write,trap)
+  _number s.panel 623 row x ink
+  _number s.panel 680 row y ink
+  _number s.panel 737 row z ink
+  return 1
+
+fn _triangle (s:Studio, id) effects(read,write,trap)
+  a = (_vertex id 0) * 3
+  b = (_vertex id 1) * 3
+  c = (_vertex id 2) * 3
+  v = s.xyz
+  x = v[a] + 242
+  y = v[a+1] + 216
+  u = v[b] - v[a]
+  w = v[b+1] - v[a+1]
+  h = v[b+2] - v[a+2]
+  m = v[c] - v[a]
+  n = v[c+1] - v[a+1]
+  q = v[c+2] - v[a+2]
+  area = u*n - w*m
+  nx = w*q-h*n
+  ny = h*m-u*q
+  len = max 1 (i64_from_f64 (sqrt (f64_from_i64 (nx*nx+ny*ny+area*area))))
+  if id == s.selected
+    ink = plot_rgb 0xffce83
+    for i in 0..3
+      k = (_vertex id i) * 3
+      _measure s v[k] v[k+1] v[k+2] (181+i*22) (plot_rgb 0xe4eceb)
+    end
+    _measure s (nx*1000/len) (ny*1000/len) (area*1000/len) 288 ink
+    if area > 0
+      plot_text s.panel 512 323 ink "CLOCKWISE"
+    elif area < 0
+      plot_text s.panel 512 323 ink "COUNTERCLOCKWISE"
+    else
+      plot_text s.panel 512 323 ink "EDGE ON"
+    end
+  end
+  if area <= 0; return 0; end
+  light = min 215 (max 0 ((area*140 - ny*136 - nx*96)/len))
+  spec = max 0 (light-170)
+  ink = plot_rgb (((19 + light/3 + spec*3) << 16) | ((29 + light) << 8) | (56 + light*4/5))
+  if id == s.selected; ink = plot_rgb 0xff8245; end
+  zbuf = s.depth
+  ids = s.face
+  d = s.panel.data
+  x0 = max 0 ((min 0 (min u m)) + x)
+  x1 = min 480 ((max 0 (max u m)) + x+1)
+  y0 = max 0 ((min 0 (min w n)) + y)
+  y1 = min HEIGHT ((max 0 (max w n)) + y+1)
+  for py in y0..y1
+    for px in x0..x1
+      // Edge functions are also barycentric weights for z.
+      i = (px-x)*n - (py-y)*m
+      j = (py-y)*u - (px-x)*w
+      if i >= 0 && j >= 0 && i+j <= area
+        z = v[a+2]*256 + (h*i+q*j)*256/area
+        at = py*WIDTH + px
+        if z > zbuf[at]
+          zbuf[at] = z
+          ids[at] = id
+          edge = (min i (min j (area-i-j))) * 19 < area
+          if s.wire && !edge && id != s.selected
+            d[at] = plot_rgb 0x101c2d
+          else
+            d[at] = ink
+          end
+        end
+      end
+    end
+  end
+  return 1
+
+fn _step (s:Studio, x, y, down) effects(read,write,trap)
+  if down && !s.held
+    if x >= 0 && x < 480 && y >= 0 && y < HEIGHT
+      f = s.face
+      id = f[y*WIDTH+x]
+      if id >= 0; s.selected = id; end
+      s.paused = 1
+    elif y >= 362 && y <= 410 && x >= 512
+      if x < 628; s.wire = 1-s.wire; else  s.paused = 1-s.paused; end
+    end
+  elif down && x >= 0 && x < 480
+    s.yaw += (x-s.lastX)*5
+    s.pitch += (y-s.lastY)*5
+  end
+  s.lastX = x
+  s.lastY = y
+  s.held = down
+  if !s.paused; s.yaw += 5; end
+  return 1
+
+fn _draw (s:Studio) effects(read,write,trap)
+  p = s.panel
+  fg = plot_rgb 0xf7ead9
+  teal = plot_rgb 0x6febe1
+  gray = plot_rgb 0x91a5b7
+  panel = plot_rgb 0x1d3141
+  plot_box p 0 0 WIDTH HEIGHT (plot_rgb 0x080f1b)
+  ids = s.face
+  depths = s.depth
+  for i in 0..COUNT
+    ids[i] = -1
+    depths[i] = -999999
+  end
+  for i in 0..21
+    for j in 0..18
+      plot_box p (10+i*23) (16+j*23) 2 2 panel
+    end
+  end
+  plot_box p 490 0 278 HEIGHT (plot_rgb 0x101a29)
+  plot_text p 512 24 teal "ULTRA / MESH"
+  plot_text p 512 60 gray "1024 VERTICES   2048 FACES"
+  plot_text p 512 105 fg "TRIANGLE"
+  plot_count p 737 105 teal s.selected
+  plot_box p 512 131 226 1 panel
+  plot_text p 512 154 gray "VIEW"
+  for i in 0..3
+    plot_glyph p (615+i*57) 154 gray (88+i)
+    plot_glyph p 512 (181+i*22) gray (65+i)
+  end
+  plot_text p 512 263 gray "NORMAL  /  X 1000"
+  plot_text p 25 394 gray "CLICK A FACE   /   DRAG TO ROTATE"
+  plot_box p 512 362 108 44 panel
+  plot_box p 630 362 108 44 panel
+  if s.wire; plot_text p 542 376 fg "SHADE"; else  plot_text p 530 376 fg "WIREFRAME"; end
+  if s.paused; plot_text p 661 376 fg "SPIN"; else  plot_text p 660 376 fg "STOP"; end
+  _vertices s
+  for i in 0..2048
+    _triangle s i
+  end
+  return 1
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get studio) == 0; return 0; end
+  s:Studio = reg_get studio
+  s.tick = 0
+  _reset s
+  _draw s
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get studio) == 0
+    scene = alloc Studio
+    pane = alloc Plot
+    pane.width = WIDTH
+    pane.height = HEIGHT
+    pane.data = ptr_cast(u32, buf_alloc (COUNT * 4))
+    scene.panel = pane
+    scene.xyz = ptr_cast(i32, buf_alloc (1024 * 12))
+    scene.depth = ptr_cast(i32, buf_alloc (COUNT * 4))
+    scene.face = ptr_cast(i32, buf_alloc (COUNT * 4))
+    reg_set studio scene
+  end
+  web_reset
+  s:Studio = reg_get studio
+  return s.panel.data
+
+fn web_frame (pixels:ptr u32, x, y, down) effects(read,write,state,trap)
+  if (reg_get studio) == 0 || pixels == 0; return 0; end
+  s:Studio = reg_get studio
+  s.tick += 1
+  _step s x y down
+  _draw s
+  return s.tick
+
+fn web_checksum () effects(read,state)
+  if (reg_get studio) == 0; return 0; end
+  s:Studio = reg_get studio
+  d = s.panel.data
+  h = 5381
+  for i in 0..COUNT
+    h = ((h * 33) ^ d[i]) & 0x7fffffff
+  end
+  return h
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    arg = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = arg[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  frame = web_start
+  for i in 0..count
+    web_frame frame (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraMesh frames={count} checksum={digest}"
+  return 0
+
+test mesh_repeatable
+  pixels = web_start
+  initial = web_checksum
+  assert_eq (web_frame pixels (-1) (-1) 0) 1
+  first = web_checksum
+  assert_ne initial first
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) initial
+  web_frame pixels (-1) (-1) 0
+  assert_eq (web_checksum) first
+end
+
+test mesh_pick
+  pixels = web_start
+  s:Studio = reg_get studio
+  ids = s.face
+  i = 0
+  while i < COUNT && ids[i] == -1
+    i += 1
+  end
+  assert_eq (i < COUNT) 1
+  picked = ids[i]
+  web_frame pixels (i%WIDTH) (i/WIDTH) 1
+  assert_eq s.selected picked
+  assert_eq s.paused 1
+end

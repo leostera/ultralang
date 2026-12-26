@@ -80,6 +80,14 @@ export async function mount(root, slug) {
   let visible = false
   let x = -1n, y = -1n, down = 0n
   let stop
+  let audio
+  if (sim.web_input || sim.web_sheet || sim.web_trace || sim.web_audio) {
+    const {connect} = await import('./simulation-io.js')
+    audio = connect(root, sim, reset, () => {
+      sim.web_frame(pixels, -1n, -1n, 0n)
+      present()
+    })
+  }
   const keys = new Set()
   const bindings = {ArrowLeft:1, KeyA:1, ArrowRight:2, KeyD:2, Space:4,
     ArrowUp:8, KeyW:8, ArrowDown:16, KeyS:16, KeyR:32}
@@ -90,6 +98,7 @@ export async function mount(root, slug) {
     const edge = edges.shift()
     if (edge) sim.web_frame(pixels, ...edge)
     else sim.web_frame(pixels, x, y, down)
+    audio?.()
   }
   function sendKeys() {
     let mask = 0

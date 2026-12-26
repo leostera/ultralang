@@ -1,0 +1,324 @@
+// UltraScope. The native replay and interactive Wasm view share all rendering.
+use ui/plot
+
+const WIDTH = 768
+const HEIGHT = 432
+const COUNT = 331776
+
+struct Studio
+  panel: Plot
+  tick: i64
+  samples: ptr i16
+  input: ptr f32
+  length: i64
+  rate: i64
+  play: i64
+  peak: i64
+  local: i64
+  real: ptr i32
+  imag: ptr i32
+  level: ptr i32
+  heat: ptr u32
+  envelope: ptr i32
+end
+
+reg studio 0..2147483647 0
+
+fn web_width () effects(pure)
+  return WIDTH
+
+fn web_height () effects(pure)
+  return HEIGHT
+
+const LIMIT = 2097152
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  y -= (y * (1024 - y) * 230) >> 20
+  return if (phase & 2048) == 0 then y else -y end
+
+// Hann window, bit reversal and an in-place, radix-two FFT.
+fn _spectrum (s:Studio, center) effects(read,write,trap)
+  r = s.real
+  im = s.imag
+  a = s.samples
+  j = 0
+  for i in 0..512
+    at = center + i - 256
+    sample = 0
+    if at >= 0 && at < s.length; sample = a[at]; end
+    r[j] = (sample * (1024 - (_wave (i * 8 + 1024)))) >> 11
+    im[j] = 0
+    bit = 256
+    while (bit & j) != 0
+      j ^= bit
+      bit >>= 1
+    end
+    j ^= bit
+  end
+  span = 1
+  while span < 512
+    for k in 0..span
+      phase = k * 2048 / span
+      wr = _wave (phase + 1024)
+      wi = 0 - (_wave phase)
+      i = k
+      while i < 512
+        b = i + span
+        tr = (wr * r[b] - wi * im[b]) >> 10
+        ti = (wr * im[b] + wi * r[b]) >> 10
+        r[b] = r[i] - tr
+        im[b] = im[i] - ti
+        r[i] += tr
+        im[i] += ti
+        i += span * 2
+      end
+    end
+    span *= 2
+  end
+  best = 0
+  s.peak = 0
+  power = s.level
+  for i in 0..256
+    m = (abs r[i]) + (abs im[i])
+    if i > 0 && m > best
+      s.peak = i * s.rate / 512
+      best = m
+    end
+    v = 0
+    while m > 1023
+      v += 20
+      m >>= 1
+    end
+    power[i] = min 255 (v + m * 20 / 1024)
+  end
+  return best
+
+fn _heat (v) effects(pure)
+  if v < 80; return plot_rgb (0x090f20 + (v * 3 / 8) * 65536 + v * 9 / 8); end
+  if v < 164; return plot_rgb (0x270f7a + (v - 80) * 0x020100); end
+  return plot_rgb (0xcd637a + (v - 163) * 0x000100 + (min 50 (v - 164)) * 65536)
+
+fn _analyze (s:Studio) effects(read,write,trap)
+  a = s.samples
+  e = s.envelope
+  h = s.heat
+  for x in 0..512
+    start = x * s.length / 512
+    high = 0
+    for i in start..((x + 1) * s.length / 512)
+      high = max high (abs a[i])
+    end
+    e[x] = min 30 (high >> 10)
+    _spectrum s start
+    pow = s.level
+    for y in 0..256
+      h[(255-y)*512 + x] = _heat pow[y]
+    end
+  end
+  s.play = 0
+  _spectrum s 0
+  return 1
+
+fn web_input () -> ptr f32 effects(read,state)
+  s:Studio = reg_get studio
+  return s.input
+
+fn web_capacity () effects(pure)
+  return LIMIT
+
+// Audio decoding is a browser service. The only accepted input is mono PCM.
+fn web_load (length, rate) effects(read,write,state,trap)
+  if (reg_get studio) == 0 || length < 512 || length > LIMIT || rate < 8000 || rate > 192000; return 0; end
+  s:Studio = reg_get studio
+  src = s.input
+  samples = s.samples
+  for i in 0..length
+    v = f64_from_f32 src[i]
+    if v >= -1.0 && v <= 1.0
+      samples[i] = i64_from_f64 (v * 32767.0)
+    else
+      samples[i] = 0
+    end
+  end
+  s.length = length
+  s.rate = rate
+  s.local = 1
+  return _analyze s
+
+fn _reset (s:Studio) effects(read,write,trap)
+  a = s.samples
+  s.rate = 24000
+  s.length = 96000
+  s.local = 0
+  phase = 0
+  for i in 0..96000
+    ramp = i % 24000
+    phase += 55 + ramp / 48 + ((_wave (i / 3)) >> 4)
+    env = 5 + (ramp / 4200)
+    a[i] = env * ((_wave phase) + (_wave (phase * 2)) / 2 + (_wave (phase * 3)) / 4) + (_wave (i * 38)) * (13 - (i % 6000) / 500)
+  end
+  return _analyze s
+
+fn _step (s:Studio, x, y, down) effects(read,write,trap)
+  if down && x >= 24 && x < 536
+    s.play = (x - 24) * s.length / 512
+  else
+    s.play = (s.play + s.rate / 60) % s.length
+  end
+  return _spectrum s s.play
+
+fn _draw (s:Studio) effects(read,write,trap)
+  p = s.panel
+  d = p.data
+  mint = plot_rgb 0x69efd9
+  pale = plot_rgb 0xf7eadb
+  gray = plot_rgb 0x98aabe
+  plot_box p 0 0 WIDTH HEIGHT (plot_rgb 0x0b1019)
+  plot_text p 24 14 mint "ULTRA / SCOPE"
+  if s.local
+    plot_text p 400 14 gray "LOCAL RECORDING"
+  else
+    plot_text p 400 14 gray "TEST SWEEP"
+  end
+  plot_text p 568 14 gray "PEAK"
+  plot_count p 712 14 mint s.peak
+  plot_text p 721 14 mint "Hz"
+  plot_box p 24 44 512 72 (plot_rgb 0x131e2b)
+  h = s.heat
+  e = s.envelope
+  for x in 0..512
+    plot_box p (x+24) (80-e[x]) 1 (1+2*e[x]) mint
+  end
+  pow = s.level
+  for j in 0..256
+    row = (j + 132) * WIDTH + 24
+    for i in 0..512
+      d[row+i] = h[j*512+i]
+    end
+    plot_box p 568 (387-j) (1 + pow[j] * 174 / 255) 1 (_heat pow[j])
+  end
+  for i in 0..4
+    plot_box p 24 (132+i*64) 720 1 (plot_rgb 0x393451)
+  end
+  x = 24 + s.play * 512 / s.length
+  plot_box p x 44 1 344 pale
+  plot_box p (x-3) 44 7 6 pale
+  plot_text p 568 54 gray "SAMPLE RATE"
+  plot_count p 713 54 pale s.rate
+  plot_text p 721 54 pale "Hz"
+  plot_text p 568 84 gray "WINDOW"
+  plot_text p 674 84 pale "512 HANN"
+  plot_text p 24 400 gray "DRAG TO SEEK"
+  plot_count p 424 400 mint (s.play * 1000 / s.rate)
+  plot_text p 432 400 gray "/"
+  plot_count p 505 400 pale (s.length * 1000 / s.rate)
+  plot_text p 515 400 gray "ms"
+  plot_text p 568 400 gray "FREQUENCY  /  LEVEL"
+  return 1
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get studio) == 0; return 0; end
+  s:Studio = reg_get studio
+  s.tick = 0
+  _reset s
+  _draw s
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get studio) == 0
+    scene = alloc Studio
+    pane = alloc Plot
+    pane.width = WIDTH
+    pane.height = HEIGHT
+    pane.data = ptr_cast(u32, buf_alloc (COUNT * 4))
+    scene.panel = pane
+    scene.input = ptr_cast(f32, buf_alloc (LIMIT * 4))
+    scene.samples = ptr_cast(i16, buf_alloc (LIMIT * 2))
+    scene.real = ptr_cast(i32, buf_alloc 2048)
+    scene.imag = ptr_cast(i32, buf_alloc 2048)
+    scene.level = ptr_cast(i32, buf_alloc 1024)
+    scene.heat = ptr_cast(u32, buf_alloc (512 * 256 * 4))
+    scene.envelope = ptr_cast(i32, buf_alloc 2048)
+    reg_set studio scene
+  end
+  web_reset
+  s:Studio = reg_get studio
+  return s.panel.data
+
+fn web_frame (pixels:ptr u32, x, y, down) effects(read,write,state,trap)
+  if (reg_get studio) == 0 || pixels == 0; return 0; end
+  s:Studio = reg_get studio
+  s.tick += 1
+  _step s x y down
+  _draw s
+  return s.tick
+
+fn web_checksum () effects(read,state)
+  if (reg_get studio) == 0; return 0; end
+  s:Studio = reg_get studio
+  d = s.panel.data
+  h = 5381
+  for i in 0..COUNT
+    h = ((h * 33) ^ d[i]) & 0x7fffffff
+  end
+  return h
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    arg = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = arg[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  frame = web_start
+  for i in 0..count
+    web_frame frame (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraScope frames={count} checksum={digest}"
+  return 0
+
+test scope_repeatable
+  pixels = web_start
+  initial = web_checksum
+  assert_eq (web_frame pixels (-1) (-1) 0) 1
+  first = web_checksum
+  assert_ne initial first
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) initial
+  web_frame pixels (-1) (-1) 0
+  assert_eq (web_checksum) first
+end
+
+test scope_fft_peak
+  web_start
+  s:Studio = reg_get studio
+  a = s.samples
+  for i in 0..512
+    a[i] = (_wave (i * 128)) * 16
+  end
+  _spectrum s 256
+  assert_eq s.peak 750
+  assert_eq (web_load 511 44100) 0
+  assert_eq (web_load (LIMIT + 1) 44100) 0
+end
+
+test scope_import_float_pcm
+  web_start
+  s:Studio = reg_get studio
+  samples = web_input
+  for i in 0..512
+    samples[i] = f32_from_f64 ((f64_from_i64 (_wave (i * 128))) / 2048.0)
+  end
+  assert_eq (web_load 512 48000) 1
+  _spectrum s 256
+  assert_eq s.peak 1500
+end

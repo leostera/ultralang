@@ -1,0 +1,708 @@
+// UltraFoundry · Route both presses in the copper mill.
+// Simulation and framebuffer advance at 60 fixed steps per second.
+const W = 640
+const H = 360
+const COLS = 13
+const CELL = 36
+const CELLS = 91
+const FEED = 7
+const PRESS = 8
+const DOCK = 9
+const VENT = 10
+const QUOTA = 8
+
+struct Game
+  pixels: ptr u32
+  ticks: i64
+  keys: i64
+  last_keys: i64
+  held: i64
+  started: i64
+  time: i64
+  status: i64
+  belt:ptr i32
+  item:ptr i32
+  delay:ptr i32
+  next:ptr i32
+  swept:ptr i32
+  trace:ptr i32
+  upper:i64
+  lower:i64
+  cursor:i64
+  tool:i64
+  fault:i64
+  reason:i64
+  cooldown:i64
+  edits:i64
+  shift:i64
+end
+
+reg game 0..2147483647 0
+
+fn web_width () effects(pure)
+  return W
+
+fn web_height () effects(pure)
+  return H
+
+fn _bound (x, lo, hi) effects(pure)
+  return min hi (max lo x)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  return if (phase & 2048) == 0 then y else -y end
+
+fn _scatter (key) effects(pure)
+  k = (key * 179424673 + 34877) & 0x7fffffff
+  return (k ^ (k >> 13) ^ (k >> 21)) & 65535
+
+// Palette literals are 0xRRGGBB, framebuffer bytes are R, G, B, A.
+fn _ink (c) effects(pure)
+  return 0xff000000 | ((c & 255) << 16) | (c & 65280) | (c >> 16)
+
+fn _mix (a, b, amount) effects(pure)
+  k = _bound amount 0 256
+  red = ((a >> 16) * (256 - k) + (b >> 16) * k) >> 8
+  green = ((a & 65280) * (256 - k) + (b & 65280) * k) >> 8
+  blue = ((a & 255) * (256 - k) + (b & 255) * k) >> 8
+  return (red << 16) | (green & 65280) | blue
+
+fn _span (p:ptr u32, x, right, y, rgb) effects(write)
+  if y < 0 || y >= H; return 0; end
+  first = max 0 x
+  last = min W right
+  value = _ink rgb
+  for i in first..last
+    p[y * W + i] = value
+  end
+  return 0
+
+fn _box (p:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min H (y + h))
+    _span p x (x + w) row color
+  end
+end
+
+fn _beam (p:ptr u32, x, y, dx, dy, thick, color) effects(write,trap)
+  steps = max 1 (max (abs dx) (abs dy))
+  for t in 0..(steps + 1)
+    xx = x + dx * t / steps
+    _span p xx (xx + thick) (y + dy * t / steps) color
+  end
+end
+
+// A compact additive falloff for lamps and highlights.
+fn _glow (p:ptr u32, cx, cy, rx, ry, color) effects(read,write,trap)
+  for y in (max 0 (cy - ry))..(min H (cy + ry + 1))
+    dy = (y - cy) * 256 / ry
+    for x in (max 0 (cx - rx))..(min W (cx + rx + 1))
+      dx = (x - cx) * 256 / rx
+      weight = 256 - ((dx * dx + dy * dy) >> 8)
+      if weight <= 0; continue; end
+      weight = (weight * weight) >> 8
+      i = y * W + x
+      c = p[i]
+      r = min 255 ((c & 255) + ((weight * (color >> 16)) >> 8))
+      g = min 255 (((c >> 8) & 255) + ((weight * ((color >> 8) & 255)) >> 8))
+      b = min 255 (((c >> 16) & 255) + ((weight * (color & 255)) >> 8))
+      p[i] = 0xff000000 | (b << 16) | (g << 8) | r
+    end
+  end
+end
+
+// Seven rows of five bits each. The top-left pixel is bit 34.
+fn _glyph (ch) effects(pure)
+  if ch == '0'; return 0x3a33ae62e; end
+  if ch == '1'; return 0x11842108e; end
+  if ch == '2'; return 0x78217421f; end
+  if ch == '3'; return 0x78217043e; end
+  if ch == '4'; return 0x8ca97c42; end
+  if ch == '5'; return 0x7e10f043e; end
+  if ch == '6'; return 0x3a10f462e; end
+  if ch == '7'; return 0x7c2222108; end
+  if ch == '8'; return 0x3a317462e; end
+  if ch == '9'; return 0x3a317842e; end
+  if ch == 'A'; return 0x3a31fc631; end
+  if ch == 'B'; return 0x7a31f463e; end
+  if ch == 'C'; return 0x3e108420f; end
+  if ch == 'D'; return 0x7a318c63e; end
+  if ch == 'E'; return 0x7e10f421f; end
+  if ch == 'F'; return 0x7e10f4210; end
+  if ch == 'G'; return 0x3e10bc62f; end
+  if ch == 'H'; return 0x4631fc631; end
+  if ch == 'J'; return 0x1c210c62e; end
+  if ch == 'Q'; return 0x3a318d64d; end
+  if ch == 'Z'; return 0x7c222221f; end
+  if ch == '+'; return 0x84f9080; end
+  if ch == 'I'; return 0x38842108e; end
+  if ch == 'K'; return 0x4654c5251; end
+  if ch == 'L'; return 0x42108421f; end
+  if ch == 'M'; return 0x4775ac631; end
+  if ch == 'N'; return 0x4739ace71; end
+  if ch == 'O'; return 0x3a318c62e; end
+  if ch == 'P'; return 0x7a31f4210; end
+  if ch == 'R'; return 0x7a31f5251; end
+  if ch == 'S'; return 0x3e107043e; end
+  if ch == 'T'; return 0x7c8421084; end
+  if ch == 'U'; return 0x46318c62e; end
+  if ch == 'V'; return 0x46318a944; end
+  if ch == 'W'; return 0x4631ad6aa; end
+  if ch == 'X'; return 0x462a22a31; end
+  if ch == 'Y'; return 0x462a21084; end
+  if ch == '.'; return 0xc6; end
+  if ch == ':'; return 0xc6018c0; end
+  if ch == '-'; return 0xf8000; end
+  if ch == '/'; return 0x42222210; end
+  return 0
+
+fn _letter (p:ptr u32, x, y, scale, color, ch) effects(write)
+  bits = _glyph ch
+  for i in 0..35
+    if ((bits >> (34 - i)) & 1) != 0
+      _box p (x + (i % 5) * scale) (y + (i / 5) * scale) scale scale color
+    end
+  end
+end
+
+fn _label (p:ptr u32, x, y, scale, color, text:ptr u8) effects(read,write)
+  i = 0
+  while text[i] != 0
+    _letter p (x + i * scale * 6) y scale color text[i]
+    i += 1
+  end
+end
+
+fn _pair (p:ptr u32, x, y, scale, color, value) effects(write)
+  _letter p x y scale color (48 + value / 10 % 10)
+  _letter p (x + 6 * scale) y scale color (48 + value % 10)
+end
+
+fn _disk (p:ptr u32, x, y, r, c) effects(write)
+  for j in (-r)..(r + 1)
+    reach = i64_from_f64 (sqrt (f64_from_i64 (r * r - j * j)))
+    _span p (x - reach) (x + reach + 1) (y + j) c
+  end
+end
+
+// 1 through 4 run clockwise from east. Opposing exits on a splitter
+// alternate whenever a load is successfully transferred.
+fn _neighbor (k, dir) effects(pure)
+  if dir == 1 && k % COLS < 12; return k + 1; end
+  if dir == 2 && k < 78; return k + COLS; end
+  if dir == 3 && k % COLS > 0; return k - 1; end
+  if dir == 4 && k >= COLS; return k - COLS; end
+  return -1
+
+fn _exit (kind, branch) effects(pure)
+  if kind == 5; return if branch == 0 then 4 else 2 end; end
+  if kind == 6; return if branch == 0 then 1 else 3 end; end
+  if kind == FEED || kind == PRESS; return 1; end
+  return kind
+
+// Trace an outstanding order from the hopper. Stop on the first gap,
+// wrong machine, unprocessed delivery, cycle or blocked edge.
+fn _trace (s:Game) effects(read,write)
+  for i in 0..CELLS
+    s.trace[i] = 0
+  end
+  k = 39
+  processed = 0
+  s.reason = 0
+  s.fault = -1
+  branch = if s.upper > s.lower then 1 else 0 end
+  for i in 0..CELLS
+    kind = s.belt[k]
+    if s.trace[k]
+      s.fault = k
+      s.reason = 2
+      break
+    end
+    s.trace[k] = 1
+    if kind == DOCK
+      if !processed
+        s.fault = k
+        s.reason = 4
+      elif k != 25 + branch * 52
+        s.fault = 43
+        s.reason = 5
+      end
+      break
+    end
+    if kind == PRESS; processed = 1; end
+    if kind == 0
+      s.fault = k
+      s.reason = 1
+      break
+    end
+    dest = _neighbor k (_exit kind branch)
+    if dest < 0
+      s.fault = k
+      s.reason = 3
+      break
+    end
+    if s.belt[dest] == VENT || s.belt[dest] == FEED
+      s.fault = k
+      s.reason = if k == 43 then 5 else 3 end
+      break
+    end
+    k = dest
+  end
+  return 0
+
+fn _reset (s:Game) effects(read,write)
+  a = s.belt
+  for k in 0..CELLS
+    a[k] = 0
+    s.item[k] = 0
+    s.next[k] = 0
+    s.delay[k] = 0
+  end
+  for i in 0..5
+    a[39 + i] = 1
+    s.item[39 + i] = 1
+  end
+  a[39] = FEED
+  for row in 0..2
+    start = 13 + row * 52
+    for i in 4..13
+      a[start + i] = 1
+    end
+    a[start + 8] = PRESS
+    a[start + 12] = DOCK
+    s.item[start + 7] = 1
+    s.item[start + 10] = 2
+  end
+  a[19] = 0
+  a[75] = 3
+  for col in 5..12
+    a[39 + col] = VENT
+  end
+  a[14] = VENT
+  a[66] = VENT
+  a[1] = VENT
+  a[79] = VENT
+  s.upper = 0
+  s.lower = 0
+  s.cursor = 43
+  s.cooldown = 0
+  s.edits = 0
+  s.shift = 1
+  s.tool = 0
+  _trace s
+  return 0
+
+// One slot holds exactly one unit. A transfer consumes its source only
+// after the destination accepts it. A hot press needs 44 ticks per billet.
+fn _send (s:Game, k, dir) effects(read,write)
+  next = _neighbor k dir
+  if next < 0; return 0; end
+  kind = s.belt[next]
+  item = s.item[k]
+  if kind == 0 || kind == VENT || kind == FEED || s.item[next] != 0; return 0; end
+  if kind == DOCK
+    if item != 2; return 0; end
+    if next == 25; s.upper = min QUOTA (s.upper + 1)
+    else; s.lower = min QUOTA (s.lower + 1); end
+  else
+    s.item[next] = item
+    s.swept[next] = 1
+    if kind == PRESS && item == 1; s.delay[next] = 44; end
+  end
+  s.item[k] = 0
+  return 1
+
+fn _advance (s:Game) effects(read,write)
+  for k in 0..CELLS
+    s.swept[k] = 0
+    if s.delay[k] > 0
+      s.delay[k] -= 1
+      if s.delay[k] == 0; s.item[k] = 2; end
+    end
+  end
+  if s.time % 10 != 0; return 0; end
+  for n in 0..CELLS
+    k = CELLS - 1 - n
+    if s.swept[k] || !s.item[k] || s.delay[k]; continue; end
+    kind = s.belt[k]
+    slot = s.next[k]
+    ok = _send s k (_exit kind slot)
+    if kind == 5 || kind == 6
+      if ok; s.next[k] = 1 - slot
+      else; _send s k (_exit kind (1 - slot)); end
+    end
+  end
+  if s.time % 20 == 0; s.item[39] = 1; end
+  // Maintenance takes two straight runs out of service for shift two.
+  // Leave the other belts in place so players can plan the detours.
+  if s.upper == QUOTA && s.lower == QUOTA
+    if s.shift == 2
+      s.status = 1
+    else
+      s.belt[19] = VENT
+      s.belt[75] = VENT
+      for k in 0..CELLS
+        s.item[k] = 0
+        s.delay[k] = 0
+      end
+      s.upper = 0
+      s.lower = 0
+      s.shift = 2
+      s.cursor = 18
+      s.tool = 0
+    end
+  end
+  _trace s
+  return 1
+
+fn _edit (s:Game, k) effects(read,write)
+  old = s.belt[k]
+  if old >= FEED; return 0; end
+  kind = (old + 1) % 7
+  if s.tool == 1; kind = if old == 5 then 6 else 5 end
+  elif s.tool == 2; kind = 0; end
+  if old == kind; return 0; end
+  s.belt[k] = kind
+  if kind == 0; s.item[k] = 0; end
+  s.next[k] = 0
+  s.edits += 1
+  s.started = 1
+  _trace s
+  return 1
+
+fn _play (s:Game, x, y, tap, pressed) effects(read,write)
+  if tap
+    if y >= 314 && x >= 14 && x < 491
+      s.tool = (x - 14) / 159
+    elif x >= 14 && x < 482 && y >= 48 && y < 300
+      s.cursor = (x - 14) / CELL + ((y - 48) / CELL) * COLS
+      _edit s s.cursor
+    end
+  end
+  dirs = s.keys & 27
+  if s.cooldown > 0; s.cooldown -= 1; end
+  if dirs && (s.cooldown == 0 || (pressed & 27))
+    direction = 1
+    if dirs & 1; direction = 3
+    elif dirs & 8; direction = 4
+    elif dirs & 16; direction = 2; end
+    k = _neighbor s.cursor direction
+    if k >= 0; s.cursor = k; end
+    s.cooldown = 10
+  end
+  if pressed & 4; _edit s s.cursor; end
+  if s.started; _advance s; end
+  return 0
+
+fn _arrow (p:ptr u32, x, y, dir, color) effects(write)
+  dx = if dir == 1 then 1 else if dir == 3 then -1 else 0 end end
+  dy = if dir == 2 then 1 else if dir == 4 then -1 else 0 end end
+  for j in 0..7
+    for side in 0..2
+      d = if side == 0 then j else -j end
+      _box p (x + dx * (3 - j) + dy * d - 1) (y + dy * (3 - j) + dx * d - 1) 3 3 color
+    end
+  end
+  return 0
+
+fn _track (p:ptr u32, x, y, dir, t, active) effects(write)
+  _box p (x - 18) (y - 18) 36 36 0x39434a
+  _box p (x - 16) (y - 16) 32 32 0x141d24
+  for step in 0..6
+    u = step * 6 - 18 + (t / 2) % 6
+    if dir == 3 || dir == 4; u = -u; end
+    if dir & 1
+      _box p (x + u) (y - 12) 3 25 0x2d3b43
+      _box p (x + u) (y - 15) 2 2 0x9eaab0
+      _box p (x + u) (y + 14) 2 2 0x9eaab0
+    else
+      _box p (x - 12) (y + u) 25 3 0x2d3b43
+      _box p (x - 15) (y + u) 2 2 0x9eaab0
+      _box p (x + 14) (y + u) 2 2 0x9eaab0
+    end
+  end
+  _arrow p x y dir (if active then 0x80f7cf else 0x97a5be end)
+  return 0
+
+fn _machine (p:ptr u32, x, y, kind, t, delay) effects(read,write,trap)
+  _box p (x - 17) (y - 17) 34 34 0x080d11
+  _box p (x - 16) (y - 16) 32 29 0x46505c
+  _box p (x - 14) (y - 14) 28 25 0x1a232a
+  if kind == VENT
+    _disk p x (y - 1) 12 0x0c121b
+    for i in 0..4
+      angle = t * 19 + i * 1024
+      dx = (_wave angle) * 10 / 1024
+      dy = (_wave (angle + 1024)) * 10 / 1024
+      _beam p x (y - 1) dx dy 4 0x394855
+    end
+    _disk p x (y - 1) 3 0x6a7780
+  elif kind == PRESS
+    _box p (x - 12) (y - 10) 24 18 0x962714
+    _box p (x - 7) (y - 9) 14 15 0xff7818
+    _box p (x - 10) (y - 15) 20 (6 + delay / 4) 0xffc055
+    _box p (x - 12) (y + 10) (24 - delay / 2) 2 0xffd57e
+    for i in 0..6
+      age = (t + i * 7) % 22
+      _box p (x + 5 - i * 2 + (i - 3) * age / 4) (y - 7 - age) 1 2 0xff9f3e
+    end
+    _glow p x y 28 28 0x762700
+  elif kind == DOCK
+    _box p (x - 15) (y - 15) 30 29 0x235547
+    _label p (x - 9) (y - 5) 1 0x95ffd9 "OUT"
+    _glow p x y 22 22 0x124134
+  else
+    _box p (x - 15) (y - 15) 30 29 0xb94c10
+    _label p (x - 9) (y - 5) 1 0xfff5b4 "ORE"
+  end
+  return 0
+
+fn _render (s:Game, p:ptr u32) effects(read,write,trap)
+  t = s.ticks
+  _box p 0 0 W H 0x0e141c
+  _label p 14 14 2 0xffbd5e "COPPER MILL"
+  if s.shift == 1
+    _label p 182 17 1 0x9cb2b8 "SHIFT 1/2   FEED BOTH PRESSES"
+  else
+    _label p 182 17 1 0xffce78 "SHIFT 2/2   DETOUR AROUND NEW VENTS"
+  end
+  _label p 435 17 1 0x99b7bb "EDITS"
+  _pair p 474 17 1 0xf2f7fa s.edits
+  _pair p 561 14 2 0xffffff (s.time / 3600)
+  _letter p 585 14 2 0xd19555 ':'
+  _pair p 597 14 2 0xffffff (s.time / 60 % 60)
+  for k in 0..CELLS
+    x = k % COLS * CELL + 32
+    y = k / COLS * CELL + 66
+    kind = s.belt[k]
+    _box p (x - 17) (y - 17) 35 35 0x1b252d
+    _box p (x - 16) (y - 16) 33 1 0x2c3945
+    _box p (x - 14) (y - 14) 2 2 0x405364
+    _box p (x + 12) (y + 12) 2 2 0x405364
+    if kind >= FEED
+      _machine p x y kind t s.delay[k]
+    elif kind == 5 || kind == 6
+      _box p (x - 16) (y - 16) 33 33 0xb46129
+      _box p (x - 13) (y - 13) 27 27 0x64331f
+      if kind == 5
+        _arrow p x (y - 6) 4 0xffd081
+        _arrow p x (y + 6) 2 0xffd081
+      else
+        _arrow p (x - 6) y 3 0xffd081
+        _arrow p (x + 6) y 1 0xffd081
+      end
+    elif kind != 0
+      _track p x y kind t s.trace[k]
+    end
+    if s.trace[k] && k != s.fault
+      _box p (x - 13) (y + 14) 27 2 0x4fd8aa
+    end
+    if s.item[k] && kind < FEED
+      c = if s.item[k] == 1 then 0xda723e else 0x2dc79b end
+      _glow p (x - 8) (y - 8) 14 14 (if s.item[k] == 1 then 0x4b2008 else 0x0b4834 end)
+      _box p (x - 12) (y - 12) 10 10 0x0d141a
+      _box p (x - 11) (y - 11) 8 7 c
+      _box p (x - 11) (y - 11) 8 2 0xffdda9
+      _box p (x - 10) (y - 5) 7 1 0x633b2e
+    end
+    if k == s.fault
+      color = if (t % 60) < 40 then 0xff674b else 0xb14335 end
+      _glow p x y 36 36 0x4b0900
+      _box p (x - 17) (y - 17) 34 2 color
+      _box p (x - 17) (y + 15) 34 2 color
+      _box p (x - 17) (y - 17) 2 34 color
+      _box p (x + 15) (y - 17) 2 34 color
+    end
+    if k == s.cursor
+      for j in 0..4
+        dx = if j & 1 then 1 else -1 end
+        dy = if j & 2 then 1 else -1 end
+        _box p (x + dx * 14 - 3) (y + dy * 16 - 1) 8 3 0xfff5d9
+        _box p (x + dx * 16 - 1) (y + dy * 14 - 3) 3 8 0xfff5d9
+      end
+    end
+  end
+  _box p 498 48 129 252 0x17212b
+  _label p 509 63 2 0x87f8ce "ORDERS"
+  for j in 0..2
+    y = 95 + j * 41
+    amount = if j then s.lower else s.upper end
+    if j; _label p 510 y 1 0xb4c0c8 "SOUTH"
+    else; _label p 510 y 1 0xb4c0c8 "NORTH"; end
+    _pair p 564 y 1 0xffffff amount
+    _label p 580 y 1 0xb4c0c8 "/08"
+    for i in 0..QUOTA
+      _box p (510 + i * 13) (y + 12) 10 9 (if i < amount then 0x4fd8aa else 0x313f4f end)
+    end
+  end
+  _label p 510 189 1 0xffce76 "ORDER TRACE"
+  if s.reason == 1; _label p 510 207 1 0xff7356 "MISSING BELT"
+  elif s.reason == 2; _label p 510 207 1 0xff7356 "BELT LOOP"
+  elif s.reason == 3; _label p 510 207 1 0xff7356 "BLOCKED OUTPUT"
+  elif s.reason == 4; _label p 510 207 1 0xff7356 "RAW ORE"
+  elif s.reason == 5; _label p 510 207 1 0xff7356 "NEED A SPLITTER"
+  else; _label p 510 207 1 0x8cead3 "ROUTE CLEAR"; end
+  if s.fault >= 0
+    _label p 510 225 1 0xb4c0c8 "CELL"
+    _pair p 547 225 1 0xffffff (s.fault % COLS + 1)
+    _letter p 563 225 1 0x87f8ce 'X'
+    _pair p 573 225 1 0xffffff (s.fault / COLS + 1)
+  end
+  _label p 510 252 1 0xb4c0c8 "TAP AGAIN"
+  _label p 510 266 1 0xb4c0c8 "TO ROTATE"
+  for j in 0..3
+    x = 14 + j * 159
+    _box p x 315 150 31 (if s.tool == j then 0x367868 else 0x283440 end)
+  end
+  _label p 33 324 2 0xfff5df "BELT"
+  _label p 196 324 2 0xfff5df "SPLITTER"
+  _label p 371 324 2 0xfff5df "LIFT"
+  _label p 506 327 1 0x98abba "ARROWS AND SPACE"
+  if s.status
+    _box p 93 126 324 84 0x0c181d
+    _label p 119 147 2 0x53efbe "BOTH ORDERS FILLED"
+    _label p 120 182 1 0xeae8d7 "TAP OR PRESS R TO REBUILD"
+  end
+  return 0
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.ticks = 0
+  s.keys = 0
+  s.last_keys = 0
+  s.held = 0
+  s.started = 0
+  s.status = 0
+  s.time = 0
+  _reset s
+  _render s s.pixels
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get game) == 0
+    app = alloc Game
+    app.pixels = ptr_cast(u32, buf_alloc (W * H * 4))
+    app.belt = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.item = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.delay = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.next = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.swept = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.trace = ptr_cast(i32, buf_alloc (CELLS * 4))
+    reg_set game app
+  end
+  s:Game = reg_get game
+  web_reset
+  return s.pixels
+
+fn web_keys (mask) effects(state,write)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.keys = mask & 63
+  return 1
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get game) == 0 || pixels == 0; return 0; end
+  s:Game = reg_get game
+  pressed = s.keys & (s.keys ^ s.last_keys)
+  tap = down && !s.held && x >= 0 && y >= 0 && x < W && y < H
+  if (pressed & 32) || (s.status != 0 && (tap || (pressed & 4)))
+    _reset s
+    s.started = 0
+    s.status = 0
+    s.time = 0
+  elif s.status == 0
+    _play s x y tap pressed
+    if s.started; s.time += 1; end
+  end
+  s.held = down
+  s.last_keys = s.keys
+  s.ticks += 1
+  _render s pixels
+  return s.ticks
+
+fn web_checksum () effects(read,state)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  pixels = s.pixels
+  checksum = 5381
+  for i in 0..(W * H)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraFoundry frames={count} checksum={digest}"
+  return 0
+
+test foundry_stalls_and_delivers
+  web_start
+  s:Game = reg_get game
+  assert_eq s.reason 5
+  s.tool = 1
+  _edit s 43
+  assert_eq s.reason 1
+  s.tool = 0
+  for i in 0..4
+    _edit s 30
+  end
+  _edit s 56
+  _edit s 56
+  _edit s 19
+  s.tool = 2
+  _edit s 75
+  s.tool = 0
+  _edit s 75
+  for i in 0..1000
+    s.time = i
+    _advance s
+  end
+  assert_eq s.shift 2
+  assert_eq s.belt[19] VENT
+  assert_eq s.belt[75] VENT
+  s.belt[18] = 4
+  s.belt[5] = 1
+  s.belt[6] = 1
+  s.belt[7] = 2
+  s.belt[74] = 2
+  s.belt[87] = 1
+  s.belt[88] = 1
+  s.belt[89] = 4
+  for i in 1000..2200
+    s.time = i
+    _advance s
+  end
+  assert_eq s.upper QUOTA
+  assert_eq s.lower QUOTA
+  assert_eq s.status 1
+end
+
+test foundry_trace_loop
+  web_start
+  s:Game = reg_get game
+  s.belt[43] = 3
+  _trace s
+  assert_eq s.reason 2
+  assert_eq s.fault 42
+  s.belt[43] = 5
+  _trace s
+  assert_eq s.reason 1
+  assert_eq s.fault 30
+end

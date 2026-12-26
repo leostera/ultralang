@@ -522,15 +522,16 @@ for (const code of document.querySelectorAll('.ex-command code')) {
 const previews = document.querySelector('.lab-previews');
 if (previews && window.WebAssembly) {
   const reduce = matchMedia('(prefers-reduced-motion: reduce)');
-  let pending, current;
+  let pending, current, active;
   function stop() {
     clearTimeout(pending);
     current?.abort();
-    current = null;
+    current = active = null;
   }
   function start(link) {
     stop();
     if (reduce.matches || document.documentElement.dataset.motion === 'paused') return;
+    active = link;
     pending = setTimeout(async () => {
       const controller = current = new AbortController();
       try {
@@ -541,7 +542,7 @@ if (previews && window.WebAssembly) {
       }
     }, 140);
   }
-  for (const link of previews.querySelectorAll('a')) {
+  for (const link of document.querySelectorAll('.lab-previews a, .ex-entry:has(.lab-tile)')) {
     link.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') start(link); });
     link.addEventListener('pointerleave', stop);
     link.addEventListener('focus', () => { if (link.matches(':focus-visible')) start(link); });
@@ -550,6 +551,11 @@ if (previews && window.WebAssembly) {
   reduce.addEventListener('change', stop);
   document.addEventListener('visibilitychange', stop);
   new MutationObserver(stop).observe(document.documentElement, {attributes:true,attributeFilter:['data-motion']});
-  new MutationObserver(stop).observe(previews, {attributes:true,attributeFilter:['hidden']});
-  new IntersectionObserver(([entry]) => { if (!entry.isIntersecting) stop(); }).observe(previews);
+  new MutationObserver(() => {
+    if (active?.closest('[hidden]')) stop();
+  }).observe(document.querySelector('.ex-page'), {subtree:true, attributes:true, attributeFilter:['hidden']});
+  const visibility = new IntersectionObserver(entries => {
+    if (entries.some(e => e.target === active && !e.isIntersecting)) stop();
+  });
+  for (const link of document.querySelectorAll('.lab-previews a, .ex-entry:has(.lab-tile)')) visibility.observe(link);
 }
