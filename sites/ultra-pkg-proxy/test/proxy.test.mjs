@@ -69,6 +69,21 @@ async function tryLoadMiniflare() {
   return null;
 }
 
+// Only the sequential fixed-window test supplies a time. Keep the override
+// inside the harness (including workerd's separate isolate) and restore it
+// before other cases, even if a request fails.
+async function withTestClock(request, run) {
+  const ms = request.headers.get("X-Test-Now");
+  if (ms === null) return run();
+  const now = Date.now;
+  try {
+    Date.now = () => Number(ms);
+    return await run();
+  } finally {
+    Date.now = now;
+  }
+}
+
 // --- Offline in-memory Cloudflare runtime harness (R2 write-once, KV, caches.default) ---
 // Used on offline CI runners where workerd/miniflare is unavailable; runs real JS & Wasm bundles.
 async function createOfflineRuntime({ engine, wasmBytes, mockOriginHandler }) {
@@ -183,7 +198,8 @@ async function createOfflineRuntime({ engine, wasmBytes, mockOriginHandler }) {
     async dispatchFetch(url, init = {}) {
       const pending = [];
       const ctx = { waitUntil: (p) => pending.push(Promise.resolve(p)) };
-      const resp = await handleRequest(new Request(url, init), env, ctx, { fetchImpl });
+      const request = new Request(url, init);
+      const resp = await withTestClock(request, () => handleRequest(request, env, ctx, { fetchImpl }));
       if (pending.length > 0) await Promise.all(pending);
       return resp;
     },
@@ -519,7 +535,20 @@ async function runEngineSuite({ engine, mfLib, wasmBytes, offlineNode }) {
   if (useWorkerd) {
     const { Miniflare, convertV4MiniflareOptions } = mfLib;
     const mfOpts = convertV4MiniflareOptions({
-      modules: workerModules,
+      modules: [
+        {
+          type: "ESModule",
+          path: "test-entry.mjs",
+          contents: `import worker from "./index.mjs";
+            ${withTestClock}
+            export default {
+              fetch(req, env, ctx) {
+                return withTestClock(req, () => worker.fetch(req, env, ctx));
+              }
+            };`,
+        },
+        ...workerModules,
+      ],
       compatibilityDate: "2026-04-01",
       cf: false,
       defaultPersistRoot: tmpPersist,
@@ -900,27 +929,36 @@ async function runEngineSuite({ engine, mfLib, wasmBytes, offlineNode }) {
 
     // 13. Per-IP rate limits: 20/min cold misses, 600/min cache hits
     await runTest("Per-IP rate limits: 20/min cold misses & 600/min cache hits return 429", async () => {
+      const start = Date.UTC(2026, 0, 1, 12, 0, 37);
+      const nextMinute = start + 23_000;
+      const at = (ip, ms = start) => ({ ip, headers: { "X-Test-Now": String(ms) } });
       const missIp = "203.0.113.10";
       for (let i = 1; i <= 20; i++) {
-        const r = await req(`/pkg/github.com/rltest/pkg${i}/@v/v1.0.0.tar.gz`, { ip: missIp });
+        const r = await req(`/pkg/github.com/rltest/pkg${i}/@v/v1.0.0.tar.gz`, at(missIp));
         assert.equal(r.status, 200, `cold miss ${i} should succeed`);
       }
-      const r21 = await req("/pkg/github.com/rltest/pkg21/@v/v1.0.0.tar.gz", { ip: missIp });
+      const r21 = await req("/pkg/github.com/rltest/pkg21/@v/v1.0.0.tar.gz", at(missIp));
       assert.equal(r21.status, 429);
-      assert.ok(Number(r21.headers.get("Retry-After")) >= 1);
+      assert.equal(r21.headers.get("Retry-After"), "23");
 
       const hitIp = "203.0.113.20";
       // Prime L1 once
-      const prime = await req("/pkg/github.com/acme/jsonrpc/@v/v1.2.0.info", { ip: hitIp });
+      const prime = await req("/pkg/github.com/acme/jsonrpc/@v/v1.2.0.info", at(hitIp));
       assert.equal(prime.status, 200);
       // Remaining 599 hits within minute succeed; 601st fails 429
       for (let i = 2; i <= 600; i++) {
-        const r = await req("/pkg/github.com/acme/jsonrpc/@v/v1.2.0.info", { ip: hitIp });
+        const r = await req("/pkg/github.com/acme/jsonrpc/@v/v1.2.0.info", at(hitIp));
         assert.equal(r.status, 200, `hit ${i} should succeed`);
       }
-      const r601 = await req("/pkg/github.com/acme/jsonrpc/@v/v1.2.0.info", { ip: hitIp });
+      const r601 = await req("/pkg/github.com/acme/jsonrpc/@v/v1.2.0.info", at(hitIp));
       assert.equal(r601.status, 429);
-      assert.ok(Number(r601.headers.get("Retry-After")) >= 1);
+      assert.equal(r601.headers.get("Retry-After"), "23");
+
+      // The first request of each kind in the next window must succeed.
+      const miss = await req("/pkg/github.com/rltest/pkg21/@v/v1.0.0.tar.gz", at(missIp, nextMinute));
+      assert.equal(miss.status, 200);
+      const hit = await req("/pkg/github.com/acme/jsonrpc/@v/v1.2.0.info", at(hitIp, nextMinute));
+      assert.equal(hit.status, 200);
     });
 
     // 14. Latency benchmark inside real workerd (cold L3 miss vs L2 R2 hit vs L1 edge hit)
