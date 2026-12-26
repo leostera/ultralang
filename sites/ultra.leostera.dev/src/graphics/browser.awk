@@ -6,7 +6,7 @@ function emit(line, op) {
   sub(/^ +/, "", line)
   op = line
   sub(/ .*/, "", op)
-  if (op ~ /^(io|fn|tx)$/) { print "\n" line; depth=1; return }
+  if (line ~ /^(io|fn|tx) [A-Za-z_0-9]+ *\(/) { print "\n" line; depth=1; return }
   if (op ~ /^(state|reg|const)$/) depth=0
   if (op ~ /^(end|else|elif)$/ && depth>1) depth--
   printf "%*s%s\n", 2*depth, "", line
