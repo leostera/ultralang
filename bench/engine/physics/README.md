@@ -1,6 +1,6 @@
 # Native sphere replay
 
-[Run the benchmark](main.ultra) to compare the cost of exhaustive and indexed collision checks over identical 24-tick flights. The [recorded samples](results.csv) support the [physics performance table](../../../pkg/UltraEngine/physics/README.md#native-replay-measurements).
+[Run the benchmark](main.ultra) to compare the cost of exhaustive and indexed collision checks over identical 24-tick flights. Current builds run the exhaustive search with the default engine worker pool. The indexed path remains serial. The [recorded serial samples](results.csv) support the [physics performance table](../../../pkg/UltraEngine/physics/README.md#serial-replay-measurements-before-multicore-support).
 
 ## Reproduce
 
@@ -25,9 +25,9 @@ Each replay starts with a permuted grid and repeatable velocities. One pair in e
 
 After every tick the harness checks positions and velocities before and after integer rounding, contact count, clipping and tick number. The digest records the integer trajectory across all 24 ticks. Any mismatch, missing contact workload, fallback or clipped tick in this sparse scene causes a nonzero exit.
 
-The separate [adversarial test](main.ultra#L104) permits fallback and clipping but requires the same outcome as exhaustive search at every tick. The recorded run exercised 384 seeds over 6,144 ticks with 248,124 impacts, 50,713 fallback rows and 2,139 clipped ticks.
+The separate [adversarial test](main.ultra#L105) permits fallback and clipping but requires the same outcome as exhaustive search at every tick. The recorded run exercised 384 seeds over 6,144 ticks with 248,124 impacts, 50,713 fallback rows and 2,139 clipped ticks.
 
-## Recorded run
+## Recorded run before multicore support
 
 Apple M1 Ultra, macOS arm64, 2026-12-26 UTC. The development checkout was based on `5f77c4cd` with the accompanying physics changes. Timings depend on scene density and host load.
 

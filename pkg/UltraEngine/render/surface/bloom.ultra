@@ -1,3 +1,5 @@
+use UltraEngine/render/surface/rows
+
 // Soft highlight diffusion for an RGBA framebuffer. The optical footprint
 // scales in powers of two from 640x360 through 3840x2160. Allocate one
 // Bloom per camera, then apply after drawing the world and before its HUD.
@@ -13,6 +15,11 @@ struct Bloom
   scratch: ptr i64
   tone: ptr u8
   grain: ptr u8
+  // Borrowed by the row jobs only until bloom_apply returns.
+  pixels: ptr u32
+  strength: i64
+  bars: i64
+  seed: i64
 end
 
 // Three 20-bit lanes hold a 4x4 sum of 8-bit samples with 8-bit weights.
@@ -45,12 +52,14 @@ fn bloom_create (width, height) -> Bloom effects(alloc)
 
 // Threshold before reduction so isolated stars survive the downsample.
 // A quadratic knee favors bright emitters over saturated background hues.
-fn _bloom_light (b:Bloom, pixels:ptr u32, bars) effects(write)
+fn _bloom_light (b:Bloom, first, limit) effects(write)
+  pixels = b.pixels
+  bars = b.bars
   width = b.width
   size = 1 << b.shift
   reduce = (b.shift-2)*2
   dst = b.wide
-  for y in 0..b.rows
+  for y in first..limit
     top = max bars (y*size)
     end_y = min (b.height-bars) ((y+1)*size)
     for x in 0..b.cols
@@ -75,7 +84,7 @@ fn _bloom_light (b:Bloom, pixels:ptr u32, bars) effects(write)
       dst[y*b.cols+x] = ((sum + BLOOM_UNIT*2048) >> 12) & BLOOM_MASK
     end
   end
-end
+  return 1
 
 // Separable binomial kernel. Doubling tap spacing on successive passes
 // broadens the halo while keeping all three colors in one integer.
@@ -130,26 +139,26 @@ fn _bloom_grade (b:Bloom, strength) effects(write,trap)
   end
 end
 
-// Strength 0 bypasses the whole pass. Exclude the top and bottom letterbox
-// rows from both the light source and destination. Tick indexes grain so
-// seeking directly to a frame matches playing through it.
-fn bloom_apply (b:Bloom, pixels:ptr u32, strength, bars, tick) effects(write,trap)
-  strength = min 256 strength
-  bars = max 0 bars
-  if strength <= 0 || b.width <= 0 || bars >= b.height-bars; return 0; end
-  _bloom_light b pixels bars
+// The downsampled grid stays small even at 4K. Finish the three
+// dependent filters before exposing the graded grid to the row jobs.
+fn _bloom_prepare (b:Bloom) effects(write,trap)
   _bloom_blur b b.wide b.tight 1
   _bloom_blur b b.tight b.middle 2
   _bloom_blur b b.middle b.wide 4
-  _bloom_grade b strength
+  _bloom_grade b b.strength
+end
+
+fn _bloom_blend (b:Bloom, start, limit) effects(write)
+  pixels = b.pixels
+  strength = b.strength
   fog = b.scratch
   tone = b.tone
   noise = b.grain
   shift = b.shift
   size = 1 << shift
   half = size >> 1
-  seed = tick*1469
-  for y in bars..(b.height-bars)
+  seed = b.seed
+  for y in (start+b.bars)..(limit+b.bars)
     row = (y-half) >> shift
     top = (max 0 row)*b.cols
     bottom = (min (b.rows-1) (row+1))*b.cols
@@ -182,6 +191,61 @@ fn bloom_apply (b:Bloom, pixels:ptr u32, strength, bars, tick) effects(write,tra
     end
   end
   return 1
+
+// Strength 0 bypasses the whole pass. Exclude the top and bottom letterbox
+// rows from both the light source and destination. Tick indexes grain so
+// seeking directly to a frame matches playing through it.
+fn _bloom_begin (b:Bloom, pixels:ptr u32, strength, bars, tick) effects(write)
+  bars = max 0 bars
+  if strength <= 0 || b.width <= 0 || bars >= b.height-bars; return 0; end
+  b.pixels = pixels
+  b.strength = min 256 strength
+  b.bars = bars
+  b.seed = tick*1469
+  return b.height-2*bars
+
+fn _bloom_inline (b:Bloom, rows) effects(write,trap)
+  _bloom_light b 0 b.rows
+  _bloom_prepare b
+  _bloom_blend b 0 rows
+  b.pixels = ptr_cast(u32, 0)
+  return 1
+
+fn bloom_apply_serial (b:Bloom, pixels:ptr u32, strength, bars, tick) effects(write,trap)
+  rows = _bloom_begin b pixels strength bars tick
+  if !rows; return 0; end
+  return _bloom_inline b rows
+
+fn bloom_apply (b:Bloom, pixels:ptr u32, strength, bars, tick) effects(io,state)
+  rows = _bloom_begin b pixels strength bars tick
+  if !rows; return 0; end
+  grain = surface_row_grain b.width rows
+  if !grain; return _bloom_inline b rows; end
+  // A highlight row reduces 4, 8 or 16 full-resolution rows.
+  ok = jobs_parallel b.rows (max 1 (grain >> b.shift)) (fn_ref _bloom_light) b
+  if ok
+    _bloom_prepare b
+    ok = jobs_parallel rows grain (fn_ref _bloom_blend) b
+  end
+  b.pixels = ptr_cast(u32, 0)
+  return ok
+
+test bloom_row_boundaries
+  w = 1013
+  h = 557
+  b = bloom_create w h
+  p = ptr_cast(u32, buf_alloc (w*h*4))
+  q = ptr_cast(u32, buf_alloc (w*h*4))
+  for i in 0..(w*h)
+    p[i] = 0x99000000 | ((i*1234567) & 0xffffff)
+    q[i] = p[i]
+  end
+  assert bloom_apply_serial b p 160 17 21
+  assert bloom_apply b q 160 17 21
+  for i in 0..(w*h)
+    assert_eq p[i] q[i]
+  end
+end
 
 test bloom_lens_scale
   // The same cyan emitter at each resolution should light the same

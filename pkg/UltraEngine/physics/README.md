@@ -11,21 +11,23 @@ Import `UltraEngine/physics` for frictionless spheres inside an axis-aligned box
 | `physics_floor p y` | Moves only the lower Y wall. |
 | `physics_sphere p x y z radius mass` | Returns a stable zero-based body ID or −1 on failure. The center must be inside the box. Radius must be positive. Mass ranges from 0 to 1,000,000. Zero pins the body. |
 | `physics_velocity p id vx vy vz` | Sets velocity on a movable body. Each component can range from −1,000,000 to 1,000,000. |
-| `physics_step p` | Advances one tick without allocating and returns the new tick number. Read positions from `p.x[id]`, `p.y[id]` and `p.z[id]`. |
+| `physics_step p` | Advances one tick and returns the new tick number. Read positions from `p.x[id]`, `p.y[id]` and `p.z[id]`. |
 
 [Bounds and velocity setters](bodies.ultra#L112) return 1 on success and 0 on rejection. Set `p.gravity` in units per tick squared, negative for downward acceleration. It defaults to zero. Restitution `p.bounce` ranges from 0 to 1024 and defaults to 512.
 
-The [solver](step.ultra#L277) sweeps to each impact, then continues through the remaining time. A tick rounds final positions and velocities to integers, so small motions can disappear. Avoid spawning overlapping bodies. Two separation passes can leave crowded scenes interpenetrating. At [64 + body count impacts](step.ultra#L313), the tick still advances but `p.clipped` becomes 1 and the remaining movement is discarded.
+The [solver](step.ultra) sweeps to each impact, then continues through the remaining time. A tick rounds final positions and velocities to integers, so small motions can disappear. Avoid spawning overlapping bodies. Two separation passes can leave crowded scenes interpenetrating. At [64 + body count impacts](step.ultra#L410), the tick still advances but `p.clipped` becomes 1 and the remaining movement is discarded.
 
 ## Accelerate larger scenes
 
-`physics_step p` checks every pair. For many separated bodies, allocate `s = physics_broadphase p.capacity` once and use `physics_step_indexed p s` for each tick. The index reserves 120 bytes per slot plus a header. Reuse it across ticks or sequential worlds. Neither step allocates.
+At 192 or more spheres, `physics_step p` uses the [shared worker pool](../core/jobs/lib.ultra) to check initial penetration and find the next pair impact. Each worker reads a stable pose and writes disjoint rows. The caller resolves ties in body order, updates contacts and searches again after each impact. A world with capacity for this path reserves four bytes per slot. Smaller worlds stay on the caller. Both `physics_step` and `physics_tick` require `effects(io,state)`.
+
+Use `physics_step_serial p` for the same exhaustive solve on the caller with `effects(write)`. For many separated bodies, allocate `s = physics_broadphase p.capacity` once and use `physics_step_indexed p s` for each tick. The index reserves 120 bytes per slot plus a header. Reuse it across ticks or sequential worlds. The indexed path stays serial and avoids scanning most pairs in sparse scenes. Both serial APIs reuse existing storage.
 
 The [sweep](broadphase.ultra) bounds each sphere’s whole path, including the radius, and sorts intervals along the most spread-out axis. A bounce or overlap correction refreshes the affected paths. Candidate IDs stay in ascending order to preserve [simultaneous impact decisions](lib.ultra#L15).
 
 Dense scenes can cost more with the index. A body with more than 32 higher-ID candidates gets an exhaustive row. An undersized index or more than four refreshes per body on average switches the entire search to exhaustive checks. [Overflow](lib.ultra#L59) never drops candidates. Read `s.fallbacks` for the number of exhaustive rows on the last tick. This is independent of the solver’s impact cap.
 
-### Native replay measurements
+### Serial replay measurements before multicore support
 
 | Spheres | Impacts | Exhaustive | Indexed | Speedup |
 | ---: | ---: | ---: | ---: | ---: |

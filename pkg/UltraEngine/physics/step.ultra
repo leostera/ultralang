@@ -1,3 +1,4 @@
+use UltraEngine/core/jobs
 use UltraEngine/physics/queries
 use UltraEngine/physics/broadphase
 
@@ -153,87 +154,155 @@ fn _physics_advance (p:Physics3D, t:f64) effects(write)
     p.pz[i] += p.dz[i]*t
   end
 
-// Find the earliest collision over the remaining fraction of the tick.
-// At simultaneous contacts settle the floor/ceiling first, then pairs
-// closest to the support. A negative partner identifies a wall axis.
-fn _physics_sweep (p:Physics3D, bounce:f64, sweep:PhysicsSweep) effects(write)
-  left = 1.0
-  while p.contacts < 64+p.count
-    first = 2.0
-    priority = 0.0
-    a = -1
-    b = -1
-    for i in 0..p.count
-      if p.mass[i]
-        r = p.radius[i]
-        tx = _physics_wall p.px[i] p.dx[i] (p.min_x+r) (p.max_x-r)
-        ty = _physics_wall p.py[i] p.dy[i] (p.min_y+r) (p.max_y-r)
-        tz = _physics_wall p.pz[i] p.dz[i] (p.min_z+r) (p.max_z-r)
-        if tx < first; first = tx; a = i; b = -1; end
-        if ty <= first; first = ty; a = i; b = -2; end
-        if tz < first; first = tz; a = i; b = -3; end
+// At tick start all centers are integral. A correction is impossible when
+// no two spheres penetrate and every movable center has wall clearance.
+// Touching is allowed. The squared distances fit within 44 bits here.
+fn _physics_needs_projection (p:Physics3D, i) effects(read)
+  x = p.x[i]
+  y = p.y[i]
+  z = p.z[i]
+  r = p.radius[i]
+  if p.mass[i]
+    if x-r < p.min_x || x+r > p.max_x; return 1; end
+    if y-r < p.min_y || y+r > p.max_y; return 1; end
+    if z-r < p.min_z || z+r > p.max_z; return 1; end
+  end
+  for j in (i+1)..p.count
+    radius = r+p.radius[j]
+    dx = x-p.x[j]
+    if dx <= -radius || dx >= radius; continue; end
+    dy = y-p.y[j]
+    dz = z-p.z[j]
+    if dx*dx+dy*dy+dz*dz < radius*radius && (p.mass[i] || p.mass[j]); return 1; end
+  end
+  return 0
+
+fn _physics_check_rows (p:Physics3D, lo, hi) effects(write)
+  for i in lo..hi
+    j = p.count-1-i
+    p.candidate[i] = (_physics_needs_projection p i) || (j != i && (_physics_needs_projection p j))
+  end
+  return 1
+
+// Preserve the ordered correction passes whenever any row needs them.
+// The next search will overwrite the per-row scratch with actual hits.
+fn _physics_any_penetration (p:Physics3D, rows) effects(io,state)
+  if !(jobs_parallel rows 8 (fn_ref _physics_check_rows) p); return 1; end
+  for i in 0..rows
+    if p.candidate[i]; return 1; end
+  end
+  return 0
+
+fn _physics_collision_time (p:Physics3D, i, j) -> f64 effects(read)
+  dx = p.px[i]-p.px[j]
+  dy = p.py[i]-p.py[j]
+  dz = p.pz[i]-p.pz[j]
+  vx = p.dx[i]-p.dx[j]
+  vy = p.dy[i]-p.dy[j]
+  vz = p.dz[i]-p.dz[j]
+  r = f64_from_i64 (p.radius[i]+p.radius[j])
+  return physics_approach dx dy dz vx vy vz r
+
+// For a fixed lower ID, only the first contact can win the global scan.
+// The deepest equal-time pair wins, then the lowest upper ID. We compare
+// these winners with walls on the caller in the original body order.
+fn _physics_candidate (p:Physics3D, i) effects(read)
+  first = 2.0
+  priority = 0.0
+  hit = -1
+  for j in (i+1)..p.count
+    if !p.mass[i] && !p.mass[j]; continue; end
+    t = _physics_collision_time p i j
+    if t >= 0.0 && t <= first
+      depth = (f64_from_i64 p.gravity)*(p.py[i]+p.py[j])
+      if t < first || depth > priority
+        first = t
+        priority = depth
+        hit = j
       end
-      start = i+1
-      end_index = p.count
-      if sweep != 0 && sweep.sizes[i] >= 0
-        start = 0
-        end_index = sweep.sizes[i]
-      end
-      for k in start..end_index
-        j = k
-        if start == 0; j = sweep.pairs[i*PHYSICS_ROW+k]; end
-        if !p.mass[i] && !p.mass[j]; continue; end
-        dx = p.px[i]-p.px[j]
-        dy = p.py[i]-p.py[j]
-        dz = p.pz[i]-p.pz[j]
-        vx = p.dx[i]-p.dx[j]
-        vy = p.dy[i]-p.dy[j]
-        vz = p.dz[i]-p.dz[j]
-        r = f64_from_i64 (p.radius[i]+p.radius[j])
-        t = physics_approach dx dy dz vx vy vz r
-        if t >= 0.0 && t <= first
-          depth = (f64_from_i64 p.gravity)*(p.py[i]+p.py[j])
-          if t < first || (b >= 0 && depth > priority)
-            first = t
-            priority = depth
-            a = i
-            b = j
-          end
+    end
+  end
+  return hit
+
+// A low ID has many possible partners, a high ID has few. Pair opposite
+// rows so each job scans the same number of pairs, even on a single core.
+fn _physics_rows (p:Physics3D, lo, hi) effects(write)
+  for i in lo..hi
+    j = p.count-1-i
+    p.candidate[i] = _physics_candidate p i
+    if j != i; p.candidate[j] = _physics_candidate p j; end
+  end
+  return 1
+
+// Resolve one impact and return the remaining fraction, or -1 when the
+// tick is complete. A negative partner identifies a wall axis.
+fn _physics_event (p:Physics3D, bounce:f64, sweep:PhysicsSweep, left:f64, prepared) -> f64 effects(write)
+  first = 2.0
+  priority = 0.0
+  a = -1
+  b = -1
+  for i in 0..p.count
+    if p.mass[i]
+      r = p.radius[i]
+      tx = _physics_wall p.px[i] p.dx[i] (p.min_x+r) (p.max_x-r)
+      ty = _physics_wall p.py[i] p.dy[i] (p.min_y+r) (p.max_y-r)
+      tz = _physics_wall p.pz[i] p.dz[i] (p.min_z+r) (p.max_z-r)
+      if tx < first; first = tx; a = i; b = -1; end
+      if ty <= first; first = ty; a = i; b = -2; end
+      if tz < first; first = tz; a = i; b = -3; end
+    end
+    start = i+1
+    end_index = p.count
+    if prepared
+      start = p.candidate[i]
+      if start < 0; continue; end
+      end_index = start+1
+    elif sweep != 0 && sweep.sizes[i] >= 0
+      start = 0
+      end_index = sweep.sizes[i]
+    end
+    for k in start..end_index
+      j = k
+      if start == 0; j = sweep.pairs[i*PHYSICS_ROW+k]; end
+      if !p.mass[i] && !p.mass[j]; continue; end
+      t = _physics_collision_time p i j
+      if t >= 0.0 && t <= first
+        depth = (f64_from_i64 p.gravity)*(p.py[i]+p.py[j])
+        if t < first || (b >= 0 && depth > priority)
+          first = t
+          priority = depth
+          a = i
+          b = j
         end
       end
     end
-    if first > left
-      _physics_advance p left
-      return 1
-    end
-    if first > 0.0
-      _physics_advance p first
-      left -= first
-    end
-    if b == -1
-      p.dx[a] = -p.dx[a]*bounce
-    elif b == -2
-      p.dy[a] = _physics_rebound (-p.dy[a]*bounce) bounce (f64_from_i64 p.gravity)
-    elif b == -3
-      p.dz[a] = -p.dz[a]*bounce
-    else
-      _physics_pair p a b bounce 1
-    end
-    if sweep != 0
-      physics_sweep_refresh sweep p a left
-      if b >= 0; physics_sweep_refresh sweep p b left; end
-    end
-    p.contacts += 1
   end
-  // Stop at the last safe instant rather than crossing an unresolved hit.
-  p.clipped = 1
-  return 0
+  if first > left
+    _physics_advance p left
+    return -1.0
+  end
+  if first > 0.0
+    _physics_advance p first
+    left -= first
+  end
+  if b == -1
+    p.dx[a] = -p.dx[a]*bounce
+  elif b == -2
+    p.dy[a] = _physics_rebound (-p.dy[a]*bounce) bounce (f64_from_i64 p.gravity)
+  elif b == -3
+    p.dz[a] = -p.dz[a]*bounce
+  else
+    _physics_pair p a b bounce 1
+  end
+  if sweep != 0
+    physics_sweep_refresh sweep p a left
+    if b >= 0; physics_sweep_refresh sweep p b left; end
+  end
+  p.contacts += 1
+  return left
 
-// Advance one fixed tick. Gravity is applied once, before continuous
-// collision detection. Use 0..1024 restitution, from inelastic to elastic.
-// Pass reusable scratch to prune distant pairs. Missing or undersized
-// scratch selects exhaustive enumeration without changing the simulation.
-fn physics_step_indexed (p:Physics3D, sweep:PhysicsSweep) effects(write)
+// Gravity is applied once, before continuous collision detection.
+fn _physics_begin (p:Physics3D) -> f64 effects(write)
   p.contacts = 0
   p.clipped = 0
   gravity = game_clamp p.gravity (-PHYSICS_EXTENT) PHYSICS_EXTENT
@@ -257,9 +326,11 @@ fn physics_step_indexed (p:Physics3D, sweep:PhysicsSweep) effects(write)
       p.dy[i] += f64_from_i64 gravity
     end
   end
-  if sweep != 0 && !(physics_sweep_begin sweep p); sweep = 0; end
-  _physics_project p sweep
-  _physics_sweep p bounce sweep
+  return bounce
+
+fn _physics_publish (p:Physics3D) effects(write)
+  // Stop at the last safe instant rather than crossing an unresolved hit.
+  if p.contacts >= 64+p.count; p.clipped = 1; end
   for i in 0..p.count
     p.x[i] = _physics_round p.px[i]
     p.y[i] = _physics_round p.py[i]
@@ -271,8 +342,34 @@ fn physics_step_indexed (p:Physics3D, sweep:PhysicsSweep) effects(write)
   p.tick += 1
   return p.tick
 
-fn physics_step (p:Physics3D) effects(write)
+// Reuse a broadphase to prune distant pairs. Missing or undersized
+// scratch selects exhaustive enumeration without changing the simulation.
+fn physics_step_indexed (p:Physics3D, sweep:PhysicsSweep) effects(write)
+  bounce = _physics_begin p
+  if sweep != 0 && !(physics_sweep_begin sweep p); sweep = 0; end
+  _physics_project p sweep
+  left = 1.0
+  while left >= 0.0 && p.contacts < 64+p.count
+    left = _physics_event p bounce sweep left 0
+  end
+  return _physics_publish p
+
+fn physics_step_serial (p:Physics3D) effects(write)
   return physics_step_indexed p 0
+
+// Take a snapshot of each row's next hit before changing any velocity.
+// Recompute after every impact, since the next contact can be in any row.
+fn physics_step (p:Physics3D) effects(io,state)
+  if p.count < PHYSICS_PARALLEL_MIN; return physics_step_serial p; end
+  bounce = _physics_begin p
+  rows = (p.count+1)/2
+  if _physics_any_penetration p rows; _physics_project p 0; end
+  left = 1.0
+  while left >= 0.0 && p.contacts < 64+p.count
+    ready = jobs_parallel rows 4 (fn_ref _physics_rows) p
+    left = _physics_event p bounce 0 left ready
+  end
+  return _physics_publish p
 
 test physics_high_speed_crossing
   p = physics_create 2

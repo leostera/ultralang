@@ -10,6 +10,7 @@ Build a fixed-step game or sample a short film at a specific frame. Ultra handle
 
 | Runtime task | Module |
 | --- | --- |
+| Distribute CPU work across cores | [Jobs, worker budgets and dependencies](core/jobs/) and [scaling benchmark](../../bench/engine/scaling/) |
 | Evaluate an animation between authored frames | [Document motion](runtime/editor/document/motion.ultra) |
 | Encode a camera move and shutter samples | [Shot](runtime/editor/shot/) and [optics](render/optics/) |
 | Render native games with Metal | [Scene backend](render/metal/native.ultra), [hardware rasterizer](render/metal/raster/) and [pass scheduling](../../docs/rfds/RFD0051-native-game-rendering.md) |

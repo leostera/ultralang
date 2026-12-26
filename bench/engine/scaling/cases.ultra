@@ -1,0 +1,138 @@
+use UltraEngine/render/surface
+use UltraEngine/runtime/play/skin
+use UltraEngine/physics/step
+use UltraEngine/core/replay
+
+// Keep this module buildable against 84c906c4 for an identical workload.
+// The stock driver does not import a scheduler or change the engine.
+const SCALE_FRAMES = 12
+const SCALE_POSES = 48
+const SCALE_TICKS = 24
+
+fn _record (sample, start, end_time, digest, events) effects(io)
+  ns = end_time-start
+  if ns <= 0; return 0; end
+  println "{sample},{ns},{digest},{events}"
+  return 1
+
+fn _surface_frames (a:bytes, b:bytes) effects(io,state)
+  n = 3840*2160
+  if a == 0 || b == 0 || a.len != 4*n || b.len != 4*n; return 0; end
+  aa = aa_create 3840 2160
+  bloom = bloom_create 3840 2160
+  pixels = ptr_cast(u32, buf_alloc (n*4))
+  for k in 0..(SCALE_FRAMES+2)
+    src = if k&1 then b else a end
+    mem_copy pixels (bytes_as_ptr src) (n*4)
+    t = clock_ns
+    if !(aa_apply aa pixels 0); return 0; end
+    if !(bloom_apply bloom pixels 160 0 k); return 0; end
+    stop = clock_ns
+    if k >= 2 && !(_record (k-2) t stop (game_digest pixels n) 0); return 0; end
+  end
+  return 1
+
+fn _cloth () -> Skin effects(alloc)
+  mesh = mesh_create 196608 131072
+  for y in 0..384
+    for x in 0..512
+      mesh_vertex mesh (x*32) (y*32) 0
+    end
+  end
+  for i in 0..65536
+    // Spread 65,536 quads over all three mesh bands.
+    a = (i/511)*3*512+(i%511)
+    if a+513 >= mesh.vertices; a -= 1024; end
+    if !(mesh_face mesh a (a+1) (a+512) 0x4080b0 1); return 0; end
+    if !(mesh_face mesh (a+1) (a+513) (a+512) 0x4080b0 1); return 0; end
+  end
+  rig = skeleton_create 2
+  skeleton_joint rig (-1) 0 0 0 0 0 0
+  skeleton_joint rig (-1) 0 0 0 0 0 0
+  skin = skin_create rig mesh
+  if skin == 0; return 0; end
+  for i in 0..mesh.vertices
+    if !(skin_weight skin i 0 (1+(i&511))); return 0; end
+    if !(skin_weight skin i 1 (1+((i*71)&1023))); return 0; end
+  end
+  return skin
+
+fn _poses () effects(io,state)
+  skin = _cloth
+  if skin == 0; return 0; end
+  m = skin.mesh
+  rig = skin.palette.rig
+  for k in 0..(SCALE_POSES+4)
+    z = game_sin (k*87)
+    t = clock_ns
+    if !(skeleton_local rig 1 0 0 z 0 0 0); return 0; end
+    if !(skeleton_update rig) || !(skin_update skin); return 0; end
+    stop = clock_ns
+    if k < 4; continue; end
+    h = game_digest (ptr_cast(u32,m.xyz)) (m.vertices*6)
+    if m.min_x != 0 || m.min_y != 0 || m.max_x != 16352 || m.max_y != 12256; return 0; end
+    if !(_record (k-4) t stop h (m.max_z-m.min_z)); return 0; end
+  end
+  return 1
+
+// A sparse 3D swarm. Every eighth body aims at its neighbor. Stride
+// through the grid in a permuted order to decouple IDs from position.
+fn _swarm (n) -> Physics3D effects(alloc)
+  p = physics_create n
+  p.bounce = 930
+  for i in 0..n
+    cell = (i*173) & (n-1)
+    x = (cell&15)*500
+    y = ((cell>>4)&7)*500
+    z = (cell>>7)*500
+    id = physics_sphere p x y z 50 1
+    vx = ((game_scatter i) >> 10)-32
+    vy = ((game_scatter (i+113)) >> 10)-32
+    vz = ((game_scatter (i+221)) >> 10)-32
+    if (cell&7) < 2
+      vx = if cell&1 then -32 else 32 end
+      vy = 0
+      vz = 0
+    end
+    physics_velocity p id vx vy vz
+  end
+  return p
+
+// A compact record of each replay for comparisons across machines.
+// Exact equality of both integer and fractional states is checked separately.
+fn _digest (p:Physics3D, hash) effects(read)
+  h = ((hash*33) ^ p.contacts) & 0x7fffffff
+  for i in 0..p.count
+    h = ((h*33) ^ p.x[i]) & 0x7fffffff
+    h = ((h*33) ^ p.y[i]) & 0x7fffffff
+    h = ((h*33) ^ p.z[i]) & 0x7fffffff
+    h = ((h*33) ^ p.vx[i]) & 0x7fffffff
+    h = ((h*33) ^ p.vy[i]) & 0x7fffffff
+    h = ((h*33) ^ p.vz[i]) & 0x7fffffff
+  end
+  return h
+
+fn _motion () effects(io,state)
+  for wave in 0..2
+    p = _swarm 512
+    h = 5381
+    contacts = 0
+    for i in 0..SCALE_TICKS
+      start = clock_ns
+      tick = physics_step p
+      stop = clock_ns
+      if tick != i+1 || p.clipped; return 0; end
+      h = _digest p h
+      contacts += p.contacts
+      if wave && !(_record i start stop h p.contacts); return 0; end
+    end
+    if contacts != 94 || h != 603254865; return 0; end
+  end
+  return 1
+
+fn scaling_cases () effects(io,state)
+  println "sample,elapsedNs,digest,events"
+  if arg_count == 4 && (arg 1) == "surface"; return _surface_frames (file_read (arg 2)) (file_read (arg 3)); end
+  if arg_count == 2 && (arg 1) == "skin"; return _poses; end
+  if arg_count == 2 && (arg 1) == "physics"; return _motion; end
+  return 0

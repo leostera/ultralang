@@ -1,3 +1,5 @@
+use UltraEngine/render/surface/rows
+
 // Contrast-adaptive silhouette smoothing. Run before bloom and UI drawing.
 // Sample an immutable snapshot so adjacent edits cannot feed one another.
 struct EdgeAA
@@ -5,6 +7,9 @@ struct EdgeAA
   height: i64
   source: ptr u32
   luma: ptr u8
+  // Borrowed by the row jobs only until aa_apply returns.
+  pixels: ptr u32
+  bars: i64
 end
 
 // Reuse width*height scratch words, such as a finished picking buffer.
@@ -27,21 +32,27 @@ fn _aa_mix (a, b, amount) effects(pure)
   g = ((a & 0xff00)*(256-amount) + (b & 0xff00)*amount) >> 8
   return (a & 0xff000000) | (rb & 0xff00ff) | (g & 0xff00)
 
-// Search the tangent to the edge. Blend near a stair step, but leave
-// long, straight details and isolated points of light alone.
-fn aa_apply (a:EdgeAA, pixels:ptr u32, bars) effects(write)
+fn _aa_snapshot (a:EdgeAA, first, limit) effects(write)
   width = a.width
-  bars = max 0 bars
-  if width < 5 || a.height-bars-4 <= bars; return 0; end
   colors = a.source
   light = a.luma
-  for i in (bars*width)..((a.height-bars)*width)
+  pixels = a.pixels
+  for i in ((first+a.bars)*width)..((limit+a.bars)*width)
     c = pixels[i]
     colors[i] = c
     // One multiply forms R6 + 2G6 + B6 before averaging.
     light[i] = (((c & 0xfcfcfc)*0x10201) >> 20) & 63
   end
-  for y in (bars+2)..(a.height-bars-2)
+  return 1
+
+// Search the tangent to the edge. Blend near a stair step, but leave
+// long, straight details and isolated points of light alone.
+fn _aa_edges (a:EdgeAA, first, limit) effects(write)
+  width = a.width
+  colors = a.source
+  light = a.luma
+  pixels = a.pixels
+  for y in (first+a.bars+2)..(limit+a.bars+2)
     start = y*width
     for block in 0..((width+3)>>3)
       lo = start+2+block*8
@@ -87,6 +98,55 @@ fn aa_apply (a:EdgeAA, pixels:ptr u32, bars) effects(write)
     end
   end
   return 1
+
+fn _aa_begin (a:EdgeAA, pixels:ptr u32, bars) effects(write)
+  bars = max 0 bars
+  if a.width < 5 || a.height-bars-4 <= bars; return 0; end
+  a.pixels = pixels
+  a.bars = bars
+  return a.height-2*bars
+
+fn _aa_inline (a:EdgeAA, rows) effects(write)
+  _aa_snapshot a 0 rows
+  _aa_edges a 0 (rows-4)
+  a.pixels = ptr_cast(u32, 0)
+  return 1
+
+// Callers with a write-only effect contract can run both stages inline.
+fn aa_apply_serial (a:EdgeAA, pixels:ptr u32, bars) effects(write)
+  rows = _aa_begin a pixels bars
+  if !rows; return 0; end
+  return _aa_inline a rows
+
+// The second pass reads across stripe boundaries. Publish the complete
+// luminance and color snapshot first, then give each row a single writer.
+fn aa_apply (a:EdgeAA, pixels:ptr u32, bars) effects(io,state)
+  rows = _aa_begin a pixels bars
+  if !rows; return 0; end
+  grain = surface_row_grain a.width rows
+  if !grain; return _aa_inline a rows; end
+  ok = jobs_parallel rows grain (fn_ref _aa_snapshot) a
+  if ok; ok = jobs_parallel (rows-4) grain (fn_ref _aa_edges) a; end
+  a.pixels = ptr_cast(u32, 0)
+  return ok
+
+test aa_row_boundaries
+  // A slanted edge crosses row partitions and the final partial block.
+  w = 763
+  h = 451
+  a = aa_create w h
+  p = ptr_cast(u32, buf_alloc (w*h*4))
+  q = ptr_cast(u32, buf_alloc (w*h*4))
+  for i in 0..(w*h)
+    p[i] = if i%w >= i/w then 0x77ffffff else 0x55000000 end
+    q[i] = p[i]
+  end
+  assert aa_apply_serial a p 7
+  assert aa_apply a q 7
+  for i in 0..(w*h)
+    assert_eq p[i] q[i]
+  end
+end
 
 test aa_staircase
   // A sloping edge crosses all eight lanes and the partial last block.

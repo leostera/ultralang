@@ -1,13 +1,16 @@
+use UltraEngine/core/jobs
 use UltraEngine/runtime/play/skin/palette
 use UltraEngine/render/mesh/data
 
 const SKIN_INFLUENCES = 4
 const SKIN_MAX_WEIGHT = 1024
+const SKIN_BLOCK = 1024
 
 struct Skin
   palette: SkinPalette
   mesh: Mesh
   staging: Mesh
+  bounds: ptr i64
   rest: ptr i64
   indices: ptr u16
   weights: ptr u16
@@ -39,6 +42,7 @@ fn skin_create (rig:Skeleton, source:Mesh) -> Skin effects(alloc)
   n = source.vertices
   skin.mesh = mesh_create n source.faces
   skin.staging = mesh_create n 1
+  skin.bounds = ptr_cast(i64, buf_alloc (48*((n+SKIN_BLOCK-1)/SKIN_BLOCK)))
   skin.rest = ptr_cast(i64, buf_alloc (24*n))
   skin.indices = ptr_cast(u16, buf_alloc (2*SKIN_INFLUENCES*n))
   skin.weights = ptr_cast(u16, buf_alloc (2*SKIN_INFLUENCES*n))
@@ -79,7 +83,17 @@ fn skin_weight (s:Skin, vertex, joint, weight) effects(write)
   s.weights[empty] = weight
   return 1
 
-fn _skin_vertex (s:Skin, vertex) effects(write,trap)
+// Round half away from zero, as in skin_round. After adding half a
+// unit, dropping the fixed-point bits before dividing preserves floor.
+// The reduced numerator fits 43 bits. Any non-integral quotient is at
+// least 1/4096 from an integer, much larger than an f64 ulp below 2^30.
+// This avoids a potentially trapping integer divide in worker callbacks.
+fn _skin_normalize (value, total) effects(pure)
+  whole = ((abs value)+total*(SKIN_ONE/2))/SKIN_ONE
+  n = if total == 1024 then whole/1024 else i64_from_f64 ((f64_from_i64 whole)/(f64_from_i64 total)) end
+  return if value < 0 then -n else n end
+
+fn _skin_vertex (s:Skin, vertex) effects(write)
   at = 3*vertex
   x = s.rest[at]
   y = s.rest[at+1]
@@ -100,35 +114,128 @@ fn _skin_vertex (s:Skin, vertex) effects(write,trap)
     total += weight
   end
   if total
-    scale = total*SKIN_ONE
-    x = skin_round tx scale
-    y = skin_round ty scale
-    z = skin_round tz scale
+    x = _skin_normalize tx total
+    y = _skin_normalize ty total
+    z = _skin_normalize tz total
   end
-  return mesh_vertex s.staging x y z
+  p = s.staging.xyz
+  p[at] = x
+  p[at+1] = y
+  p[at+2] = z
 
-// Publish positions and recomputed bounds together. If any vertex is out
-// of range or a triangle collapses, retain the entire previous mesh.
-fn skin_update (s:Skin) effects(write,trap)
+// Each block owns its output positions and a separate bounding box.
+// Check its extrema before any triangle cross product can read the block.
+fn _skin_blocks (s:Skin, lo, hi) effects(write)
+  p = s.staging.xyz
+  boxes = s.bounds
+  for block in lo..hi
+    first = block*SKIN_BLOCK
+    last = min (first+SKIN_BLOCK) s.mesh.vertices
+    x0 = MESH_COORD_LIMIT
+    y0 = MESH_COORD_LIMIT
+    z0 = MESH_COORD_LIMIT
+    x1 = -MESH_COORD_LIMIT
+    y1 = -MESH_COORD_LIMIT
+    z1 = -MESH_COORD_LIMIT
+    for i in first..last
+      _skin_vertex s i
+      k = 3*i
+      x0 = min x0 p[k]
+      y0 = min y0 p[k+1]
+      z0 = min z0 p[k+2]
+      x1 = max x1 p[k]
+      y1 = max y1 p[k+1]
+      z1 = max z1 p[k+2]
+    end
+    if x0 < -MESH_COORD_LIMIT || y0 < -MESH_COORD_LIMIT || z0 < -MESH_COORD_LIMIT; return 0; end
+    if x1 > MESH_COORD_LIMIT || y1 > MESH_COORD_LIMIT || z1 > MESH_COORD_LIMIT; return 0; end
+    at = block*6
+    boxes[at] = x0
+    boxes[at+1] = y0
+    boxes[at+2] = z0
+    boxes[at+3] = x1
+    boxes[at+4] = y1
+    boxes[at+5] = z1
+  end
+  return 1
+
+fn _skin_faces (s:Skin, lo, hi) effects(read)
+  a = s.mesh.indices
+  stage = s.staging
+  for i in lo..hi
+    k = i*3
+    if !(mesh_triangle_valid stage a[k] a[k+1] a[k+2]); return 0; end
+  end
+  return 1
+
+fn _skin_prepare (s:Skin) effects(write,trap)
   if s == 0 || !(skin_matrices s.palette); return 0; end
   out = s.mesh
   stage = s.staging
-  mesh_clear stage
-  for i in 0..out.vertices
-    if (_skin_vertex s i) < 0; return 0; end
-  end
-  a = out.indices
-  for i in 0..out.faces
-    k = i*3
-    if !(mesh_triangle_valid stage a[k] a[k+1] a[k+2]); return 0; end
+  if out.vertices < 3 || out.vertices > stage.vertex_capacity; return 0; end
+  if out.faces < 1 || out.faces > out.face_capacity; return 0; end
+  stage.vertices = out.vertices
+  return (out.vertices+SKIN_BLOCK-1)/SKIN_BLOCK
+
+// Publish positions and recomputed bounds together. If any vertex is out
+// of range or a triangle collapses, retain the entire previous mesh.
+fn _skin_publish (s:Skin, blocks) effects(write)
+  out = s.mesh
+  stage = s.staging
+  b = s.bounds
+  for i in 1..blocks
+    k = 6*i
+    for axis in 0..3
+      b[axis] = min b[axis] b[k+axis]
+      b[axis+3] = max b[axis+3] b[k+axis+3]
+    end
   end
   old = out.xyz
   out.xyz = stage.xyz
   stage.xyz = old
-  out.min_x = stage.min_x
-  out.min_y = stage.min_y
-  out.min_z = stage.min_z
-  out.max_x = stage.max_x
-  out.max_y = stage.max_y
-  out.max_z = stage.max_z
+  out.min_x = b[0]
+  out.min_y = b[1]
+  out.min_z = b[2]
+  out.max_x = b[3]
+  out.max_y = b[4]
+  out.max_z = b[5]
   return 1
+
+fn skin_update_serial (s:Skin) effects(write,trap)
+  blocks = _skin_prepare s
+  if !blocks; return 0; end
+  if !(_skin_blocks s 0 blocks); return 0; end
+  if !(_skin_faces s 0 s.mesh.faces); return 0; end
+  return _skin_publish s blocks
+
+fn skin_update (s:Skin) effects(io,state)
+  blocks = _skin_prepare s
+  if !blocks; return 0; end
+  out = s.mesh
+  if out.vertices < 8192
+    if !(_skin_blocks s 0 blocks); return 0; end
+  elif !(jobs_parallel blocks 1 (fn_ref _skin_blocks) s)
+    return 0
+  end
+  if out.faces < 16384
+    if !(_skin_faces s 0 out.faces); return 0; end
+  elif !(jobs_parallel out.faces 2048 (fn_ref _skin_faces) s)
+    return 0
+  end
+  return _skin_publish s blocks
+
+test skin_normalization_preserves_integer_rounding
+  // Test the tie and its two adjacent integer numerators at every
+  // supported total weight, including near the largest affine result.
+  for total in 1..(SKIN_INFLUENCES*SKIN_MAX_WEIGHT+1)
+    scale = total*SKIN_ONE
+    for delta in 0..3
+      tie = (scale>>1)+delta-1
+      large = 945815552*scale+tie
+      assert_eq (_skin_normalize tie total) (skin_round tie scale)
+      assert_eq (_skin_normalize (-tie) total) (skin_round (-tie) scale)
+      assert_eq (_skin_normalize large total) (skin_round large scale)
+      assert_eq (_skin_normalize (-large) total) (skin_round (-large) scale)
+    end
+  end
+end

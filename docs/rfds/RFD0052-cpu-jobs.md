@@ -1,0 +1,18 @@
+# RFD 0052 · Parallel CPU work in UltraEngine
+
+## Decision
+
+Give the engine a [single-owner job pool](../../pkg/UltraEngine/core/jobs/). Use the available CPU budget by default. Make this explicit in Ultra's effect signatures and retain serial entry points. Keep the game loop, GPU command submission and presentation on their owners. Rendering a Metal frame already uses GPU parallelism. CPU measurements for a software filter cannot establish the frame rate of a game.
+
+## Work and ordering
+
+* A producer publishes a borrowed context and nonoverlapping output chunks. Each lane drains its own range and takes work from the others using atomic cursors spaced 128 bytes apart. The caller is lane zero. A late worker cannot prolong a completed batch. Under the mutex, the owner closes admission after scanning every queue and waits for everyone already admitted. It can then reuse or free the context.
+* Darwin uses Ultra threads and dynamically resolved system mutexes and conditions. Idle workers sleep. OS objects have separate aligned storage slots. An unavailable gate falls back to spawn and join. Avoid pthread assumptions for Linux runtime threads. Failed worker creation reduces capacity or returns its work to the caller. Shut down and join before releasing the gate.
+* A reusable graph groups up to 63 stages by prerequisite depth. A barrier separates waves. Workers can fail a wave without exposing partially finished dependencies to later stages. Job callbacks must obey the documented lifetime and ownership rules. Effects alone cannot prevent overlapping raw pointer writes.
+* Antialiasing snapshots the input before filtering independent rows. Bloom extracts light in stripes, prepares its small blurred buffers in order, then blends independent rows. Use a target of 16,384 pixels per chunk and keep up to 65,536 pixels inline.
+* Skinning stages 1,024 vertices and bounds per block. Validate faces after positions are complete. Publish only after validation and a fixed-order reduction. Start parallel work at 8,192 vertices or 16,384 faces.
+* At 192 spheres and above, pair short and long rows in the exhaustive search. Resolve ties and apply each impact on the caller in the original order. Recompute after every impact. A parallel overlap check skips unnecessary projection. Retain the indexed solver for sparse scenes. Its separate index has a storage and maintenance cost.
+
+## Verification
+
+The [benchmark](../../bench/engine/scaling/) compares the previous implementation at `84c906c463e7dd68d0b86ef53fc71b9382ff527b`, forced one-lane execution, every budget through the host limit and automatic selection. Require matching checksums and event counts for every sample and target at least twice the one-lane throughput for each large workload. Unit tests exercise uneven partitions, simultaneous impacts, contact clipping, invalid poses, graph failure and shutdown.

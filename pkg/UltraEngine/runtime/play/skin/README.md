@@ -5,7 +5,7 @@ Bind an indexed mesh to a [skeleton](../../../animation/skeleton/README.md), set
 ```ultra
 use UltraEngine/runtime/play/skin
 
-fn skin_demo () effects(alloc,trap)
+fn skin_demo () effects(io,state)
   model = mesh_create 3 1
   mesh_vertex model (-8) (-8) 0
   mesh_vertex model 8 (-8) 0
@@ -45,4 +45,8 @@ This returns the triangle’s picking tag, 73. The left corner stays fixed. The 
 - `skin_create rig model` snapshots the source mesh and its materials. It returns 0 for an empty rig, invalid mesh or unusable bind transform. One rig can drive several skins.
 - `skin_weight skin vertex joint weight` sets one relative influence. Each vertex accepts four distinct joints. Weights range from 1 to 1,024. Setting an existing weight to zero removes it. The function returns 1 on success or 0 for invalid input or a full vertex. Unweighted vertices stay at their rest positions.
 - `skin_update skin` transforms each original vertex by the current joint poses and inverse bind matrices. It normalizes weights before rounding to integer model coordinates. Successful updates refresh positions and local bounds in `skin.mesh`. Read positions through that handle each frame because its position buffer alternates with staging storage.
-- If any vertex exceeds the mesh coordinate limit, any triangle collapses or the transform exceeds the supported numeric range, the update returns 0 and preserves the previous mesh. Keep the output topology fixed. All per-frame operations reuse storage.
+- If any vertex exceeds the mesh coordinate limit, any triangle collapses or the transform exceeds the supported numeric range, the update returns 0 and preserves the previous mesh. Keep the output topology fixed. The skin reuses its staging buffers between frames.
+
+The default `skin_update` requires `effects(io,state)`. Use `skin_update_serial skin` for the same validation, positions and bounds on the caller with `effects(write,trap)`.
+
+The default update distributes meshes of at least 8,192 vertices across the engine worker pool in 1,024-vertex blocks. Each block produces a bounding box. Once all positions are ready, meshes with at least 16,384 faces also validate their triangles in parallel. Smaller passes run on the caller. Keep a skin and its rig under one owner during each update.

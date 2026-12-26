@@ -1,0 +1,209 @@
+use ./park
+
+const JOBS_MAX_LANES = 64
+
+// One producer owns a pool. A borrowed context is valid only for the
+// duration of jobs_run. Lane zero is always the submitting thread.
+struct Jobs
+  lanes: i64
+  gate: JobGate
+  workers: vec
+  counters: bytes
+  cursor: ptr i64
+  epoch: i64
+  accepting: i64
+  pending: i64
+  closed: i64
+  callback: i64
+  context: i64
+  count: i64
+  grain: i64
+  chunks: i64
+  used: i64
+  steals: i64
+  peak: i64
+  waves: i64
+  chunks_done: i64
+  migrations: i64
+end
+
+struct JobLane
+  pool: Jobs
+  index: i64
+  thread: i64
+  ok: i64
+  completed: i64
+  stolen: i64
+end
+
+fn _jobs_limits (requested) effects(io,state)
+  if requested < 0; return 0; end
+  capacity = min JOBS_MAX_LANES (max 1 (cpu_count))
+  if !requested; return capacity; end
+  return min capacity requested
+
+// Each range is claimed exactly once. The caller and workers start at
+// different queues and steal remaining chunks in cyclic order. A single
+// hot cache line would otherwise serialize all the cores on small ranges.
+fn _jobs_execute (lane:JobLane) effects(io,state)
+  p = lane.pool
+  ok = 1
+  completed = 0
+  stolen = 0
+  q = lane.index
+  for turn in 0..p.lanes
+    offset = 128*q
+    limit = ((q+1)*p.chunks)/p.lanes
+    while (atomic_load_i64 p.cursor offset) < limit
+      index = atomic_fetch_add_i64 p.cursor offset 1
+      if index >= limit; break; end
+      lo = index*p.grain
+      hi = min p.count (lo+p.grain)
+      if !(call_ind p.callback p.context lo hi); ok = 0; end
+      completed += 1
+      if turn; stolen += 1; end
+    end
+    q += 1
+    if q == p.lanes; q = 0; end
+  end
+  lane.completed = completed
+  lane.stolen = stolen
+  lane.ok = ok
+  return 0
+
+fn _jobs_worker (lane:JobLane) effects(io,state)
+  p = lane.pool
+  g = p.gate
+  seen = 0
+  ffi_call(g.lock, g.mutex)
+  while 1
+    while !p.closed && (!p.accepting || p.epoch == seen)
+      ffi_call(g.wait, g.ready, g.mutex)
+    end
+    if p.closed; break; end
+    seen = p.epoch
+    p.pending += 1
+    ffi_call(g.unlock, g.mutex)
+    _jobs_execute lane
+    ffi_call(g.lock, g.mutex)
+    p.pending -= 1
+    if !p.pending && !p.accepting; ffi_call(g.signal, g.done); end
+  end
+  ffi_call(g.unlock, g.mutex)
+  return 0
+
+fn jobs_create (requested) -> Jobs effects(io,state)
+  n = _jobs_limits requested
+  if !n; return 0; end
+  p = alloc Jobs
+  p.workers = vec_new n
+  p.counters = bytes_new (128*n)
+  p.cursor = ptr_cast(i64,bytes_as_ptr p.counters)
+  if n > 1; p.gate = jobs_gate_create; end
+  for i in 0..n
+    w = alloc JobLane
+    w.pool = p
+    w.index = i
+    if i && p.gate != 0
+      w.thread = thread_spawn _jobs_worker w
+      if !w.thread; break; end
+    end
+    vec_push p.workers w
+    p.lanes += 1
+  end
+  return p
+
+fn jobs_close (p:Jobs) effects(io,state)
+  if p == 0 || p.closed; return 0; end
+  g = p.gate
+  if g != 0
+    ffi_call(g.lock, g.mutex)
+    p.closed = 1
+    ffi_call(g.broadcast, g.ready)
+    ffi_call(g.unlock, g.mutex)
+    joined = 1
+    for i in 1..p.lanes
+      w:JobLane = vec_get p.workers i
+      if (thread_join w.thread) != 0; joined = 0; end
+    end
+    if !joined || !(jobs_gate_close g); return 0; end
+  else
+    p.closed = 1
+  end
+  bytes_free p.counters
+  return 1
+
+fn _jobs_dispatch (p:Jobs) effects(io,state)
+  g = p.gate
+  first:JobLane = vec_get p.workers 0
+  if g == 0
+    active = min p.lanes p.chunks
+    for i in 1..active
+      w:JobLane = vec_get p.workers i
+      w.thread = thread_spawn _jobs_execute w
+      if !w.thread; _jobs_execute w; end
+    end
+    _jobs_execute first
+    ok = 1
+    for i in 1..active
+      w:JobLane = vec_get p.workers i
+      if w.thread && (thread_join w.thread) != 0; ok = 0; end
+    end
+    return ok
+  end
+  ffi_call(g.lock, g.mutex)
+  p.accepting = 1
+  p.epoch += 1
+  ffi_call(g.broadcast, g.ready)
+  ffi_call(g.unlock, g.mutex)
+  _jobs_execute first
+  ffi_call(g.lock, g.mutex)
+  // Lane zero has visited every queue. All chunks are already claimed.
+  // Wait only for participating workers, never for a descheduled sleeper.
+  p.accepting = 0
+  while p.pending
+    ffi_call(g.wait, g.done, g.mutex)
+  end
+  ffi_call(g.unlock, g.mutex)
+  return 1
+
+fn jobs_run (p:Jobs, count, grain, callback, context) effects(io,state)
+  if p == 0 || p.closed || !callback || count < 0 || count > 0x7fffffff || grain <= 0; return 0; end
+  p.used = 0
+  p.steals = 0
+  if !count; return 1; end
+  p.waves += 1
+  if count <= grain || p.lanes == 1
+    p.used = 1
+    p.peak = max p.peak 1
+    p.chunks_done += 1
+    return call_ind callback context 0 count
+  end
+  // Bound products and cursor increments, even for invalid requests.
+  p.chunks = (count+grain-1)/grain
+  p.callback = callback
+  p.context = context
+  p.count = count
+  p.grain = grain
+  for i in 0..p.lanes
+    w:JobLane = vec_get p.workers i
+    w.completed = 0
+    w.stolen = 0
+    w.ok = 1
+    atomic_store_i64 p.cursor (128*i) ((i*p.chunks)/p.lanes)
+  end
+  ok = _jobs_dispatch p
+  p.context = 0
+  p.callback = 0
+  total = 0
+  for i in 0..p.lanes
+    w:JobLane = vec_get p.workers i
+    if !w.ok; ok = 0; end
+    if w.completed; p.used += 1; end
+    total += w.completed
+    p.steals += w.stolen
+  end
+  p.peak = max p.peak p.used
+  p.migrations += p.steals
+  p.chunks_done += total
+  return ok && total == p.chunks

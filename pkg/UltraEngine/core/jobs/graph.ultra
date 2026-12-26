@@ -1,0 +1,139 @@
+use ./pool
+
+// A small, reusable frame graph. A bit represents a stage, not an entity.
+// Only previously added stages may be prerequisites. This makes cycles
+// unrepresentable and lets construction precompute each parallel wave.
+struct JobGraph
+  count: i64
+  waves: i64
+  completed: i64
+  running: i64
+  stage: ptr i64
+  ordered: ptr i64
+  start: ptr i64
+  callback: ptr i64
+  context: ptr i64
+end
+
+fn jobs_graph () -> JobGraph effects(alloc)
+  g = alloc JobGraph
+  g.stage = array i64 63
+  g.ordered = array i64 63
+  g.start = array i64 64
+  g.callback = array i64 63
+  g.context = array i64 63
+  g.start[0] = 0
+  return g
+
+// Return a dependency bit. Combine the results with OR for a join.
+fn jobs_add (g:JobGraph, after, callback, context) effects(write)
+  if g == 0 || g.running || g.count >= 63 || !callback || after < 0; return 0; end
+  n = g.count
+  bit = 1 << n
+  if after >= bit; return 0; end
+  wave = 0
+  for i in 0..n
+    if after & (1<<i); wave = max wave (g.stage[i]+1); end
+  end
+  if wave == g.waves
+    g.waves += 1
+    g.start[g.waves] = n
+  end
+  at = g.start[wave+1]
+  for j in 0..(n-at)
+    g.ordered[n-j] = g.ordered[n-j-1]
+  end
+  for i in (wave+1)..(g.waves+1)
+    g.start[i] += 1
+  end
+  g.ordered[at] = n
+  g.stage[n] = wave
+  g.callback[n] = callback
+  g.context[n] = context
+  g.count += 1
+  return bit
+
+fn _jobs_wave (g:JobGraph, lo, hi) effects(alloc)
+  ok = 1
+  for i in lo..hi
+    node = g.ordered[g.completed+i]
+    if !(call_ind g.callback[node] g.context[node] 0 1); ok = 0; end
+  end
+  return ok
+
+// Whole waves complete before the next wave can read their outputs.
+// On failure all running jobs finish and no later wave is started.
+fn jobs_execute (p:Jobs, g:JobGraph) effects(io,state)
+  if p == 0 || p.closed || g == 0 || g.running; return 0; end
+  g.running = 1
+  g.completed = 0
+  for i in 0..g.waves
+    limit = g.start[i+1]
+    if !(jobs_run p (limit-g.completed) 1 (fn_ref _jobs_wave) g)
+      g.running = 0
+      return 0
+    end
+    g.completed = limit
+  end
+  g.running = 0
+  return 1
+
+struct JobCheck
+  value: i64
+  fail: i64
+  a: JobCheck
+  b: JobCheck
+end
+
+fn _jobs_check (item:JobCheck, lo, hi) effects(write)
+  item.value += hi-lo
+  if item.a != 0; item.value += item.a.value; end
+  if item.b != 0; item.value += item.b.value; end
+  return !item.fail
+
+test jobs_graph_reorders_and_stops_after_failure
+  p = jobs_create 3
+  g = jobs_graph
+  a = alloc JobCheck
+  b = alloc JobCheck
+  c = alloc JobCheck
+  d = alloc JobCheck
+  b.a = a
+  d.a = b
+  d.b = c
+  fnptr = fn_ref _jobs_check
+  assert_eq (jobs_add g 1 fnptr a) 0
+  x = jobs_add g 0 fnptr a
+  y = jobs_add g x fnptr b
+  z = jobs_add g 0 fnptr c
+  assert_eq (jobs_add g (y|z) fnptr d) 8
+  assert_eq g.waves 3
+  assert jobs_execute p g
+  assert_eq d.value 4
+  a.fail = 1
+  assert !(jobs_execute p g)
+  assert_eq g.completed 0
+  assert_eq c.value 2
+  assert_eq b.value 2
+  assert_eq d.value 4
+  assert jobs_close p
+end
+
+fn _jobs_attempt_add (g:JobGraph, lo, hi) effects(write)
+  return !(jobs_add g 0 (fn_ref _jobs_check) 0)
+
+test jobs_graph_freezes_while_running
+  g = jobs_graph
+  p = jobs_create 2
+  assert jobs_add g 0 (fn_ref _jobs_attempt_add) g
+  assert jobs_execute p g
+  assert_eq g.count 1
+  for i in 1..63
+    assert jobs_add g 0 (fn_ref _jobs_attempt_add) g
+  end
+  assert !(jobs_add g 0 (fn_ref _jobs_attempt_add) g)
+  assert jobs_execute p g
+  assert_eq g.completed 63
+  assert !g.running
+  assert jobs_close p
+end
