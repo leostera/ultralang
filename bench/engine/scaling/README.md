@@ -14,7 +14,7 @@ The CSV pools individual samples for nearest-rank percentiles and maximum. Rates
 
 - **Surface** alternates two 3840 × 2160 captures. Apply edge antialiasing and bloom at strength 160 with changing grain. Discard two warm-up frames, then measure twelve. Check each full RGBA digest. Metal rendering, display and copying the inputs are outside this measurement.
 - **Skin** moves one joint and updates the skeleton, deforms 196,608 vertices with two varying weights each and validates 131,072 faces. Discard four poses, measure 48 and check all XYZ words by digest plus bounds.
-- **Physics** runs two 24-tick replays with 512 bodies. Discard the first replay. Check integer motion digests and contact counts at every tick. One tick has 64 impacts, so also examine the maximum. The [indexed control](../physics/) separately checks fractional state and reports time per entire replay.
+- **Physics** runs two 24-tick replays with 512 bodies. Discard the first replay. Check integer motion digests and contact counts at every tick. The default starts with a parallel pair search, then uses a swept index after the first impact. A tick with 64 impacts tests this transition. Examine the maximum as well as the mean. The [indexed control](../physics/) separately checks fractional state and reports time per entire replay.
 
 Timing uses `clock_ns` inside the [same Ultra workload](cases.ultra) for both engines. Dispatch and synchronization are included. Construction, pool startup, hashing, reporting and cleanup are excluded. These are isolated operation costs. The benchmark does not measure game frame rates, process startup or multiple producers.
 

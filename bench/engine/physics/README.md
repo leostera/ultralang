@@ -1,6 +1,6 @@
 # Native sphere replay
 
-[Run the benchmark](main.ultra) to compare the cost of exhaustive and indexed collision checks over identical 24-tick flights. Current builds run the exhaustive search with the default engine worker pool. The indexed path remains serial. The [recorded serial samples](results.csv) support the [physics performance table](../../../pkg/UltraEngine/physics/README.md#serial-replay-measurements-before-multicore-support).
+[Run the benchmark](main.ultra) to compare the cost of exhaustive and indexed collision checks over identical 24-tick flights. Current builds call `physics_step_exhaustive` with the default engine worker pool so the benchmark keeps scanning every pair. The usual `physics_step` switches to an index after the first impact in a tick. The indexed path remains serial. The [recorded serial samples](results.csv) support the [physics performance table](../../../pkg/UltraEngine/physics/README.md#serial-replay-measurements-before-multicore-support).
 
 ## Reproduce
 

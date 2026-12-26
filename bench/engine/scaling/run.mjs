@@ -21,7 +21,7 @@ const counts = Array.from({ length: max }, (_, i) => String(i + 1))
 const zigzag = counts.map((_, i) => counts[i % 2 ? max - (i + 1) / 2 : i / 2])
 const orders = [counts, counts.toReversed(), zigzag]
 const modes = { surface: 12, skin: 48, physics: 24 }
-const waves = { surface: 56, skin: 104, physics: 284 }
+const waves = { surface: 56, skin: 104, physics: 96 }
 const result = {
   schemaVersion: 1, revision: text('git', 'rev-parse', 'HEAD'),
   baseline: '84c906c463e7dd68d0b86ef53fc71b9382ff527b',
