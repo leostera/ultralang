@@ -1,0 +1,188 @@
+use UltraEngine/runtime/editor/document
+use UltraEngine/render/optics
+
+// The engine emits a bounded array of camera and object snapshots.
+// A still and the editor use one snapshot. A movie integrates up to
+// sixteen, all sampled from the project without editing the playhead.
+const SHOT_HEADER = 16
+const SHOT_PART = 20
+const SHOT_WORDS = SHOT_HEADER+SHOT_PART*STUDIO_SLOTS
+
+struct ShotCamera
+  yaw: i64
+  pitch: i64
+  distance: i64
+  aim: i64
+  move: i64
+  lens: i64
+  fps: i64
+  subframe: i64
+  shutter: i64
+  aperture: i64
+  focus: i64
+  smooth: i64
+  grid: i64
+  quality: i64
+  row: ptr i32
+end
+
+fn shot_camera () -> ShotCamera effects(alloc)
+  c = alloc ShotCamera
+  c.fps = STUDIO_FPS
+  c.distance = 490
+  c.aim = 100
+  c.quality = 4
+  c.aperture = -1
+  c.row = ptr_cast(i32,buf_alloc (STUDIO_ROW*4))
+  return c
+
+// Compose the camera move from absolute time. Keep sub-frame angles,
+// orbit radius and focus until the renderer consumes the snapshot.
+fn shot_camera_pose (c:ShotCamera, p:ptr i32, t) effects(write)
+  if !c.move || !c.lens
+    p[4] = (c.yaw & 4095)*OPTIC_UNIT
+    p[5] = (c.pitch & 4095)*OPTIC_UNIT
+    p[6] = c.distance*OPTIC_UNIT
+    p[7] = c.aim*OPTIC_UNIT
+    return 1
+  end
+  a = (t*(OPTIC_TURN >> 8))/STUDIO_FRAMES
+  if c.lens == 2
+    p[4] = -380*OPTIC_UNIT+t*32
+    p[5] = 190*OPTIC_UNIT+((optic_sin a)*60 >> 8)
+    p[6] = 212*OPTIC_UNIT-((optic_sin (a+OPTIC_QUARTER))*51 >> 8)
+    p[7] = 112*OPTIC_UNIT
+  else
+    p[4] = -471*OPTIC_UNIT+t*48
+    p[5] = 97*OPTIC_UNIT+((optic_sin a)*66 >> 8)
+    p[6] = 333*OPTIC_UNIT-((optic_sin ((a >> 1)+OPTIC_QUARTER))*124 >> 8)
+    p[7] = 105*OPTIC_UNIT
+  end
+  return 1
+
+fn _shot_sample (c:ShotCamera, o:StudioObject, id, t, p:ptr i32) effects(write)
+  a = c.row
+  if c.smooth
+    if !(doc_motion_smooth o t a); return 0; end
+  elif c.shutter || c.subframe || c.quality > 4
+    if !(doc_motion o t a); return 0; end
+  else
+    doc_capture o a 0
+    for i in 1..9
+      a[i] = a[i]*OPTIC_UNIT
+    end
+  end
+  p[0] = a[1]
+  p[1] = a[2]
+  p[2] = a[3]
+  p[3] = if document_is_globe o then STUDIO_SPHERE else o.kind end
+  p[4] = a[7]
+  p[5] = a[8]
+  p[6] = a[9]
+  p[7] = id
+  p[8] = a[10]
+  p[9] = a[11]
+  optic_basis (ptr_cast(i32,p+10*4)) a[4] a[5] a[6]
+  p[19] = document_is_globe o
+  return 1
+
+fn shot_write (c:ShotCamera, d:StudioDocument, width, height, output:ptr i32, capacity) effects(write)
+  if c == 0 || d == 0 || output == 0 || c.row == 0; return 0; end
+  if width < 1 || height < 1 || width > 8192 || height > 8192; return 0; end
+  if c.distance < 1 || c.distance > 50000 || c.lens < 0 || c.lens > 2; return 0; end
+  if c.fps != 30 && c.fps != 60; return 0; end
+  if c.subframe < 0 || c.subframe >= 256 || c.aim < -50000 || c.aim > 50000; return 0; end
+  if c.shutter < 0 || c.shutter > 360 || c.focus < 0 || c.focus > 50000; return 0; end
+  if c.aperture < -1 || c.aperture > 32000; return 0; end
+  slices = if c.shutter then OPTIC_SLICES else 1 end
+  if capacity < SHOT_WORDS*slices; return 0; end
+  for i in 0..slices
+    offset = optic_offset_rate i slices c.shutter c.fps
+    t = d.frame*256+c.subframe+offset
+    p = ptr_cast(i32,output+i*SHOT_WORDS*4)
+    p[0] = width
+    p[1] = height
+    p[3] = d.selected
+    shot_camera_pose c p t
+    p[8] = c.grid
+    p[9] = c.quality
+    p[10] = c.lens
+    p[11] = t
+    p[12] = slices
+    p[13] = c.aperture
+    p[14] = c.focus
+    p[15] = 0
+    count = 0
+    for id in 0..STUDIO_SLOTS
+      o = document_object d id
+      if o == 0; continue; end
+      if !(_shot_sample c o id t (ptr_cast(i32,p+(SHOT_HEADER+count*SHOT_PART)*4))); return 0; end
+      count += 1
+    end
+    p[2] = count
+  end
+  return slices
+
+test shot_subpixel_camera_and_shutter
+  c = shot_camera
+  c.lens = 2
+  c.move = 1
+  c.shutter = 180
+  d = document_create
+  document_atlas d
+  n = SHOT_WORDS*OPTIC_SLICES
+  p = ptr_cast(i32,buf_alloc (n*4))
+  assert_eq (shot_write c d 400 225 p (n-1)) 0
+  assert_eq (shot_write c d 400 225 p n) OPTIC_SLICES
+  assert_eq p[11] (-60)
+  assert_eq p[2] 13
+  assert_eq p[12] 16
+  assert_eq p[SHOT_HEADER+3] STUDIO_CYLINDER
+  assert_eq d.frame 0
+  globe = document_object d 12
+  assert_eq globe.yaw 0
+  left = p[6]
+  document_seek d 1
+  assert_eq (shot_write c d 400 225 p n) OPTIC_SLICES
+  assert_eq (p[6] > left && p[6]-left < OPTIC_UNIT) 1
+  assert_eq (p[4]-p[4+15*SHOT_WORDS]) (-3840)
+  c.shutter = 0
+  assert_eq (shot_write c d 400 225 p SHOT_WORDS) 1
+  assert_eq p[11] 256
+  c.shutter = 361
+  assert_eq (shot_write c d 400 225 p n) 0
+end
+
+test shot_rate_samples_the_authored_clock
+  c = shot_camera
+  c.fps = 60
+  c.shutter = 180
+  d = document_create
+  document_atlas d
+  n = SHOT_WORDS*OPTIC_SLICES
+  p = ptr_cast(i32,buf_alloc (n*4))
+  assert_eq (shot_write c d 640 360 p n) OPTIC_SLICES
+  assert_eq p[11] (-30)
+  assert_eq p[11+15*SHOT_WORDS] 30
+  assert_eq p[SHOT_HEADER+12*SHOT_PART+19] 1
+  assert_eq p[SHOT_HEADER+12*SHOT_PART+3] STUDIO_SPHERE
+  c.subframe = 128
+  assert_eq (shot_write c d 640 360 p n) OPTIC_SLICES
+  assert_eq p[11] 98
+  assert_eq p[11+15*SHOT_WORDS] 158
+  c.shutter = 0
+  globe = document_object d 12
+  globe.kind = STUDIO_SPHERE
+  assert_eq (shot_write c d 640 360 p n) 1
+  assert_eq p[11] 128
+  assert_eq p[SHOT_HEADER+12*SHOT_PART+19] 0
+  assert_eq d.frame 0
+  assert_eq globe.yaw 0
+  c.subframe = -1
+  assert_eq (shot_write c d 640 360 p n) 0
+  c.subframe = 256
+  assert_eq (shot_write c d 640 360 p n) 0
+  c.subframe = 0
+  c.fps = 25
+  assert_eq (shot_write c d 640 360 p n) 0
+end

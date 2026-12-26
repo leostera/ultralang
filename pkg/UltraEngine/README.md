@@ -1,6 +1,6 @@
 # UltraEngine
 
-Build a fixed-step game or sample a short film at a specific frame. The library is written in Ultra. Each example owns the simulation, artwork and framebuffer. The browser sends controls, requests frames and presents pixels.
+Build a fixed-step game or sample a short film at a specific frame. Ultra handles simulation and sampling. The optional native film renderer supplies Metal shading code to the host. Each example owns the simulation, artwork and framebuffer. The browser sends controls, requests frames and presents pixels.
 
 ## Create a film or game
 
@@ -8,6 +8,9 @@ Build a fixed-step game or sample a short film at a specific frame. The library 
 
 | Runtime task | Module |
 | --- | --- |
+| Evaluate an animation between authored frames | [Document motion](runtime/editor/document/motion.ultra) |
+| Encode a camera move and shutter samples | [Shot](runtime/editor/shot/) and [optics](render/optics/) |
+| Build the native film shader | [Metal](render/metal/) and [shot rendering](../../docs/rfds/RFD0045-shot-rendering.md) |
 | Keep nearby parts of a level resident | [Streaming](world/stream/) |
 | Choose separate camera and shadow lists | [Filtered device](render/device/) and [district benchmark](../../bench/engine/city/) |
 | Switch and blend skeletal clips | [Animation controller](animation/controller/) |

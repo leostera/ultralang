@@ -1,0 +1,303 @@
+use UltraEngine/runtime/editor/document/edit
+
+// The caller owns a separate STUDIO_ROW-word buffer. Word zero stays
+// untouched. Transforms are signed Q12, angles wrap at one 4096-unit turn,
+// and the three material channels retain their ordinary integer encoding.
+fn doc_motion (o:StudioObject, time256, out:ptr i32) effects(write)
+  return _motion_sample o time256 out 0
+
+fn doc_motion_smooth (o:StudioObject, time256, out:ptr i32) effects(write)
+  return _motion_sample o time256 out 1
+
+fn _motion_delta (a, b, angle) effects(pure)
+  if !angle; return b-a; end
+  d = (b-a) & 4095
+  if d > 2048 || (d == 2048 && b < a); d -= 4096; end
+  return d
+
+// Denominators are nonzero by construction. Native and WebAssembly both
+// support non-trapping f64 division, leaving the sampled data in fixed point.
+fn _motion_ratio (n, d) effects(pure)
+  return i64_from_f64 ((f64_from_i64 n)/(f64_from_i64 d))
+
+// Monotone Hermite interpolation. The weighted harmonic mean of adjacent
+// velocities gives a shared tangent even across unevenly spaced keys. At
+// a reversal it must be zero. Return Q12 displacement over the active span.
+fn _motion_tangent (a, b, da, db, span) effects(pure)
+  if a*b <= 0; return 0; end
+  wa = da+2*db
+  wb = db+2*da
+  return _motion_ratio ((wa+wb)*a*b*4096*span) (wa*da*b+wb*db*a)
+
+fn _motion_value (before, a, b, after, angle, prev, span, next, tick, smooth) effects(pure)
+  if !tick; return a*4096; end
+  delta = _motion_delta a b angle
+  if !delta; return a*4096; end
+  if !smooth
+    step = _motion_ratio ((abs delta)*4096*tick+span*128) (span*256)
+    return if delta < 0 then a*4096-step else a*4096+step end
+  end
+  u = _motion_tangent (_motion_delta before a angle) delta prev span span
+  v = _motion_tangent delta (_motion_delta b after angle) span next span
+  // Evaluate the Hermite polynomial in Q24 time to avoid quantizing long
+  // spans to whole frames or losing precision near either endpoint.
+  d = delta*4096
+  t = _motion_ratio (tick*65536+(span >> 1)) span
+  r = 3*d-2*u-v+(((u+v-2*d)*t+8388608) >> 24)
+  r = u+((r*t+8388608) >> 24)
+  r = (r*t+8388608) >> 24
+  return a*4096+(max (min 0 d) (min (max 0 d) r))
+
+fn _motion_row_valid (p:ptr i32, at) effects(read)
+  for i in 1..4
+    if p[at+i] < -4096 || p[at+i] > 4096; return 0; end
+  end
+  for i in 7..9
+    if p[at+i] < 1 || p[at+i] > 1024; return 0; end
+  end
+  return p[at+9] >= 0 && p[at+9] <= 0xffffff && p[at+10] >= 0 && p[at+10] <= 255 && p[at+11] >= 0 && p[at+11] <= 255
+
+fn _motion_row (frame) effects(pure)
+  if frame < 0; frame += STUDIO_FRAMES
+  elif frame >= STUDIO_FRAMES; frame -= STUDIO_FRAMES
+  end
+  return frame*STUDIO_ROW
+
+fn _motion_overlaps (out:ptr i32, p:ptr i32, rows) effects(pure)
+  if p == 0; return 0; end
+  dst = ptr_cast(u8, out)
+  src = ptr_cast(u8, p)
+  return dst < src+rows*STUDIO_ROW*4 && dst+STUDIO_ROW*4 > src
+
+fn _motion_sample (o:StudioObject, time256, out:ptr i32, smooth) effects(write)
+  if o == 0 || out == 0 || !(doc_valid_object o); return 0; end
+  if o.keys < 0 || o.keys > STUDIO_FRAMES; return 0; end
+  p = o.track
+  if (_motion_overlaps out o.sample 1) || (_motion_overlaps out o.initial 1) || (_motion_overlaps out p STUDIO_FRAMES); return 0; end
+  if !o.keys
+    doc_capture o out 0
+    for i in 1..9
+      out[i] *= 4096
+      if i >= 4 && i <= 6; out[i] &= 16777215; end
+    end
+    return 1
+  end
+  if p == 0; return 0; end
+  frame = (time256 >> 8) % STUDIO_FRAMES
+  if frame < 0; frame += STUDIO_FRAMES; end
+  time = frame*256+(time256 & 255)
+
+  // Locate four cyclic neighbors in one bounded scan. Check row markers
+  // and counts before writing anything, even when sampling a damaged track.
+  first = -1
+  second = -1
+  last = -1
+  penultimate = -1
+  before = -1
+  a = -1
+  b = -1
+  after = -1
+  count = 0
+  for i in 0..STUDIO_FRAMES
+    at = i*STUDIO_ROW
+    if !p[at]; continue; end
+    if p[at] != i+1 || !(_motion_row_valid p at); return 0; end
+    if count == 0; first = i
+    elif count == 1; second = i
+    end
+    penultimate = last
+    last = i
+    count += 1
+    if i <= frame
+      before = a
+      a = i
+    elif b < 0; b = i
+    elif after < 0; after = i
+    end
+  end
+  if count != o.keys; return 0; end
+  if count == 1
+    at = first*STUDIO_ROW
+    for i in 1..STUDIO_ROW
+      v = p[at+i]
+      if i >= 4 && i <= 6; v &= 4095; end
+      out[i] = if i < 9 then v*4096 else v end
+    end
+    return 1
+  end
+  if a < 0
+    a = last-STUDIO_FRAMES
+    before = penultimate-STUDIO_FRAMES
+  elif before < 0; before = last-STUDIO_FRAMES
+  end
+  if b < 0
+    b = first+STUDIO_FRAMES
+    after = second+STUDIO_FRAMES
+  elif after < 0; after = first+STUDIO_FRAMES
+  end
+  prev = a-before
+  span = b-a
+  next = after-b
+  tick = time-a*256
+  l = _motion_row before
+  x = _motion_row a
+  y = _motion_row b
+  r = _motion_row after
+  for i in 1..STUDIO_ROW
+    angle = i >= 4 && i <= 6
+    if i == 9
+      rgb = 0
+      for k in 0..3
+        shift = k*8
+        c = _motion_value ((p[l+i] >> shift) & 255) ((p[x+i] >> shift) & 255) ((p[y+i] >> shift) & 255) ((p[r+i] >> shift) & 255) 0 prev span next tick smooth
+        rgb |= ((c+2048) >> 12) << shift
+      end
+      out[i] = rgb
+    else
+      v = _motion_value p[l+i] p[x+i] p[y+i] p[r+i] angle prev span next tick smooth
+      if angle; v &= 16777215; end
+      if i > 9; v = (v+2048) >> 12; end
+      out[i] = v
+    end
+  end
+  return 1
+
+test document_motion_fractional_wrap_and_no_mutation
+  d = document_create
+  o = document_object d (document_add d STUDIO_TORUS)
+  out = ptr_cast(i32, buf_alloc (STUDIO_ROW*4))
+  out[0] = 123
+  o.x = -8
+  o.yaw = -2
+  o.pitch = 2
+  o.roll = 8191
+  o.rgb = 0xff0000
+  o.metal = 40
+  o.glow = 10
+  assert_eq (doc_motion o 1024 out) 1
+  assert_eq out[1] (-8*4096)
+  assert_eq out[4] (4094*4096)
+  assert_eq out[6] (4095*4096)
+  assert_eq out[7] (30*4096)
+  assert_eq out[8] (4*4096)
+  doc_key o 239
+  o.x = -3
+  o.yaw = 2
+  o.pitch = -2
+  o.roll = 1
+  o.rgb = 0x0000ff
+  o.metal = 60
+  o.glow = 70
+  assert_eq (doc_motion_smooth o (-1234567) out) 1
+  assert_eq out[1] (-8*4096)
+  assert_eq out[9] 0xff0000
+  doc_key o 0
+  n = document_save d
+  assert (n > 0)
+  prior = ptr_cast(u8, buf_alloc n)
+  mem_copy prior d.data n
+  o.sample[1] = 77
+  assert_eq (doc_motion o (-128) out) 1
+  assert_eq out[0] 123
+  assert_eq out[1] (-22528)
+  assert_eq out[4] 0
+  assert_eq out[5] 0
+  assert_eq out[6] 0
+  assert_eq out[9] 0x800080
+  assert_eq out[10] 50
+  assert_eq out[11] 40
+  assert_eq (doc_motion o (STUDIO_FRAMES*256-64) out) 1
+  assert_eq out[1] (-17408)
+  assert_eq out[4] 4096
+  assert_eq out[5] (4095*4096)
+  assert_eq out[6] 2048
+  assert_eq (doc_motion_smooth o (-256) out) 1
+  assert_eq out[4] (4094*4096)
+  assert_eq (doc_motion_smooth o (STUDIO_FRAMES*512) out) 1
+  assert_eq out[1] (-3*4096)
+  assert_eq out[9] 255
+  assert_eq o.x (-3)
+  assert_eq o.sample[1] 77
+  assert_eq o.initial[1] (-3)
+  assert_eq (document_save d) n
+  assert (mem_eq prior d.data n)
+end
+
+test document_motion_periodic_monotone_rings
+  d = document_create
+  o = document_object d (document_add d STUDIO_TORUS)
+  out = ptr_cast(i32, buf_alloc (STUDIO_ROW*4))
+  // Constant angular velocity must pass straight through the wrap and
+  // across the middle keys. The vertical motion reverses at both ends.
+  for i in 0..4
+    o.yaw = i*1024
+    o.y = if i == 0 then -32 elif i == 2 then 32 else 0 end
+    doc_key o (i*60)
+  end
+  last = -32*4096
+  for i in 0..481
+    assert_eq (doc_motion_smooth o (i*64) out) 1
+    assert (out[2] >= last && out[2] <= 32*4096)
+    last = out[2]
+  end
+  assert_eq last (32*4096)
+  assert_eq (doc_motion_smooth o (30*256) out) 1
+  assert_eq out[2] (-20*4096)
+  assert_eq out[4] (512*4096)
+  assert_eq (doc_motion_smooth o (-30*256) out) 1
+  assert_eq out[2] (-20*4096)
+  assert_eq out[4] (3584*4096)
+  assert_eq (doc_motion_smooth o (60*256-64) out) 1
+  before = out[2]
+  assert_eq (doc_motion_smooth o (60*256+64) out) 1
+  assert ((abs (out[2]+before)) <= 1)
+end
+
+test document_motion_uneven_spacing_preserves_velocity
+  d = document_create
+  o = document_object d (document_add d STUDIO_SPHERE)
+  out = ptr_cast(i32, buf_alloc (STUDIO_ROW*4))
+  for i in 0..4
+    frame = if i == 0 then 3 elif i == 1 then 11 elif i == 2 then 28 else 37 end
+    o.x = frame-21
+    o.z = 21-frame
+    o.size = frame+10
+    o.minor = frame
+    o.yaw = (4080+frame) & 4095
+    doc_key o frame
+  end
+  // One unit per frame over the middle span, including the smallest
+  // possible subframe. A per-key average would alter this velocity.
+  for tick in (11*256)..(28*256+1)
+    assert_eq (doc_motion_smooth o tick out) 1
+    assert_eq out[1] ((tick-21*256)*16)
+    assert_eq out[3] (-out[1])
+    assert_eq out[4] (((4080*256+tick)*16) & 16777215)
+    assert_eq out[7] ((tick+10*256)*16)
+    assert_eq out[8] (tick*16)
+  end
+  assert_eq (doc_motion o (-240*256-128) out) 1
+  x = out[1]
+  assert_eq (doc_motion o (239*256+128) out) 1
+  assert_eq out[1] x
+end
+
+test document_motion_bad_track_leaves_output_untouched
+  d = document_create
+  o = document_object d (document_add d STUDIO_BOX)
+  out = ptr_cast(i32, buf_alloc (STUDIO_ROW*4))
+  out[1] = 91
+  assert_eq (doc_motion 0 0 out) 0
+  assert_eq (doc_motion o 0 (ptr_cast(i32, 0))) 0
+  assert_eq (doc_motion o 0 o.track) 0
+  inside = ptr_cast(i32, (ptr_cast(u8, o.track)+STUDIO_ROW*4))
+  assert_eq (doc_motion_smooth o 0 inside) 0
+  assert_eq inside[1] 0
+  o.keys = 1
+  assert_eq (doc_motion_smooth o 0 out) 0
+  o.track[0] = 2
+  assert_eq (doc_motion o 0 out) 0
+  o.keys = STUDIO_FRAMES+1
+  assert_eq (doc_motion_smooth o 0 out) 0
+  assert_eq out[1] 91
+end

@@ -46,6 +46,8 @@ Gameplay uses the XZ plane. The player moves as a disc in one-unit steps. Boxes 
 
 ## Files
 
+Choose **Globe** in the Meshes shelf for a planet surface. **Sphere** stays a plain sphere at every radius and camera setting. Both use the same radius controls. When Studio opens an older project named `Atlas`, it upgrades the sphere named `Globe` to the explicit globe kind. The next save preserves that choice through renaming, duplication and animation.
+
 `document_save d` returns the byte length to write from `d.data`, or zero on failure. For a **.uestudio** file, check the input fits `d.capacity` before copying into this buffer, then call `document_load d length`. Invalid input leaves the project and history intact. Successful loads reset undo history.
 
 [Version 1](project.ultra) stores little-endian 32-bit words with a UESD header, sorted slot records, bounded names and sparse animation rows. A static object has one row with frame code zero. Animation rows use one-based frame codes. Each document reserves about 13 MiB up front for the maximum project and undo history. No allocation is required during editing or play.

@@ -32,6 +32,7 @@ struct Film
   shard: Pose
   eye: Pose
   texture: ptr i32
+  projected: ptr i64
   play: Playback
   cameras: Track
   course: Track
@@ -202,6 +203,27 @@ fn _sky (s:Film, yaw, pitch) effects(write,trap)
       end
       continue
     end
+    // The preview is exactly 960 samples wide. Group eight adjacent
+    // rays to keep their texture reads independent within the scanline.
+    x1 = x0+(WIDTH-1)*dx
+    y1 = y0-(WIDTH-1)*dy
+    inside = (min x0 x1) >= 0 && (max x0 x1) < (SKY_WIDTH<<10)
+    if inside && (min y0 y1) >= 0 && (max y0 y1) < (SKY_HEIGHT<<10)
+      for i in 0..(WIDTH>>3)
+        k = offset+i*8
+        p[k] = sky[(y0>>10)*SKY_WIDTH+(x0>>10)]
+        p[k+1] = sky[((y0-dy)>>10)*SKY_WIDTH+((x0+dx)>>10)]
+        p[k+2] = sky[((y0-2*dy)>>10)*SKY_WIDTH+((x0+2*dx)>>10)]
+        p[k+3] = sky[((y0-3*dy)>>10)*SKY_WIDTH+((x0+3*dx)>>10)]
+        p[k+4] = sky[((y0-4*dy)>>10)*SKY_WIDTH+((x0+4*dx)>>10)]
+        p[k+5] = sky[((y0-5*dy)>>10)*SKY_WIDTH+((x0+5*dx)>>10)]
+        p[k+6] = sky[((y0-6*dy)>>10)*SKY_WIDTH+((x0+6*dx)>>10)]
+        p[k+7] = sky[((y0-7*dy)>>10)*SKY_WIDTH+((x0+7*dx)>>10)]
+        x0 += 8*dx
+        y0 -= 8*dy
+      end
+      continue
+    end
     for x in 0..v.width
       u = game_clamp (x0>>10) 0 (SKY_WIDTH-1)
       w = game_clamp (y0>>10) 0 (SKY_HEIGHT-1)
@@ -233,12 +255,59 @@ fn _flare (s:Film, pose:Pose, x, y, z, size, color) effects(write,trap)
   end
   return 1
 
-fn _band (v:Scene3D, p:Pose, a, b, r, outer, z, back, color) effects(write,trap)
+// A vertex retains its position for lighting and near-plane clipping as
+// well as the projected triple used by the depth rasterizer. The largest
+// mesh sharing this scratch space has 10 latitude rings of 19 vertices.
+const VERTEX_WORDS = 7
+const PROJECT_WORDS = 1330
+
+fn _project (v:Scene3D, p:Pose, out:ptr i64, i, x, y, z) effects(write,trap)
+  pose_point p x y z
+  out[i+3] = p.px
+  out[i+4] = p.py
+  out[i+5] = p.pz
+  if !(scene_point v p.px p.py p.pz)
+    out[i+2] = 0
+    return 0
+  end
+  out[i] = game_clamp v.sx (v.cx-131072) (v.cx+131072)
+  out[i+1] = game_clamp v.sy (v.cy-131072) (v.cy+131072)
+  out[i+2] = SCENE_INVERSE/v.sz
+  return 1
+
+// A clipped corner changes the polygon topology. Keep the ordinary
+// engine clipping path in that case and preserve both triangle windings.
+fn _patch (v:Scene3D, pts:ptr i64, a, b, c, d, rgb) effects(write,trap)
+  if pts[a+2] == 0 || pts[b+2] == 0 || pts[c+2] == 0 || pts[d+2] == 0
+    first = scene_tri v pts[a+3] pts[a+4] pts[a+5] pts[b+3] pts[b+4] pts[b+5] pts[c+3] pts[c+4] pts[c+5] rgb
+    return first + scene_tri v pts[c+3] pts[c+4] pts[c+5] pts[d+3] pts[d+4] pts[d+5] pts[a+3] pts[a+4] pts[a+5] rgb
+  end
+  first = scene_projected_tri v pts PROJECT_WORDS a b c rgb
+  return first + scene_projected_tri v pts PROJECT_WORDS c d a rgb
+
+fn _band (s:Film, a, b, r, outer, z, back, color) effects(write,trap)
   u = game_cos a
   w = game_sin a
   x = game_cos b
   y = game_sin b
-  return model_quad v p (u*r>>10) (w*r>>10) z (u*outer>>10) (w*outer>>10) back (x*outer>>10) (y*outer>>10) back (x*r>>10) (y*r>>10) z color
+  pts = s.projected
+  v = s.view
+  p = s.halo
+  _project v p pts 0 (u*r>>10) (w*r>>10) z
+  _project v p pts VERTEX_WORDS (u*outer>>10) (w*outer>>10) back
+  _project v p pts (2*VERTEX_WORDS) (x*outer>>10) (y*outer>>10) back
+  _project v p pts (3*VERTEX_WORDS) (x*r>>10) (y*r>>10) z
+  return _patch v pts 0 VERTEX_WORDS (2*VERTEX_WORDS) (3*VERTEX_WORDS) color
+
+// Cull an entire sector only when its bounds miss the camera. All parts
+// sit between radii 782 and 1134, within 32 turn units of the midpoint,
+// and between -152 and 137 along the axis. Leave room for pose rounding.
+fn _sector_visible (v:Scene3D, p:Pose, angle) effects(write)
+  pose_point p ((game_cos angle)*958>>10) ((game_sin angle)*958>>10) 0
+  scene_to_view v p.px p.py p.pz
+  far = v.sz+262
+  if far < SCENE_NEAR; return 0; end
+  return ((abs v.sx)-262)*v.focal < (v.cx+1)*far && ((abs v.sy)-262)*v.focal < (v.cy+1)*far
 
 fn _gate (s:Film, t) effects(write,trap)
   v = s.view
@@ -249,81 +318,82 @@ fn _gate (s:Film, t) effects(write,trap)
     for i in 0..64
       a = i*64
       b = a+62
+      if !(_sector_visible v p (a+32)); continue; end
       if tier
-        _band v p a (a+64) 950 994 0 0 0x241f33
-        _band v p a (a+64) 955 962 (-2) (-2) 0xffb67c
+        _band s a (a+64) 950 994 0 0 0x241f33
+        _band s a (a+64) 955 962 (-2) (-2) 0xffb67c
         if (i&3) == 0
-          _band v p a b 938 1068 (-20) (-20) 0x3d4548
-          _band v p (a+5) (b-5) 925 936 (-22) (-22) 0xff8d57
+          _band s a b 938 1068 (-20) (-20) 0x3d4548
+          _band s (a+5) (b-5) 925 936 (-22) (-22) 0xff8d57
         end
         continue
       end
       if i == 5 || i == 6 || i == 22 || (i > 40 && i < 45); continue; end
       lamp = if (i&7) == 2 then 0x6eeaff else 0xe27a34 end
       color = if i&1 then 0x635f5a else 0x958777 end
-      _band v p a b 802 802 (-54) 137 0x4a5157
-      _band v p a b 802 827 (-55) (-76) 0x9c8877
-      _band v p a b 827 935 (-76) (-64) color
-      _band v p a b 935 975 (-64) 35 0x11152b
-      _band v p a b 866 877 (-79) (-79) lamp
-      _band v p a b 942 952 (-68) (-68) 0x704831
+      _band s a b 802 802 (-54) 137 0x4a5157
+      _band s a b 802 827 (-55) (-76) 0x9c8877
+      _band s a b 827 935 (-76) (-64) color
+      _band s a b 935 975 (-64) 35 0x11152b
+      _band s a b 866 877 (-79) (-79) lamp
+      _band s a b 942 952 (-68) (-68) 0x704831
       // A dark service trench runs through the middle of each plate.
       // Rotate the outer hoops at a different rate from the core.
-      _band v p (a+2) (b-2) 884 925 (-89) (-86) 0x1e222e
-      _band v p (a+3) (b-3) 900 918 (-97) (-94) 0x786357
-      _band v p (a+5) (b-1) 832 851 (-84) (-90) 0x4a4540
-      _band v p (a+9) (a+16) 825 956 (-106) (-101) 0x121b2a
-      _band v p (a+19) (b-4) 890 896 (-98) (-98) 0x51bdce
-      _band v p a b 799 799 8 125 0x28303a
-      _band v p a b 798 798 22 47 0xc05920
+      _band s (a+2) (b-2) 884 925 (-89) (-86) 0x1e222e
+      _band s (a+3) (b-3) 900 918 (-97) (-94) 0x786357
+      _band s (a+5) (b-1) 832 851 (-84) (-90) 0x4a4540
+      _band s (a+9) (a+16) 825 956 (-106) (-101) 0x121b2a
+      _band s (a+19) (b-4) 890 896 (-98) (-98) 0x51bdce
+      _band s a b 799 799 8 125 0x28303a
+      _band s a b 798 798 22 47 0xc05920
       // Break up the inner runway wall with rails, maintenance hatches,
       // welds and inset amber markers on either side of the launch channel.
-      _band v p a b 789 798 (-44) (-52) 0x72675f
-      _band v p a b 789 789 (-44) (-38) 0x232428
-      _band v p a b 794 794 (-38) (-13) 0x22292f
-      _band v p a b 796 796 (-40) (-23) 0x191e21
-      _band v p a b 795 795 (-22) (-18) 0xaf9477
-      _band v p a b 794 794 74 85 0x111418
-      _band v p a b 787 787 81 109 0x232c37
-      _band v p a b 787 799 109 118 0x796a55
-      _band v p a b 795 795 92 98 0x8c7966
-      _band v p a b 798 798 117 120 0xc49962
-      _band v p a b 854 860 (-99) (-102) 0x242d36
-      _band v p (a+4) (a+7) 811 921 (-115) (-110) 0x948672
-      _band v p (a+11) (a+14) 830 928 (-107) (-102) 0x525d61
+      _band s a b 789 798 (-44) (-52) 0x72675f
+      _band s a b 789 789 (-44) (-38) 0x232428
+      _band s a b 794 794 (-38) (-13) 0x22292f
+      _band s a b 796 796 (-40) (-23) 0x191e21
+      _band s a b 795 795 (-22) (-18) 0xaf9477
+      _band s a b 794 794 74 85 0x111418
+      _band s a b 787 787 81 109 0x232c37
+      _band s a b 787 799 109 118 0x796a55
+      _band s a b 795 795 92 98 0x8c7966
+      _band s a b 798 798 117 120 0xc49962
+      _band s a b 854 860 (-99) (-102) 0x242d36
+      _band s (a+4) (a+7) 811 921 (-115) (-110) 0x948672
+      _band s (a+11) (a+14) 830 928 (-107) (-102) 0x525d61
       for j in 0..4
         k = a+j*15+3
         hue = if ((j+i)&3) then 0x465059 else 0x7a756a end
-        _band v p k (k+12) 789 789 (-10) 14 hue
-        _band v p (k+2) (k+9) 785 785 (-5) 4 0x16191e
-        _band v p k (k+11) 791 791 57 73 hue
-        _band v p (k+1) (k+4) 782 782 83 97 0xc6e3df
-        _band v p (k+3) (k+9) 782 782 (-34) (-28) 0xb8652b
-        _band v p k (k+10) 790 790 24 29 0xffdd8f
-        _band v p k (k+4) 792 792 36 46 0x443736
-        _band v p k (k+10) 917 929 (-100) (-97) hue
-        _band v p k (k+5) 944 955 (-97) (-99) 0x958473
+        _band s k (k+12) 789 789 (-10) 14 hue
+        _band s (k+2) (k+9) 785 785 (-5) 4 0x16191e
+        _band s k (k+11) 791 791 57 73 hue
+        _band s (k+1) (k+4) 782 782 83 97 0xc6e3df
+        _band s (k+3) (k+9) 782 782 (-34) (-28) 0xb8652b
+        _band s k (k+10) 790 790 24 29 0xffdd8f
+        _band s k (k+4) 792 792 36 46 0x443736
+        _band s k (k+10) 917 929 (-100) (-97) hue
+        _band s k (k+5) 944 955 (-97) (-99) 0x958473
       end
       for j in 0..3
         start = a+j*16+9
-        _band v p start (start+8) 812 820 (-86) (-92) 0xfff3cb
-        _band v p start (start+13) 802 802 54 88 0x1e1620
+        _band s start (start+8) 812 820 (-86) (-92) 0xfff3cb
+        _band s start (start+13) 802 802 54 88 0x1e1620
       end
       if (i&3) == 0
-        _band v p (a+4) (b-8) 1054 1112 (-85) (-67) 0x624646
-        _band v p (a+5) (a+14) 1014 1134 (-147) (-130) 0xb4825d
-        _band v p (a+1) (a+39) 1100 1106 (-152) (-152) lamp
-        _band v p a (a+46) 783 1074 (-100) (-120) 0x161e24
-        _band v p a (a+5) 783 1076 (-103) (-122) 0xf9ab70
-        _band v p (a+18) (a+40) 818 988 (-106) (-126) 0x494e50
+        _band s (a+4) (b-8) 1054 1112 (-85) (-67) 0x624646
+        _band s (a+5) (a+14) 1014 1134 (-147) (-130) 0xb4825d
+        _band s (a+1) (a+39) 1100 1106 (-152) (-152) lamp
+        _band s a (a+46) 783 1074 (-100) (-120) 0x161e24
+        _band s a (a+5) 783 1076 (-103) (-122) 0xf9ab70
+        _band s (a+18) (a+40) 818 988 (-106) (-126) 0x494e50
         for j in 0..7
           r = 823+j*18
-          _band v p (a+8) (a+17) r (r+13) (-137) (-135) 0x8b8171
-          _band v p (a+23) (a+42) r (r+11) (-132) (-130) 0x1b2226
-          _band v p (a+23) (a+36) r (r+3) (-135) (-131) 0x707572
+          _band s (a+8) (a+17) r (r+13) (-137) (-135) 0x8b8171
+          _band s (a+23) (a+42) r (r+11) (-132) (-130) 0x1b2226
+          _band s (a+23) (a+36) r (r+3) (-135) (-131) 0x707572
         end
-        _band v p (a+18) (a+20) 811 1024 (-139) (-144) 0xd17439
-        _band v p (a+20) (a+38) 960 990 (-132) (-132) lamp
+        _band s (a+18) (a+20) 811 1024 (-139) (-144) 0xd17439
+        _band s (a+20) (a+38) 960 990 (-132) (-132) lamp
       end
     end
   end
@@ -340,51 +410,62 @@ fn _beacons (s:Film, t) effects(write,trap)
   end
   return 1
 
-// Irregular fracture rings share their vertex noise with both neighboring
-// faces. Resolve the illuminated facets only for rocks large enough to see.
+// Each incident face uses the same transformed vertex. Skip lighting on
+// projected points or lines, which the depth rasterizer cannot cover.
+fn _stone_face (v:Scene3D, l:Lighting, pts:ptr i64, a, b, c, color, gloss) effects(write,trap)
+  clipped = pts[a+2] == 0 || pts[b+2] == 0 || pts[c+2] == 0
+  if !clipped
+    if (pts[b]-pts[a])*(pts[c+1]-pts[a+1]) == (pts[b+1]-pts[a+1])*(pts[c]-pts[a]); return 0; end
+  end
+  ax = pts[a+3]
+  ay = pts[a+4]
+  az = pts[a+5]
+  bx = pts[b+3]
+  by = pts[b+4]
+  bz = pts[b+5]
+  cx = pts[c+3]
+  cy = pts[c+4]
+  cz = pts[c+5]
+  u = bx-ax
+  w = by-ay
+  h = bz-az
+  i = cx-ax
+  j = cy-ay
+  k = cz-az
+  shade = light_shade v l ((ax+bx+cx)/3) ((ay+by+cy)/3) ((az+bz+cz)/3) (w*k-h*j) (h*i-u*k) (u*j-w*i) color gloss
+  if clipped; return scene_tri v ax ay az bx by bz cx cy cz shade; end
+  return scene_projected_tri v pts PROJECT_WORDS a b c shade
+
+// Adjacent fracture rings share vertices, including at the wrap seam.
 fn _boulder (s:Film, p:Pose, seed, size, sides) effects(write,trap)
   v = s.view
   l = s.sun
+  pts = s.projected
   rings = sides/2
-  // Give large bodies a rough silhouette all the way around. Neighboring
-  // bands use the same heights and azimuth offsets at their shared edge.
-  for j in 0..rings
+  stride = sides*VERTEX_WORDS
+  for j in 0..(rings+1)
     top = j*2048/rings
-    bot = (j+1)*2048/rings
     rt = size*(game_sin top)>>10
-    rb = size*(game_sin bot)>>10
     ht = size*(game_cos top)>>10
-    hb = size*(game_cos bot)>>10
-    x = 0
-    y = 0
-    z = 0
-    u = 0
-    w = 0
-    q = 0
-    for i in 0..(sides+1)
-      k = i%sides
+    row = j*stride
+    for k in 0..sides
+      i = row+k*VERTEX_WORDS
       a = k*4096/sides+74*j
       b = fx_hash (seed+k+j*47)
-      c = fx_hash (seed+k+(j+1)*47)
-      r1 = rt*(54+(b&23))>>6
-      r2 = rb*(54+(c&23))>>6
-      xx = r1*(game_cos a)>>10
-      yy = (r1*(game_sin a)>>10)+ht/5
-      zz = ht+((rt*((b>>8)-128))>>10)
-      uu = r2*(game_cos (a+74))>>10
-      ww = (r2*(game_sin (a+74))>>10)+hb/5
-      qq = hb+((rb*((c>>8)-128))>>10)
-      if i > 0
-        base = if b&256 then 0x5b5049 else 0x695d54 end
-        lit_tri v l p x y z xx yy zz u w q base 12
-        lit_tri v l p u w q uu ww qq xx yy zz base 8
-      end
-      x = xx
-      y = yy
-      z = zz
-      u = uu
-      w = ww
-      q = qq
+      r = rt*(54+(b&23))>>6
+      x = r*(game_cos a)>>10
+      y = (r*(game_sin a)>>10)+ht/5
+      z = ht+((rt*((b>>8)-128))>>10)
+      _project v p pts i x y z
+      pts[i+6] = if b&256 then 0x5b5049 else 0x695d54 end
+    end
+    if j == 0; continue; end
+    for k in 0..sides
+      a = row-stride+k*VERTEX_WORDS
+      b = if k+1 == sides then row-stride else a+VERTEX_WORDS end
+      base = pts[b+6]
+      _stone_face v l pts a b (a+stride) base 12
+      _stone_face v l pts (a+stride) (b+stride) b base 8
     end
   end
   return 1
@@ -451,12 +532,11 @@ fn _streaks (s:Film, t) effects(write,trap)
 // center height travel in the material ID for per-fragment shading.
 fn _rib (s:Film, p:Pose, z, y, rx, ry, endZ, endY, width, height, color, material) effects(write,trap)
   v = s.view
-  x = rx
-  h = y
-  u = width
-  w = endY
+  pts = s.projected
   slope = game_clamp ((width-rx)*64/(max 1 (z-endZ))) (-120) 120
   v.tag = material | ((slope+128)<<8) | (((y+endY)>>1)<<16)
+  _project v p pts 0 rx y z
+  _project v p pts VERTEX_WORDS width endY endZ
   for i in 0..32
     a = (i+1)*128
     sn = game_sin a
@@ -465,11 +545,11 @@ fn _rib (s:Film, p:Pose, z, y, rx, ry, endZ, endY, width, height, color, materia
     c = y+((ry*sn+512)>>10)
     d = (width*cs+512)>>10
     e = endY+((height*sn+512)>>10)
-    model_quad v p x h z b c z d e endZ u w endZ color
-    x = b
-    h = c
-    u = d
-    w = e
+    prev = i*2*VERTEX_WORDS
+    next = prev+2*VERTEX_WORDS
+    _project v p pts next b c z
+    _project v p pts (next+VERTEX_WORDS) d e endZ
+    _patch v pts prev next (next+VERTEX_WORDS) (prev+VERTEX_WORDS) color
   end
   return 1
 
@@ -679,6 +759,10 @@ fn _plume (s:Film, x, t) effects(write,trap)
   dy = v.sy-y0
   dz = v.sz-z0
   radius = max 1 (v.focal*19/z0)
+  // The outer part of a slice contributes exactly zero after quantizing
+  // its intensity. Invert that threshold to find the last affected pixel.
+  pixels = v.pixels
+  depth = v.depth
   for j in 0..26
     cx = x0+dx*j/26
     cy = y0+dy*j/26
@@ -687,18 +771,22 @@ fn _plume (s:Film, x, t) effects(write,trap)
     r = max 1 (radius*(34-j+wave)/22)
     rr = r*r
     heat = (26-j)*(26-j)
+    threshold = (4095+heat)/heat
+    if threshold > 256; break; end
+    limit = rr*(256-threshold)/(256+4*threshold)
+    hot = max 0 (6-j)
+    tint = fx_rgb (20+hot*31) (104+hot*25) 255
     for row in (max 0 (cy-r))..(min v.height (cy+r+1))
-      line = row*v.width
       h = (row-cy)*(row-cy)
-      for i in (max 0 (cx-r))..(min v.width (cx+r+1))
+      if h > limit; continue; end
+      span = i64_from_f64 (sqrt (f64_from_i64 (limit-h)))
+      line = row*v.width
+      for i in (max 0 (cx-span))..(min v.width (cx+span+1))
         at = line+i
-        if v.depth[at] > zi; continue; end
+        if depth[at] > zi; continue; end
         d = (i-cx)*(i-cx)+h
-        if d >= rr; continue; end
         falloff = (rr-d)*256/(rr+4*d)
-        intensity = (falloff*heat)>>12
-        hot = max 0 (6-j)
-        v.pixels[at] = fx_add v.pixels[at] (fx_rgb (20+hot*31) (104+hot*25) 255) intensity
+        pixels[at] = fx_add pixels[at] tint ((falloff*heat)>>12)
       end
     end
   end
@@ -792,9 +880,17 @@ fn _finish (s:Film) effects(write,trap)
   map = s.texture
   radius = 4*s.scale
   rows = radius*w
+  edgeX = s.scale
+  edgeY = w*edgeX
+  shiftX = (eye.x-s.ship.x)*32
+  shiftY = (eye.y-s.ship.y)*32
+  shiftZ = (eye.z-s.ship.z)*32
+  basis = eye.basis
   for y in (54*s.scale)..(v.height-54*s.scale)
+    begin = w*y
+    dy = v.cy-y
     for x in radius..(w-radius)
-      i = w*y+x
+      i = begin+x
       z = depth[i]
       if z == 0; continue; end
       c = p[i]
@@ -803,23 +899,25 @@ fn _finish (s:Film) effects(write,trap)
       if kind == LAMP; continue; end
       light = 247-(_occlude z depth[i-rows])-(_occlude z depth[i-radius])-((_occlude z depth[i+rows])>>1)-((_occlude z depth[i+radius])>>1)
       edge = 0
-      if depth[i-s.scale] < z/2 || depth[i-w*s.scale] < z/2; edge = 33; end
+      if depth[i-edgeX] < (z>>1) || depth[i-edgeY] < (z>>1); edge = 33; end
+      // A camera-relative ray avoids writing the pose at every pixel.
+      // Retain five fractional bits on the ship to keep panel edges sharp.
+      d = if kind >= HULL then (SCENE_INVERSE<<5)/z else SCENE_INVERSE/z end
+      rx = (x-v.cx)*d/f
+      ry = dy*d/f
+      wx = (rx*basis[0]+ry*basis[3]+d*basis[6])>>10
+      wy = (rx*basis[1]+ry*basis[4]+d*basis[7])>>10
+      wz = (rx*basis[2]+ry*basis[5]+d*basis[8])>>10
       if kind >= HULL
-        // Retain five fractional bits in ship space, even across a fast bank.
-        d = (SCENE_INVERSE<<5)/z
-        pose_point eye ((x-v.cx)*d/f) ((v.cy-y)*d/f) d
-        vx = eye.x-eye.px
-        vy = eye.y-eye.py
-        vz = eye.z-eye.pz
-        u = (eye.x-s.ship.x)*32-vx
-        h = (eye.y-s.ship.y)*32-vy
-        a = (eye.z-s.ship.z)*32-vz
+        u = shiftX+wx
+        h = shiftY+wy
+        a = shiftZ+wz
         sx = (u*m[0]+h*m[1]+a*m[2])>>10
         lx = abs sx
         lz = (u*m[6]+h*m[7]+a*m[8])>>10
         ly = (u*m[3]+h*m[4]+a*m[5])>>10
         if kind == HULL || kind == GLASS || kind == NACELLE || kind == NOZZLE
-          c = _shell s c tag sx ly vx vy vz
+          c = _shell s c tag sx ly (-wx) (-wy) (-wz)
         end
         if kind != GLASS
           // Stagger access panels, recess their joints and catch a sliver
@@ -863,10 +961,11 @@ fn _finish (s:Film) effects(write,trap)
           end
         end
       else
-        d = SCENE_INVERSE/z
-        pose_point eye ((x-v.cx)*d/f) ((v.cy-y)*d/f) d
-        u = eye.px+(eye.pz>>1)
-        h = eye.py+(eye.pz>>2)
+        wx += eye.x
+        wy += eye.y
+        wz += eye.z
+        u = wx+(wz>>1)
+        h = wy+(wz>>2)
         grit = map[(u&255)+((h&255)<<8)] + map[((u>>2)&255)+(((h>>2)&255)<<8)]
         if kind == 2
           light += (grit*(min 114 (z>>7)))>>7
@@ -878,15 +977,20 @@ fn _finish (s:Film) effects(write,trap)
           light += (grit>>2)-23
           // A few self-lit elements break through on the unlit side.
           if (c&255) > 221 || ((c>>16)&255) > 168; light += 94; end
-          light = light*(game_clamp (216-eye.px/14+eye.py/16) 128 281)>>8
-          if depth[i+s.scale] < z-(z>>6); light -= 51; end
-          if depth[i-w*s.scale] < z-(z>>7); edge += 23; end
+          light = light*(game_clamp (216-wx/14+wy/16) 128 281)>>8
+          if depth[i+edgeX] < z-(z>>6); light -= 51; end
+          if depth[i-edgeY] < z-(z>>7); edge += 23; end
         end
       end
       r = (((c&255)*light)>>8) + edge
       g = ((((c>>8)&255)*light)>>8) + (edge*3>>2)
       b = ((((c>>16)&255)*light)>>8) + (edge>>1)
-      p[i] = fx_rgb r g b
+      // Bypass channel saturation when all three values fit in a byte.
+      if ((r|g|b)&(-256)) == 0
+        p[i] = 0xff000000 | r | (g<<8) | (b<<16)
+      else
+        p[i] = fx_rgb r g b
+      end
     end
   end
   return 1
@@ -1023,6 +1127,7 @@ fn web_open (scale) -> ptr u32 effects(alloc,state,trap)
     light_set f.sun (-655) 408 414 0xe9c594 0x314960
     f.eye = pose_create
     f.texture = ptr_cast(i32, buf_alloc (256*256*4))
+    f.projected = ptr_cast(i64, buf_alloc (PROJECT_WORDS*8))
     _dust f.texture
     f.ship = pose_create
     f.mount = pose_create
@@ -1131,4 +1236,33 @@ test afterlight_deferred_draw
   assert_eq (web_height) HEIGHT
   assert_eq (web_photo_width) 3840
   assert_eq (web_photo_height) 2160
+end
+
+test afterlight_projected_clipping
+  // The same four corners cross the camera's near plane in the second
+  // pass. Both paths must agree with regular model-space rendering.
+  pixels = ptr_cast(u32, buf_alloc (64*64*4))
+  reference = ptr_cast(u32, buf_alloc (64*64*4))
+  pts = ptr_cast(i64, buf_alloc (PROJECT_WORDS*8))
+  v = scene_create pixels 64 64
+  ref = scene_create reference 64 64
+  p = pose_create
+  for pass in 0..2
+    pose_set p 0 0 (46-pass*22) 0 0 0
+    scene_begin v 0 0 0 0 0 0 32
+    scene_begin ref 0 0 0 0 0 0 32
+    for i in 0..4096
+      pixels[i] = 0
+      reference[i] = 0
+    end
+    _project v p pts 0 (-12) 14 (-16)
+    _project v p pts 7 12 14 16
+    _project v p pts 14 12 (-14) 16
+    _project v p pts 21 (-12) (-14) (-16)
+    count = _patch v pts 0 7 14 21 0x42aa87
+    assert_eq count (model_quad ref p (-12) 14 (-16) 12 14 16 12 (-14) 16 (-12) (-14) (-16) 0x42aa87)
+    assert (count > 0)
+    assert (mem_eq pixels reference (64*64*4))
+    assert (mem_eq v.depth ref.depth (64*64*4))
+  end
 end

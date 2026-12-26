@@ -42,7 +42,18 @@ Each cue starts with `kind start duration fadeIn fadeOut` in zero-based frame ti
 2. Scrub the ruler to an empty frame. Drag an angle left or right to change the pose. For a static object, set the first key with **K**, move to another frame, then change its pose. Editing a keyed object records a key at the playhead.
 3. Drag a diamond to retime a key. Occupied destinations keep the existing key. The first lane follows selection. Scroll the other lanes to reach more tracks.
 4. Drag the background to orbit and scroll to zoom. In Move, Rotate or Scale, drag the object itself. Hold Option while dragging to orbit. Snap constrains position drags to five-unit increments. Select a field to type a value, then press Return. Colors take six hexadecimal digits.
-5. Click **Save as** for a local `.uestudio` project. **PNG 4K** renders a 3840 × 2160 still. **Movie** samples all 240 frames at 30 fps into a silent 1920 × 1080 Photo JPEG QuickTime movie. Escape cancels the export. Both exports hide selection and the editor grid. Choose a fixed view or a moving camera in the toolbar before rendering. Try Dolly with Meridian or Macro with Atlas.
+5. Click **Save as** for a local `.uestudio` project. **PNG 4K** renders a 3840 × 2160 still. **Movie** exports eight seconds of silent 1920 × 1080 Photo JPEG video in a QuickTime file. Escape cancels the export. Both exports hide selection and the editor grid. Choose a fixed view or a moving camera in the toolbar before rendering. Try Dolly with Meridian or Macro with Atlas.
+
+## Set up a shot
+
+Use **Camera** to switch between your own framing, **Dolly** and **Macro**. Press Space to preview a move. The paused editor keeps your working view so you can still select and move objects. Choose **Globe** in the Meshes shelf to paint a planet, or **Sphere** for a plain surface.
+
+The scene toolbar shows two more controls in windows wider than 1130 points. Widen the window to see them.
+
+- **30 fps** switches to **60 fps**. Studio renders 480 distinct sample times along the same 240-frame timeline. The scene clock and the film editor stay at 30 fps.
+- **Shutter** starts at 180°. Click to choose 90°, off, 360° or 180°. Smaller angles reduce blur on fast-moving objects. Off freezes the pose at the center of each exposure.
+
+These settings belong to the current session. In batch mode, put the options before the output. `--fps` accepts 30 or 60. `--shutter` takes whole degrees from 0 through 360. Both apply to scene movies. For both movies and 4K stills, `--aperture` sets the lens radius in thousandths of a scene unit (0 through 32000, 0 for pinhole) and `--focus` sets the focal plane in scene units (0 through 50000, 0 for automatic). Omit the aperture to use the lens preset. See [shot sampling and limits](../../docs/rfds/RFD0045-shot-rendering.md).
 
 ## Build a game
 
@@ -65,7 +76,7 @@ To start from scratch, choose **New** then **Game**. Add a sphere from **Content
 
 Click the project title to rename it. Save again after changing the playhead if you want that frame restored on open. The history holds 32 changes. The project stores up to 32 primitive objects, their names, roles, current frame, selection and animation tracks. Camera orbit, zoom, grid, tools and panel settings are session state. Names are 1–31 printable ASCII characters. Paths support Unicode.
 
-The curve display is read-only. Drag keys in the sequencer or edit values in the inspector. The scene editor previews a single scene, with a fixed eight-second duration and six primitive types. External mesh import, scripting, a general physics editor and standalone game packaging remain open.
+The curve display is read-only. Drag keys in the sequencer or edit values in the inspector. The scene editor previews a single scene, with a fixed eight-second duration and seven primitive types. External mesh import, scripting, a general physics editor and standalone game packaging remain open.
 
 ## Rebuild on macOS ARM64
 
@@ -81,7 +92,7 @@ bin="$app/Contents/MacOS/UltraStudio"
 "$ULTRAC" build --native --strip --lib-dir lib pkg/UltraStudio/pack/main.ultra -o "$work/pack"
 "$RUN_NATIVE" "$work/pack" "$app/Contents/Info.plist" "$app/Contents/Resources/AppIcon.icns"
 "$RUN_NATIVE" "$bin" --meridian --screenshot "$work/Studio.png" --save "$work/Meridian.uestudio"
-"$RUN_NATIVE" "$bin" --open "$work/Meridian.uestudio" --dolly --frame 87 --png "$work/Still.png" --movie "$work/Shot.mov"
+"$RUN_NATIVE" "$bin" --open "$work/Meridian.uestudio" --dolly --fps 60 --shutter 180 --frame 87 --png "$work/Still.png" --movie "$work/Shot.mov"
 "$RUN_NATIVE" "$bin" --circuit --save "$work/Circuit.uestudio" --playtest --screenshot "$work/Playtest.png"
 ```
 

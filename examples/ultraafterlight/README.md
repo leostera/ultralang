@@ -6,6 +6,8 @@ The default 960 × 540 view favors responsive playback. Choose **4K** for a 3840
 
 Ultra builds the ringed planet, dust lanes, rotating gate, fractured rocks and courier procedurally. Each hull section carries its center and taper in the material tag. The lighting pass uses that shape to recover a smooth surface normal for each visible pixel. It shades the canopy, painted metal and turbine housings separately.
 
+To keep scrubbing responsive, adjacent faces share projected vertices. The renderer keeps their original 3D positions for lighting and for triangles that cross the camera’s near plane. It also skips gate sections outside the camera’s field of view and stops each exhaust sample where its contribution rounds to zero. These shortcuts work at both resolutions.
+
 The renderer reconstructs positions from reciprocal depth and transforms them back into the courier’s local coordinates. Panel seams, rivets and wear therefore stay attached to the ship as it rolls. Each engine draws a tapered plume along its thrust axis, testing each sample against scene depth. Antialiasing reuses the material buffer before the camera diffuses highlights. Both resolutions share the same sky, poses and flight tracks.
 
 ## Capture all 600 frames at 4K
