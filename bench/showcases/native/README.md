@@ -33,11 +33,13 @@ done
 
 Each game replays five seconds of predetermined inputs for capture. `--frame` advances the simulation from the start through tick 0–299. Put `--4k` before `--frame` or `--movie` for 3840 × 2160.
 
+For finer edges, add `--samples N` before the output option. Choose 1, 4, 8 or 16. The default and live play use one sample per pixel. Start with four for a movie or 16 for a still. Extra samples shade the same instant in the simulation, so the cost increases without changing the action or the duration.
+
 ```sh
 "$RUN_NATIVE" "$bin/shooter" --play
 "$RUN_NATIVE" "$bin/dungeon" --play
 "$RUN_NATIVE" "$bin/shooter" --frame 45 "$project/Foundry.png"
-"$RUN_NATIVE" "$bin/dungeon" --4k --frame 157 "$project/Nova.png"
+"$RUN_NATIVE" "$bin/dungeon" --4k --samples 16 --frame 157 "$project/Nova.png"
 ```
 
 ## Render the six masters and assemble the reel
@@ -48,8 +50,8 @@ Each game replays five seconds of predetermined inputs for capture. `--frame` ad
 "$RUN_NATIVE" "$bin/studio" --meridian --dolly --4k --fps 60 --final \
   --movie "$masters/Meridian-Final.mov"
 "$RUN_NATIVE" "$bin/rift" "$masters/UltraRift.mov"
-"$RUN_NATIVE" "$bin/shooter" --4k --movie "$masters/UltraVesper.mov"
-"$RUN_NATIVE" "$bin/dungeon" --4k --movie "$masters/UltraAshfall.mov"
+"$RUN_NATIVE" "$bin/shooter" --4k --samples 4 --movie "$masters/UltraVesper.mov"
+"$RUN_NATIVE" "$bin/dungeon" --4k --samples 4 --movie "$masters/UltraAshfall.mov"
 "$RUN_NATIVE" "$bin/afterlight" "$masters/UltraAfterlight.mov"
 "$RUN_NATIVE" "$bin/studio" --atlas --macro --4k --fps 60 --final \
   --movie "$masters/Atlas-Final.mov"
@@ -59,3 +61,14 @@ Each game replays five seconds of predetermined inputs for capture. `--frame` ad
 ```
 
 [The edit](reel.ultra) runs for 20 seconds at 30 fps. It keeps both encounters in full and takes 75 timeline frames from each surrounding shot. To vary those four durations, insert `--set handle N` before `--check`, with `N` from 30 to 150.
+
+## Keep the opening and closing scenes editable
+
+To adjust the lighting or camera in Studio, build just the four game movies above and use `--set scenes 1`. The reel program saves `Meridian.uestudio` and `Atlas.uestudio` alongside the timeline. Both use the inline scene camera, so Atlas will have a different move from the separate macro master. Use a fresh project directory to avoid collisions. Reopen the saved timeline to render your edits.
+
+```sh
+"$RUN_NATIVE" "$bin/reel" "$project/Live.ufilm" --set scenes 1 \
+  --check --save --4k --movie "$project/Live.mov"
+"$RUN_NATIVE" "$bin/studio" --film "$project/Live.ufilm" \
+  --4k --frame 35 --png "$project/Opening.png"
+```

@@ -16,6 +16,6 @@ The reference workflow in [Bloodshot](https://github.com/anomalyco/bloodshot) mo
 
 ## Verification and scope
 
-Exercise invalid timing, cross-cut sound, snapshot independence, scene reuse, seek recovery and command failure. Compare frames produced by a program with the same frames reopened from disk. Decode the games and final edit to verify frame counts, packet timing and movement. [Iris](../../examples/ultrafilm/main.ultra) needs no source movies. The [reel](../../bench/showcases/native/reel.ultra) expects six existing native masters.
+Exercise invalid timing, cross-cut sound, snapshot independence, scene reuse, seek recovery and command failure. Compare frames produced by a program with the same frames reopened from disk. Decode the games and final edit to verify frame counts, packet timing and movement. [Iris](../../examples/ultrafilm/main.ultra) needs no source movies. The [reel](../../bench/showcases/native/reel.ultra) uses six existing native masters by default. [Live scenes](RFD0049-fidelity.md) reduce this to four.
 
 The current format uses a single picture track and supports one moving lens preset for inline scenes. Live sources use the editor's primitive shapes and animation keys. The engine authoring code is portable. Rendering these projects and playing the two native encounters currently require Apple silicon and Metal.
