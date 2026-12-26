@@ -37,7 +37,7 @@ test effects_check_imports_and_report_declared_bounds
   src = "fn read_it (p) effects(read)\n  return ptr_read_u8 p 0\nfn entry (p) effects(read, write)\n  return read_it p\n"
   report = bytes_new 64
   assert_eq (ultra_effect_report u src src.len report) 1
-  expected = "read_it effects(read)\nentry effects(read,write)\n"
+  expected = "read_it effects(read)\nentry effects(write)\n"
   assert_eq report expected
   bad = "#@mod dep.ultra\nfn helper () effects(io)\n  return clock_ns\n#@mod caller.ultra\nfn entry () effects(pure)\n  return helper\n"
   assert_eq (ultra_compile u bad bad.len) 0
@@ -196,14 +196,14 @@ test user_declared_effects_cross_module_and_fibers
   assert_eq (ultra_compile u fib_ok fib_ok.len) 1
   frep = bytes_new 256
   assert_eq (ultra_effect_report u fib_ok fib_ok.len frep) 1
-  fstep_exp = "__fstep_stream effects(read,write,net)\n"
-  fdisp_exp = "__fiber_dispatch effects(read,write,alloc,io,state,trap,net)\n"
+  fstep_exp = "__fstep_stream effects(write,net)\n"
+  fdisp_exp = "__fiber_dispatch effects(io,state,net)\n"
   assert ((mem_find (bytes_as_ptr frep) frep.len fstep_exp fstep_exp.len) >= 0)
   assert ((mem_find (bytes_as_ptr frep) frep.len fdisp_exp fdisp_exp.len) >= 0)
 
   fib_missing = "effect net\nfiber stream (x) effects(read, write, net)\n  yield (x + 1)\n  return x + 2\nend\nfn drive (x) effects(read, write, alloc, io, state, trap)\n  f = fiber_new stream x\n  st = fiber_step f 0\n  return (fiber_result f) + st\n"
   assert_eq (ultra_compile u fib_missing fib_missing.len) 0
-  ferr = "call to __fiber_dispatch requires effects(read,write,alloc,io,state,trap,net)"
+  ferr = "call to __fiber_dispatch requires effects(io,state,net)"
   assert ((mem_find (ultra_err_ptr u) (ultra_err_len u) ferr ferr.len) >= 0)
 end
 
@@ -233,7 +233,7 @@ test unified_fn_derives_purity_state_io_and_rejects_removed_aliases
   s_fn = "fn helper (x) effects(read,write)\n  return x + 1\nend\nfn entry (x) effects(read,write)\n  return call helper x\nend\n"
   assert_eq (ultra_compile u1 s_fn s_fn.len) 1
   fmt1:bytes = ultra_format u1
-  fn_hdr = "fn helper (v0) effects(read,write)\n"
+  fn_hdr = "fn helper (v0) effects(write)\n"
   assert ((mem_find (bytes_as_ptr fmt1) fmt1.len fn_hdr fn_hdr.len) >= 0)
   s_io = "io helper (x) effects(read,write)\n  return x + 1\nend\n"
   assert_eq (ultra_compile u2 s_io s_io.len) 0
@@ -244,7 +244,7 @@ test unified_fn_derives_purity_state_io_and_rejects_removed_aliases
 
   // 2. Bare `reg` visibility is gated on `effects(..., state, ...)`; explicit `reg_get` still requires `state`
   u_reg:UltraEnv = ultra_new
-  reg_src = "state S\nreg r 0..100 7\nfn local_r () effects(read,write)\n  r = 99\n  return r\nend\nfn bump_r () effects(state)\n  r = r + 3\n  return r\nend\nfn read_r () effects(state)\n  return reg_get r\nend\n"
+  reg_src = "state S\nreg r 0..100 7\nfn local_r () effects(read,write)\n  r:i64 = 99\n  return r\nend\nfn bump_r () effects(state)\n  r = r + 3\n  return r\nend\nfn read_r () effects(state)\n  return reg_get r\nend\n"
   assert_eq (ultra_compile u_reg reg_src reg_src.len) 1
   assert_eq (ultra_call0 u_reg "local_r" 7) 99
   assert_eq (ultra_call0 u_reg "read_r" 6) 7
@@ -329,4 +329,73 @@ test const_nonzero_divmod_is_pure_and_static_zero_is_compile_error
   assert_eq (ultra_compile u_dyn dyn_ok dyn_ok.len) 1
   assert_eq (ultra_call2 u_dyn "good" 4 23 5) 403
   assert_eq (ultra_call2 u_dyn "good" 4 23 0) 0
+end
+
+// The error for src, or "" when it compiles.
+fn _error (src:str) -> bytes effects(io)
+  u:UltraEnv = ultra_new
+  if (ultra_compile u src src.len) != 0; return bytes_new; end
+  return fmt "{u.err_buf}"
+
+test each_effect_includes_the_ones_before_it
+  u:UltraEnv = ultra_new
+  long = "fn f (b:bytes, n) effects(read,write,alloc,io,trap)\n  bytes_push_i64 b (n / b.len)\n  println b[0]\n"
+  assert_eq (ultra_compile u long long.len) 1
+  long_hash = ultra_hash u
+  text:bytes = ultra_format u
+  assert (mem_find text "fn f (v0, v1) effects(io)\n") >= 0
+  short = "fn f (b:bytes, n) effects(io)\n  bytes_push_i64 b (n / b.len)\n  println b[0]\n"
+  assert_eq (ultra_compile u short short.len) 1
+  assert_eq (ultra_hash u) long_hash
+  assert_eq (_error "fn f (v:vec) effects(alloc)\n  vec_push v v[0]\n  v[0] = 1\n") ""
+  assert_eq (_error "fn f (p:ptr u8) effects(write)\n  p[0] = p[1]\n") ""
+  // trap is part of io only, and io has neither state nor the effects a program declares.
+  assert_eq (_error "fn f (a, b) effects(alloc)\n  return a / b\n") "line 1: effect contract violated in f: declared effects(alloc), operation requires effects(trap) (use effects(alloc,trap))"
+  assert_eq (_error "reg n 0..9 0\nfn f () effects(io)\n  return reg_get n\n") "line 2: effect contract violated in f: declared effects(io), operation requires effects(state) (use effects(io,state))"
+  assert_eq (_error "effect net\nfn g () effects(net)\n  return 1\nfn f () effects(io)\n  return g\n") "line 4: effect contract violated in f: declared effects(io), call to g requires effects(net) (use effects(io,net))"
+end
+
+test one_error_names_every_clause_to_fix
+  assert_eq (_error "fn f ()\n  println 1\n") "line 1: effect contract violated in f: missing effects(...) declaration (use effects(io))"
+  assert_eq (_error "fn f (x)\n  return x + 1\n") "line 1: effect contract violated in f: missing effects(...) declaration (use effects(pure))"
+  assert_eq (_error "reg n 0..9 0\ntx next ()\n  guard n < 9\n") "line 2: effect contract violated in next: missing effects(...) declaration (use effects(state))"
+  assert_eq (_error "reg n 0..9 0\ntx next ()\n  guard 1 < 9\n") "line 2: effect contract violated in next: missing effects(...) declaration (use effects(state))"
+  chain = "fn a (x) effects(pure)\n  return b x\nfn b (x) effects(read)\n  return c x\nfn c (x) effects(read)\n  println x\n  return x\nfn d (x) effects(pure)\n  return x\nfn e (x)\n  return d x\n"
+  assert_eq (_error chain) "line 10: effect contract violated in e: missing effects(...) declaration (use effects(pure); also a effects(io), b effects(io), c effects(io))"
+  many = bytes_new
+  for i in 0..20; bytes_push many (fmt "fn f{i} () effects(pure)\n  return f{i + 1}\n"); end
+  bytes_push many "fn f20 () effects(pure)\n  return clock_ns\n"
+  message = _error many[..]
+  assert (mem_find message "in f20: declared effects(pure), operation requires effects(io) (use effects(io); also f0 effects(io), f1 effects(io), ") >= 0
+  assert (mem_find message "f11 effects(io) and 8 more)") >= 0
+  // Names are those the module uses.
+  private = "#@mod 1 draw.ultra\n#@export show\nfn show (x) effects(pure)\n  return _line x\nfn _line (x) effects(pure)\n  println x\n  return x\n"
+  assert_eq (_error private) "draw.ultra:3: effect contract violated in _line: declared effects(pure), operation requires effects(io) (use effects(io); also show effects(io))"
+  assert_eq (_error "fn f (x) effects(io)\n  println x\nfn g () effects(io)\n  return fn_ref f\n") "line 3: effect contract violated in g: a function used with fn_ref can have at most effects(alloc), and f has effects(io)"
+end
+
+test a_register_needs_state
+  add = ": add state to this function's effects(...)"
+  start = "total:i64 = ..."
+  head = "reg total 0..9 0\nfn f (n) effects(io)\n"
+  name = "line 3: 'total' is a register"
+  assert_eq (_error (fmt "{head}  total = n\n")[..]) (fmt "{name}{add}, or start a variable with {start}")
+  assert_eq (_error (fmt "{head}  total = if n > 1\n    2\n  else\n    3\n  end\n")[..]) (fmt "{name}{add}, or start a variable with {start}")
+  assert_eq (_error (fmt "{head}  total += n\n")[..]) (fmt "{name}{add}")
+  assert_eq (_error (fmt "{head}  println total\n")[..]) (fmt "{name}{add}")
+  // A type starts a variable of this function, and a parameter is one.
+  assert_eq (_error (fmt "{head}  total:i64 = n\n  total += 1\n  println total\n")[..]) ""
+  assert_eq (_error "reg total 0..9 0\nfn f (total) effects(pure)\n  total = total + 1\n  return total\n") ""
+end
+
+// Regression: #101 — the compiler ran code that was not compiled yet, or not pure, and crashed.
+test a_constant_calls_only_compiled_pure_code
+  assert_eq (_error "fn a (x) effects(pure)\n  return g x\ncomptime const N = a 3\nfn g (x) effects(pure)\n  return x + 1\n") "line 3: 'g' must be defined above the constant that calls it"
+  assert_eq (_error "comptime const N = g 3\nfn g (x) effects(pure)\n  return x + 1\n") "line 1: 'g' must be defined above the constant that calls it"
+  assert_eq (_error "fn a (x) effects(pure)\n  b = bytes_new 8\n  bytes_push b \"abc\"\n  return b.len + x\ncomptime const N = a 3\n") "line 1: effect contract violated in a: declared effects(pure), operation requires effects(alloc)"
+  assert_eq (_error "fn a (x) effects(pure)\n  return g x\nfn g (x) effects(pure)\n  println x\n  return x\ncomptime const N = [for i in 0..4 => a i]\n") "line 3: effect contract violated in g: declared effects(pure), operation requires effects(io)"
+  u:UltraEnv = ultra_new
+  good = "fn fact (n) effects(pure)\n  return if n < 2 then 1 else n * (fact (n - 1)) end\nfn a (x) effects(pure)\n  return fact x\ncomptime const N = a 5\ncomptime const T = [for i in 0..5 => fact i]\nfn f () effects(pure)\n  return N + T[4]\n"
+  assert_eq (ultra_compile u good good.len) 1
+  assert_eq (ultra_call0 u "f" 1) 144
 end

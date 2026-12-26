@@ -240,7 +240,11 @@ struct __UComp
   fn_hdr_off: i64
   fn_hdr_len: i64
   fn_hdr_line: i64
-  effect_bounds: i64
+  effect_bounds: i64   // per function: 1 + its declared effects, 0 without a header, negative
+                       // without a clause
+  eff_need: i64        // what the first operation beyond a clause needs, see __u_fn_needed_effects
+  eff_callee: i64
+  ct_ok_fn: i64        // 1 + the function last found able to run at compile time
   effect_decl_map: i64
   effect_decl_names: i64
   effect_decl_off: i64
@@ -251,7 +255,6 @@ struct __UComp
   fn_ret_kind: i64
   cur_fn_ret_kind: i64
   fn_ret_i64: i64      // per function: 1 when its header says `-> i64`
-  cur_fn_is_pure: i64
   cur_fn_is_kernel: i64
   cur_fn_bound: i64
   cur_fn_id: i64
@@ -877,15 +880,32 @@ fn __u_reg_sym_set (c:__UComp, np, nl, rid) effects(read,write,alloc)
   return 0
 
 fn __u_reg_local_get (c:__UComp, np, nl) effects(read,write,alloc)
-  if (c.cur_fn_bound & 16) == 0
-    return -1
-  end
+  return if (c.cur_fn_bound & 16) == 0 then -1 else (__u_reg_find c np nl) end
+
+// The id of this module's register np, or -1.
+fn __u_reg_find (c:__UComp, np, nl) effects(read,write,alloc)
   mid = c.cur_mod
   if mid > 0
     kb:bytes = __u_mod_key c mid np nl
     return map_get_i64 c.reg_id_map (bytes_as_ptr kb) kb.len -1
   end
   return map_get_i64 c.reg_id_map np nl -1
+
+// Reports a register read or written in a function that does not declare `state`. Returns 1 after
+// reporting.
+fn __u_err_reg_state (c:__UComp, np, nl, is_write) effects(read,write,alloc)
+  if (c.cur_fn_bound & 16) != 0 || (__u_reg_find c np nl) < 0; return 0; end
+  em = bytes_new 96
+  bytes_push_u8 em '\''
+  bytes_push em np nl
+  bytes_push em "' is a register: add state to this function's effects(...)"
+  if is_write != 0
+    bytes_push em ", or start a variable with "
+    bytes_push em np nl
+    bytes_push em ":i64 = ..."
+  end
+  __u_err_bytes c em
+  return 1
 
 fn __u_resolve_alias (c:__UComp, ap, al) effects(read,write,alloc)
   mid = c.cur_mod
@@ -6227,12 +6247,6 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       return 0
     end
   end
-  if c.cur_fn_is_pure != 0 && (fid >= fip.len || fip[fid] == 0)
-    bounds_ce:vec = c.effect_bounds
-    req_ce = if bounds_ce != 0 && fid < bounds_ce.len && bounds_ce[fid] > 0 then (bounds_ce[fid] - 1) else -1 end
-    __u_effect_error c c.cur_fn_id 0 req_ce fid
-    return 0
-  end
   fa:vec = c.fn_arity
   arity = fa[fid]
   fpo:vec = c.fn_param_off
@@ -9950,6 +9964,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       bytes_push em "' holds different types in the blocks above: give it one type, or use another name"
       return __u_err_bytes c em
     end
+    if (__u_err_reg_state c np nl 0) != 0; return 0; end
     __u_err_tok c "undefined identifier" 20 pos
     return 0
   end
@@ -13182,6 +13197,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       if is_match != 0 || ((__u_tok_eq c 2 "if" 2) != 0 && (__u_has_top_then c 3) == 0)
         var_s = map_get_i64 c.loc_map lp ll -1
         rid = if var_s < 0 then (__u_reg_local_get c lp ll) else -1 end
+        if var_s < 0 && rid < 0 && (__u_err_reg_state c lp ll 1) != 0; return 0; end
         // The block works on a copy, which its `end` stores, of a register and of a variable from
         // a finished block, which can get another slot.
         lslot = if var_s < 0 || (__u_in_shut_block c var_s) != 0 then (__u_alloc_tmp c) else var_s end
@@ -13231,6 +13247,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     if cop != 0
       if lslot < 0
+        if (__u_err_reg_state c lp ll 0) != 0; return 0; end
         __u_err c "compound assignment to undefined variable" 41
         return 0
       end
@@ -13280,6 +13297,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     was_def_lk = if lslot < 0 then 0 else 1 end
     if lslot < 0
+      if (__u_err_reg_state c lp ll 1) != 0; return 0; end
       lslot = __u_alloc_tmp c
       map_set_i64 c.loc_map lp ll lslot
     end
@@ -15367,12 +15385,8 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
     if allow_fn != 0
       pfid = __u_sym_get c c.pure_fn_map np nl -1
       if pfid >= 0
-        fepc_c:vec = c.fn_end_pc
         fa_c:vec = c.fn_arity
-        if fepc_c[pfid] <= 0
-          __u_err c "comptime const can only call pure fn defined above it" 53
-          return 0
-        end
+        if (__u_err_ct_call c pfid) != 0; return 0; end
         ar = fa_c[pfid]
         av_args = vec_new (if ar > 0 then ar else 1 end)
         if (__u_is_call_paren c (pos + 1) end_pos) != 0
@@ -19179,7 +19193,7 @@ fn ultra_print_layout (u:UltraEnv, filter_p, filter_l, out:bytes) -> i64 effects
   end
   return found
 
-// Deprecated `# @effects(...)` comments remain accepted as a
+// The bit of a built-in effect, 0 for pure, or -1.
 fn __u_effect_bit (p, n) effects(read)
   if n == 4 && (mem_eq p "pure" 4) != 0; return 0; end
   if n == 4 && (mem_eq p "read" 4) != 0; return 1; end
@@ -19189,6 +19203,13 @@ fn __u_effect_bit (p, n) effects(read)
   if n == 5 && (mem_eq p "state" 5) != 0; return 16; end
   if n == 4 && (mem_eq p "trap" 4) != 0; return 32; end
   return -1
+
+// Each of read, write, alloc and io includes the ones before it, and io includes trap. Returns
+// mask with every effect it includes.
+fn __u_close_effects (mask) effects(pure)
+  if (mask & 8) != 0; return mask | 47; end
+  if (mask & 4) != 0; return mask | 3; end
+  return if (mask & 2) != 0 then mask | 1 else mask end
 
 fn __u_resolve_effect_name (c:__UComp, p, n) effects(read,write,alloc)
   bit = __u_effect_bit p n
@@ -19283,7 +19304,7 @@ fn __u_parse_effects_toks (c:__UComp, eff_i) effects(read,write,alloc)
         __u_err c msg (str_len msg)
         return -1
       end
-      return mask
+      return __u_close_effects mask
     end
     if (__u_tok_kind c ti) != 5 || (__u_tok_eq c ti "," 1) == 0 || bit == 0
       __u_err c msg (str_len msg)
@@ -19320,7 +19341,10 @@ fn __u_effect_bound (c:__UComp, lp, ll) effects(read,write,alloc)
   if c.had_err != 0; return -1; end
   return __u_effect_bound_toks c lp ll
 
+// Writes the shortest clause that declares mask.
 fn __u_write_effects (c:__UComp, out:bytes, mask) effects(read,write,alloc)
+  included = if (mask & 8) != 0 then 39 elif (mask & 4) != 0 then 3 elif (mask & 2) != 0 then 1 else 0 end
+  mask -= mask & included
   bytes_push out "effects("
   if mask == 0
     bytes_push out "pure"
@@ -19415,77 +19439,233 @@ fn __u_op_effects (op, a) effects(pure)
   if op == 64; return 7; end
   return 63
 
-// Every effect the compiled body of f uses, so one error names the whole fix.
-fn __u_fn_needed_effects (c:__UComp, f) effects(read)
-  code:vec = c.code
+// The effects that the compiled body of f uses. The first operation that needs more than allowed
+// sets c.eff_need, and c.eff_callee to the function it calls or -1.
+fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
   bounds:vec = c.effect_bounds
   starts:vec = c.fn_pc
   ends:vec = c.fn_end_pc
+  locals:vec = c.fn_locals
+  mods:vec = c.fn_mod
+  lines:vec = c.fn_hdr_line
+  code:vec = c.code
   st = starts[f]
-  need = 0
+  en = ends[f]
+  nins = (en - st) >> 2
+  nl = locals[f]
+  is_bb = array i64 (if nins > 0 then nins else 1 end)
   pc = st
-  while pc < ends[f]
-    op = code[pc]
-    a = code[pc + 2]
-    if op == 6 || op == 7
-      // A divisor set to a constant just before cannot trap.
-      div_ok = 0
-      bp = pc - 4
-      while bp >= st && bp >= pc - 32
-        if code[bp + 1] == code[pc + 3] && code[bp] != 28
-          div_ok = if code[bp] == 1 && code[bp + 2] != 0 then 1 else 0 end
-          break
-        end
-        bp -= 4
+  while pc < en
+    op_b = code[pc]
+    if op_b == 26 || op_b == 27
+      tgt = code[pc + 2]
+      if tgt >= st && tgt < en
+        is_bb[(tgt - st) >> 2] = 1
       end
-      if div_ok == 0; need = need | 32; end
-    elif op == 29
-      if a >= 0 && a < c.fn_count && bounds[a] > 0; need = need | (bounds[a] - 1); end
-    elif (op > 30 || op < 0) && op != 60
-      need = need | (__u_op_effects op a)
     end
     pc += 4
   end
-  return need
+  c_gen = array i64 (if nl > 0 then nl else 1 end)
+  c_val = array i64 (if nl > 0 then nl else 1 end)
+  bb_gen = 1
+  total = 0
+  c.eff_need = 0
+  pc = st
+  while pc < en
+    if is_bb[(pc - st) >> 2] != 0
+      bb_gen += 1
+    end
+    op = code[pc]
+    dst = code[pc + 1]
+    a = code[pc + 2]
+    b = code[pc + 3]
+    need = 0
+    callee = -1
+    if op == 6 || op == 7
+      if b >= 0 && b < nl && c_gen[b] == bb_gen
+        if c_val[b] == 0
+          c.cur_mod = mods[f]
+          c.cur_line = lines[f]
+          __u_err c "static division by zero" 23
+          return total
+        end
+      else
+        need = 32
+      end
+    elif op == 29 || (op == 60 && b == 0)
+      callee = a
+      need = (bounds[a] - 1) | (if op == 60 then 8 else 0 end)
+    elif op == 60 && b == 1
+      if ((bounds[a] - 1) | 7) != 7
+        msg = __u_effect_msg c f
+        bytes_push msg ": a function used with fn_ref can have at most effects(alloc), and "
+        __u_append_fn_name c msg a
+        bytes_push msg " has "
+        __u_write_effects c msg (bounds[a] - 1)
+        __u_err_bytes c msg
+        return total
+      end
+    elif (op > 30 || op < 0) && op != 60
+      need = __u_op_effects op a
+    end
+    if (need & allowed) != need && c.eff_need == 0
+      c.eff_need = need
+      c.eff_callee = callee
+    end
+    total |= need
+    if op == 1
+      if dst >= 0 && dst < nl
+        c_gen[dst] = bb_gen
+        c_val[dst] = a
+      end
+    elif op == 23
+      if dst >= 0 && dst < nl
+        if a >= 0 && a < nl && c_gen[a] == bb_gen
+          c_gen[dst] = bb_gen
+          c_val[dst] = 0 - c_val[a]
+        else
+          c_gen[dst] = 0
+        end
+      end
+    elif dst >= 0 && dst < nl && op != 26 && op != 27 && op != 28 && op != 30 && op != 32 && op != 33 && op != 38 && op != 40 && op != 42 && op != 44 && op != 47 && op != 54 && op != 58 && op != 59
+      c_gen[dst] = 0
+    end
+    pc += 4
+  end
+  return total
 
-fn __u_effect_error (c:__UComp, f, allowed, required, callee) effects(read,write,alloc)
-  mods:vec = c.fn_mod
-  lines:vec = c.fn_hdr_line
-  names:bytes = c.fn_names
+// Appends the name of function f as its module writes it. Private names carry a `__mN_` prefix.
+fn __u_append_fn_name (c:__UComp, out:bytes, f) effects(read,write,alloc)
   offs:vec = c.fn_name_off
   lens:vec = c.fn_name_len
+  np = ptr_cast(u8, (bytes_as_ptr c.fn_names) + offs[f])
+  nl = lens[f]
+  i = 0
+  if nl > 4 && (mem_eq np "__m" 3) != 0
+    i = 3
+    while i < nl && np[i] >= '0' && np[i] <= '9'; i += 1; end
+    i = if i > 3 && i < nl && np[i] == '_' then i + 1 else 0 end
+  end
+  bytes_push out (np + i) (nl - i)
+  return 0
+
+// Appends the clause that f needs, and those of the functions that need another one because of f
+// or lack one, so that one error is enough to fix them all.
+fn __u_append_effect_fixes (c:__UComp, msg:bytes, f) effects(read,write,alloc)
+  bounds:vec = c.effect_bounds
+  headers:vec = c.fn_hdr_len
+  nf = c.fn_count
+  old = vec_new nf
+  for g in 0..nf
+    vec_push old bounds[g]
+    if bounds[g] < 0; bounds[g] = 0 - bounds[g]; end
+  end
+  again = 1
+  while again != 0
+    again = 0
+    for g in 0..nf
+      if headers[g] == 0; continue; end
+      need = __u_close_effects ((bounds[g] - 1) | (__u_fn_needed_effects c g -1))
+      if need != bounds[g] - 1
+        bounds[g] = need + 1
+        again = 1
+      end
+    end
+  end
+  bytes_push msg " (use "
+  __u_write_effects c msg (bounds[f] - 1)
+  more = 0
+  for g in 0..nf
+    if g == f || bounds[g] == old[g]; continue; end
+    more += 1
+    if more > 12; continue; end
+    if more == 1; bytes_push msg "; also "; else; bytes_push msg ", "; end
+    __u_append_fn_name c msg g
+    bytes_push_u8 msg ' '
+    __u_write_effects c msg (bounds[g] - 1)
+  end
+  if more > 12
+    bytes_push msg " and "
+    bytes_push_i64 msg (more - 12)
+    bytes_push msg " more"
+  end
+  bytes_push_u8 msg ')'
+  return 0
+
+// Starts an error about the clause of function f at its header.
+fn __u_effect_msg (c:__UComp, f) -> bytes effects(read,write,alloc)
+  mods:vec = c.fn_mod
+  lines:vec = c.fn_hdr_line
   c.cur_mod = mods[f]
   c.cur_line = lines[f]
   msg = bytes_new 160
   bytes_push msg "effect contract violated in "
-  bytes_push msg ((bytes_as_ptr names) + offs[f]) lens[f]
-  if allowed < 0
+  __u_append_fn_name c msg f
+  return msg
+
+// Reports the first function without an effects clause, and what it needs when all bodies are
+// compiled. Returns 1 after reporting.
+fn __u_err_no_clause (c:__UComp, is_done) effects(read,write,alloc)
+  bounds:vec = c.effect_bounds
+  for f in 0..bounds.len
+    if bounds[f] >= 0; continue; end
+    msg = __u_effect_msg c f
     bytes_push msg ": missing effects(...) declaration"
+    if is_done != 0; __u_append_effect_fixes c msg f; end
+    __u_err_bytes c msg
+    return 1
+  end
+  return 0
+
+// Reports what function f needs beyond its clause, see __u_fn_needed_effects.
+fn __u_effect_error (c:__UComp, f, allowed, is_done) effects(read,write,alloc)
+  msg = __u_effect_msg c f
+  bytes_push msg ": declared "
+  __u_write_effects c msg allowed
+  if c.eff_callee >= 0
+    bytes_push msg ", call to "
+    __u_append_fn_name c msg c.eff_callee
   else
-    bytes_push msg ": declared "
-    __u_write_effects c msg allowed
-    if callee >= 0
-      bytes_push msg ", call to "
-      bytes_push msg ((bytes_as_ptr names) + offs[callee]) lens[callee]
-    else
-      bytes_push msg ", operation"
+    bytes_push msg ", operation"
+  end
+  bytes_push msg " requires "
+  __u_write_effects c msg c.eff_need
+  if is_done != 0; __u_append_effect_fixes c msg f; end
+  return __u_err_bytes c msg
+
+// Reports why function f cannot run at compile time: what it reaches must be compiled already and
+// be pure. Returns 1 after reporting.
+fn __u_err_ct_call (c:__UComp, f) effects(read,write,alloc)
+  if c.ct_ok_fn == f + 1; return 0; end
+  if (__u_err_no_clause c 0) != 0; return 1; end
+  starts:vec = c.fn_pc
+  ends:vec = c.fn_end_pc
+  code:vec = c.code
+  seen = array i64 c.fn_count
+  todo = vec_new 8
+  vec_push todo f
+  while todo.len > 0
+    g = vec_pop todo
+    if seen[g] != 0; continue; end
+    seen[g] = 1
+    if ends[g] <= starts[g]
+      msg = bytes_new 64
+      bytes_push_u8 msg '\''
+      __u_append_fn_name c msg g
+      bytes_push msg "' must be defined above the constant that calls it"
+      __u_err_bytes c msg
+      return 1
     end
-    if required < 0
-      bytes_push msg " has no effects(...) declaration"
-    else
-      bytes_push msg " requires "
-      __u_write_effects c msg required
-      ends:vec = c.fn_end_pc
-      starts:vec = c.fn_pc
-      // Calls from a pure fn are checked while its body is still being compiled.
-      if f < ends.len && ends[f] > starts[f]
-        bytes_push msg " (use "
-        __u_write_effects c msg (allowed | required | (__u_fn_needed_effects c f))
-        bytes_push_u8 msg ')'
-      end
+    if (__u_fn_needed_effects c g 0) != 0; __u_effect_error c g 0 0; end
+    if c.had_err != 0; return 1; end
+    pc = starts[g]
+    while pc < ends[g]
+      if code[pc] == 29; vec_push todo code[pc + 2]; end
+      pc += 4
     end
   end
-  return __u_err_bytes c msg
+  c.ct_ok_fn = f + 1
+  return 0
 
 // 1 per function that writes a register other than status, itself or through a call.
 fn __u_find_writers (c:__UComp, status) effects(read,write,alloc)
@@ -19563,106 +19743,14 @@ fn __u_check_tx_guards (c:__UComp, status) effects(read,write,alloc)
   return 0
 
 fn __u_check_effects (c:__UComp) effects(read,write,alloc)
+  if (__u_err_no_clause c 1) != 0; return 0; end
   bounds:vec = c.effect_bounds
-  headers:vec = c.fn_hdr_len
-  starts:vec = c.fn_pc
-  ends:vec = c.fn_end_pc
-  locals:vec = c.fn_locals
-  mods:vec = c.fn_mod
-  lines:vec = c.fn_hdr_line
-  code:vec = c.code
-  nf = c.fn_count
-  for f in 0..nf
-    st = starts[f]
-    en = ends[f]
-    nins = (en - st) >> 2
-    nl = locals[f]
-    is_bb = array i64 (if nins > 0 then nins else 1 end)
-    pc = st
-    while pc < en
-      op_b = code[pc]
-      if op_b == 26 || op_b == 27
-        tgt = code[pc + 2]
-        if tgt >= st && tgt < en
-          is_bb[(tgt - st) >> 2] = 1
-        end
-      end
-      pc += 4
-    end
-    c_gen = array i64 (if nl > 0 then nl else 1 end)
-    c_val = array i64 (if nl > 0 then nl else 1 end)
-    bb_gen = 1
-    is_test = if headers[f] == 0 then 1 else 0 end
-    allowed = 0
-    if is_test == 0
-      allowed = bounds[f] - 1
-      if allowed < 0; return __u_effect_error c f -1 -1 -1; end
-    end
-    pc = st
-    while pc < en
-      if is_bb[(pc - st) >> 2] != 0
-        bb_gen += 1
-      end
-      op = code[pc]
-      dst = code[pc + 1]
-      a = code[pc + 2]
-      b = code[pc + 3]
-      if op == 6 || op == 7
-        if b >= 0 && b < nl && c_gen[b] == bb_gen
-          if c_val[b] == 0
-            c.cur_mod = mods[f]
-            c.cur_line = lines[f]
-            __u_err c "static division by zero" 23
-            return 0
-          end
-        elif is_test == 0
-          if (32 & allowed) != 32
-            return __u_effect_error c f allowed 32 -1
-          end
-        end
-      elif op == 29
-        if is_test == 0
-          if a < 0 || a >= nf; return __u_effect_error c f allowed -1 -1; end
-          required = bounds[a] - 1
-          if required < 0 || (required & allowed) != required
-            return __u_effect_error c f allowed required a
-          end
-        end
-      elif op == 60 && b == 1
-        if a < 0 || a >= nf; return __u_effect_error c f 7 -1 -1; end
-        required = bounds[a] - 1
-        if required < 0 || (required & 7) != required
-          return __u_effect_error c f 7 required a
-        end
-      elif op == 60 && b == 2
-        if a < 0 || a >= nf || (bounds[a] - 1) < 0
-          return __u_effect_error c f allowed -1 -1
-        end
-      elif is_test == 0 && (op > 30 || op < 0)
-        required = __u_op_effects op a
-        if (required & allowed) != required
-          return __u_effect_error c f allowed required -1
-        end
-      end
-      if op == 1
-        if dst >= 0 && dst < nl
-          c_gen[dst] = bb_gen
-          c_val[dst] = a
-        end
-      elif op == 23
-        if dst >= 0 && dst < nl
-          if a >= 0 && a < nl && c_gen[a] == bb_gen
-            c_gen[dst] = bb_gen
-            c_val[dst] = 0 - c_val[a]
-          else
-            c_gen[dst] = 0
-          end
-        end
-      elif dst >= 0 && dst < nl && op != 26 && op != 27 && op != 28 && op != 30 && op != 32 && op != 33 && op != 38 && op != 40 && op != 42 && op != 44 && op != 47 && op != 54 && op != 58 && op != 59
-        c_gen[dst] = 0
-      end
-      pc += 4
-    end
+  for f in 0..c.fn_count
+    // In a test, which has no header, this is -1: everything is allowed.
+    allowed = bounds[f] - 1
+    need = __u_fn_needed_effects c f allowed
+    if c.had_err != 0; return 0; end
+    if (need & allowed) != need; return __u_effect_error c f allowed 1; end
   end
   return 1
 
@@ -19679,11 +19767,6 @@ fn ultra_effect_report (u:UltraEnv, p, n, out:bytes) effects(read,write,alloc,tr
   nf = c.fn_count
   for f in 0..nf
     if headers[f] == 0; continue; end
-    if bounds == 0 || bounds[f] == 0
-      bytes_clear out
-      __u_effect_error c f -1 -1 -1
-      return 0
-    end
     bytes_push out ((bytes_as_ptr names) + offsets[f]) lengths[f]
     bytes_push_u8 out ' '
     __u_write_effects c out (bounds[f] - 1)
@@ -19966,6 +20049,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.fn_hdr_len = vec_new 32
   c.fn_hdr_line = vec_new 32
   c.effect_bounds = 0
+  c.ct_ok_fn = 0
   c.effect_decl_map = map_new
   c.effect_decl_names = bytes_new 64
   c.effect_decl_off = vec_new 8
@@ -19976,7 +20060,6 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.fn_ret_kind = vec_new 32
   c.fn_ret_i64 = vec_new 32
   c.cur_fn_ret_kind = 0
-  c.cur_fn_is_pure = 0
   c.cur_fn_is_kernel = 0
   c.cur_fn_bound = 0
   c.cur_fn_id = -1
@@ -21082,20 +21165,20 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       if c.had_err != 0; return c; end
       bound = __u_effect_bound_toks c (src_p + fho_1b[f1b]) hl1b
       if c.had_err != 0; return c; end
-      if bound < 0
-        __u_effect_error c f1b -1 -1 -1
-        return c
-      end
-      declared[f1b] = bound + 1
+      is_tx_1b = __u_tok_eq c 0 "tx" 2
+      // __u_check_effects reports a missing clause, when it knows what the body needs.
+      declared[f1b] = if bound >= 0 then bound + 1 elif is_tx_1b != 0 then -17 else -1 end
       fnp_1b = (bytes_as_ptr fn_b_1b) + fno_1b[f1b]
       fnl_1b_i = fnl_1b[f1b]
       if fnl_1b_i > 8 && (mem_eq fnp_1b "__fstep_" 8) != 0
-        fiber_union |= bound
+        if bound > 0; fiber_union |= bound; end
       elif fnl_1b_i == 16 && (mem_eq fnp_1b "__fiber_dispatch" 16) != 0
         dispatch_fid = f1b
       end
-      if (__u_tok_eq c 0 "tx" 2) != 0 && (bound & 16) == 0
-        __u_effect_error c f1b bound 16 -1
+      if is_tx_1b != 0 && (bound & 16) == 0
+        c.eff_need = 16
+        c.eff_callee = -1
+        __u_effect_error c f1b bound 0
         return c
       end
       fik_1b:vec = c.fn_is_kernel
@@ -21105,12 +21188,12 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
           __u_err c "kernel fn cannot declare a return type" 38
           return c
         end
-        if (bound & 4) != 0 || (bound & 8) != 0 || (bound & 16) != 0 || bound >= 64
+        if bound > 0 && ((bound & 4) != 0 || (bound & 8) != 0 || (bound & 16) != 0 || bound >= 64)
           __u_err c "kernel fn forbids alloc, io, state, and custom effects" 54
           return c
         end
       end
-      if bound == 0 && (__u_tok_eq c 0 "tx" 2) == 0 && (f1b >= fik_1b.len || fik_1b[f1b] == 0)
+      if bound == 0 && is_tx_1b == 0 && (f1b >= fik_1b.len || fik_1b[f1b] == 0)
         fip_1b[f1b] = 1
         __u_sym_set c c.pure_fn_map (__u_tok_ptr c 1) (__u_tok_len c 1) f1b
       end
@@ -21435,7 +21518,6 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       __u_defer_reset c
       __u_lin_reset c
       c.cur_fn_ret_kind = 0
-      c.cur_fn_is_pure = 0
       c.expected_kind = 0
       c.cur_fn_bound = 63
       c.cur_fn_id = -1
@@ -21522,9 +21604,9 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       c.expected_kind = 0
       c.in_main = if cur_fn == main_fid_p2 then 1 else 0 end
       c.stmt_val = 0
-      b_p2 = if declared[cur_fn] > 0 then (declared[cur_fn] - 1) else 0 end
+      // Without a clause everything is allowed until __u_check_effects reports it.
+      b_p2 = if declared[cur_fn] > 0 then declared[cur_fn] - 1 elif declared[cur_fn] < 0 then 63 else 0 end
       c.cur_fn_bound = b_p2
-      c.cur_fn_is_pure = if b_p2 == 0 then 1 else 0 end
       fik_p2:vec = c.fn_is_kernel
       c.cur_fn_is_kernel = if cur_fn < fik_p2.len && fik_p2[cur_fn] != 0 then 1 else 0 end
       c.cur_fn_id = cur_fn
@@ -21563,6 +21645,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
         continue
       end
       if (__u_tok_eq c 0 "extern" 6) != 0 || (__u_tok_eq c 0 "tbl" 3) != 0
+        if (__u_err_no_clause c 0) != 0; return c; end
         c.model_only = 1
         msg = "legacy extern or table declarations cannot be compiled"
         __u_err c msg (str_len msg)
@@ -26077,7 +26160,7 @@ test effect_annotation_syntax_and_round_trips
     bytes_clear out
     bytes_push out "fn hello () "
     __u_write_effects c out mask
-    assert_eq (__u_effect_bound c (bytes_as_ptr out) out.len) mask
+    assert_eq (__u_effect_bound c (bytes_as_ptr out) out.len) (__u_close_effects mask)
     assert_eq c.had_err 0
   end
   s = "fn hello () effects()"

@@ -68,8 +68,9 @@ Semantic rules derived directly from the `effects(...)` mask (replacing the old 
 
 - `effects(pure)`: pure-call and `comptime const`-eligible; cannot call non-pure targets.
 - `effects(pure)` and `effects(trap)`: eligible for COI model checking and `std/scalar_check` totality verification (covering `div`/`rem`/`mod`).
-- `effects(..., state, ...)`: enables bare module `reg` reads/writes; non-`state` `fn`s keep clean local scoping while explicit `reg_get`/`reg_set` still fail closed if `state` is omitted.
+- `effects(..., state, ...)`: enables reads and writes of the module's registers. In a function without `state`, using a register's name is an error that says so, and a type starts a local variable with that name (`total:i64 = 0`). Before, `total = 0` silently made a local variable there and left the register alone.
 - `effects(..., io, ...)`: gates `native_image_target` (opcode `61`).
+- `comptime const` runs a function inside the compiler, so everything the function reaches must already be compiled and be pure. That is checked before it runs.
 - `fiber` remains its own top-level keyword because it lowers to a stackless coroutine frame ABI (`__finit_`/`__fstep_`/`__fiber_dispatch`) with `yield*` / `fiber_new` / `fiber_step` rather than a direct call.
 
 Use `ultrac effects examples/ultrac --lib-dir lib` to print the declared bound
@@ -81,6 +82,48 @@ of each resolved function. Canonical output normalizes effect order and emits
 `# @effects(...)` (for `effects(...)`) are compile errors that name the
 replacement.
 
+### The effects have an order
+
+`read` < `write` < `alloc` < `io`: each of these includes the ones before it, and
+`io` includes `trap` too.
+
+| Clause | Allows |
+| --- | --- |
+| `effects(write)` | read, write |
+| `effects(alloc)` | read, write, alloc |
+| `effects(io)` | read, write, alloc, io, trap |
+| `effects(alloc,trap)` | read, write, alloc, trap |
+
+`state` and the effects a program declares are never included, because they say
+something the others do not. The order is a rule about what a clause means. It
+infers nothing: every function still writes its clause, and callers are checked
+against it. Clauses that also name an included effect stay valid, and the
+canonical form (`ultrac effects`, `ultrac format`, diagnostics) is the shortest
+clause with the same meaning.
+
+The order follows what programs wrote. In 279 program files with 3,352 clauses,
+952 of the 985 functions with `io` also listed `read`, `write`, `alloc` and
+`trap`, and all but 3 of the functions with `alloc` also listed `write`. Those
+words took 1% of all program tokens and told the reader nothing. The price is
+that an `io` function can no longer promise in its header that it neither
+allocates nor traps. Nothing in the compiler used that promise: optimizations
+only ask for `pure`, GPU code asks for less than `alloc`, and `fn_ref` for at
+most `alloc`.
+
+### One error names every clause to fix
+
+When a clause is missing or too small, the compiler has already compiled every
+body, so the error lists the clause to write and those of every other function
+that needs one as a result:
+
+```text
+effect contract violated in log: declared effects(read), operation requires effects(io) (use effects(io); also step effects(io), run effects(io))
+effect contract violated in run: missing effects(...) declaration (use effects(io))
+```
+
+This is advice in an error, not inference: the program does not compile until its
+clauses say it.
+
 ### Built-in and user-declared (open) effects
 
 UltraLang's effect set is **open**: six built-in primitive effects (plus
@@ -91,9 +134,9 @@ declarations introduce new nominal domain effects (up to 55 per program).
 | --- | --- |
 | `pure` | No tracked effects. Must stand alone; empty `effects()` is rejected. |
 | `read` | Reading storage or obtaining a pointer into existing storage |
-| `write` | Changing existing storage, including mutating collection operations |
-| `alloc` | Acquiring new storage or growing a collection |
-| `io` | External effects including I/O, time, probes and synchronization |
+| `write` | Changing existing storage, including mutating collection operations. Includes `read` |
+| `alloc` | Acquiring new storage or growing a collection. Includes `write` |
+| `io` | External effects including I/O, time, probes and synchronization. Includes `alloc` and `trap` |
 | `state` | Access to live registers (mandatory on every `tx`) |
 | `trap` | Explicit checks, exit, integer division and remainder |
 | `effect <name>` | User-declared nominal effect checked transitively across direct calls and fibers |
@@ -110,13 +153,13 @@ effects.
 effect net
 effect audit
 
-fn http_get (fd: i64, buf: bytes) -> i64 effects(read, write, io, net)
+fn http_get (fd: i64, buf: bytes) -> i64 effects(io, net)
   return io_read fd buf.ptr buf.len
 
 fn record_audit (event_id: i64) -> i64 effects(audit)
   return event_id
 
-fn fetch_and_audit (fd: i64, buf: bytes) -> i64 effects(read, write, io, net, audit)
+fn fetch_and_audit (fd: i64, buf: bytes) -> i64 effects(io, net, audit)
   n = http_get fd buf
   return record_audit n
 ```
@@ -144,7 +187,7 @@ The diagnostic names `caller`, its `effects(pure)` declaration and the
 Extra permissions are legal, but callers must allow them too and they can
 prevent optimizations. Unknown names, duplicate effects, an empty list
 `effects()`, and mixing `pure` with other effects are errors. Transactions
-require `state`. Fiber bodies need frame access through `read,write` and the
+require `state`. Fiber bodies need frame access through `write` and the
 fiber dispatcher allows the union of all six built-ins plus any custom effects
 declared by lowered fibers (propagating custom fiber effects to callers of
 `fiber_step`). Rejected swaps preserve the active program and rollback history.
