@@ -1,0 +1,746 @@
+// UltraVault · Three prisms after midnight.
+// Simulation and framebuffer advance at 60 fixed steps per second.
+const W = 640
+const H = 360
+const CELLS = 448
+const COLS = 32
+const WALL = 1
+const GLASS = 2
+const SHADE = 3
+const GEM = 4
+const ENTRY = 5
+
+struct Game
+  pixels: ptr u32
+  ticks: i64
+  keys: i64
+  last_keys: i64
+  held: i64
+  started: i64
+  time: i64
+  status: i64
+  tile:ptr i32
+  light:ptr u8
+  floor:ptr u32
+  queue:ptr i32
+  path:ptr i32
+  guard_x:ptr i32
+  guard_y:ptr i32
+  gaze_x:ptr i32
+  gaze_y:ptr i32
+  pace:ptr i32
+  x:i64
+  y:i64
+  destination:i64
+  count:i64
+  alert:i64
+  facing:i64
+  coins:i64
+  armed:i64
+  noise_x:i64
+  noise_y:i64
+  echo:i64
+  hidden:i64
+  glint:i64
+end
+
+reg game 0..2147483647 0
+
+fn web_width () effects(pure)
+  return W
+
+fn web_height () effects(pure)
+  return H
+
+fn _bound (x, lo, hi) effects(pure)
+  return min hi (max lo x)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  return if (phase & 2048) == 0 then y else -y end
+
+fn _scatter (key) effects(pure)
+  k = (key * 179424673 + 34877) & 0x7fffffff
+  return (k ^ (k >> 13) ^ (k >> 21)) & 65535
+
+// Palette literals are 0xRRGGBB, framebuffer bytes are R, G, B, A.
+fn _ink (c) effects(pure)
+  return 0xff000000 | ((c & 255) << 16) | (c & 65280) | (c >> 16)
+
+fn _mix (a, b, amount) effects(pure)
+  k = _bound amount 0 256
+  red = ((a >> 16) * (256 - k) + (b >> 16) * k) >> 8
+  green = ((a & 65280) * (256 - k) + (b & 65280) * k) >> 8
+  blue = ((a & 255) * (256 - k) + (b & 255) * k) >> 8
+  return (red << 16) | (green & 65280) | blue
+
+fn _span (p:ptr u32, x, right, y, rgb) effects(write)
+  if y < 0 || y >= H; return 0; end
+  first = max 0 x
+  last = min W right
+  value = _ink rgb
+  for i in first..last
+    p[y * W + i] = value
+  end
+  return 0
+
+fn _box (p:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min H (y + h))
+    _span p x (x + w) row color
+  end
+end
+
+fn _beam (p:ptr u32, x, y, dx, dy, thick, color) effects(write,trap)
+  steps = max 1 (max (abs dx) (abs dy))
+  for t in 0..(steps + 1)
+    xx = x + dx * t / steps
+    _span p xx (xx + thick) (y + dy * t / steps) color
+  end
+end
+
+// A compact additive falloff for lamps and highlights.
+fn _glow (p:ptr u32, cx, cy, rx, ry, color) effects(read,write,trap)
+  for y in (max 0 (cy - ry))..(min H (cy + ry + 1))
+    dy = (y - cy) * 256 / ry
+    for x in (max 0 (cx - rx))..(min W (cx + rx + 1))
+      dx = (x - cx) * 256 / rx
+      weight = 256 - ((dx * dx + dy * dy) >> 8)
+      if weight <= 0; continue; end
+      weight = (weight * weight) >> 8
+      i = y * W + x
+      c = p[i]
+      r = min 255 ((c & 255) + ((weight * (color >> 16)) >> 8))
+      g = min 255 (((c >> 8) & 255) + ((weight * ((color >> 8) & 255)) >> 8))
+      b = min 255 (((c >> 16) & 255) + ((weight * (color & 255)) >> 8))
+      p[i] = 0xff000000 | (b << 16) | (g << 8) | r
+    end
+  end
+end
+
+// Seven rows of five bits each. The top-left pixel is bit 34.
+fn _glyph (ch) effects(pure)
+  if ch == '0'; return 0x3a33ae62e; end
+  if ch == '1'; return 0x11842108e; end
+  if ch == '2'; return 0x78217421f; end
+  if ch == '3'; return 0x78217043e; end
+  if ch == '4'; return 0x8ca97c42; end
+  if ch == '5'; return 0x7e10f043e; end
+  if ch == '6'; return 0x3a10f462e; end
+  if ch == '7'; return 0x7c2222108; end
+  if ch == '8'; return 0x3a317462e; end
+  if ch == '9'; return 0x3a317842e; end
+  if ch == 'A'; return 0x3a31fc631; end
+  if ch == 'B'; return 0x7a31f463e; end
+  if ch == 'C'; return 0x3e108420f; end
+  if ch == 'D'; return 0x7a318c63e; end
+  if ch == 'E'; return 0x7e10f421f; end
+  if ch == 'F'; return 0x7e10f4210; end
+  if ch == 'G'; return 0x3e10bc62f; end
+  if ch == 'H'; return 0x4631fc631; end
+  if ch == 'J'; return 0x1c210c62e; end
+  if ch == 'Q'; return 0x3a318d64d; end
+  if ch == 'Z'; return 0x7c222221f; end
+  if ch == '+'; return 0x84f9080; end
+  if ch == 'I'; return 0x38842108e; end
+  if ch == 'K'; return 0x4654c5251; end
+  if ch == 'L'; return 0x42108421f; end
+  if ch == 'M'; return 0x4775ac631; end
+  if ch == 'N'; return 0x4739ace71; end
+  if ch == 'O'; return 0x3a318c62e; end
+  if ch == 'P'; return 0x7a31f4210; end
+  if ch == 'R'; return 0x7a31f5251; end
+  if ch == 'S'; return 0x3e107043e; end
+  if ch == 'T'; return 0x7c8421084; end
+  if ch == 'U'; return 0x46318c62e; end
+  if ch == 'V'; return 0x46318a944; end
+  if ch == 'W'; return 0x4631ad6aa; end
+  if ch == 'X'; return 0x462a22a31; end
+  if ch == 'Y'; return 0x462a21084; end
+  if ch == '.'; return 0xc6; end
+  if ch == ':'; return 0xc6018c0; end
+  if ch == '-'; return 0xf8000; end
+  if ch == '/'; return 0x42222210; end
+  return 0
+
+fn _letter (p:ptr u32, x, y, scale, color, ch) effects(write)
+  bits = _glyph ch
+  for i in 0..35
+    if ((bits >> (34 - i)) & 1) != 0
+      _box p (x + (i % 5) * scale) (y + (i / 5) * scale) scale scale color
+    end
+  end
+end
+
+fn _label (p:ptr u32, x, y, scale, color, text:ptr u8) effects(read,write)
+  i = 0
+  while text[i] != 0
+    _letter p (x + i * scale * 6) y scale color text[i]
+    i += 1
+  end
+end
+
+fn _pair (p:ptr u32, x, y, scale, color, value) effects(write)
+  _letter p x y scale color (48 + value / 10 % 10)
+  _letter p (x + 6 * scale) y scale color (48 + value % 10)
+end
+
+fn _disk (p:ptr u32, x, y, r, c) effects(write)
+  for j in (-r)..(r + 1)
+    reach = i64_from_f64 (sqrt (f64_from_i64 (r * r - j * j)))
+    _span p (x - reach) (x + reach + 1) (y + j) c
+  end
+end
+
+fn _cell (x, y) effects(pure)
+  if x < 0 || x >= W || y < 40 || y >= 320; return 0; end
+  return x / 20 + ((y - 40) / 20) * COLS
+
+fn _solid (kind) effects(pure)
+  return kind == WALL || kind == GLASS
+
+fn _hall (s:Game, col, row, width, high, kind) effects(read,write)
+  for j in row..(row + high)
+    for i in col..(col + width)
+      s.tile[j * COLS + i] = kind
+    end
+  end
+  return 0
+
+// Cache stonework, slanted moonlight and pools of deep shade.
+fn _marble (s:Game) effects(read,write)
+  for y in 40..320
+    for x in 0..W
+      k = _cell x y
+      grain = _scatter (y * W + x)
+      slate = 63 + ((grain & 15) - 7) + (_wave (y * 17)) / 32
+      bevel = x % 20 == 0 || y % 20 == 0
+      lattice = (x + y / 2) % 151
+      if lattice < 55 && (lattice % 18) > 2
+        slate += 69 - y / 6
+      end
+      if (k + k / COLS) % 2; slate += 18; end
+      if bevel; slate -= 49; end
+      if s.tile[k] == SHADE; slate = slate / 6; end
+      base = _mix 0x090d23 0x466e8b slate
+      s.floor[y * W + x] = _ink base
+    end
+  end
+  return 0
+
+// Trace the same rays that drive both the floor lighting and detection.
+// A mirrored wall reverses the incident component once. Bit 7 marks its
+// reflection. A direct ray always wins when two beams overlap.
+fn _cast (s:Game, gx, gy, aim_x, aim_y) effects(read,write,trap)
+  scale = 1 + (i64_from_f64 (sqrt (f64_from_i64 (aim_x * aim_x + aim_y * aim_y))))
+  ax = aim_x * 184 / scale
+  ay = aim_y * 184 / scale
+  for ray in (-165)..166
+    vx = ax - ay * ray / 294
+    vy = ay + ax * ray / 294
+    x = gx * 256
+    y = gy * 256
+    reflected = 0
+    for dist in 1..208
+      nx = x + vx
+      ny = y + vy
+      k = _cell (nx >> 8) (ny >> 8)
+      tile = s.tile[k]
+      if tile == WALL; break; end
+      if tile == GLASS
+        if reflected; break; end
+        reflected = 128
+        if (nx / 5120) != (x / 5120); vx = -vx
+        else; vy = -vy; end
+        continue
+      end
+      x = nx
+      y = ny
+      index = (y >> 8) * W + (x >> 8)
+      intensity = 121 - dist / 2 - (abs ray) / 13
+      if tile == SHADE; intensity = max 1 (intensity / 4); end
+      old = s.light[index]
+      if old == 0 || (old & 128) > reflected || ((old & 128) == reflected && (old & 127) < intensity)
+        s.light[index] = reflected + intensity
+      end
+    end
+  end
+  return 0
+
+fn _patrol (s:Game) effects(read,write,trap)
+  mem_set s.light 0 (W * H)
+  for i in 0..3
+    dx = s.noise_x - s.guard_x[i]
+    dy = s.noise_y - s.guard_y[i]
+    if s.echo > 0 && dx * dx + dy * dy < 31000
+      // Nearby guards stop walking and face the sound.
+      s.gaze_x[i] = dx
+      s.gaze_y[i] = dy
+      if dx == 0 && dy == 0; s.gaze_x[i] = 1; end
+    else
+      if s.ticks % 2 == 0
+        if i == 2
+          s.guard_y[i] += s.pace[i]
+          if s.guard_y[i] >= 251 || s.guard_y[i] <= 110; s.pace[i] = -s.pace[i]; end
+        else
+          s.guard_x[i] += s.pace[i]
+          bound = if i == 0 then 94 else 377 end
+          if s.guard_x[i] <= bound || s.guard_x[i] >= bound + 172; s.pace[i] = -s.pace[i]; end
+        end
+      end
+      sweep = (_wave (s.ticks * 13 + 1217 * i)) / 3
+      if i == 2
+        s.gaze_x[i] = sweep - 440
+        s.gaze_y[i] = s.pace[i] * 780
+      else
+        s.gaze_x[i] = s.pace[i] * 1024
+        s.gaze_y[i] = sweep
+      end
+    end
+    _cast s s.guard_x[i] s.guard_y[i] s.gaze_x[i] s.gaze_y[i]
+  end
+  return 0
+
+fn _reset (s:Game) effects(read,write,trap)
+  for k in 0..CELLS
+    s.tile[k] = 0
+  end
+  _hall s 0 0 32 1 WALL
+  _hall s 0 13 32 1 WALL
+  _hall s 0 0 1 14 WALL
+  _hall s 31 0 1 14 WALL
+  for side in 0..2
+    x = 5 + side * 15
+    _hall s x 2 5 1 WALL
+    _hall s x 3 3 1 SHADE
+    _hall s (x + 4) 6 4 1 GLASS
+    _hall s (x + 4) 7 4 1 SHADE
+    _hall s x 11 6 1 WALL
+    _hall s x 10 5 1 SHADE
+  end
+  _hall s 14 3 1 3 GLASS
+  _hall s 17 8 1 3 GLASS
+  _hall s 4 6 1 3 WALL
+  _hall s 27 7 1 2 WALL
+  _hall s 1 8 3 2 SHADE
+  _hall s 28 4 3 3 SHADE
+  _hall s 12 10 2 2 SHADE
+  _hall s 18 2 2 2 SHADE
+  _hall s 2 7 1 1 ENTRY
+  _hall s 3 11 1 1 GEM
+  _hall s 15 2 1 1 GEM
+  _hall s 27 3 1 1 GEM
+  s.x = 50
+  s.y = 190
+  s.facing = 1
+  s.destination = -1
+  s.coins = 4
+  s.count = 0
+  s.alert = 0
+  s.echo = 0
+  s.glint = 0
+  s.armed = 0
+  s.hidden = 0
+  s.noise_x = 0
+  s.noise_y = 0
+  s.guard_x[0] = 156
+  s.guard_y[0] = 130
+  s.guard_x[1] = 492
+  s.guard_y[1] = 230
+  s.guard_x[2] = 330
+  s.guard_y[2] = 152
+  s.pace[0] = 1
+  s.pace[1] = -1
+  s.pace[2] = 1
+  _marble s
+  _patrol s
+  return 0
+
+// Fill shortest-path links outwards from the tapped destination.
+// Only floor cells enter the queue, so every neighbor index is in bounds.
+fn _route (s:Game, goal) effects(read,write)
+  if _solid s.tile[goal]; return 0; end
+  for i in 0..CELLS
+    s.path[i] = -1
+  end
+  s.queue[0] = goal
+  s.path[goal] = goal
+  first = 0
+  tail = 1
+  while first < tail
+    k = s.queue[first]
+    first += 1
+    for d in 0..4
+      n = k + 1
+      if d == 1; n = k - 1; end
+      if d == 2; n = k + COLS; end
+      if d == 3; n = k - COLS; end
+      if s.path[n] >= 0 || (_solid s.tile[n]); continue; end
+      s.path[n] = k
+      s.queue[tail] = n
+      tail += 1
+    end
+  end
+  s.destination = goal
+  return 1
+
+fn _coin (s:Game, x, y) effects(write,read)
+  if s.coins == 0; return 0; end
+  s.coins -= 1
+  s.armed = 0
+  s.noise_x = _bound x 24 615
+  s.noise_y = _bound y 64 295
+  s.echo = 155
+  return 1
+
+fn _walk (s:Game) effects(read,write)
+  k = _cell s.x s.y
+  dx = 0
+  dy = 0
+  if s.keys & 27
+    s.destination = -1
+    dx = ((s.keys >> 1) & 1) - (s.keys & 1)
+    dy = ((s.keys >> 4) & 1) - ((s.keys >> 3) & 1)
+  elif s.destination >= 0
+    next = s.path[k]
+    if next < 0; s.destination = -1; return 0; end
+    px = next % COLS * 20 + 10
+    py = next / COLS * 20 + 50
+    dx = _bound (px - s.x) (-1) 1
+    dy = _bound (py - s.y) (-1) 1
+    if dx == 0 && dy == 0; s.destination = -1; end
+  end
+  if dx != 0; s.facing = dx; end
+  if !(_solid s.tile[_cell (s.x + dx * 2) s.y]); s.x += dx * 2; end
+  if !(_solid s.tile[_cell s.x (s.y + dy * 2)]); s.y += dy * 2; end
+  return 0
+
+fn _play (s:Game, x, y, tap, pressed) effects(read,write,trap)
+  if s.glint; s.glint -= 1; end
+  if s.echo; s.echo -= 1; end
+  if tap && y >= 320
+    s.armed = if s.coins > 0 then 1 - s.armed else 0 end
+  elif tap
+    if s.armed; _coin s x y
+    else; _route s (_cell x y); end
+    s.started = 1
+  end
+  if pressed & 4
+    if x >= 0 && y >= 40 && y < 320; _coin s x y
+    else; _coin s (s.x + s.facing * 114) s.y; end
+    s.started = 1
+  end
+  if s.keys & 27; s.started = 1; end
+  _patrol s
+  if !s.started; return 0; end
+  _walk s
+  k = _cell s.x s.y
+  if s.tile[k] == GEM
+    s.tile[k] = 0
+    s.count += 1
+    s.glint = 28
+  end
+  s.hidden = s.tile[k] == SHADE
+  beam = s.light[s.y * W + s.x]
+  if s.hidden; beam = 0; end
+  for g in 0..3
+    dx = s.guard_x[g] - s.x
+    dy = s.guard_y[g] - s.y
+    if dx * dx + dy * dy < 316; beam = 110; end
+  end
+  if beam > 0
+    s.alert += if beam & 128 then 1 else 2 end
+  else
+    s.alert = max 0 (s.alert - 1)
+  end
+  if s.alert >= 116; s.status = 2
+  elif s.count == 3 && s.tile[k] == ENTRY; s.status = 1; end
+  return 0
+
+// Layered blue stone with a brass trim. Cyan mirror faces reflect a beam.
+fn _plinth (p:ptr u32, x, y, mirror, key) effects(read,write,trap)
+  _box p x (y + 2) 20 18 0x080c19
+  _box p x y 20 15 0x302d45
+  _box p (x + 1) y 18 12 0x423c59
+  _box p (x + 2) (y + 1) 16 10 0x1c1c34
+  _box p (x + 3) (y + 2) 14 8 0x27263d
+  if mirror
+    _box p (x + 1) y 18 14 0x266c94
+    _box p x (y + 13) 20 2 0x85f7ff
+    _box p x y 20 1 0x63c3fa
+    _beam p (x + 3) (y + 10) 8 (-8) 3 0x57aac3
+    _beam p (x + 9) (y + 10) 8 (-8) 1 0x57aac3
+    _glow p (x + 10) (y + 15) 21 14 0x00304d
+  else
+    _box p x (y + 12) 20 1 0xa17851
+    _box p (x + 8) (y + 14) 4 4 0x64434a
+    if key % 7 == 2
+      _box p (x + 7) (y + 3) 6 6 0xeaa660
+      _box p (x + 8) (y + 4) 4 4 0xffe9ac
+      _glow p (x + 10) (y + 6) 34 35 0x743614
+    end
+  end
+  return 0
+
+fn _prism (p:ptr u32, x, y, t) effects(read,write,trap)
+  _box p (x - 7) (y + 5) 15 6 0x16122b
+  _box p (x - 7) (y + 4) 15 2 0xd69f69
+  lift = (_wave (t * 38 + x * 3)) / 490
+  _glow p x y 30 29 0x8b0a46
+  for i in 0..15
+    k = 7 - (abs (7 - i))
+    _span p (x - k) x (y - 12 + i + lift) 0xff9db4
+    _span p x (x + k + 1) (y - 12 + i + lift) 0xff2968
+  end
+  _box p x (y - 9 + lift) 2 7 0xffeffa
+  return 0
+
+fn _agent (p:ptr u32, x, y, thief, direction) effects(read,write,trap)
+  _box p (x - 7) (y + 6) 15 5 0x0d0e21
+  _box p (x - 5) (y + 2) 4 7 0x15182b
+  _box p (x + 2) (y + 2) 4 7 0x15182b
+  shade = if thief then 0x13baad else 0xe75e33 end
+  edge = if thief then 0x92ffdf else 0xffcd64 end
+  _box p (x - 7) (y - 3) 15 9 0x16172a
+  _box p (x - 7) (y - 3) 15 2 shade
+  _disk p x (y - 5) 6 0x101226
+  _box p (x - 3 + direction * 2) (y - 6) 7 2 edge
+  _box p (x - 4) (y - 11) 9 2 shade
+  if thief
+    _box p (x - 3) (y + 1) 7 4 shade
+    _box p (x - 5) (y - 1) 11 2 edge
+    _glow p x y 18 18 0x003637
+  else
+    _box p (x - 6) (y - 10) 13 2 0xe58a44
+    _box p (x + direction * 8 - 2) (y - 2) 5 5 edge
+    _glow p (x + direction * 8) y 19 19 0x713700
+  end
+  return 0
+
+fn _render (s:Game, p:ptr u32) effects(read,write,trap)
+  t = s.ticks
+  for i in 25600..204800
+    c = s.floor[i]
+    light = s.light[i]
+    if light
+      w = light & 127
+      reflected = light & 128
+      r = min 255 ((c & 255) + (if reflected then w / 2 else w * 2 end))
+      g = min 255 (((c >> 8) & 255) + (if reflected then w else w * 5 / 4 end))
+      b = min 255 (((c >> 16) & 255) + (if reflected then w * 2 else w / 4 end))
+      c = 0xff000000 | r | (g << 8) | (b << 16)
+    end
+    p[i] = c
+  end
+  for j in 0..70
+    // Small dust flecks brighten as the moving lamps catch them.
+    key = _scatter j
+    x = 24 + (key + t / 13) % 592
+    y = 62 + ((key / 8) + t / 8) % 236
+    if s.light[y * W + x] > 52; _box p x y 1 1 0xffe5b3; end
+  end
+  for k in 0..CELLS
+    x = k % COLS * 20
+    y = k / COLS * 20 + 40
+    tile = s.tile[k]
+    if _solid tile
+      _plinth p x y (tile == GLASS) k
+    elif tile == GEM
+      _prism p (x + 10) (y + 10) t
+    elif tile == SHADE
+      for i in 0..3
+        _beam p (x + 2 + i * 4) (y + 15) 5 (-8) 1 0x31395c
+      end
+    elif tile == ENTRY
+      _glow p (x + 10) (y + 10) 35 34 0x006644
+      _box p x y 20 2 0x57eeb8
+      _box p x (y + 18) 20 2 0x57eeb8
+      _label p (x + 1) (y + 7) 1 0xa1ffde "OUT"
+    end
+  end
+  if s.destination >= 0
+    k = _cell s.x s.y
+    for i in 0..60
+      if k < 0; break; end
+      x = k % COLS * 20 + 10
+      y = k / COLS * 20 + 50
+      _box p (x - 1) (y - 1) 3 3 0x96ffe0
+      if k == s.destination
+        _box p (x - 6) y 13 1 0xafffe2
+        _box p x (y - 6) 1 13 0xafffe2
+        break
+      end
+      k = s.path[k]
+    end
+  end
+  for i in 0..3
+    _agent p s.guard_x[i] s.guard_y[i] 0 (if s.gaze_x[i] < 0 then -1 else 1 end)
+  end
+  if s.echo > 0
+    _disk p s.noise_x s.noise_y 3 0xffc64a
+    for j in 0..58
+      a = j * 4096 / 58
+      r = (155 - s.echo) % 60 + 6
+      x = s.noise_x + (_wave a) * r / 1024
+      y = s.noise_y + (_wave (a + 1024)) * r / 1024
+      _box p x y 2 2 0xffdd95
+    end
+  end
+  _agent p s.x s.y 1 s.facing
+  if s.glint; _glow p s.x s.y s.glint s.glint 0xe02b81; end
+  _box p 0 0 W 40 0x090b17
+  _box p 0 320 W 40 0x090b17
+  _label p 15 13 2 0xff7da2 "PRISMS"
+  _letter p 101 13 2 0xffeeee (48 + s.count)
+  _label p 115 13 2 0x9c91a9 "/3"
+  _label p 202 13 2 0xffc574 "ALERT"
+  _box p 276 15 116 10 0x24253b
+  _box p 276 15 (min s.alert 116) 10 0xff5e58
+  if s.count == 3; _label p 436 14 2 0x73edc6 "GO TO EXIT"
+  elif s.hidden; _label p 437 14 2 0x79b8ff "IN SHADOW"
+  else; _label p 438 14 2 0x9da7ca "EXPOSED"; end
+  if s.armed
+    _label p 13 334 2 0xffdc8b "TAP TO LURE A GUARD"
+  else
+    _label p 13 334 2 0x8affcb "TAP TO MOVE"
+    _label p 177 337 1 0xa4bddd "HIDE ON STRIPED TILES"
+  end
+  _box p 431 326 198 28 (if s.armed then 0x945a24 else 0x30243a end)
+  _label p 445 333 2 0xffcf71 "COIN"
+  _letter p 507 333 2 0xffe9ba (48 + s.coins)
+  _label p 544 337 1 0xffcf71 "SPACE"
+  if s.status
+    _box p 155 142 330 79 0x0a0d1c
+    if s.status == 1; _label p 185 161 2 0x68fdc0 "THREE PRISMS SECURED"
+    else; _label p 185 161 2 0xff775a "ALARM TRIPPED"; end
+    _label p 185 193 1 0xc1cce3 "TAP OR PRESS R TO PLAY AGAIN"
+  end
+  return 0
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.ticks = 0
+  s.keys = 0
+  s.last_keys = 0
+  s.held = 0
+  s.started = 0
+  s.status = 0
+  s.time = 0
+  _reset s
+  _render s s.pixels
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get game) == 0
+    app = alloc Game
+    app.pixels = ptr_cast(u32, buf_alloc (W * H * 4))
+    app.tile = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.light = ptr_cast(u8, buf_alloc (W * H))
+    app.floor = ptr_cast(u32, buf_alloc (W * H * 4))
+    app.queue = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.path = ptr_cast(i32, buf_alloc (CELLS * 4))
+    app.guard_x = ptr_cast(i32, buf_alloc 12)
+    app.guard_y = ptr_cast(i32, buf_alloc 12)
+    app.gaze_x = ptr_cast(i32, buf_alloc 12)
+    app.gaze_y = ptr_cast(i32, buf_alloc 12)
+    app.pace = ptr_cast(i32, buf_alloc 12)
+    reg_set game app
+  end
+  s:Game = reg_get game
+  web_reset
+  return s.pixels
+
+fn web_keys (mask) effects(state,write)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.keys = mask & 63
+  return 1
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get game) == 0 || pixels == 0; return 0; end
+  s:Game = reg_get game
+  pressed = s.keys & (s.keys ^ s.last_keys)
+  tap = down && !s.held && x >= 0 && y >= 0 && x < W && y < H
+  if (pressed & 32) || (s.status != 0 && (tap || (pressed & 4)))
+    _reset s
+    s.started = 0
+    s.status = 0
+    s.time = 0
+  elif s.status == 0
+    _play s x y tap pressed
+    if s.started; s.time += 1; end
+  end
+  s.held = down
+  s.last_keys = s.keys
+  s.ticks += 1
+  _render s pixels
+  return s.ticks
+
+fn web_checksum () effects(read,state)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  pixels = s.pixels
+  checksum = 5381
+  for i in 0..(W * H)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraVault frames={count} checksum={digest}"
+  return 0
+
+test vault_route_and_coin
+  p = web_start
+  s:Game = reg_get game
+  assert_eq (_route s 0) 0
+  assert_eq (_route s 355) 1
+  for i in 0..80
+    _walk s
+  end
+  assert_eq (_cell s.x s.y) 355
+  _coin s 160 130
+  assert_eq s.coins 3
+  old = s.guard_x[0]
+  _patrol s
+  assert_eq s.guard_x[0] old
+  assert_eq (web_reset) 1
+  assert_eq s.coins 4
+end
+
+test vault_mirror_and_occlusion
+  web_start
+  s:Game = reg_get game
+  mem_set s.light 0 (W * H)
+  _cast s 189 130 1024 0
+  assert (s.light[130 * W + 244] > 0)
+  assert_eq s.light[130 * W + 306] 0
+  found = 0
+  for k in 0..(W * H)
+    if s.light[k] & 128; found = 1; break; end
+  end
+  assert_eq found 1
+  _route s 111
+  for i in 0..240
+    _walk s
+  end
+  assert_eq (_cell s.x s.y) 111
+end

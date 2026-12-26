@@ -1,0 +1,550 @@
+// UltraEmber · a wind-driven fire on a forest grid.
+// A cell is fresh fuel (0), ash (1), a firebreak (2), or burning (3..56).
+const WIDTH = 640
+const HEIGHT = 360
+const NX = 160
+const NY = 90
+const COUNT = 14400
+
+struct Scene
+  image: ptr u32
+  ground: ptr u32
+  glow: ptr i32
+  pass: ptr i32
+  grid: ptr u8
+  next: ptr u8
+  tick: i64
+  clearing: i64
+  wind: i64
+  pointer_x: i64
+  pointer_y: i64
+  last_x: i64
+  last_y: i64
+  lost: i64
+  active: i64
+end
+
+reg surf 0..2147483647 0
+
+fn web_width () effects(pure)
+  return WIDTH
+
+fn web_height () effects(pure)
+  return HEIGHT
+
+fn _rgb (r, g, b) effects(pure)
+  return 0xff000000 | (min 255 (max 0 r)) | ((min 255 (max 0 g)) << 8) | ((min 255 (max 0 b)) << 16)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  q = 1024 - ((x * x) >> 10)
+  q -= (q * (1024 - q) * 230) >> 20
+  return if (phase & 2048) != 0 then -q else q end
+
+fn _mix (a, b, t) effects(pure)
+  v = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8
+  u = ((a & 0xff00) * (256 - t) + (b & 0xff00) * t) >> 8
+  return 0xff000000 | (v & 0xff00ff) | (u & 0xff00)
+
+fn _hash (key) effects(pure)
+  a = (key * 2654435761) & 0xffffffff
+  b = (a ^ (a >> 16)) * 1597334677
+  return (b ^ (b >> 16)) & 65535
+
+fn _add (a, c, t) effects(pure)
+  r = (a & 255) + (((c & 255) * t) >> 8)
+  g = ((a >> 8) & 255) + ((((c >> 8) & 255) * t) >> 8)
+  b = ((a >> 16) & 255) + ((((c >> 16) & 255) * t) >> 8)
+  return _rgb r g b
+
+fn _glow (dst:ptr u32, x, y, radius, c, gain) effects(read,write,trap)
+  rr = radius * radius
+  for row in (max 0 (y - radius))..(min HEIGHT (y + radius + 1))
+    for col in (max 0 (x - radius))..(min WIDTH (x + radius + 1))
+      d = (x - col) * (x - col) + (y - row) * (y - row)
+      if d >= rr; continue; end
+      k = row * WIDTH + col
+      dst[k] = _add dst[k] c ((rr - d) * gain / (rr + d * 13))
+    end
+  end
+end
+
+fn _box (dst:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min HEIGHT (y + h))
+    for col in (max 0 x)..(min WIDTH (x + w))
+      dst[row * WIDTH + col] = color
+    end
+  end
+end
+
+fn _line (dst:ptr u32, x0, y0, x1, y1, color) effects(write,trap)
+  n = max 1 (max (abs (x1 - x0)) (abs (y1 - y0)))
+  for t in 0..(n + 1)
+    x = x0 + ((x1 - x0) * t / n)
+    y = y0 + ((y1 - y0) * t / n)
+    if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
+      dst[y * WIDTH + x] = color
+    end
+  end
+end
+
+fn _river (y) effects(pure)
+  return 40 + ((_wave (y * 9)) >> 6) + ((_wave (y * 27)) >> 7)
+
+fn _road (x) effects(pure)
+  return 150 + ((_wave (x * 11)) >> 4) + ((_wave (x * 29)) >> 6)
+
+fn _init (s:Scene) effects(read,write,alloc,trap)
+  s.glow = ptr_cast(i32, buf_alloc (COUNT * 4))
+  s.pass = ptr_cast(i32, buf_alloc (COUNT * 4))
+  s.grid = ptr_cast(u8, buf_alloc COUNT)
+  s.next = ptr_cast(u8, buf_alloc COUNT)
+  p = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+  s.ground = p
+  for y in 0..HEIGHT
+    river = _river y
+    for x in 0..WIDTH
+      k = y * WIDTH + x
+      grain = (_hash k) >> 12
+      v = ((_wave (x * 24 + y * 51)) + (_wave (x * 61 - y * 21))) >> 8
+      d = abs (river - x)
+      c = _rgb (9 + grain + v) (27 + grain + v) (26 + grain + v)
+      if d < 18; c = _rgb (14 + grain) (42 + grain) (49 + grain); end
+      if d < 14; c = _rgb 11 (30 + grain) (52 + grain * 2); end
+      lane = abs (y - (_road x))
+      if x > 462
+        c = _rgb (22 + grain) (39 + grain) (39 + grain)
+        lane = min lane (min (abs (y - 179)) (abs (x - 546)))
+      end
+      if lane < 5
+        c = _rgb (50 + grain) (56 + grain) (51 + grain)
+        if lane == 4; c = _rgb 81 83 68; end
+      end
+      p[k] = c
+    end
+  end
+end
+
+fn _reset (s:Scene) effects(read,write)
+  s.clearing = 1
+  s.wind = -1
+  s.pointer_x = -1
+  s.pointer_y = -1
+  s.last_x = -1
+  s.last_y = -1
+  s.lost = 0
+  s.active = 1
+  grid = s.grid
+  for y in 0..NY
+    front = 46 + ((_wave (y * 65)) >> 7) + ((_wave (y * 187)) >> 8)
+    for x in 0..NX
+      i = y * NX + x
+      seed = _hash i
+      age = front - x + (seed >> 14)
+      value = 0
+      if age > 0; value = 1; end
+      if age > 0 && age < 10; value = 56 - age * 5; end
+      if (abs (x * 4 - (_river (y * 4)))) <= 14; value = 2; end
+      grid[i] = value
+    end
+  end
+end
+
+// Propagate fire into neighboring fresh fuel. The upwind neighbor
+// contributes more heat. Every ignition samples the same old grid.
+fn _spread (s:Scene) effects(read,write,trap)
+  grid = s.grid
+  next = s.next
+  live = 0
+  wind = s.wind
+  for y in 0..NY
+    above = max 0 (y - 1)
+    below = min (NY - 1) (y + 1)
+    for x in 0..NX
+      i = y * NX + x
+      old = grid[i]
+      value = old
+      if old >= 3
+        value = if old <= 5 then 1 else old - 3 end
+      elif old == 0
+        left = max 0 (x - 1)
+        up = grid[above * NX + x]
+        down = grid[below * NX + x]
+        heat = 0
+        if grid[y * NX + left] >= 3; heat += 212; end
+        if grid[y * NX + (min (NX - 1) (x + 1))] >= 3; heat += 23; end
+        if up >= 3; heat += 65 + wind * 28; end
+        if down >= 3; heat += 65 - wind * 28; end
+        if grid[above * NX + left] >= 3; heat += 88 + wind * 37; end
+        if grid[below * NX + left] >= 3; heat += 88 - wind * 37; end
+        if heat > 0 && ((_hash (i + s.tick * 977)) & 1023) < heat; value = 56; end
+      end
+      if value >= 3
+        live += 1
+        if x >= 124 && y >= 22 && y <= 67; s.lost = 1; end
+      end
+      next[i] = value
+    end
+  end
+  s.grid = next
+  s.next = grid
+  s.active = live
+end
+
+// A circular brush is swept along the entire pointer segment, so even
+// fast strokes leave continuous breaks on the forest grid.
+fn _brush (s:Scene, x, y) effects(read,write,trap)
+  grid = s.grid
+  a = if s.last_x < 0 then x else s.last_x end
+  b = if s.last_y < 0 then y else s.last_y end
+  n = max 1 (max (abs (x - a)) (abs (y - b)))
+  for t in 0..(n + 1)
+    cx = a + (x - a) * t / n
+    cy = b + (y - b) * t / n
+    for row in (max 0 (cy - 2))..(min NY (cy + 3))
+      for col in (max 0 (cx - 2))..(min NX (cx + 3))
+        if (row - cy) * (row - cy) + (col - cx) * (col - cx) > 5; continue; end
+        i = row * NX + col
+        if (abs (col * 4 - (_river (row * 4)))) <= 14; continue; end
+        if s.clearing
+          if col < 124; grid[i] = 2; end
+        else
+          grid[i] = 56
+        end
+      end
+    end
+  end
+  s.last_x = x
+  s.last_y = y
+end
+
+fn _step (s:Scene, x, y, down) effects(read,write,trap)
+  s.pointer_x = x
+  s.pointer_y = y
+  if x >= 0; s.wind = (y - 180) / 78; end
+  if down && x >= 14 && x <= 108 && y >= 298 && y <= 346 && s.last_x == -1
+    s.clearing = if x < 61 then 1 else 0 end
+    s.last_x = -2
+  end
+  if down == 0
+    s.last_x = -1
+    s.last_y = -1
+  elif s.last_x != -2
+    _brush s (x >> 2) (y >> 2)
+  end
+  if s.tick % 9 == 0; _spread s; end
+end
+
+// Perspective is compressed into the tree height. Draw the treetops
+// from back to front with separate cool and warm sides.
+fn _pine (p:ptr u32, x, y, h, tint) effects(write)
+  shadow = _rgb 4 (16 + tint) (24 + tint)
+  fir = _rgb (10 + tint) (51 + tint) (43 + tint)
+  _box p (x - 1) (y - 3) 2 4 (_rgb 32 26 28)
+  for row in 0..h
+    w = 1 + ((row + (row % 5)) / 3)
+    top = y + row - h - 2
+    _box p (x - w) top w 1 fir
+    _box p x top (w + 1) 1 shadow
+    if row % 5 == 4; _box p (x - w + 1) top (w * 2) 1 (_rgb 6 27 36); end
+  end
+end
+
+fn _village (s:Scene, p:ptr u32) effects(read,write,trap)
+  for i in 0..12
+    x = 502 + (i % 3) * 44 + ((_hash i) >> 13)
+    y = 97 + (i / 3) * 44 + (if i > 5 then 28 else 0 end)
+    _box p (x - 13) (y - 14) 32 23 (_rgb 10 20 29)
+    _box p (x - 13) (y - 10) 27 12 (_rgb 98 79 71)
+    shade = if i % 3 == 1 then _rgb 152 66 50 else _rgb 72 102 118 end
+    if i % 5 == 0; shade = _rgb 94 91 75; end
+    for a in 0..14
+      w = min 16 (a + 10)
+      tone = _mix shade (_rgb 24 13 31) ((a % 4) * 29)
+      _box p (x - w) (y + a - 25) (w * 2) 1 tone
+    end
+    _box p (x - 10) (y - 25) 20 1 (_rgb 166 152 121)
+    _box p (x - 16) (y - 11) 32 2 (_rgb 36 38 55)
+    _box p (x + 7) (y - 29) 4 10 (_rgb 52 36 43)
+    _box p (x + 6) (y - 30) 6 2 (_rgb 116 120 121)
+    if i == 7
+      _box p (x - 4) (y - 45) 8 31 (_rgb 181 149 116)
+      _box p (x - 6) (y - 48) 12 8 (_rgb 58 50 59)
+      _box p x (y - 56) 1 9 (_rgb 194 182 156)
+    end
+    if s.lost == 0
+      for j in 0..3
+        _box p (x - 10 + j * 8) (y - 7) 4 5 (_rgb 255 194 87)
+      end
+      _glow p x (y - 5) 26 (_rgb 255 146 42) 145
+      _glow p (x - 17) (y + 4) 9 (_rgb 252 211 116) 139
+    end
+  end
+end
+
+// Compute a soft glow on the coarse grid instead of drawing overlapping
+// halos for every flame. A separable filter keeps the work bounded.
+fn _radiance (s:Scene, p:ptr u32) effects(read,write)
+  heat = s.glow
+  pass = s.pass
+  grid = s.grid
+  for i in 0..COUNT
+    heat[i] = if grid[i] > 2 then 135 + grid[i] * 4 else 0 end
+  end
+  for sweep in 0..3
+    for y in 0..NY
+      for x in 0..NX
+        k = y * NX + x
+        u = 0
+        for r in (-4)..5
+          u += heat[y * NX + (max 0 (min (NX - 1) (x + r)))]
+        end
+        pass[k] = (u * 57) >> 9
+      end
+    end
+    for y in 0..NY
+      for x in 0..NX
+        k = y * NX + x
+        u = 0
+        for r in (-4)..5
+          u += pass[x + NX * (max 0 (min (NY - 1) (y + r)))]
+        end
+        heat[k] = (u * 57) >> 9
+      end
+    end
+  end
+  for y in 0..HEIGHT
+    row = (y >> 2) * NX
+    for x in 0..WIDTH
+      a = row + (x >> 2)
+      b = min (row + NX - 1) (a + 1)
+      light = (heat[a] * (4 - (x & 3)) + heat[b] * (x & 3)) >> 2
+      if light == 0; continue; end
+      k = y * WIDTH + x
+      p[k] = _add p[k] (_rgb 245 55 7) light
+    end
+  end
+end
+
+fn _flames (s:Scene, p:ptr u32) effects(read,write,trap)
+  grid = s.grid
+  time = s.tick
+  for i in 0..COUNT
+    fuel = grid[i]
+    if fuel < 3; continue; end
+    r = _hash (i + time / 3 * 883)
+    x = (i % NX) * 4 + (r & 3)
+    y = (i / NX) * 4
+    h = 3 + ((r >> 9) * fuel >> 9)
+    if i % 3 == 0; _glow p x y 11 (_rgb 227 51 8) 142; end
+    if i % 31 == 0
+      t = (time + (_hash i)) & 127
+      sx = x + (t >> 1)
+      sy = y - (t >> 1) + ((s.wind * t) >> 2)
+      _glow p sx sy (22 + (t >> 2)) (_rgb 80 78 90) (94 - (t >> 1))
+    end
+    for j in 0..h
+      px = x + ((j + ((r >> 2) & 7)) >> 2)
+      py = y - j
+      if px >= WIDTH || py < 0; continue; end
+      k = py * WIDTH + px
+      glow = (h - j) * 255 / h
+      p[k] = _add p[k] (_rgb 255 glow (glow >> 2)) (glow + 64)
+    end
+    if (i & 3) == 0
+      t = (time + (_hash i)) & 63
+      u = x + t + ((_wave (t * 45 + i * 11)) >> 7)
+      v = y - (t >> 1) + (s.wind * t >> 2)
+      _glow p u v 5 (_rgb 255 79 9) (218 - t * 3)
+      _box p u v 2 1 (_rgb 255 (185 - t * 2) 43)
+    end
+  end
+end
+
+fn _controls (s:Scene, p:ptr u32) effects(read,write,trap)
+  dark = _rgb 10 17 23
+  cyan = _rgb 94 241 214
+  fire = _rgb 254 88 29
+  for i in 0..2
+    c = if i == 0 then cyan else fire end
+    x = 14 + i * 49
+    _box p x 300 44 44 c
+    _box p (x + 1) 301 42 42 dark
+    if s.clearing != i
+      _box p x 341 44 3 c
+      _glow p (x + 22) 322 23 c 74
+    end
+  end
+  _box p 24 320 24 4 cyan
+  _box p 25 314 22 1 cyan
+  _box p 25 329 22 1 cyan
+  for i in 0..21
+    w = min (i / 2) (21 - i)
+    _box p (87 - (i >> 2) - w) (310 + i) (w * 2 + 1) 1 fire
+  end
+  _box p 82 323 5 7 (_rgb 255 206 89)
+  _box p 14 14 61 40 dark
+  for i in 0..2
+    y = 27 + i * 11
+    _line p 24 y 62 (y + s.wind * 4) cyan
+    _line p 57 (y + s.wind * 4 - 4) 62 (y + s.wind * 4) cyan
+    _line p 57 (y + s.wind * 4 + 4) 62 (y + s.wind * 4) cyan
+  end
+  if s.lost || s.active == 0
+    c = if s.lost then fire else cyan end
+    _box p 488 286 130 2 c
+    _glow p 553 287 48 c 164
+  end
+  if s.pointer_x >= 0
+    c = if s.clearing then cyan else fire end
+    for i in 0..20
+      x = s.pointer_x + ((_wave (i * 205)) >> 7)
+      y = s.pointer_y + ((_wave (i * 205 + 1024)) >> 7)
+      _box p x y 1 1 c
+    end
+  end
+end
+
+fn _render (s:Scene, p:ptr u32) effects(read,write,trap)
+  grid = s.grid
+  ground = s.ground
+  for i in 0..(WIDTH * HEIGHT)
+    p[i] = ground[i]
+  end
+  for i in 0..COUNT
+    x = (i % NX) * 4
+    y = (i / NX) * 4
+    c = grid[i]
+    noise = _hash i
+    if c == 1
+      _box p x y 4 4 (_rgb (22 + (noise >> 13)) 15 21)
+      if (noise & 31) == 0; _glow p x y 6 (_rgb 213 65 7) ((noise >> 10) + 28); end
+      if (noise & 7) == 0
+        _line p x y (x + 3) (y - 8) (_rgb 6 8 13)
+      end
+    elif c == 2
+      if (abs (x - (_river y))) > 14
+        _box p x y 4 4 (_rgb 125 (92 + (noise >> 12)) 66)
+      end
+    elif c == 0 && noise < 11553
+      if x > 478 && y > 58 && y < 280; continue; end
+      if (abs (y - (_road x))) < 6; continue; end
+      _pine p (x + (noise & 3)) (y + ((noise >> 6) & 3)) (12 + ((noise >> 3) & 7)) ((noise >> 5) & 31)
+    end
+  end
+  for i in 0..480
+    y = ((_hash i) + s.tick) % HEIGHT
+    x = (_river y) + (((_hash (i * 77)) % 21) - 10)
+    _box p x y 1 2 (_rgb 27 91 128)
+  end
+  _village s p
+  _radiance s p
+  _flames s p
+  _controls s p
+end
+
+fn web_reset () -> i64 effects(read,write,state,trap)
+  if (reg_get surf) == 0; return 0; end
+  s:Scene = reg_get surf
+  s.tick = 0
+  _reset s
+  _render s s.image
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get surf) == 0
+    state = alloc Scene
+    state.image = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+    _init state
+    reg_set surf state
+  end
+  scene:Scene = reg_get surf
+  web_reset
+  return scene.image
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,state,trap)
+  if (reg_get surf) == 0 || pixels == 0; return 0; end
+  s:Scene = reg_get surf
+  s.tick += 1
+  if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
+    _step s x y down
+  else
+    _step s (-1) (-1) 0
+  end
+  _render s pixels
+  return s.tick
+
+fn _digest (pixels:ptr u32) effects(read)
+  checksum = 5381
+  for i in 0..(WIDTH * HEIGHT)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = _digest pixels
+  println "UltraEmber frames={count} checksum={digest}"
+  return 0
+
+// Full-frame checksum for headless hosts, including benchmark harnesses.
+fn web_checksum () -> i64 effects(read,state)
+  if (reg_get surf) == 0; return 0; end
+  s:Scene = reg_get surf
+  return _digest s.image
+
+test ember_fixed_step_replay
+  p = web_start
+  assert_eq (web_width) 640
+  assert_eq (web_height) 360
+  assert_eq (web_checksum) 1055669986
+  for i in 0..60
+    assert_eq (web_frame p (-1) (-1) 0) (i + 1)
+  end
+  assert_eq (web_checksum) 947321915
+  web_frame p 0 359 1
+  web_frame p 639 0 1
+  assert_ne (web_checksum) 947321915
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) 1055669986
+  web_frame p 640 360 1
+  assert_eq (web_checksum) 309004138
+end
+
+test ember_unbroken_firebreak
+  p = web_start
+  s:Scene = reg_get surf
+  web_frame p 354 0 1
+  web_frame p 354 359 1
+  grid = s.grid
+  for i in 0..NY
+    assert_eq grid[i * NX + 88] 2
+  end
+  for i in 0..220
+    s.tick += 9
+    _spread s
+  end
+  assert_eq s.lost 0
+  assert_eq s.active 0
+  web_reset
+  web_frame p 88 320 1
+  web_frame p 88 320 0
+  web_frame p 420 180 1
+  cells = s.grid
+  assert_eq cells[45 * NX + 105] 56
+end
