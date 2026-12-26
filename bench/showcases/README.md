@@ -1,42 +1,38 @@
-# Can a Wasm scene fit a 60 Hz frame budget?
+# UltraEngine frame times
 
-![UltraDrift, UltraDusk and UltraSilk frame times and native process medians](frames.svg)
+![Idle and drag frame times for the 23 UltraEngine examples](frames.svg)
 
-[Measurements at a0ecd545](results/2026-12-26T01-03-13-471Z-a0ecd545.json) cover the same 360 warmed frames per interaction on an M1 Ultra in headless Chrome 159. Every tested frame fit the 16.67 ms budget. We compared the measured Wasm files and sources against the website copies byte for byte.
+The [raw run at e6f5fb51](results/2026-12-26T09-51-53-773Z-e6f5fb51.json) covers 16,560 warmed frames on an Apple M1 Ultra in headless Chrome 159. The highest 95th percentile across all programs and both modes was 8.2 ms. 0 individual frames exceeded 16.67 ms. Each Wasm module and source file matched its site copy byte for byte. Each idle run agreed with the native replay.
 
-| Program | Resolution | Idle p95 | Drag p95 | 120 native ticks, median |
-| --- | --- | ---: | ---: | ---: |
-| [UltraDrift](https://ultra.leostera.dev/examples/ultradrift/) | 640 × 360 | 0.8 ms | 0.8 ms | 566 ms |
-| [UltraDusk](https://ultra.leostera.dev/examples/ultradusk/) | 640 × 360 | 4.6 ms | 4.7 ms | 748 ms |
-| [UltraSilk](https://ultra.leostera.dev/examples/ultrasilk/) | 576 × 324 | 4.3 ms | 4.7 ms | 566 ms |
+| Program | Resolution | Idle p95 | Drag p95 | Frames over budget out of 720 | 120 native ticks, median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [UltraRift](https://ultra.leostera.dev/examples/ultrarift/) | 640 × 360 | 5.9 ms | 5.9 ms | 0 | 445 ms |
+| [UltraPutt](https://ultra.leostera.dev/examples/ultraputt/) | 640 × 360 | 8.2 ms | 8.2 ms | 0 | 593 ms |
+| [UltraDrift](https://ultra.leostera.dev/examples/ultradrift/) | 640 × 360 | 3.0 ms | 3.2 ms | 0 | 1318 ms |
+| [UltraSwarm](https://ultra.leostera.dev/examples/ultraswarm/) | 640 × 360 | 3.8 ms | 3.5 ms | 0 | 233 ms |
+| [UltraBreach](https://ultra.leostera.dev/examples/ultrabreach/) | 640 × 360 | 3.6 ms | 3.7 ms | 0 | 218 ms |
+| [UltraBurrow](https://ultra.leostera.dev/examples/ultraburrow/) | 640 × 360 | 3.4 ms | 3.6 ms | 0 | 252 ms |
+| [UltraSiege](https://ultra.leostera.dev/examples/ultrasiege/) | 640 × 360 | 3.6 ms | 3.7 ms | 0 | 254 ms |
+| [UltraOrbit](https://ultra.leostera.dev/examples/ultraorbit/) | 640 × 360 | 1.0 ms | 1.2 ms | 0 | 175 ms |
+| [UltraFoundry](https://ultra.leostera.dev/examples/ultrafoundry/) | 640 × 360 | 2.3 ms | 2.6 ms | 0 | 194 ms |
+| [UltraVault](https://ultra.leostera.dev/examples/ultravault/) | 640 × 360 | 6.2 ms | 6.7 ms | 0 | 371 ms |
+| [UltraPulse](https://ultra.leostera.dev/examples/ultrapulse/) | 640 × 360 | 2.7 ms | 2.9 ms | 0 | 242 ms |
+| [UltraColony](https://ultra.leostera.dev/examples/ultracolony/) | 640 × 360 | 2.8 ms | 3.0 ms | 0 | 191 ms |
+| [UltraAfterlight](https://ultra.leostera.dev/examples/ultraafterlight/) | 640 × 360 | 6.7 ms | 6.4 ms | 0 | 422 ms |
+| [UltraDusk](https://ultra.leostera.dev/examples/ultradusk/) | 640 × 360 | 5.1 ms | 5.3 ms | 0 | 705 ms |
+| [UltraSilk](https://ultra.leostera.dev/examples/ultrasilk/) | 576 × 324 | 4.8 ms | 5.3 ms | 0 | 560 ms |
+| [UltraGlass](https://ultra.leostera.dev/examples/ultraglass/) | 640 × 360 | 1.9 ms | 1.9 ms | 0 | 429 ms |
+| [UltraEmber](https://ultra.leostera.dev/examples/ultraember/) | 640 × 360 | 3.7 ms | 5.2 ms | 0 | 530 ms |
+| [UltraOcean](https://ultra.leostera.dev/examples/ultraocean/) | 640 × 360 | 6.5 ms | 6.2 ms | 0 | 463 ms |
+| [UltraCity](https://ultra.leostera.dev/examples/ultracity/) | 640 × 360 | 5.1 ms | 5.4 ms | 0 | 4220 ms |
+| [UltraScope](https://ultra.leostera.dev/examples/ultrascope/) | 768 × 432 | 2.1 ms | 1.9 ms | 0 | 3644 ms |
+| [UltraPixel](https://ultra.leostera.dev/examples/ultrapixel/) | 768 × 432 | 2.1 ms | 2.2 ms | 0 | 2913 ms |
+| [UltraMesh](https://ultra.leostera.dev/examples/ultramesh/) | 768 × 432 | 5.4 ms | 5.2 ms | 0 | 3053 ms |
+| [UltraReplay](https://ultra.leostera.dev/examples/ultrareplay/) | 768 × 432 | 1.7 ms | 1.7 ms | 0 | 2917 ms |
 
-The race runs on autopilot when idle. Dragging takes the wheel and engages the drift. In UltraDusk the same drag steers the camera and accelerates the flight. In UltraSilk it pulls the fabric. The games and simulations perform all of this work in Ultra.
+The table measures the simulation and Canvas submission. It excludes startup, device audio and display latency. The native column includes process startup. Fresh executable launch times vary on this host, so these numbers should not be interpreted as a direct runtime comparison.
 
-## Games, graphics and interactive tools
-
-The seventeen additions took 12,240 measured frames across the two input modes. Each tick plus Canvas submission fit within 16.67 ms on this machine. Audio playback, file decoding, downloads and the optional comparison of imported modules run outside the measured tick. Each final idle checksum matched a native 120-tick run.
-
-| Program | Resolution | Idle p95 | Drag p95 | 120 native ticks, median | Samples |
-| --- | --- | ---: | ---: | ---: | --- |
-| [UltraSwarm](https://ultra.leostera.dev/examples/ultraswarm/) | 640 × 360 | 3.8 ms | 3.8 ms | 250 ms | [87abdb0e](results/2026-12-26T01-25-33-586Z-87abdb0e.json) |
-| [UltraBreach](https://ultra.leostera.dev/examples/ultrabreach/) | 640 × 360 | 3.6 ms | 3.0 ms | 246 ms | [c1ec0bc2](results/2026-12-26T01-19-28-935Z-c1ec0bc2.json) |
-| [UltraBurrow](https://ultra.leostera.dev/examples/ultraburrow/) | 640 × 360 | 3.3 ms | 3.4 ms | 216 ms | [c1ec0bc2](results/2026-12-26T01-19-28-935Z-c1ec0bc2.json) |
-| [UltraSiege](https://ultra.leostera.dev/examples/ultrasiege/) | 640 × 360 | 3.3 ms | 3.3 ms | 257 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
-| [UltraOrbit](https://ultra.leostera.dev/examples/ultraorbit/) | 640 × 360 | 0.9 ms | 1.0 ms | 192 ms | [af562f5a](results/2026-12-26T01-20-54-098Z-af562f5a.json) |
-| [UltraFoundry](https://ultra.leostera.dev/examples/ultrafoundry/) | 640 × 360 | 2.4 ms | 2.5 ms | 355 ms | [597640b8](results/2026-12-26T01-26-49-747Z-597640b8.json) |
-| [UltraVault](https://ultra.leostera.dev/examples/ultravault/) | 640 × 360 | 6.7 ms | 6.6 ms | 445 ms | [87abdb0e](results/2026-12-26T01-25-33-586Z-87abdb0e.json) |
-| [UltraPulse](https://ultra.leostera.dev/examples/ultrapulse/) | 640 × 360 | 3.1 ms | 3.1 ms | 218 ms | [82110fcc](results/2026-12-26T01-30-59-441Z-82110fcc.json) |
-| [UltraColony](https://ultra.leostera.dev/examples/ultracolony/) | 640 × 360 | 2.6 ms | 2.5 ms | 197 ms | [82110fcc](results/2026-12-26T01-30-59-441Z-82110fcc.json) |
-| [UltraGlass](https://ultra.leostera.dev/examples/ultraglass/) | 640 × 360 | 6.5 ms | 6.1 ms | 361 ms | [c1ec0bc2](results/2026-12-26T01-19-28-935Z-c1ec0bc2.json) |
-| [UltraEmber](https://ultra.leostera.dev/examples/ultraember/) | 640 × 360 | 5.3 ms | 3.7 ms | 540 ms | [87abdb0e](results/2026-12-26T01-25-33-586Z-87abdb0e.json) |
-| [UltraOcean](https://ultra.leostera.dev/examples/ultraocean/) | 640 × 360 | 6.6 ms | 6.6 ms | 417 ms | [af562f5a](results/2026-12-26T01-20-54-098Z-af562f5a.json) |
-| [UltraCity](https://ultra.leostera.dev/examples/ultracity/) | 640 × 360 | 5.0 ms | 4.6 ms | 647 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
-| [UltraScope](https://ultra.leostera.dev/examples/ultrascope/) | 768 × 432 | 0.6 ms | 0.6 ms | 503 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
-| [UltraPixel](https://ultra.leostera.dev/examples/ultrapixel/) | 768 × 432 | 2.3 ms | 2.4 ms | 194 ms | [597640b8](results/2026-12-26T01-26-49-747Z-597640b8.json) |
-| [UltraMesh](https://ultra.leostera.dev/examples/ultramesh/) | 768 × 432 | 6.2 ms | 6.6 ms | 405 ms | [597640b8](results/2026-12-26T01-26-49-747Z-597640b8.json) |
-| [UltraReplay](https://ultra.leostera.dev/examples/ultrareplay/) | 768 × 432 | 0.6 ms | 0.6 ms | 189 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
-
-We use the latest complete run for each program. We repeated the three programs from [7ce0f962](results/2026-12-26T01-23-30-959Z-7ce0f962.json) because fresh executable launches took several seconds even with a zero-frame workload. The table includes process startup in the native column. UltraScope and UltraReplay were retested after their input fixes. The samples contain the commit, source and Wasm digests, host details, timings and all checksums.
+UltraAfterlight samples the first two seconds in idle mode and scrubs through multiple shots in drag mode. UltraPutt shows the aiming preview while the pointer is held. The separate [playthrough tests](../../sites/ultra.leostera.dev/src/graphics/tests/arcade.mjs) exercise release, impact, finishing and restart. Run `node bench/showcases/check-layers.mjs` to verify the library dependency graph.
 
 ## UltraLensing optimization
 
@@ -48,7 +44,7 @@ UltraFlux served as a control. Its identical Wasm bytes yielded idle p95s of 7.1
 
 ## Workload
 
-Each scene runs alone at its own resolution. Idle animation uses no pointer. Drag holds the pointer down for one figure eight over 120 ticks. Each mode gets one warm-up and three measured replays, alternating order and resetting between replays. The chart shows nearest-rank percentiles across 360 samples. The vertical line marks one 60 Hz interval. Numeric columns show the second run.
+Each scene runs alone at its own resolution. Idle animation uses no pointer. Drag holds the pointer down for one figure eight over 120 ticks. UltraColony begins on the fire task at (390, 337) so the drag changes the simulation. Each mode gets one warm-up and three measured replays, alternating order and resetting between replays. The chart shows nearest-rank percentiles across 360 samples. The vertical line marks one 60 Hz interval. Numeric columns show the second run.
 
 Chrome times one Wasm tick per animation callback with `performance.now()`. The chart includes synchronous `putImageData`. Raw data separates compute time. Download, startup, DOM events, catch-up ticks, compositing and display latency are excluded. These timings describe one device and cannot guarantee displayed frame rate.
 
