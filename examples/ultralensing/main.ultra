@@ -12,7 +12,7 @@ struct Observatory
   bloom: ptr i32
   output: ptr u32
   sky: ptr u32
-  paths: ptr i32
+  paths: ptr i64
   texture: ptr u8
   palette: ptr u32
   dirty: i64
@@ -33,18 +33,23 @@ fn web_height () effects(pure)
 // Leapfrog integration gives u''=1.5*u*u-u at steps of pi/256.
 // Rows are quarter-pixel impact parameters. The second half-turn
 // lets us see the far underside of the disk in the same image.
-fn integrate_paths (paths:ptr i32) effects(write)
+fn integrate_paths (paths:ptr i64) effects(read,write)
   step = 0.01227184630308513
   for b in 0..SAMPLES
     u = 0.0
     slope = 112.0 / ((f64_from_i64 b) + 0.5)
     for a in 0..512
-      idx = b * 512 + a
-      paths[idx] = if u > 0.4 then 640 else 6144 end
-      if slope == 0.0; continue; end
+      idx = b * 256 + (a & 255)
+      radial = if u > 0.4 then 640 else 6144 end
       if u > 0.041 && u <= 0.4
-        paths[idx] = i64_from_f64 (256.0 / u)
+        radial = i64_from_f64 (256.0 / u)
       end
+      if a < 256
+        paths[idx] = radial
+      else
+        paths[idx] = paths[idx] | (radial << 32)
+      end
+      if slope == 0.0; continue; end
       u = u + slope * step
       if u >= 1.0 || u <= 0.0
         slope = 0.0
@@ -139,7 +144,7 @@ fn web_start () effects(read,write,alloc,state,trap)
     v.bloom = ptr_cast(i32, buf_alloc (41472 * 4))
     v.output = ptr_cast(u32, buf_alloc (N * 4))
     v.sky = ptr_cast(u32, buf_alloc (N * 4))
-    v.paths = ptr_cast(i32, buf_alloc (SAMPLES * 512 * 4))
+    v.paths = ptr_cast(i64, buf_alloc (SAMPLES * 256 * 8))
     v.texture = ptr_cast(u8, buf_alloc (1024 * 512))
     v.palette = ptr_cast(u32, buf_alloc (2048 * 4))
     integrate_paths v.paths
@@ -172,9 +177,11 @@ fn emission (gas:ptr u8, r, angle, ticks, approach) effects(read,trap)
   return (power * falloff) / ((r - 462) * 2360)
 
 // Interpolate between adjacent trajectories and between angular steps.
-fn crossing (table:ptr i32, k, f, g) effects(read)
+// Both disk radii fit into 13 bits. Two 8-bit weights leave the sum
+// below 2^30, so both lanes interpolate independently in one i64.
+fn crossing (table:ptr i64, k, f, g) effects(read)
   a = table[k] * (256 - f) + table[k + 1] * f
-  b = table[k + 512] * (256 - f) + table[k + 513] * f
+  b = table[k + 256] * (256 - f) + table[k + 257] * f
   return (a * (256 - g) + b * g) >> 16
 
 // Recompute the optical map only when the observer moves.
@@ -186,36 +193,49 @@ fn aim (v:Observatory) effects(read,write)
   sin_roll = roll * cos_roll
   paths = v.paths
   data = v.mapping
-  for py in 0..HEIGHT
+  // Diametrically opposite pixels share a distance and a ray plane.
+  // Reflect the two angles before rounding, then look up each crossing.
+  for py in 0..(HEIGHT / 2)
     yy = (f64_from_i64 py) - 215.5
     for px in 0..WIDTH
       xx = (f64_from_i64 px) - 383.5
       k = py * WIDTH + px
+      mirror = N - 1 - k
       radius = sqrt (xx * xx + yy * yy)
       dist = i64_from_f64 (radius * lens * 256.0)
       b = dist >> 8
       if b < 41
         data[k] = 0
+        data[mirror] = 0
         continue
       end
       dx = xx * cos_roll - yy * sin_roll
       dy = xx * sin_roll + yy * cos_roll
       phi = half_angle (theta * radius) dy
       af = min 65279 (i64_from_f64 (phi * 256.0))
-      a = af >> 8
-      off = (b << 9) + a
-      r = crossing paths off (af & 255) (dist & 255)
-      r2 = crossing paths (off + 256) (af & 255) (dist & 255)
+      other = min 65279 (i64_from_f64 ((256.0 - phi) * 256.0))
+      off = (b << 8) + (af >> 8)
+      back = (b << 8) + (other >> 8)
+      front_pair = crossing paths off (af & 255) (dist & 255)
+      back_pair = crossing paths back (other & 255) (dist & 255)
+      r = front_pair & 8191
+      r2 = front_pair >> 32
+      t = back_pair & 8191
+      t2 = back_pair >> 32
       az = 0
+      opposite = 0
       side = 0
-      if (r > 742 && r < 4812) || (r2 > 742 && r2 < 4812)
+      if (r > 742 && r < 4812) || (r2 > 742 && r2 < 4812) || (t > 742 && t < 4812) || (t2 > 742 && t2 < 4812)
         ax = if dx < 0.0 then 0.0 - dx else dx end
-        az = i64_from_f64 ((half_angle (ax * theta) dy) * 16.0)
-        if dx < 0.0; az = -az; end
+        angle = half_angle (ax * theta) dy
+        az = i64_from_f64 (angle * 16.0)
+        opposite = i64_from_f64 ((256.0 - angle) * 16.0)
+        if dx < 0.0; az = -az; else; opposite = -opposite; end
         side = i64_from_f64 (180.0 * dx / radius)
       end
       // The two radii, angle, lateral brightness bias and impact fit in 59 bits.
       data[k] = r | (r2 << 13) | ((az & 8191) << 26) | ((side + 180) << 39) | (b << 48)
+      data[mirror] = t | (t2 << 13) | ((opposite & 8191) << 26) | ((180 - side) << 39) | (b << 48)
     end
   end
   return 0
