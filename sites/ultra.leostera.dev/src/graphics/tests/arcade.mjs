@@ -1,5 +1,5 @@
 // Exercise only the public browser ABI on the Wasm served by the gallery.
-// Every tick draws a real frame. The two independent courses run in parallel.
+// Replay both games in parallel. Rift presents the flight at each gate.
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {isMainThread, Worker} from 'node:worker_threads'
@@ -12,14 +12,21 @@ function openGame(slug) {
   const address = api.web_start()
   assert.equal(api.web_width(), 640n)
   assert.equal(api.web_height(), 360n)
-  const frame = new DataView(api.memory.buffer, Number(address), 640 * 360 * 4)
-  const pixel = (x, y) => frame.getUint32(4 * (640 * y + x))
+  // The first high-resolution capture can invalidate existing memory views.
+  const pixel = (x, y) => new DataView(api.memory.buffer, Number(address)).getUint32(4 * (640 * y + x))
   let tick = 0
   function step(count = 1, x = -1, y = -1) {
     for (let i = 0; i < count; i++) {
       const result = api.web_frame(address, BigInt(x), BigInt(y), BigInt(x >= 0))
       assert.equal(result, BigInt(++tick), slug + ' simulation clock')
     }
+  }
+  // Keep every input tick while sampling the expensive flight renderer.
+  function flyTo(end, x, y) {
+    while (tick < end) {
+      assert.equal(api.web_step(BigInt(x), BigInt(y), 1n), BigInt(++tick))
+    }
+    assert.equal(api.web_draw(), BigInt(tick), 'drawing must not advance time')
   }
   function reset() {
     api.web_reset()
@@ -31,7 +38,7 @@ function openGame(slug) {
     api.web_keys(0n)
     step(2)
   }
-  return {api, step, pixel, reset, tapSpace}
+  return {api, address, step, flyTo, pixel, reset, tapSpace}
 }
 
 function testPutt() {
@@ -80,16 +87,45 @@ function testPutt() {
   console.log('UltraPutt passed pointer cancellation, short key presses and a five-stroke round')
 }
 
+function testPhoto(api, liveAddress) {
+  const width = Number(api.web_photo_width()), height = Number(api.web_photo_height())
+  assert.deepEqual([width, height], [3840, 2160])
+  const before = api.web_checksum()
+  const address = api.web_photo()
+  const size = width * height * 4
+  assert(address > 0n && (address >= liveAddress + 640n * 360n * 4n ||
+    address + BigInt(size) <= liveAddress), 'the photo and live frame must not overlap')
+  const bytes = api.memory.buffer.byteLength
+  // Compare scanlines instead of retaining additional 32 MiB frames.
+  function sample() {
+    const shot = Buffer.from(api.memory.buffer, Number(address), size)
+    assert.equal(shot[3], 255)
+    assert.equal(shot[size - 1], 255)
+    return Buffer.concat([1, height / 2, height - 2].map(y => {
+      const row = new Uint32Array(api.memory.buffer, Number(address) + y * width * 4, width)
+      assert(new Set(row).size > 8, 'sky and terrain must replace both HUD bars')
+      return shot.subarray(y * width * 4, (y + 1) * width * 4)
+    }))
+  }
+  const captured = sample()
+  assert.equal(api.web_photo(), address, 'reuse the camera target')
+  assert.equal(api.memory.buffer.byteLength, bytes, 'no new memory for a second shot')
+  assert(sample().equals(captured), 'two shots of the same instant match')
+  assert.equal(api.web_checksum(), before, 'capturing a photo preserves the playing frame')
+  return captured
+}
+
 function testRift() {
-  const {api, step, pixel, reset, tapSpace} = openGame('ultrarift')
+  const {api, address, step, flyTo, pixel, reset, tapSpace} = openGame('ultrarift')
   api.web_keys(2n)
   api.web_keys(0n)
   step()
-  assert.equal(api.web_checksum(), 1990326359n, 'short right tap leaves the flight demo')
+  assert.equal(api.web_checksum(), 894577266n, 'short right tap leaves the flight demo')
+  const opening = testPhoto(api, address)
   api.web_keys(16n)
   api.web_cancel()
   step()
-  assert.equal(api.web_checksum(), 417016949n, 'focus loss clears pending steering')
+  assert.equal(api.web_checksum(), 479940777n, 'focus loss clears pending steering')
   reset()
 
   // Replay one held drag. Each row gives the inclusive end tick
@@ -102,19 +138,18 @@ function testRift() {
     [1368, 302, 232], [1463, 212, 146], [1556, 351, 58],
     [1650, 514, 161], [1740, 434, 234], [1831, 202, 232]
   ]
-  let previous = 0
   for (const [gate, [end, x, y]] of route.entries()) {
-    step(end - previous, x, y)
+    flyTo(end, x, y)
     assert.equal(pixel(190 + 15 * gate, 14), 0x4ac8c7ff, 'cleared gate ' + (gate + 1))
-    previous = end
+    if (gate === 6) assert(!testPhoto(api, address).equals(opening), 'camera tracks the flight')
   }
   assert.equal(pixel(90, 344), 0xff6e51ff, 'all three hull segments intact')
-  assert.equal(api.web_checksum(), 36443363n, '18 passes and 7425 points')
+  assert.equal(api.web_checksum(), 1339441519n, '18 passes and 7425 points')
   step()
-  assert.equal(api.web_checksum(), 36443363n, 'releasing the pointer preserves the result')
+  assert.equal(api.web_checksum(), 1339441519n, 'releasing the pointer preserves the result')
   tapSpace()
   assert.equal(pixel(190, 14), 0xffcf74ff, 'Space restarts at the first ring')
-  console.log('UltraRift passed steering cancellation, all 18 gates and restart')
+  console.log('UltraRift passed steering cancellation, 4K photos, all 18 gates and restart')
 }
 
 if (isMainThread) {

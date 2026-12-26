@@ -1,0 +1,152 @@
+// Contrast-adaptive silhouette smoothing. Run before bloom and UI drawing.
+// Sample an immutable snapshot so adjacent edits cannot feed one another.
+struct EdgeAA
+  width: i64
+  height: i64
+  source: ptr u32
+  luma: ptr u8
+end
+
+// Reuse width*height scratch words, such as a finished picking buffer.
+// This memory must stay live and separate from the image passed to aa_apply.
+fn aa_attach (width, height, source:ptr u32) -> EdgeAA effects(read,write,alloc)
+  a = alloc EdgeAA
+  a.width = max 0 width
+  a.height = max 0 height
+  size = max 1 (a.width*a.height)
+  a.source = source
+  a.luma = ptr_cast(u8, buf_alloc size)
+  return a
+
+fn aa_create (width, height) -> EdgeAA effects(read,write,alloc)
+  size = max 1 ((max 0 width)*(max 0 height))
+  return aa_attach width height (ptr_cast(u32, buf_alloc (size*4)))
+
+fn _aa_mix (a, b, amount) effects(pure)
+  rb = ((a & 0xff00ff)*(256-amount) + (b & 0xff00ff)*amount) >> 8
+  g = ((a & 0xff00)*(256-amount) + (b & 0xff00)*amount) >> 8
+  return (a & 0xff000000) | (rb & 0xff00ff) | (g & 0xff00)
+
+// Search the tangent to the edge. Blend near a stair step, but leave
+// long, straight details and isolated points of light alone.
+fn aa_apply (a:EdgeAA, pixels:ptr u32, bars) effects(read,write)
+  width = a.width
+  bars = max 0 bars
+  if width < 5 || a.height-bars-4 <= bars; return 0; end
+  colors = a.source
+  light = a.luma
+  for i in (bars*width)..((a.height-bars)*width)
+    c = pixels[i]
+    colors[i] = c
+    // One multiply forms R6 + 2G6 + B6 before averaging.
+    light[i] = (((c & 0xfcfcfc)*0x10201) >> 20) & 63
+  end
+  for y in (bars+2)..(a.height-bars-2)
+    start = y*width
+    for block in 0..((width+3)>>3)
+      lo = start+2+block*8
+      hi = min (lo+8) (start+width-2)
+      // Each byte holds luminance in [0,63]. Bias differences by 72
+      // to prevent carries, then test all eight gradients at once.
+      // A partial block reads at most five bytes into the spare border
+      // row, which is at least five bytes wide. Only process valid lanes.
+      dx = ptr_cast(i64, light + (lo-1))[0] + 0x4848484848484848 - ptr_cast(i64, light + (lo+1))[0]
+      dy = ptr_cast(i64, light + (lo-width))[0] + 0x4848484848484848 - ptr_cast(i64, light + (lo+width))[0]
+      edges = ((dx ^ 0x4040404040404040) | (dy ^ 0x4040404040404040)) & 0xf0f0f0f0f0f0f0f0
+      if edges == 0; continue; end
+      for i in lo..hi
+        flag = edges & 255
+        edges = edges >> 8
+        if flag == 0; continue; end
+        x0 = light[i-1]
+        x1 = light[i+1]
+        y0 = light[i-width]
+        y1 = light[i+width]
+        gx = abs (x0-x1)
+        gy = abs (y0-y1)
+        center = light[i]
+        along = 1
+        adj = width
+        if gx > gy
+          along = width
+          adj = if (abs (center-x0)) > (abs (center-x1)) then -1 else 1 end
+        elif (abs (center-y0)) > (abs (center-y1))
+          adj = -width
+        end
+        cross = light[i+adj]
+        threshold = (abs (cross-center)) >> 1
+        if threshold < 4; continue; end
+        weight = 0
+        if (abs (light[i-along]-cross)) < threshold || (abs (light[i+along]-cross)) < threshold
+          weight = 80
+        elif (abs (light[i-2*along]-cross)) < threshold || (abs (light[i+2*along]-cross)) < threshold
+          weight = 38
+        end
+        if weight != 0; pixels[i] = _aa_mix colors[i] colors[i+adj] weight; end
+      end
+    end
+  end
+  return 1
+
+test aa_staircase
+  // A sloping edge crosses all eight lanes and the partial last block.
+  // Read both sides of each step from the original image, preserving alpha.
+  w = 15
+  h = 18
+  scratch = ptr_cast(u32, buf_alloc (w*h*4))
+  a = aa_attach w h scratch
+  p = ptr_cast(u32, buf_alloc (w*h*4))
+  for y in 0..h
+    for x in 0..w
+      p[y*w+x] = if x >= y-2 then 0x55ffffff else 0x77000000 end
+    end
+  end
+  aa_apply a p 2
+  for y in 0..h
+    for x in 0..w
+      expected = if x >= y-2 then 0x55ffffff else 0x77000000 end
+      if y >= 4 && y < h-4 && x >= 2 && x < w-2
+        if x == y-2; expected = 0x55afafaf; end
+        if x == y-3; expected = 0x774f4f4f; end
+      end
+      assert_eq p[y*w+x] expected
+      if y >= 2 && y < h-2
+        original = if x >= y-2 then 0x55ffffff else 0x77000000 end
+        assert_eq scratch[y*w+x] original
+      end
+    end
+  end
+end
+
+test aa_keep_fine_detail
+  w = 17
+  h = 11
+  a = aa_create w h
+  p = ptr_cast(u32, buf_alloc (w*h*4))
+  for i in 0..(w*h)
+    p[i] = if i%w == 3 || i == 5*w+10 then 0xffffffff else 0xff000000 end
+  end
+  assert_eq (aa_apply a p 4) 0
+  assert_eq (aa_apply a p 0) 1
+  for i in 0..(w*h)
+    expected = if i%w == 3 || i == 5*w+10 then 0xffffffff else 0xff000000 end
+    assert_eq p[i] expected
+  end
+end
+
+test aa_tiny_frames
+  for w in 1..10
+    a = aa_create w 5
+    p = ptr_cast(u32, buf_alloc (w*5*4))
+    for i in 0..(w*5)
+      p[i] = if i%w >= i/w then 0xffffffff else 0xff000000 end
+    end
+    applied = aa_apply a p 0
+    if w < 5
+      assert_eq applied 0
+    else
+      assert_eq applied 1
+      assert_eq p[2*w+2] 0xffafafaf
+    end
+  end
+end

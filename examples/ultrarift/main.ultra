@@ -4,9 +4,15 @@ use UltraEngine/core
 use UltraEngine/render/hud
 use UltraEngine/runtime/input
 use UltraEngine/render/scene
+use UltraEngine/render/scene/lighting
+use UltraEngine/render/surface/bloom
+use UltraEngine/render/surface/antialias
 
 const W = 640
 const H = 360
+const UHD = 6
+const UHD_W = W * UHD
+const UHD_H = H * UHD
 const GATES = 18
 const QUOTA = 13
 const SPACING = 3540
@@ -20,6 +26,22 @@ struct Flight
   pixels: ptr u32
   sky: ptr u32
   view: Scene3D
+  light: Lighting
+  bloom: Bloom
+  aa: EdgeAA
+  photo_aa: EdgeAA
+  small_pixels: ptr u32
+  small_view: Scene3D
+  live_4k: ptr u32
+  photo_pixels: ptr u32
+  overlay: ptr u32
+  photo_ready: i64
+  photo_view: Scene3D
+  photo_bloom: Bloom
+  weather: ptr u8
+  scale: i64
+  ship: Pose
+  world: Pose
   pad: GamePad
   held: i64
   ticks: i64
@@ -46,11 +68,15 @@ end
 
 reg session 0..2147483647 0
 
-fn web_width () effects(pure)
-  return W
+fn web_width () effects(read,state)
+  if (reg_get session) == 0; return W; end
+  s:Flight = reg_get session
+  return W * s.scale
 
-fn web_height () effects(pure)
-  return H
+fn web_height () effects(read,state)
+  if (reg_get session) == 0; return H; end
+  s:Flight = reg_get session
+  return H * s.scale
 
 fn _reset (s:Flight, mode) effects(write)
   s.mode = mode
@@ -171,307 +197,831 @@ fn _flight (s:Flight, x, y, down, keys) effects(read,write,trap)
   end
   return 1
 
-// An oversize backdrop leaves room for the camera to bank. The eclipse,
-// ribbons of vapour and distant skyline are generated once at startup.
-fn _atmosphere (sky:ptr u32) effects(write,trap)
-  for y in 0..SKY_H
-    color = 0x241342
-    if y < 98
-      color = hud_mix 0x181437 0x944580 (y * 256 / 98)
-    elif y < 180
-      color = hud_mix 0x944580 0xff9568 ((y - 98) * 256 / 82)
-    elif y < 246
-      color = hud_mix 0xff9568 0xffcf81 ((y - 180) * 256 / 66)
-    else
-      color = hud_mix 0xde757c 0x291b49 ((y - 246) * 256 / 186)
-    end
-    for x in 0..SKY_W
-      dx = x - 191
-      dy = y - 145
-      r2 = dx * dx + dy * dy
-      haze = 560000 / (3200 + r2)
-      c = hud_mix color 0xffd07c haze
-      h = game_scatter (x * 731 + y)
-      if y < 131 && h < 285; c = hud_mix color 0xffffff (184 - y); end
-      // Warm outer corona plus a cool, offset shadow.
-      if r2 < 3721
-        c = hud_mix 0xfffacc 0xffb355 (y - 70)
-        if (dx + 12) * (dx + 12) + (dy + 7) * (dy + 7) < 3025
-          c = hud_mix 0x48285e 0xec8270 ((y - 90) * 2)
-        end
-      end
-      if r2 >= 4300 && r2 < 4421; c = hud_mix c 0xffe49e 160; end
-      if y > 106 && y < 213
-        ripple = (game_wave (x * 11 + y * 3)) + (game_wave (x * 37)) / 4 + (game_sin (x * 86)) / 9
-        if ripple > 710 && ((y + x / 14 + ripple / 57) % 38) < 5
-          c = hud_mix c 0xffe7a3 110
-        end
-      end
-      if y > 249
-        wave = game_scatter ((x / 29) * 59 + y * 173)
-        if wave < 5760; c = hud_mix c 0xffdda1 42; end
-      end
-      sky[y * SKY_W + x] = hud_ink c
-    end
+// Four octaves of smooth value noise. These sky samples are created once,
+// leaving the moving camera free to sample a larger, overscanned panorama.
+fn _grain (x, y) effects(pure)
+  a = (x * 54983 + y * 9307) & 0x7fffffff
+  b = ((a ^ (a >> 13)) * 711713) & 0x7fffffff
+  return ((b * 13) ^ (b >> 11)) & 255
+
+fn _sky_noise (x, y, size) effects(trap)
+  u = x / size
+  v = y / size
+  a = (x % size) * 256 / size
+  b = (y % size) * 256 / size
+  a = a * a * (768 - 2 * a) >> 16
+  b = b * b * (768 - 2 * b) >> 16
+  top = (_grain u v) * (256 - a) + (_grain (u + 1) v) * a
+  bottom = (_grain u (v + 1)) * (256 - a) + (_grain (u + 1) (v + 1)) * a
+  return (top * (256 - b) + bottom * b) >> 16
+
+fn _cloud (x, y) effects(trap)
+  a = _sky_noise x y 128
+  b = _sky_noise (x + 524) (y + 384) 58
+  c = _sky_noise x y 25
+  d = _sky_noise (x + 119) y 9
+  return (a * 7 + b * 5 + c * 3 + d) >> 4
+
+fn _sunset (x, y) effects(trap)
+  dx = x - 168
+  dy = y - 142
+  d = dx * dx + dy * dy
+  halo = min 255 (1430000 / (d + 5500))
+  // Indigo above the terminator, peach aerosol scattering at the horizon.
+  color = hud_mix 0x020e35 0x714188 (y * 2 - 68)
+  if y > 103
+    color = hud_mix color 0xff8051 ((y - 103) * 2)
+    color = hud_mix color 0xffdf98 ((y - 159) * 6)
   end
-  for layer in 0..3
-    for x in 0..SKY_W
-      a = x * (13 + layer * 5) + 934 * layer
-      line = 208 + 33 * layer + (game_wave a) / 48 + (game_wave (a * 4)) / 157
-      tower = game_scatter ((x / 9) * 98 + layer * 67)
-      if tower % 8 == 0; line -= tower % 48; end
-      c = hud_mix 0xcb637d 0x5a3769 (layer * 112)
-      for y in line..SKY_H
-        k = min 256 ((y - line) * 6)
-        ink = hud_mix c 0xec8a84 k
-        if y - line > 43
-          drift = ((game_sin (x * 17 + y * 4)) + (game_sin (x * 33 + y * 5))) / 219
-          ink = hud_mix ink 0x32234e ((y - line - 43) * 4 + drift)
-        end
-        if layer == 2 && y > 295
-          ink = hud_mix ink 0x54295e ((y - 295) * 2)
-          mist = game_scatter (y * 297 + (x + y * 3) / 53)
-          if mist < 2660; ink = hud_mix ink 0xffc991 41; end
-        end
-        sky[y * SKY_W + x] = hud_ink ink
+  color = hud_mix color 0xffac57 (halo * 3 / 4)
+  noise = _grain (x + 863) (y + 341)
+  if y < 124 && noise < 2
+    color = hud_mix color 0xffddaa (178 - y)
+  end
+  // Distant moon and its backlit crescent.
+  if d < 2116
+    coast = _cloud (x * 4) (y * 5 + x)
+    sky = hud_mix 0x27224a 0xa84a67 (y + dy + coast / 2)
+    c = hud_mix sky 0xff986f (d * d / 42000)
+    if (dx - 8) * (dx - 8) + (dy + 5) * (dy + 5) > 2038
+      c = hud_mix 0xfff8c5 0xffc280 (dy * 4)
+    end
+    color = c
+  end
+  if d >= 2116 && d <= 2245; color = hud_mix color 0xffed9b 173; end
+  // Long, backlit banks of cirrus. A second octave shears the cloud edges.
+  warp = _sky_noise (x + 1018) (y * 2) 76
+  field = _cloud (x + warp / 8) (y * 5 + warp / 2 + x / 5)
+  k = max 0 (field - 127)
+  light = hud_mix 0x422b64 0xed7671 (y * 2 - 82)
+  light = hud_mix light 0xffe794 (halo / 2 + 126 - k * 3)
+  color = hud_mix color light (min 214 (k * 7))
+  return hud_mix color 0xfb9a72 (noise / 18)
+
+// Light falls along the left edges. Height roughness gives each massif
+// a distinct folded ridge while haze softens the lower slopes.
+fn _atmosphere (sky:ptr u32) effects(write,trap)
+  for x in 0..SKY_W
+    for y in 0..238
+      sky[y * SKY_W + x] = hud_ink (_sunset x y)
+    end
+    for layer in 0..3
+      k = x + 7141 + layer * 2611
+      h1 = _sky_noise k 500 140
+      h2 = _sky_noise k 74 55
+      h3 = _sky_noise k 786 22
+      h4 = _sky_noise k 155 8
+      peak = h1 / 4 + h2 / 7 + h3 / 14 + h4 / 22
+      edge = 232 + 28 * layer - peak
+      for y in edge..(min SKY_H (edge + 152))
+        fog = y - edge
+        face = _sky_noise (k + fog) (y * 2) 44
+        light = hud_mix 0x652860 0xff9667 (face / 2 + h2 / 5 - layer * 30)
+        if face > 149 && h4 > 103; light = hud_mix light 0xffae70 (h4 / 3); end
+        c = hud_mix light 0xf88976 (fog * 4 + 48 - layer * 33)
+        c = hud_mix c 0xffcd8b (fog - 30)
+        c = hud_mix c 0xee8e7a ((y - 219) * 5)
+        sky[y * SKY_W + x] = hud_ink c
       end
+    end
+    // A deep sea of clouds below the aerial course.
+    for y in 269..SKY_H
+      cloud = _cloud (x + 148) (y * 3 + 821)
+      shade = hud_mix 0x101336 0x88427a (cloud * 2 - y + 253)
+      shade = hud_mix shade 0xffae75 ((cloud - 122) * 3)
+      color = hud_mix 0xee8e7a shade ((y - 269) * 4)
+      sky[y * SKY_W + x] = hud_ink color
     end
   end
 end
+
+fn _sky_mix (a, b, f) effects(pure)
+  rb = (((a & 0xff00ff) * (256 - f) + (b & 0xff00ff) * f) >> 8) & 0xff00ff
+  g = (((a & 0xff00) * (256 - f) + (b & 0xff00) * f) >> 8) & 0xff00
+  return 0xff000000 | rb | g
 
 fn _sky (s:Flight, p:ptr u32) effects(read,write)
   sky = s.sky
   left = 48 + s.x / 90 + s.vx / 2
   top = 36 - s.y / 104
   tilt = s.bank / 8
+  if s.scale == UHD
+    // Filter the distant panorama along both axes. Each scanline shares
+    // the end sample of a strip with the start sample of the next strip.
+    for y in 0..UHD_H
+      a = 0
+      for x in 0..(W + 1)
+        line = y + top * UHD + (((x - 320) * UHD * tilt) >> 9)
+        offset = (line / UHD) * SKY_W + left + x
+        b = _sky_mix sky[offset] sky[offset + SKY_W] ((line % UHD) * 256 / UHD)
+        if x > 0
+          i = y * UHD_W + (x - 1) * UHD
+          for column in 0..UHD
+            p[i + column] = _sky_mix a b (column * 256 / UHD)
+          end
+        end
+        a = b
+      end
+    end
+    return 1
+  end
   for y in 0..H
     for x in 0..W
       i = top + y + ((x - 320) * tilt >> 9)
       p[y * W + x] = sky[i * SKY_W + left + x]
     end
   end
-end
+  return 1
 
-// Floating islands, cut into irregular basalt faces. Distant strata
-// approach the warm sky colour as their individual details disappear.
-fn _island (v:Scene3D, key, x, y, z, r) effects(read,write,trap)
-  depth = z - v.z
-  if depth < 200 || depth > 13700; return 0; end
-  if (abs (v.x - x)) - r > depth + 720; return 0; end
-  haze = game_clamp ((depth - 1300) / 53) 0 239
-  sun = hud_mix 0xf49c65 0xffb882 haze
-  ink = hud_mix 0x291b43 0xf89e89 haze
-  indigo = hud_mix 0x534271 0xed9086 haze
-  base = y - r * 3 / 2
-  for i in 0..8
-    a = 512 * i + key
-    ax = x + ((game_cos a) * r >> 10)
-    az = z + ((game_sin a) * r >> 10)
-    bx = x + ((game_cos (a + 512)) * r >> 10)
-    bz = z + ((game_sin (a + 512)) * r >> 10)
-    shade = if i % 2 == 0 then ink else indigo end
-    if ax < x && bx < x; shade = hud_mix shade sun 85; end
-    scene_tri v ax y az bx y bz (x + r / 4) base z shade
-    scene_tri v ax y az bx y bz x (y + 38) z sun
-  end
-  if depth < 8300
-    // Cool, narrow streams over the edge of the broken rock.
-    for j in 0..4
-      sample = game_scatter (key + 379 * j)
-      sx = x + (sample % r) - r / 2
-      sy = y - (sample % 555) - r / 2
-      sz = z - r / 4 - (sample % 196)
-      scene_box v sx sy sz (r / 8) (r * 3 / 5) (r / 8) sample indigo
+// Floating terrain uses a broken radial profile. The upper lip, weathered
+// flanks and fractured underside each pick up a different amount of skylight.
+fn _basalt (s:Flight, x, y, z, r, seed, haze) effects(read,write,trap)
+  v = s.view
+  segments = if r > 460 then 16 else 9 end
+  deep = y - r * 3 / 2
+  low = y - r / 3
+  for i in 0..segments
+    a = i * 4096 / segments + seed
+    b = (i + 1) * 4096 / segments + seed
+    j = game_scatter (seed + i * 941)
+    k = game_scatter (seed + ((i + 1) % segments) * 941)
+    u = game_cos a
+    w = game_sin a
+    v1 = game_cos b
+    w1 = game_sin b
+    ra = r * (798 + j % 329) >> 10
+    rb = r * (798 + k % 329) >> 10
+    ax = x + ((u * ra) >> 10)
+    az = z + ((w * ra) >> 10)
+    ay = y - (ra * (j % 99) >> 9)
+    bx = x + ((v1 * rb) >> 10)
+    bz = z + ((w1 * rb) >> 10)
+    by = y - (rb * (k % 99) >> 9)
+    if v.y > y - r / 5
+      albedo = hud_mix 0x775164 0xc68868 (j % 184)
+      c = light_shade v s.light x y z (u / 3) 1024 (w / 3) albedo 20
+      scene_tri v ax ay az bx by bz x (y + 4) z (hud_mix c 0xec9079 haze)
+    end
+    if (v.x - x) * (u + v1) + (v.z - z) * (w + w1) < -r * 2600; continue; end
+    lx = x + ((u * ra * 7) >> 13)
+    lz = z + ((w * ra * 7) >> 13)
+    ly = low - ra * (j % 91) / 288
+    rx = x + ((v1 * rb * 7) >> 13)
+    rz = z + ((w1 * rb * 7) >> 13)
+    ry = low - rb * (k % 91) / 288
+    albedo = hud_mix 0x1b1839 0x745b75 ((j >> 5) & 255)
+    face = light_shade v s.light ax ay az (u + v1) 184 (w + w1) albedo 28
+    c = hud_mix face 0xf08a77 haze
+    shade = hud_mix 0x15162d 0xe67d74 haze
+    scene_tri v ax ay az bx by bz lx ly lz c
+    scene_tri v lx ly lz bx by bz rx ry rz (hud_mix c shade 68)
+    scene_tri v lx ly lz rx ry rz (x + r / 8) deep z (hud_mix c shade 179)
+    if r > 440
+      // The fractures separate into tapered splinters below the main ledge.
+      px = (ax + bx) / 2
+      pz = (az + bz) / 2
+      py = low - (ra * (k % 300) >> 8)
+      scene_tri v lx ly lz rx ry rz px py pz (hud_mix shade c 139)
+      scene_tri v lx ly lz ax ay az px py pz (hud_mix c shade 39)
+      if j % 3 == 1
+        scene_tri v ax ay az bx by bz px (ay - 20) pz (hud_mix 0xfca15d 0xffbd8a haze)
+      end
     end
   end
-  if key % 4 < 3 && y > (-1250)
-    height = 135 + (key % 589)
-    scene_box v x (y + height) z (r / 4) height (r / 4) 160 indigo
-    scene_box v x (y + height * 2) z (r / 3) 23 (r / 3) 160 sun
-    scene_box v x (y + height * 2 + 89) z (r / 7) 77 (r / 7) 160 ink
-    if depth < 8300
-      scene_box v (x - r / 5) (y - 859) (z - r * 9 / 10) 12 870 14 0 0x4ca7ae
-      scene_box v (x - r / 5 + 48) (y - 542) (z - r * 9 / 10) 4 569 4 0 0xffc079
+end
+
+// Narrow stone spires with capped gold ridges and recessed light slots.
+fn _spire (s:Flight, x, y, z, r, h, haze, seed) effects(read,write,trap)
+  v = s.view
+  top = y + h
+  ochre = hud_mix 0xc77947 0xf4976a haze
+  stone = hud_mix 0x363654 0xf49270 haze
+  gold = hud_mix 0xffc25f 0xffaa6b haze
+  ink = hud_mix 0x1d1837 0xee8175 haze
+  scene_box v x (y + h / 2) z r (h / 2) r 0 stone
+  scene_box v x (top - r / 6) z (r + 23) (r / 6) (r + 23) 0 ochre
+  if r < 74; return 0; end
+  scene_box v x (y + r / 3) z (r + 51) (r / 3) (r + 51) 0 stone
+  scene_box v x (y + r * 2 / 3) z (r + 24) 14 (r + 24) 0 gold
+  scene_box v x (top + r / 2) z (r * 3 / 4) (r / 2) (r * 3 / 4) 0 ink
+  scene_box v x (top + r) z (r * 4 / 5) 13 (r * 4 / 5) 0 gold
+  // Four shaded faces meet at the apex of the roof.
+  for i in 0..4
+    a = i * 1024 + 512
+    u = game_sin a
+    w = game_cos a
+    c = if w > 0 then stone else ochre end
+    if u < 0; c = hud_mix c gold 125; end
+    scene_tri v (x + (u * r >> 10)) (top + r) (z + (w * r >> 10)) (x + (w * r >> 10)) (top + r) (z - (u * r >> 10)) x (top + r * 3) z c
+  end
+  if z - v.z < 7800
+    // Worn horizontal steps around each tower break the skyline.
+    if r > 120
+      scene_box v x (top - r / 2) z (r + 16) 11 (r + 16) 0 ochre
+      scene_box v x (top + r / 2) z (r - 20) 9 (r - 20) 0 stone
+      scene_box v x (top + r * 3) z 9 84 9 0 gold
+    end
+    // Cast a flattened shadow down the right of the tower plinth.
+    scene_tri v (x - r) (y + 9) (z - r) (x + r) (y + 9) (z + r) (x + r * 2) (y - 9) (z - r * 2) ink
+    for i in 0..3
+      xx = x + (i - 1) * r * 3 / 5
+      scene_box v xx (y + h / 2) (z - r - 2) (r / 8) (h / 3) 4 0 ink
+      for j in 0..4
+        if ((seed >> (i * 4 + j)) & 1) == 0; continue; end
+        yy = y + h / 4 + j * h / 8
+        scene_tri v (xx - 9) yy (z - r - 11) (xx + 9) yy (z - r - 11) xx (yy + h / 9) (z - r - 11) gold
+      end
+    end
+  end
+  return 1
+
+fn _island (s:Flight, key, x, y, z, r) effects(read,write,trap)
+  v = s.view
+  depth = z - v.z
+  if depth < 200 || depth > 12600; return 0; end
+  if (abs (v.x - x)) - r > depth + 702; return 0; end
+  if y + r < v.y - depth; return 0; end
+  haze = game_clamp ((depth - 1200) / 54) 0 213
+  _basalt s x y z r key haze
+  if y > (-1440) && r > 323
+    // Cluster towers around a stepped temple. Other islands stay untouched
+    // to keep the silhouette of the active ring distinct from the skyline.
+    if key % 5 != 0
+      height = 368 + (key % 755)
+      _spire s x y z (r / 4) height haze key
+      if depth < 9000
+        _spire s (x - r / 2) (y - 40) z (r / 8) (height * 4 / 7) haze key
+        _spire s (x + r / 2) (y - 40) (z - 88) (r / 9) (height / 3) haze key
+      end
+    end
+    if key % 4 == 2
+      // Ribbons of water fall away into sunlit mist.
+      for j in 0..5
+        q = (game_scatter (key + j * 671)) % 59
+        u = x + q - 33
+        w = z - r
+        length = r + 490 + q * 11
+        c = hud_mix 0x3897ae 0xacf3ef (q * 3)
+        c = hud_mix c 0xf39b80 haze
+        scene_tri v u (y - 64) w (u + 15) (y - 66) w (u + 74) (y - length) (w - 107) c
+      end
     end
   end
   return 1
 
 fn _ruins (s:Flight) effects(read,write,trap)
   v = s.view
-  start = max 0 (v.z / 1390)
-  for j in start..(start + 11)
+  start = max 0 (v.z / 1490)
+  for j in start..(start + 9)
     for side in 0..2
       seed = game_scatter (j * 293 + 711 * side)
       sign = side * 2 - 1
-      x = sign * (2420 + seed % 1485)
-      y = -1270 + (seed * 3 % 1980)
-      z = j * 1390 + side * 637
-      _island v seed x y z (345 + seed % 540)
-      if j % 2 == side; _island v (seed + 37) (x * 2) (y - 1037) (z + 753) (795 + seed % 804); end
+      x = sign * (2330 + seed % 1260)
+      y = -1480 + (seed * 3 % 1400)
+      z = j * 1490 + side * 637
+      _island s seed x y z (536 + seed % 559)
+      if j % 2 == side; _island s (seed + 37) (x * 2) (y + 630) (z + 753) (895 + seed % 604); end
     end
     seed = game_scatter (j + 592)
-    if j % 3 != 0; _island v seed (seed % 2400 - 1200) (-1580 - seed % 540) (j * 1390 + 250) (530 + seed % 450); end
+    if j % 3 != 0; _island s seed (seed % 2800 - 1400) (-1610 - seed % 945) (j * 1490 + 250) (670 + seed % 540); end
   end
 end
 
-// Square monoliths have a bright edge, a recessed inlay and capstones.
-// The two bands on each column mark the centre height of its arch.
-fn _pillar (v:Scene3D, x, y, z, side, haze, key) effects(read,write,trap)
-  rock = hud_mix 0x372450 0xffab8e haze
-  trim = hud_mix 0xd77a58 0xffb581 haze
-  cap = hud_mix 0x775078 0xffb193 haze
-  gold = hud_mix 0xffcd75 0xffae89 haze
-  top = 1160 + key % 966
-  scene_box v x (y + top / 2 - 855) z 144 (top / 2 + 855) 155 0 rock
-  scene_box v x (y + top) z 194 58 190 0 cap
-  scene_box v x (y + top - 86) z 174 15 183 0 gold
-  scene_box v x (y + top + 197) z 96 139 97 0 trim
-  scene_box v x (y - 1220) z 210 180 230 0 cap
-  scene_box v x (y - 1446) z 248 39 260 0 trim
-  if z - v.z > 8100; return 1; end
-  scene_box v x y (z - 157) 33 915 5 0 cap
-  scene_box v (x - side * 124) y (z - 158) 9 1043 5 0 trim
-  scene_box v (x + side * 124) y (z - 158) 6 1043 5 0 trim
-  for step in 0..2
-    sign = step * 2 - 1
-    middle = y + sign * 450
-    scene_box v x middle z 168 36 173 0 cap
-    scene_box v x (middle + sign * 49) z 165 10 171 0 gold
-    scene_box v x (middle + sign * 100) z 159 6 169 0 trim
-    scene_tri v (x - 50) y (z - 166) (x + 50) y (z - 166) x (y + sign * 176) (z - 166) 0xfc7352
-    scene_tri v (x - 31) y (z - 170) (x + 31) y (z - 170) x (y + sign * 135) (z - 170) 0xffd671
+// The tall gate towers are built from hollow fluted drums. A hard gold
+// bevel catches the sunset while the inner face picks up the ring light.
+fn _column (s:Flight, x, y, z, radius, top, cap, height, c, haze, side, metallic) effects(read,write,trap)
+  v = s.view
+  segments = if z - v.z < 4750 then 16 else 8 end
+  for i in 0..segments
+    a = (i * 2 + 1) * 2048 / segments
+    b = (i * 2 + 3) * 2048 / segments
+    u = game_cos a
+    w = game_sin a
+    j = game_cos b
+    k = game_sin b
+    // A small inward normal on alternate ribs gives each groove its own highlight.
+    nx = (u + j) / 2
+    nz = (w + k) / 2
+    if (v.x - x) * nx + (v.z - z) * nz < 0; continue; end
+    color = light_shade v s.light x (y + top) z nx ((radius - cap) * 1024 / height) nz c metallic
+    if i % 2; color = hud_mix color 0x120b29 35; end
+    if side * nx < 0 && (abs top) < 780; color = hud_mix color 0x17beda (65 - (abs top) / 11); end
+    color = hud_mix color 0xf48b70 haze
+    ax = x + (u * radius >> 10)
+    az = z + (w * radius >> 10)
+    bx = x + (j * radius >> 10)
+    bz = z + (k * radius >> 10)
+    cx = x + (j * cap >> 10)
+    cz = z + (k * cap >> 10)
+    dx = x + (u * cap >> 10)
+    dz = z + (w * cap >> 10)
+    bottom = y + top
+    high = bottom + height
+    scene_tri v ax bottom az bx bottom bz cx high cz color
+    scene_tri v ax bottom az dx high dz cx high cz color
   end
-  scene_box v (x - side * 241) y z 112 86 92 0 cap
-  scene_box v (x - side * 185) y z 23 114 118 0 trim
+end
+
+fn _pillar (s:Flight, x, y, z, side, haze, key) effects(read,write,trap)
+  v = s.view
+  depth = z - v.z
+  if (abs (x - v.x)) > depth + 621; return 0; end
+  top = 1150 + key % 1046
+  if depth > 5330
+    _column s x y z 155 (-1330) 147 (top + 1330) 0x564067 haze side 89
+    _column s x y z 170 (-486) 168 88 0xffbb57 haze side 125
+    _column s x y z 170 422 168 88 0xffbb57 haze side 125
+    scene_box v x (y + top) z 190 65 190 121 (hud_mix 0xd67359 0xffb385 haze)
+    return 1
+  end
+  _column s x y z 152 (-1350) 140 878 0x493869 haze side 126
+  _column s x y z 140 (-472) 140 944 0x463153 haze side 116
+  _column s x y z 140 472 152 (top - 472) 0x59374b haze side 105
+  _column s x y z 152 top 206 71 0xf7884b haze side 173
+  _column s x y z 206 (top + 71) 206 59 0x603f4b haze side 111
+  _column s x y z 206 (top + 130) 127 17 0xffbf69 haze side 188
+  _column s x y z 127 (top + 147) 79 197 0x664661 haze side 121
+  _column s x y z 79 (top + 344) 2 246 0xffb252 haze side 158
+  _column s x y z 28 (-1930) 176 501 0x44284d haze side 144
+  _column s x y z 176 (-1429) 224 65 0xff9745 haze side 147
+  _column s x y z 224 (-1364) 143 117 0x533657 haze side 187
+  // Inlaid strips and recessed segments. The arc's nearest approach lights
+  // the attachment and leaves the outer edges in deep shadow.
+  flame = hud_mix 0xff9b3c 0xfa9678 haze
+  brass = hud_mix 0xe59554 0xffaf79 haze
+  for k in 0..2
+    n = 2 * k - 1
+    mid = y + n * 740
+    for i in 0..7
+      u = x + n * 88
+      b = y + 567 + i * 88
+      if b + 75 >= y + top; break; end
+      scene_box v u b (z - 114) 6 32 5 0 brass
+      scene_box v u (y + y - b) (z - 114) 6 32 5 0 brass
+    end
+    scene_box v (x + n * 52) y (z - 139) 5 382 5 0 brass
+    scene_box v (x + n * 41) mid (z - 148) 18 153 8 0 0x171931
+    scene_tri v (x - 39) y (z - 146) (x + 39) y (z - 146) x (y + n * 332) (z - 146) flame
+    scene_tri v (x - 24) y (z - 149) (x + 24) y (z - 149) x (y + n * 250) (z - 149) 0x4e233a
+    scene_tri v (x - 14) y (z - 150) (x + 14) y (z - 150) x (y + n * 157) (z - 150) 0xffff99
+    t = 435 * n
+    _column s x y z 140 (t - 83) 178 32 0xca7d43 haze side 184
+    _column s x y z 178 (t - 51) 181 35 0x76434d haze side 178
+    _column s x y z 181 (t - 16) 191 28 0xffb25a haze side 199
+    _column s x y z 191 (t + 12) 178 39 0x754d51 haze side 172
+    _column s x y z 178 (t + 51) 142 32 0xb07f51 haze side 177
+    _column s x y z 148 (t + n * 110) 149 12 0xffc87c haze side 208
+    // Diagonal brackets taper toward the circular rim.
+    u = x - side * 96
+    w = x - side * 308
+    lit_quad v s.light s.world u (y + n * 295) (z - 70) u (y + n * 27) (z - 70) w (y + n * 76) (z - 35) w (y + n * 168) (z - 35) 0x995559 188
+    scene_tri v u (y + n * 266) (z - 73) u (y + n * 243) (z - 73) w (y + n * 152) (z - 45) brass
+  end
+  scene_box v (x - side * 188) y z 81 46 68 0 0x324866
+  scene_box v (x - side * 188) y (z - 71) 76 9 5 0 0x73efff
   return 1
 
-// Three concentric strips form the luminous inner lip, bronze bevel and
-// deep rim. Adjacent triangles share their world-space endpoints.
+fn _rim_band (s:Flight, x, y, z, a, b, inner, outer, front, back, rgb, gloss, haze) effects(read,write,trap)
+  v = s.view
+  ax = game_cos a
+  ay = game_sin a
+  bx = game_cos b
+  by = game_sin b
+  u = x + ((ax * inner) >> 10)
+  h = y + ((ay * inner) >> 10)
+  w = x + ((bx * inner) >> 10)
+  t = y + ((by * inner) >> 10)
+  j = x + ((ax * outer) >> 10)
+  k = y + ((ay * outer) >> 10)
+  l = x + ((bx * outer) >> 10)
+  m = y + ((by * outer) >> 10)
+  tint = rgb
+  if gloss > 0
+    // The slope along the profile plus the angular normal completely
+    // determines the lighting, even on the inside wall of the aperture.
+    nx = ((ax + bx) * (back - front)) >> 7
+    ny = ((ay + by) * (back - front)) >> 7
+    tint = light_shade v s.light u h (z + front) nx ny ((inner - outer) * 16) rgb gloss
+  end
+  tint = hud_mix tint 0xffab81 haze
+  scene_tri v u h (z + front) w t (z + front) j k (z + back) tint
+  scene_tri v j k (z + back) w t (z + front) l m (z + back) tint
+  return 1
+
+// The live portal adds engraved, stepped bands around the three main
+// surfaces. Farther down the course the emissive lip stays visible.
 fn _arch (s:Flight, index) effects(read,write,trap)
   v = s.view
   x = _gate_x index
   y = _gate_y index
   z = _gate_z index
   depth = z - v.z
-  if depth < 220 || depth > 14000; return 0; end
+  if depth < 230 || depth > 13300; return 0; end
   if index < s.next && s.result <= 0; return 0; end
-  haze = game_clamp ((depth - 2200) / 34) 0 245
-  if index > s.next; haze = min 242 (haze + 75); end
+  haze = game_clamp ((depth - 1920) / 38) 0 242
+  if index > s.next; haze = min 237 (haze + 79); end
   for side in 0..2
     sign = side * 2 - 1
-    _pillar v (x + sign * STRUT) y z sign haze (game_scatter (index * 289 + side))
+    _pillar s (x + sign * STRUT) y z sign haze (game_scatter (index * 289 + side))
   end
   if index % 3 == 2
     scene_box v x (y + 1100) z 1030 94 206 0 (hud_mix 0xae6269 0xffb496 haze)
     scene_box v x (y + 1220) z 1120 23 263 0 0xffba70
   end
   live = index == s.next
-  light = if live then 0xcafffb else (hud_mix 0x53c9dd 0xffb08a haze) end
+  light = if live then 0xd9ffff else 0x81c0c7 end
   if index < s.next; light = if s.result > 0 then 0x58f4bd else 0xff6647 end; end
-  count = if depth < 5200 then 32 else 12 end
+  count = if live then 64 else 20 end
+  if index < s.next; count = 48; end
   for i in 0..count
     a = i * 4096 / count
     b = (i + 1) * 4096 / count
-    ax = game_cos a
-    ay = game_sin a
-    bx = game_cos b
-    by = game_sin b
-    edge = hud_mix 0x623a69 0xfdb455 (128 + (ay - ax) / 12)
-    edge = hud_mix edge 0xffb489 haze
-    for layer in 0..3
-      inner = OPENING
-      outer = 462
-      z0 = z
-      z1 = z - 27
-      tint = light
-      if layer == 1
-        inner = 462
-        outer = 496
-        z0 = z - 27
-        z1 = z - 62
-        tint = if live then 0x22c1d8 else edge end
-      elif layer == 2
-        inner = 496
-        outer = 552
-        z0 = z - 62
-        z1 = z + 42
-        tint = edge
+    if live
+      _rim_band s x y z a b OPENING OPENING 91 (-16) 0x008cae 0 0
+      _rim_band s x y z a b OPENING 438 (-16) (-39) light 0 0
+      _rim_band s x y z a b 438 451 (-39) (-53) 0x22dfea 0 0
+      _rim_band s x y z a b 451 471 (-53) (-76) 0xe3a763 173 haze
+      _rim_band s x y z a b 471 487 (-76) (-76) 0x284861 131 haze
+      _rim_band s x y z a b 487 499 (-76) (-61) 0x91b6be 205 haze
+      _rim_band s x y z a b 499 523 (-61) (-61) 0x241330 72 haze
+      _rim_band s x y z a b 523 538 (-61) (-48) 0xe6af7b 192 haze
+      _rim_band s x y z a b 538 550 (-48) 77 0x582e4a 180 haze
+      if i % 8 == 0
+        _rim_band s x y z a b 447 552 (-81) (-94) 0xeb9041 189 haze
+        _rim_band s x y z (a + 10) (b - 10) 473 524 (-91) (-98) 0xffd879 0 haze
+      elif i % 2 == 1
+        _rim_band s x y z (a + 4) (b - 4) 504 516 (-66) (-66) 0x63fbff 0 haze
       end
-      u = x + ((ax * inner) >> 10)
-      h = y + ((ay * inner) >> 10)
-      w = x + ((bx * inner) >> 10)
-      t = y + ((by * inner) >> 10)
-      j = x + ((ax * outer) >> 10)
-      k = y + ((ay * outer) >> 10)
-      l = x + ((bx * outer) >> 10)
-      m = y + ((by * outer) >> 10)
-      scene_tri v u h z0 w t z0 j k z1 tint
-      scene_tri v j k z1 w t z0 l m z1 tint
-    end
-    if i % 4 == 2 && live
-      u = x + ((ax * 573) >> 10)
-      h = y + ((ay * 573) >> 10)
-      scene_box v u h z 27 27 36 a 0xffdf82
+    else
+      _rim_band s x y z a b OPENING 456 0 (-27) light 0 haze
+      _rim_band s x y z a b 456 496 (-27) (-62) 0x114266 110 haze
+      _rim_band s x y z a b 496 552 (-62) 42 0xffaf5a 147 haze
     end
   end
   return 1
 
-// Express every panel in the glider's local frame. Banking lifts one
-// wingtip while lowering the other, and climbing pitches the nose up.
+// Bank and pitch are applied by a single rigid transform shared by every
+// component. The two-sided shader shades the transformed geometry.
 fn _panel (s:Flight, ax, ay, az, bx, by, bz, cx, cy, cz, tint) effects(read,write,trap)
-  c = game_cos s.bank
-  d = game_sin s.bank
-  u = s.x + ((ax * c + ay * d) >> 10)
-  h = s.y + ((ay * c - ax * d) >> 10) + az * s.vy / 85
-  w = s.x + ((bx * c + by * d) >> 10)
-  t = s.y + ((by * c - bx * d) >> 10) + bz * s.vy / 85
-  j = s.x + ((cx * c + cy * d) >> 10)
-  k = s.y + ((cy * c - cx * d) >> 10) + cz * s.vy / 85
-  scene_tri s.view u h (s.z + az) w t (s.z + bz) j k (s.z + cz) tint
+  lit_tri s.view s.light s.ship ax ay az bx by bz cx cy cz tint 168
 
-fn _glider (s:Flight) effects(read,write,trap)
-  for side in 0..2
-    n = side * 2 - 1
-    shade = if side == 0 then 0xffedbf else 0xe4bd99 end
-    sail = if side == 0 then 0xff6d37 else 0xe8333b end
-    // Wide wings with scalloped trailing edges and a swept ivory spar.
-    _panel s 0 0 146 (n * 185) 22 (-99) (n * 90) 8 (-30) shade
-    _panel s 0 0 146 (n * 90) 8 (-30) (n * 25) (-8) (-62) sail
-    _panel s (n * 90) 8 (-30) (n * 185) 22 (-99) (n * 80) 2 (-70) 0x992441
-    _panel s (n * 90) 8 (-30) (n * 80) 2 (-70) (n * 25) (-8) (-62) 0xe53c36
-    _panel s (n * 185) 22 (-99) (n * 147) 14 (-70) (n * 196) 51 (-130) 0xff713e
-    _panel s (n * 80) 2 (-70) (n * 185) 22 (-99) (n * 64) 0 (-104) 0x4d1843
-    _panel s (n * 89) 4 (-69) (n * 155) 16 (-86) (n * 99) 4 (-78) 0xffcd57
-    // Armour, canopy, fins and tapered engine nacelles.
-    _panel s 0 0 146 (n * 40) 6 13 0 28 18 0xffc366
-    _panel s (n * 40) 6 13 0 28 18 (n * 30) 5 (-111) 0x3e254d
-    _panel s (n * 30) 5 (-111) 0 28 18 0 14 (-124) shade
-    _panel s 0 18 88 (n * 22) 28 2 0 53 (-14) 0x62def0
-    _panel s (n * 22) 28 2 0 53 (-14) 0 33 (-65) 0x283668
-    _panel s (n * 22) 28 2 (n * 29) 8 1 0 18 88 0x21264a
-    _panel s (n * 22) 28 2 (n * 29) 8 1 (n * 26) 17 (-70) 0xe2633c
-    _panel s 0 14 (-124) (n * 26) 7 (-111) 0 (-9) (-115) 0x241538
-    _panel s 0 14 (-124) (n * 25) 3 (-133) 0 (-9) (-115) 0x412242
-    _panel s (n * 24) 30 2 0 53 (-14) (n * 8) 47 (-23) 0xb9fff9
-    _panel s (n * 22) 28 2 0 33 (-65) (n * 25) 17 (-70) 0xffa143
-    _panel s (n * 26) 17 (-70) 0 33 (-65) 0 14 (-124) 0xb22b42
-    _panel s (n * 24) 11 (-76) 0 14 (-124) (n * 26) 7 (-111) 0x482056
-    _panel s (n * 42) 9 14 (n * 60) 11 (-4) (n * 32) 4 (-77) 0xffd97d
-    _panel s (n * 33) 7 12 (n * 26) 4 (-102) (n * 60) 60 (-109) sail
-    _panel s (n * 26) 4 (-102) (n * 60) 60 (-109) (n * 53) 41 (-119) 0x81173b
-    _panel s (n * 26) 7 (-111) (n * 25) 3 (-133) (n * 7) 9 (-124) 0xf6773a
-    _panel s (n * 29) 8 (-84) (n * 25) 3 (-133) (n * 7) 9 (-124) 0x27193d
-    length = if s.burning then 288 else 194 end
-    length += (game_sin (s.age * 187)) / 55
-    _panel s (n * 27) 7 (-122) (n * 8) 7 (-122) (n * 18) 0 (-length) 0x38e5ff
-    _panel s (n * 24) 10 (-122) (n * 11) 10 (-122) (n * 18) 6 (33 - length) 0xfaffff
-    _panel s (n * 184) 24 (-98) (n * 194) 29 (-101) (n * 230) 18 (-length) 0xffdc83
+// Loft a pair of elliptical cross sections. The dashed metal bands around
+// each turbine are separate plates with gaps between the vanes.
+fn _loft (s:Flight, x, y, z, r, h, cy, cz, cr, ch, material, gloss, segments) effects(read,write,trap)
+  ax = r
+  ay = 0
+  bx = cr
+  by = 0
+  for j in 1..(segments + 1)
+    phase = j * 4096 / segments
+    u = game_cos phase
+    v = game_sin phase
+    dx = u * r >> 10
+    dy = v * h >> 10
+    ex = u * cr >> 10
+    ey = v * ch >> 10
+    c = material
+    if material == 0x697a99 && (j & 1) == 0; c = 0x383c53; end
+    if material == 0xf64122 && v < 0; c = 0x832238; end
+    if material == 0x004168
+      // The canopy reflects the pink horizon, with a thin blue zenith.
+      band = game_sin (phase + s.bank)
+      c = hud_mix 0x081739 0x28b8e4 (band * 2 - 1520)
+      if band < 845; c = hud_mix c 0xff9864 (130 - (abs (band - 677))); end
+    end
+    lit_quad s.view s.light s.ship (x + ax) (y + ay) z (x + bx) (cy + by) cz (x + ex) (cy + ey) cz (x + dx) (y + dy) z c gloss
+    ax = dx
+    ay = dy
+    bx = ex
+    by = ey
   end
 end
 
+fn _fuselage (s:Flight) effects(read,write,trap)
+  // Fuselage, intake lip, tapered aft fairing and central tail light.
+  _loft s 0 3 171 1 1 6 78 26 18 0xffd49c 155 20
+  _loft s 0 6 78 26 18 5 23 41 25 0xf64122 180 20
+  _loft s 0 5 23 41 25 1 (-53) 41 23 0xf64122 160 20
+  _loft s 0 1 (-53) 41 23 0 (-78) 37 22 0xffe3c7 87 20
+  _loft s 0 0 (-78) 37 22 0 (-83) 36 21 0x313149 110 20
+  _loft s 0 0 (-83) 36 21 0 (-114) 31 19 0xf64122 206 20
+  _loft s 0 0 (-114) 31 19 0 (-124) 29 15 0xb98657 175 20
+  _loft s 0 0 (-124) 29 15 0 (-131) 24 12 0x342841 121 20
+  _loft s 0 0 (-131) 24 12 0 (-132) 1 1 0x151b2f 145 20
+  model_quad s.view s.ship (-14) 2 (-133) 14 2 (-133) 14 5 (-133) (-14) 5 (-133) 0xff7140
+  for row in 0..3
+    z = -135
+    y = 1 - row * 4
+    w = 19 - row * 3
+    model_quad s.view s.ship (-w) y z w y z w (y + 2) z (-w) (y + 2) z 0x72253b
+  end
+  // A continuous windscreen, two raised spars and a ribbed spine.
+  _loft s 0 17 100 4 4 26 32 24 24 0x004168 248 24
+  _loft s 0 26 32 24 24 26 26 25 26 0xffbe79 230 24
+  _loft s 0 26 26 25 26 26 17 25 26 0x292240 160 24
+  _loft s 0 26 17 25 26 22 (-34) 23 26 0x004168 244 32
+  _loft s 0 22 (-34) 23 26 22 (-39) 24 26 0xb46e49 134 24
+  _loft s 0 22 (-39) 24 26 18 (-63) 15 21 0x21203d 192 24
+  _loft s 0 18 (-63) 15 21 13 (-108) 6 8 0xff7641 163 16
+  for i in 0..5
+    z = -65 - i * 7
+    y = 40 - i * 3
+    w = 11 - i
+    _panel s (-w) y z w y z 0 (y + 1) (z - 5) 0x161428
+  end
+end
+
+// Each wing has a curved leading edge, a cambered upper surface and a
+// separate, darker trailing edge. Coordinates are mirrored across the hull.
+fn _wing (s:Flight, n) effects(read,write,trap)
+  for k in 0..9
+    a = 21 + 22 * k
+    b = a + 22
+    lead = 114 - 19 * k - k * k
+    tip = 114 - 19 * (k + 1) - (k + 1) * (k + 1)
+    tail = -85 - k * 3 - k * k
+    back = -85 - (k + 1) * 3 - (k + 1) * (k + 1)
+    ya = 7 - k * 3 + k * k / 2
+    yb = 7 - (k + 1) * 3 + (k + 1) * (k + 1) / 2
+    for chord in 0..9
+      d0 = 9 - chord
+      d1 = d0 - 1
+      a0 = tail + (lead - tail) * d0 / 9
+      a1 = tail + (lead - tail) * d1 / 9
+      b0 = back + (tip - back) * d0 / 9
+      b1 = back + (tip - back) * d1 / 9
+      h0 = chord * d0 * (13 - k) / 16
+      h1 = (chord + 1) * d1 * (13 - k) / 16
+      tint = 0xff4227
+      if chord == 0; tint = 0xffc676; end
+      if chord == 1 || k == 6; tint = 0xffeed3; end
+      if chord == 7; tint = 0xb62629; end
+      if chord == 8; tint = if k > 6 then 0xf54322 else 0x36354e end; end
+      if k == 3 && chord > 4; tint = 0x161b31; end
+      if k == 7 && chord > 1 && chord < 7; tint = 0x6b1831; end
+      lit_quad s.view s.light s.ship (n * a) (ya + h0) a0 (n * a) (ya + h1) a1 (n * b) (yb + h1) b1 (n * b) (yb + h0) b0 tint 144
+    end
+    lit_quad s.view s.light s.ship (n * a) ya lead (n * b) yb tip (n * b) (yb - 8) back (n * a) (ya - 8) tail 0x5e1b2e 74
+    lit_quad s.view s.light s.ship (n * a) ya tail (n * b) yb back (n * b) (yb - 8) back (n * a) (ya - 8) tail 0x7b543d 158
+    if k > 3
+      // A pair of lacquered spars gives each aileron a physical seam.
+      hi = ya + (13 - k)
+      edge = tail + (lead - tail) / 6
+      end_z = back + (tip - back) / 6
+      lit_quad s.view s.light s.ship (n * a) hi edge (n * a) (hi + 1) (edge - 5) (n * b) (hi + yb - ya) (end_z - 5) (n * b) (hi + yb - ya) end_z 0x11203a 71
+      // Heated control surfaces along the trailing edge.
+      model_quad s.view s.ship (n * (a + 2)) (ya + 1) (tail - 1) (n * (b - 1)) (yb + 1) (back - 1) (n * (b - 2)) (yb - 3) (back - 1) (n * (a + 3)) (ya - 3) (tail - 1) 0xffce72
+    end
+  end
+  // Folded wingtips and split tail rudders.
+  _panel s (n * 201) 17 (-113) (n * 219) 20 (-193) (n * 239) 70 (-187) 0xff3219
+  _panel s (n * 219) 20 (-193) (n * 211) 18 (-183) (n * 239) 70 (-187) 0xfbdbad
+  _panel s (n * 54) 23 4 (n * 106) 89 (-124) (n * 61) 26 (-103) 0xea3624
+  _panel s (n * 54) 23 4 (n * 100) 92 (-100) (n * 106) 89 (-124) 0xffd79f
+  _panel s (n * 61) 26 (-103) (n * 106) 89 (-124) (n * 68) 17 (-107) 0x872236
+  _panel s (n * 61) 26 (-103) (n * 106) 89 (-124) (n * 79) 52 (-97) 0xff7e36
+  model_tri s.view s.ship (n * 101) 92 (-101) (n * 107) 90 (-125) (n * 111) 98 (-132) 0xffde84
+end
+
+fn _jet (s:Flight, n) effects(read,write,trap)
+  x = n * 58
+  _loft s x 8 86 3 2 10 9 26 24 0xee3724 138 16
+  _loft s x 10 9 26 24 9 (-69) 26 26 0xffe3ad 166 16
+  _loft s x 9 (-69) 26 26 9 (-82) 27 27 0xeb331b 158 16
+  _loft s x 9 (-82) 27 27 9 (-88) 26 26 0xffbd51 146 16
+  _loft s x 9 (-88) 26 26 9 (-121) 24 24 0x697a99 218 20
+  _loft s x 9 (-121) 24 24 9 (-127) 24 24 0xbb8865 211 20
+  _loft s x 9 (-127) 24 24 9 (-134) 19 19 0x172039 83 20
+  _loft s x 9 (-134) 19 19 9 (-133) 15 15 0xa6c4da 215 20
+  flame = if s.burning then 124 else 54 end
+  pulse = (game_sin (s.age * 591 + n * 643)) / 129
+  for i in 0..16
+    phase = i * 256
+    u = game_cos phase
+    v = game_sin phase
+    a = x + ((u * 15) >> 10)
+    b = 9 + ((v * 15) >> 10)
+    c = x + (((game_cos (phase + 256)) * 15) >> 10)
+    d = 9 + (((game_sin (phase + 256)) * 15) >> 10)
+    shade = if i < 8 then 0xccffff else 0x189cff end
+    model_tri s.view s.ship a b (-136) c d (-136) x 9 (-151) shade
+    if i % 2 == 0
+      model_tri s.view s.ship a b (-136) c d (-136) (x + n * 3) 3 (-136 - flame - pulse) 0x52eaff
+    end
+  end
+  model_tri s.view s.ship (x - 10) 15 (-139) (x + 10) 15 (-139) x 2 (-136 - flame * 3 / 4) 0xfffaff
+end
+
+fn _glider (s:Flight) effects(read,write,trap)
+  pose_set s.ship s.x s.y s.z (s.vx * 2) (s.vy * 6) (-s.bank)
+  _fuselage s
+  for side in 0..2
+    n = side * 2 - 1
+    _wing s n
+    _jet s n
+    // Dark glass edging and gunmetal service panels over the air intakes.
+    _panel s (n * 27) 17 (-43) (n * 28) 18 61 (n * 47) 35 (-13) 0x311f37
+    _panel s (n * 27) 17 (-43) (n * 47) 35 (-13) (n * 48) 32 (-77) 0x4e385a
+    _panel s (n * 33) 15 (-80) (n * 48) 32 (-77) (n * 38) 27 (-17) 0x994548
+    _panel s (n * 30) 26 (-50) (n * 36) 32 (-16) (n * 39) 33 (-15) 0xffca74
+    _panel s (n * 101) 87 (-121) (n * 77) 51 (-73) (n * 70) 46 (-86) 0x5a1c2b
+    model_tri s.view s.ship (n * 101) 85 (-122) (n * 78) 57 (-95) (n * 80) 58 (-109) 0xffbd48
+    for rib in 0..5
+      z = -73 + rib * 10
+      lit_quad s.view s.light s.ship (n * 49) 34 z (n * 49) 35 (z + 4) (n * 65) 36 (z + 6) (n * 65) 36 (z + 1) 0x242439 54
+    end
+  end
+end
+
+// Strata, oxidation and hairline scratches. Bake the repeating surface
+// sample once and project it back onto the world using reciprocal depth.
+fn _weather (map:ptr u8) effects(write,trap)
+  for y in 0..128
+    for x in 0..128
+      k = _sky_noise x y 17
+      w = _sky_noise (x + 134) (y * 6 + k / 11) 9
+      grain = _grain (x * 3) (y + 19)
+      v = k / 3 + w / 3 + grain / 3
+      if grain > 241; v -= 46; end
+      if k > 172 && x % 11 == 0; v += 33; end
+      map[y * 128 + x] = game_clamp v 0 255
+    end
+  end
+end
+
+// Invert the pitch and roll of this zero-yaw camera to get a world-space
+// surface sample. The one-texel offset under a foreground lip attenuates
+// the skylight, while the exposed upper left edge picks up a warm rim.
+fn _materials (s:Flight) effects(read,write,trap)
+  v = s.view
+  depth = v.depth
+  p = v.pixels
+  ids = v.ids
+  map = s.weather
+  scale = s.scale
+  width = v.width
+  step = scale * width
+  for y in scale..(v.height - scale)
+    up = v.cy - y
+    first = y * width
+    a = -v.cx * v.croll - up * v.sroll
+    b = up * v.croll - v.cx * v.sroll
+    for x in 0..width
+      i = first + x
+      u = a >> 10
+      h = b >> 10
+      a += v.croll
+      b += v.sroll
+      q = depth[i]
+      if q < 14800; continue; end
+      z = SCENE_INVERSE / q
+      k = z * 1024 / v.focal
+      wx = v.x + ((u * k) >> 10)
+      wy = v.y + ((h * k * v.cpitch) >> 20) + ((z * v.spitch) >> 10)
+      wz = v.z + ((z * v.cpitch) >> 10) - ((h * k * v.spitch) >> 20)
+      material = ids[i]
+      if material == 3
+        wx -= s.x
+        wy -= s.y
+        wz -= s.z
+      end
+      mx = (wx + wz) >> 2
+      my = (wy + (wz >> 1)) >> 2
+      grit = map[(mx & 127) + ((my & 127) << 7)] - 128
+      if material == 1
+        grit += map[((mx >> 2) & 127) + (((my >> 2) & 127) << 7)] - 128
+      elif material == 3
+        grit >>= 1
+      end
+      // Distant details fade toward the atmosphere instead of sparkling.
+      fade = min 96 ((q - 14800) >> 6)
+      intensity = 249 + ((grit * fade) >> 8)
+      rim = 0
+      if x >= scale && x + scale < width
+        near = q >> 5
+        above = depth[i - step]
+        west = depth[i - scale]
+        if above > q + near && above < q * 2; intensity -= 46; end
+        if west > q + near && west < q * 2; intensity -= 31; end
+        if above < q * 3 / 4 || west < q * 3 / 4; rim = 25; end
+      end
+      c = p[i]
+      if (c & 255) > 226 || ((c >> 8) & 255) > 213; intensity = min 256 (248 + (grit >> 4)); end
+      r = min 255 ((((c & 255) * intensity) >> 8) + rim)
+      g = min 255 (((((c >> 8) & 255) * intensity) >> 8) + (rim >> 1))
+      blue = min 255 (((((c >> 16) & 255) * intensity) >> 8) + (rim >> 2))
+      p[i] = 0xff000000 | (blue << 16) | (g << 8) | r
+    end
+  end
+end
+
+// Linear additive falloff for very small lights. All radii are specified
+// in logical pixels so the high-resolution camera has the same exposure.
+fn _light (s:Flight, x, y, w, h, c) effects(read,write,trap)
+  v = s.view
+  p = v.pixels
+  rx = w * s.scale
+  ry = h * s.scale
+  for py in (max 0 (y - ry))..(min v.height (y + ry + 1))
+    dy = (py - y) * 256 / ry
+    for px in (max 0 (x - rx))..(min v.width (x + rx + 1))
+      dx = (px - x) * 256 / rx
+      t = 256 - ((dx * dx + dy * dy) >> 8)
+      if t <= 0; continue; end
+      t = t * t >> 8
+      i = py * v.width + px
+      dst = p[i]
+      r = min 255 ((dst & 255) + ((t * (c >> 16)) >> 8))
+      g = min 255 (((dst >> 8) & 255) + ((t * ((c >> 8) & 255)) >> 8))
+      blue = min 255 (((dst >> 16) & 255) + ((t * (c & 255)) >> 8))
+      p[i] = 0xff000000 | (blue << 16) | (g << 8) | r
+    end
+  end
+end
+
+fn _optics (s:Flight) effects(read,write,trap)
+  // The sun comes into view just beyond the moon's lower left edge.
+  // Sample the depth texture so a tower really does eclipse the flare.
+  v = s.view
+  x = 168 - 48 - 33 - s.x / 90 - s.vx / 2
+  y = 142 + 30 - 36 + s.y / 104 - ((x - 320) * (s.bank / 8) >> 9)
+  x *= s.scale
+  y *= s.scale
+  energy = 0
+  for i in 0..9
+    a = x + (i % 3 - 1) * s.scale * 6
+    b = y + (i / 3 - 1) * s.scale * 6
+    if v.depth[b * v.width + a] == 0; energy += 1; end
+  end
+  if energy == 0; return 0; end
+  _light s x y 99 86 (hud_mix 0 0x823712 (energy * 28))
+  _light s x y 32 30 (hud_mix 0 0xff9639 (energy * 28))
+  _light s x y 9 10 0xfff1bd
+  _light s x y 163 3 (hud_mix 0 0x713829 (energy * 26))
+  _light s x y 71 1 0xffc35b
+  for i in 0..4
+    t = 72 + i * 38
+    r = 4 + i * 6
+    color = if i % 2 then 0x101122 else 0x260f08 end
+    _light s (x + (v.cx - x) * t / 100) (y + (v.cy - y) * t / 100) r r (hud_mix 0 color (energy * 24))
+  end
+  return 1
+
+// Vortices trail the moving craft. Project successive points into the same
+// camera as the wingtip, letting their thickness grow as the mist spreads.
+fn _wake (s:Flight, n) effects(read,write,trap)
+  v = s.view
+  pose_point s.ship (n * 219) 20 (-193)
+  x = s.ship.px
+  y = s.ship.py
+  z = s.ship.pz
+  if !scene_point v x y z; return 0; end
+  last_x = v.sx
+  last_y = v.sy
+  for j in 1..10
+    x += 2 * n - s.vx * 2 / 3
+    y -= s.vy * 2 / 3 + j / 2
+    z -= s.speed
+    if !scene_visible v x y z; break; end
+    dx = v.sx - last_x
+    dy = v.sy - last_y
+    steps = (max (abs dx) (abs dy)) / s.scale
+    if steps > 0
+      intensity = (10 - j) * (if s.burning then 17 else 9 end)
+      radius = 2 + j / 3
+      color = hud_mix 0 0x995931 intensity
+      for t in 0..steps
+        _light s (last_x + dx * t / steps) (last_y + dy * t / steps) radius radius color
+      end
+    end
+    last_x = v.sx
+    last_y = v.sy
+  end
+  return 1
+
 fn _tracers (s:Flight, p:ptr u32) effects(read,write,trap)
   v = s.view
-  count = if s.burning then 83 else 39 end
+  _optics s
+  for j in 0..2
+    n = j * 2 - 1
+    _wake s n
+    pose_point s.ship (n * 58) 9 (-145)
+    if scene_point v s.ship.px s.ship.py s.ship.pz
+      x = v.sx
+      y = v.sy
+      r = if s.burning then 36 else 24 end
+      _light s x y r r 0x094fd4
+      _light s x y 13 13 0x48adf8
+      _light s x y 42 2 0x3c68d9
+      _light s x y 7 7 0xfeffff
+    end
+    pose_point s.ship (n * 236) 68 (-186)
+    if scene_point v s.ship.px s.ship.py s.ship.pz
+      _light s v.sx v.sy 12 12 0xff5723
+      _light s v.sx v.sy 4 4 0xffd3a0
+    end
+  end
+  count = if s.burning then 117 else 61 end
   for i in 0..count
     h = game_scatter (i * 2951)
     x = h % 2930 - 1465
@@ -481,27 +1031,27 @@ fn _tracers (s:Flight, p:ptr u32) effects(read,write,trap)
       u = v.sx
       w = v.sy
       if s.burning
-        hud_beam p u w ((u - 320) / 15) ((w - 180) / 15) 1 0xffecbd
+        for j in 0..13
+          a = u + (u - v.cx) * j / 220
+          b = w + (w - v.cy) * j / 220
+          if a >= 0 && a < v.width && b >= 0 && b < v.height; p[b * v.width + a] = hud_ink 0xffecbd; end
+        end
       else
-        hud_box p u w 2 1 0xfff5ce
+        _light s u w 2 2 0xffac62
       end
     end
-  end
-  if scene_point v s.x (s.y + 6) (s.z - 130)
-    hud_glow p v.sx v.sy 26 14 0x1bbde7
   end
   if s.next >= GATES; return 0; end
   x = _gate_x s.next
   y = _gate_y s.next
   z = _gate_z s.next
-  for i in 0..12
-    a = i * 4096 / 12 + s.age * 12
-    u = x + (game_cos a) * 427 / 1024
-    h = y + (game_sin a) * 427 / 1024
+  for i in 0..20
+    a = i * 4096 / 20 + s.age * 10
+    u = x + (game_cos a) * 424 / 1024
+    h = y + (game_sin a) * 424 / 1024
     if scene_visible v u h (z - 46)
-      r = game_clamp (52000 / v.sz) 3 43
-      hud_glow p v.sx v.sy r r 0x1987a8
-      hud_box p v.sx v.sy 2 2 0xffffff
+      r = game_clamp (49300 / v.sz) 3 34
+      _light s v.sx v.sy r r 0x166c93
     end
   end
   return 1
@@ -513,11 +1063,11 @@ fn _sight (s:Flight, p:ptr u32) effects(read,write,trap)
   v = s.view
   z = _gate_z s.next
   scene_point v (_gate_x s.next) (_gate_y s.next) z
-  center_x = v.sx
-  center_y = v.sy
+  center_x = v.sx / s.scale
+  center_y = v.sy / s.scale
   scene_point v s.x s.y z
-  x = v.sx
-  y = v.sy
+  x = v.sx / s.scale
+  y = v.sy / s.scale
   dx = s.x - (_gate_x s.next)
   dy = s.y - (_gate_y s.next)
   aligned = dx * dx + dy * dy <= OPENING * OPENING
@@ -553,9 +1103,9 @@ fn _burst (s:Flight, p:ptr u32) effects(read,write,trap)
     r = 59 + age * (6 + a % 7)
     dx = ((game_cos a) * r) >> 10
     dy = ((game_sin a) * r) >> 10
-    hud_beam p (v.sx + dx) (v.sy + dy) (dx / 12) (dy / 12) 2 color
+    hud_beam p (v.sx / s.scale + dx) (v.sy / s.scale + dy) (dx / 12) (dy / 12) 2 color
   end
-  if s.result == -1
+  if s.result == -1 && s.scale == 1
     hud_glow p v.sx v.sy 173 122 (hud_mix 0 0xdc3911 (s.flash * 8))
   end
   return 1
@@ -622,24 +1172,129 @@ fn _cockpit (s:Flight, p:ptr u32) effects(read,write,trap)
   end
 end
 
-fn _render (s:Flight, p:ptr u32) effects(read,write,trap)
+fn _draw_world (s:Flight, p:ptr u32) effects(read,write,trap)
   v = s.view
   v.pixels = p
   camera_x = s.x * 4 / 5 - s.vx * 3
-  camera_y = s.y * 9 / 10 + 215 - s.vy
+  camera_y = s.y * 9 / 10 + 255 - s.vy
   focal = if s.burning then 327 else 366 end
-  scene_begin v camera_x camera_y (s.z - 759) 0 (-62) (-s.bank / 6) focal
+  scene_begin v camera_x camera_y (s.z - 790) 0 (-96) (-s.bank / 6) (focal * s.scale)
   _sky s p
+  v.tag = 1
   _ruins s
+  v.tag = 2
   for i in (max 0 (s.next - 1))..(min GATES (s.next + 4))
     _arch s i
   end
+  v.tag = 3
   _glider s
+  _materials s
   _tracers s p
-  _burst s p
-  _sight s p
-  _cockpit s p
 end
+
+// Draw the instruments once on the logical pixel grid. The world beneath
+// them has its own native 4K geometry, depth, materials and optical passes.
+fn _overlay (s:Flight, p:ptr u32) effects(read,write,trap)
+  ui = s.overlay
+  for i in 0..(W * H); ui[i] = 0; end
+  _burst s ui
+  _sight s ui
+  _cockpit s ui
+  for y in 0..H
+    for x in 0..W
+      c = ui[y * W + x]
+      if c == 0; continue; end
+      start = (y * UHD_W + x) * UHD
+      for j in 0..UHD
+        off = start + j * UHD_W
+        for i in off..(off + UHD); p[i] = c; end
+      end
+    end
+  end
+end
+
+fn _cinema (s:Flight, p:ptr u32) effects(read,write,trap)
+  _draw_world s p
+  // All terrain/picking work is complete. AA can safely reuse the ID map
+  // for its immutable color snapshot until scene_begin clears it again.
+  aa_apply s.photo_aa p 0
+  bloom_apply s.photo_bloom p 160 0 s.age
+end
+
+fn _render (s:Flight, p:ptr u32) effects(read,write,trap)
+  if s.scale == UHD
+    _cinema s p
+    _overlay s p
+  else
+    _draw_world s p
+    _burst s p
+    aa_apply s.aa p 0
+    bloom_apply s.bloom p 160 0 s.age
+    _sight s p
+    _cockpit s p
+  end
+end
+
+fn web_4k_scale () effects(pure)
+  return UHD
+
+fn web_photo_width () effects(pure)
+  return UHD_W
+
+fn web_photo_height () effects(pure)
+  return UHD_H
+
+fn _camera_4k (s:Flight) effects(read,write,alloc,trap)
+  if s.photo_ready; return 1; end
+  v = scene_create (ptr_cast(u32, 0)) UHD_W UHD_H
+  s.photo_view = v
+  s.photo_aa = aa_attach UHD_W UHD_H (ptr_cast(u32, v.ids))
+  s.photo_bloom = bloom_create UHD_W UHD_H
+  s.photo_ready = 1
+  return 1
+
+// Live UHD and the still camera share projection, depth and postprocessing
+// storage. The still pixels remain separate from both display buffers.
+fn web_photo () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get session) == 0; return ptr_cast(u32, 0); end
+  s:Flight = reg_get session
+  _camera_4k s
+  if s.photo_pixels == 0; s.photo_pixels = ptr_cast(u32, buf_alloc (UHD_W * UHD_H * 4)); end
+  game = s.view
+  scale = s.scale
+  s.view = s.photo_view
+  s.scale = UHD
+  _cinema s s.photo_pixels
+  s.view = game
+  s.view.pixels = s.pixels
+  s.scale = scale
+  return s.photo_pixels
+
+fn _select_camera (s:Flight, scale) effects(read,write,alloc,trap)
+  if scale == UHD
+    _camera_4k s
+    if s.live_4k == 0
+      s.live_4k = ptr_cast(u32, buf_alloc (UHD_W * UHD_H * 4))
+      s.overlay = ptr_cast(u32, buf_alloc (W * H * 4))
+    end
+    s.view = s.photo_view
+    s.pixels = s.live_4k
+    s.scale = UHD
+  else
+    s.view = s.small_view
+    s.pixels = s.small_pixels
+    s.scale = 1
+  end
+end
+
+fn web_resize (scale) -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get session) == 0; return ptr_cast(u32, 0); end
+  s:Flight = reg_get session
+  if scale != s.scale
+    _select_camera s scale
+    _render s s.pixels
+  end
+  return s.pixels
 
 fn web_reset () effects(read,write,state,trap)
   if (reg_get session) == 0; return 0; end
@@ -651,19 +1306,35 @@ fn web_reset () effects(read,write,state,trap)
   _render s s.pixels
   return 1
 
-fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+fn web_open (scale) -> ptr u32 effects(read,write,alloc,state,trap)
   if (reg_get session) == 0
     f = alloc Flight
     f.pixels = ptr_cast(u32, buf_alloc (W * H * 4))
     f.sky = ptr_cast(u32, buf_alloc (SKY_W * SKY_H * 4))
     f.pad = pad_create
-    f.view = scene_create f.pixels W H
+    f.small_pixels = f.pixels
+    f.small_view = scene_create f.pixels W H
+    f.photo_pixels = ptr_cast(u32, 0)
+    f.live_4k = ptr_cast(u32, 0)
+    f.light = light_create
+    f.bloom = bloom_create W H
+    f.aa = aa_create W H
+    f.ship = pose_create
+    f.scale = 1
+    f.photo_ready = 0
+    f.weather = ptr_cast(u8, buf_alloc 16384)
+    _weather f.weather
+    f.world = pose_create
     _atmosphere f.sky
     reg_set session f
   end
   s:Flight = reg_get session
+  _select_camera s scale
   web_reset
   return s.pixels
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  return web_open 1
 
 fn web_keys (mask) effects(read,write,state)
   if (reg_get session) == 0; return 0; end
@@ -676,8 +1347,8 @@ fn web_cancel () effects(read,write,state)
   s.held = 0
   return pad_clear s.pad
 
-fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
-  if (reg_get session) == 0 || pixels == 0; return 0; end
+fn web_step (x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get session) == 0; return 0; end
   s:Flight = reg_get session
   s.ticks += 1
   keys = pad_tick s.pad
@@ -686,15 +1357,29 @@ fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,t
   if (edges & PAD_RESET) != 0 || (s.mode == 0 && (pressed || edges != 0)) || (s.mode >= 2 && (pressed || (edges & PAD_ACTION) != 0))
     _reset s 1
   end
+  if x >= 0; x = x / s.scale; end
+  if y >= 0; y = y / s.scale; end
   _flight s (game_clamp x (-1) 639) (game_clamp y (-1) 359) (down != 0) keys
   s.held = down != 0
-  _render s pixels
   return s.ticks
+
+fn web_draw () effects(read,write,state,trap)
+  if (reg_get session) == 0; return 0; end
+  s:Flight = reg_get session
+  _render s s.pixels
+  return s.ticks
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get session) == 0 || pixels == 0; return 0; end
+  s:Flight = reg_get session
+  if pixels != s.pixels; return 0; end
+  web_step x y down
+  return web_draw
 
 fn web_checksum () effects(read,state)
   if (reg_get session) == 0; return 0; end
   s:Flight = reg_get session
-  return game_digest s.pixels (W * H)
+  return game_digest s.pixels (W * H * s.scale * s.scale)
 
 fn main () -> i64 effects(read,write,alloc,io,state,trap)
   count = 120
@@ -850,4 +1535,50 @@ test rift_gate_quota
     _crossing s (_gate_x s.next) (_gate_y s.next)
     assert_eq s.mode (3 - i)
   end
+end
+
+test rift_second_camera_preserves_frame
+  p = web_start
+  s:Flight = reg_get session
+  web_frame p 370 105 1
+  before = web_checksum
+  shot = web_photo
+  assert_eq (web_photo_width) 3840
+  assert_eq (web_photo_height) 2160
+  assert_eq (web_checksum) before
+  assert_eq s.ticks 1
+  assert_eq s.age 1
+  assert_eq s.scale 1
+  assert_ne shot p
+  assert_ne shot[0] 0
+  assert_ne shot[8294399] 0
+  web_frame p 380 112 1
+  assert_eq s.ticks 2
+  assert_ne (web_checksum) before
+end
+
+test rift_live_4k_resize
+  p = web_start
+  s:Flight = reg_get session
+  web_frame p 413 111 1
+  x = s.x
+  y = s.y
+  initial = web_checksum
+  large = web_resize (web_4k_scale)
+  assert_eq (web_width) 3840
+  assert_eq (web_height) 2160
+  assert_eq s.ticks 1
+  assert_eq s.x x
+  assert_eq s.y y
+  assert_eq (web_resize 6) large
+  assert_eq (web_frame p 1 1 1) 0
+  assert_eq (web_resize 1) p
+  assert_eq (web_checksum) initial
+  assert_eq (web_open 6) large
+  assert_eq (web_step (413 * 6) (111 * 6) 1) 1
+  assert_eq s.x x
+  assert_eq s.y y
+  assert_eq (web_resize 1) p
+  assert_eq (web_draw) 1
+  assert_eq (web_checksum) initial
 end

@@ -25,9 +25,9 @@ for (const [slug,width,height,expected] of [
   ['ultrapixel',768,432,1304352441n],
   ['ultramesh',768,432,646054242n],
   ['ultrareplay',768,432,412370287n],
-  ['ultrarift',640,360,755672834n],
+  ['ultrarift',640,360,670787135n],
   ['ultraputt',640,360,1972950002n],
-  ['ultraafterlight',640,360,1679726160n],
+  ['ultraafterlight',960,540,72278676n],
   ['ultralensing',768,432,3476016379n],
   ['ultraflux',480,270,815382941n]
 ]) {

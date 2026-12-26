@@ -11,6 +11,9 @@ Build a fixed-step game or sample a short film at a specific frame. The library 
 | Draw labels, gauges and shapes | `UltraEngine/render/hud` | [UltraOrbit](../../examples/ultraorbit/main.ultra) |
 | Blend light on a 2D surface | `UltraEngine/render/surface/effects` | [UltraGlass](../../examples/ultraglass/main.ultra) |
 | Draw and pick a solid in perspective | `UltraEngine/render/scene` | [UltraMesh](../../examples/ultramesh/main.ultra) |
+| Light a moving mesh | `UltraEngine/render/scene/lighting` | [UltraRift](../../examples/ultrarift/main.ultra) |
+| Smooth high-contrast edges | `UltraEngine/render/surface/antialias` | [UltraAfterlight](../../examples/ultraafterlight/main.ultra) |
+| Spread the light from bright pixels | `UltraEngine/render/surface/bloom` | [UltraRift](../../examples/ultrarift/main.ultra) |
 | Attach an object to a moving parent | `UltraEngine/world` | [UltraAfterlight](../../examples/ultraafterlight/main.ultra) |
 | Sample hold, linear or eased keys | `UltraEngine/animation/tracks/scalar` | [Film score](../../examples/ultraafterlight/main.ultra) |
 | Step, seek and loop a sequence | `UltraEngine/animation/playback/clock` | [Film capture](../../examples/ultraafterlight/README.md) |
@@ -36,7 +39,16 @@ The caller supplies a contiguous surface with at least `width * height` words an
 
 * X points right, Y up and Z forward. The camera looks down positive Z at zero rotation. Pixel rows increase downward. Angles use 4096 units per turn. Focal length is in pixels. A 640-pixel-wide view at focal length 320 spans 90 degrees horizontally.
 * `scene_tri` takes world coordinates. `model_tri` and `model_quad` transform local coordinates through a pose. Submit both windings. Triangles clip against both depth planes. `scene_box` shades and culls its own faces.
-* HUD shapes and RGB geometry take `0xRRGGBB`. The surface stores little-endian RGBA bytes. `hud_ink` packs a literal, and `fx_rgb` packs three numeric channels. The HUD and surface effect drawing routines use a fixed 640 × 360 stride. Use the scene API or your own bounds-aware raster code for other dimensions.
+* HUD shapes and RGB geometry take `0xRRGGBB`. The surface stores little-endian RGBA bytes. `hud_ink` packs a literal, and `fx_rgb` packs three numeric channels. The HUD drawing routines use a fixed 640 × 360 stride. Use the scene API or your own bounds-aware raster code for other dimensions.
+
+## Light and finish a scene
+
+1. Allocate `light_create` once and use `light_set` for the world direction toward the key light and the RGB colors of the key and sky. Submit local-space geometry through `lit_tri` or `lit_quad`. The shader uses the transformed normal, eye position and a gloss value from 0 to 256. Use plain model geometry for self-lit panels.
+2. Finish picking and any material passes that read tags and depth. Both flight examples reconstruct visible points from the camera and reciprocal depth for surface detail.
+3. Use `aa_create width height` and `bloom_create width height` once per resolution. Call `aa_apply aa pixels bars` before `bloom_apply bloom pixels strength bars frame`. Bars specify how many rows to exclude at each end. Paint interface elements last.
+4. If the tags have no remaining readers, `aa_attach width height (ptr_cast(u32, view.ids))` can borrow the tag buffer as scratch. The next `scene_begin` clears it. This saves 31.6 MiB at 3840 × 2160. Keep the color and scratch buffers separate.
+
+The fixed-stride helpers in `surface/effects` use a 640 × 360 canvas. Antialiasing and bloom take their own dimensions. Both cameras keep their allocations across resolution changes. Hosts must read the current Wasm memory after a change and use the returned pixel address.
 
 ## Run a game or film
 

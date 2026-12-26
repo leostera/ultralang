@@ -43,3 +43,11 @@ The software view costs eight extra bytes per pixel for reciprocal depth and fac
 * [UltraRift](../../examples/ultrarift/) tests steering, projected gates, collision timing and recovery. [UltraPutt](../../examples/ultraputt/) reuses one simulation for the aiming preview and the shot.
 * [UltraAfterlight](../../examples/ultraafterlight/) samples three cameras, attached engines and a 600-frame flight. Revisit cut boundaries in reverse order to check for accumulated state.
 * [Browser tests](../../sites/ultra.leostera.dev/src/graphics/tests/) play both games through to completion, test face picking and compare reset frames. [Benchmarks](../../bench/showcases/) retain host, compiler, program and per-frame evidence.
+
+## Separating simulation from image cost
+
+UltraRift and UltraAfterlight can render the same instant at two resolutions. A 4K image contains 36 times as many pixels as a 640 × 360 flight frame. A fixed clock still needs to advance when a camera takes longer than a tick to render.
+
+Both programs expose a simulation step, a draw of the current pose and the original one-step frame function. The host can submit several fixed ticks before drawing. A photo samples the current pose without changing the playhead, score, input or visible frame. The 4K buffers are allocated on first use. The renderer shares lighting, silhouette filtering and highlight diffusion through separate scene and surface imports. The scene's tag storage may become antialias scratch only after its last reader has finished.
+
+The interactive benchmark continues to measure single ticks at the default resolution. The [4K benchmark](../../bench/showcases/uhd.mjs) measures a separate workload with multiple ticks per draw. It checks the return to the original camera, photo bytes, stable memory and the canvas dimensions. The encoded 60 fps clips are offline renders. Their frame rate describes the file's timebase.

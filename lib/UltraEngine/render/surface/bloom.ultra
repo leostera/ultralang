@@ -1,0 +1,255 @@
+// Soft highlight diffusion for an RGBA framebuffer. The optical footprint
+// scales in powers of two from 640x360 through 3840x2160. Allocate one
+// Bloom per camera, then apply after drawing the world and before its HUD.
+struct Bloom
+  width: i64
+  height: i64
+  cols: i64
+  rows: i64
+  shift: i64
+  tight: ptr i64
+  middle: ptr i64
+  wide: ptr i64
+  scratch: ptr i64
+  tone: ptr u8
+  grain: ptr u8
+end
+
+// Three 20-bit lanes hold a 4x4 sum of 8-bit samples with 8-bit weights.
+const BLOOM_UNIT = 0x10000100001
+const BLOOM_MASK = 0xff000ff000ff
+
+fn bloom_create (width, height) -> Bloom effects(read,write,alloc)
+  b = alloc Bloom
+  b.width = max 0 width
+  b.height = max 0 height
+  b.shift = if width >= 1280 then 3 else 2 end
+  // A 16x16 block is the largest that fits the 16-bit interpolation lanes.
+  if width >= 2560; b.shift = 4; end
+  size = 1 << b.shift
+  b.cols = (b.width + size-1) >> b.shift
+  b.rows = (b.height + size-1) >> b.shift
+  bytes = max 8 (b.cols*b.rows*8)
+  b.tight = ptr_cast(i64, buf_alloc bytes)
+  b.middle = ptr_cast(i64, buf_alloc bytes)
+  b.wide = ptr_cast(i64, buf_alloc bytes)
+  b.scratch = ptr_cast(i64, buf_alloc bytes)
+  b.tone = ptr_cast(u8, buf_alloc 256)
+  b.grain = ptr_cast(u8, buf_alloc 4096)
+  seed = 78173
+  for i in 0..4096
+    seed = (seed*1664525 + 1013904223) & 0xffffffff
+    b.grain[i] = seed >> 29
+  end
+  return b
+
+// Threshold before reduction so isolated stars survive the downsample.
+// A quadratic knee favors bright emitters over saturated background hues.
+fn _bloom_light (b:Bloom, pixels:ptr u32, bars) effects(read,write)
+  width = b.width
+  size = 1 << b.shift
+  reduce = (b.shift-2)*2
+  dst = b.wide
+  for y in 0..b.rows
+    top = max bars (y*size)
+    end_y = min (b.height-bars) ((y+1)*size)
+    for x in 0..b.cols
+      left = x*size
+      end_x = min width (left+size)
+      sum = 0
+      for row in top..end_y
+        k = row*width
+        for i in (k+left)..(k+end_x)
+          c = pixels[i]
+          r = c & 255
+          g = (c >> 8) & 255
+          blue = (c >> 16) & 255
+          peak = max r (max g blue)
+          if peak <= 148; continue; end
+          hot = ((4*peak + r + 2*g + blue) >> 3) - 148
+          if hot <= 0; continue; end
+          weight = (min 256 (hot*hot >> 5)) >> reduce
+          sum += (r | (g << 20) | (blue << 40))*weight
+        end
+      end
+      dst[y*b.cols+x] = ((sum + BLOOM_UNIT*2048) >> 12) & BLOOM_MASK
+    end
+  end
+end
+
+// Separable binomial kernel. Doubling tap spacing on successive passes
+// broadens the halo while keeping all three colors in one integer.
+fn _bloom_filter (src:ptr i64, dst:ptr i64, count, length, step, stride, gap) effects(read,write)
+  for i in 0..count
+    k = i*step
+    for j in 0..length
+      a = src[k - (min j gap)*stride]
+      b = src[k - (min j (gap*2))*stride]
+      c = src[k + (min (length-j-1) gap)*stride]
+      d = src[k + (min (length-j-1) (gap*2))*stride]
+      sum = b + d + 4*(a+c) + 6*src[k]
+      dst[k] = ((sum + BLOOM_UNIT*8) >> 4) & BLOOM_MASK
+      k += stride
+    end
+  end
+end
+
+fn _bloom_blur (b:Bloom, src:ptr i64, dst:ptr i64, gap) effects(read,write)
+  _bloom_filter src b.scratch b.rows b.cols b.cols 1 gap
+  _bloom_filter b.scratch dst b.cols b.rows 1 b.cols gap
+end
+
+// The final grid packs R, G, B and lens falloff into four 16-bit lanes.
+// Interpolating them together avoids a block pattern in low light.
+fn _bloom_grade (b:Bloom, strength) effects(read,write,trap)
+  for i in 0..256
+    slope = (i-128)*(min i (255-i))
+    b.tone[i] = i + ((slope*strength) >> 17)
+  end
+  for y in 0..b.rows
+    dy = (y*2+1-b.rows)*128/b.rows
+    // A sliding horizontal sum stretches bright cores along the lens.
+    streak = 0
+    for i in 0..(min 12 b.cols)
+      streak += b.tight[y*b.cols+i]
+    end
+    for x in 0..b.cols
+      dx = (x*2+1-b.cols)*128/b.cols
+      radius = dx*dx + dy*dy
+      edge = ((radius*radius >> 16)*strength) >> 16
+      k = y*b.cols+x
+      if x+12 < b.cols; streak += b.tight[k+12]; end
+      if x > 12; streak -= b.tight[k-13]; end
+      light = b.tight[k]*10 + b.middle[k]*5 + b.wide[k]*4
+      light += (streak >> 3) & 0x3ff003ff003ff
+      r = ((light & 0xfffff)*strength) >> 13
+      g = (((light >> 20) & 0xfffff)*strength) >> 13
+      blue = ((light >> 40)*strength) >> 13
+      b.scratch[k] = r | (g << 16) | (blue << 32) | (edge << 48)
+    end
+  end
+end
+
+// Strength 0 bypasses the whole pass. Exclude the top and bottom letterbox
+// rows from both the light source and destination. Tick indexes grain so
+// seeking directly to a frame matches playing through it.
+fn bloom_apply (b:Bloom, pixels:ptr u32, strength, bars, tick) effects(read,write,trap)
+  strength = min 256 strength
+  bars = max 0 bars
+  if strength <= 0 || b.width <= 0 || bars >= b.height-bars; return 0; end
+  _bloom_light b pixels bars
+  _bloom_blur b b.wide b.tight 1
+  _bloom_blur b b.tight b.middle 2
+  _bloom_blur b b.middle b.wide 4
+  _bloom_grade b strength
+  fog = b.scratch
+  tone = b.tone
+  noise = b.grain
+  shift = b.shift
+  size = 1 << shift
+  half = size >> 1
+  seed = tick*1469
+  for y in bars..(b.height-bars)
+    row = (y-half) >> shift
+    top = (max 0 row)*b.cols
+    bottom = (min (b.rows-1) (row+1))*b.cols
+    v = (y-half) & (size-1)
+    row_start = y*b.width
+    left = fog[top]*(size-v) + fog[bottom]*v
+    // Interpolate across a whole block by adding the same difference.
+    // All four lanes stay positive at every sample, even for negative deltas.
+    for i in 0..(b.cols+1)
+      col = min i (b.cols-1)
+      right = fog[top+col]*(size-v) + fog[bottom+col]*v
+      first = i*size-half
+      value = left*size
+      step = right-left
+      for k in (row_start+(max 0 first))..(row_start+(min b.width (first+size)))
+        glow = value >> (shift*2)
+        value += step
+        color = pixels[k]
+        // Screen blend tapers each contribution as that channel fills.
+        gain = 256 - (glow >> 48) - ((noise[(k+seed)&4095]*strength) >> 8)
+        rr = glow & 255
+        gg = (glow >> 16) & 255
+        bb = (glow >> 32) & 255
+        r = rr + ((tone[color & 255]*(gain-rr)) >> 8)
+        g = gg + ((tone[(color >> 8) & 255]*(gain-gg)) >> 8)
+        blue = bb + ((tone[(color >> 16) & 255]*(gain-bb)) >> 8)
+        pixels[k] = (color & 0xff000000) | r | (g << 8) | (blue << 16)
+      end
+      left = right
+    end
+  end
+  return 1
+
+test bloom_lens_scale
+  // The same cyan emitter at each resolution should light the same
+  // spot in the frame. Color must not bleed across packed channels.
+  halo = 0
+  for level in 0..3
+    scale = 1 << level
+    w = 640*scale
+    h = 360*scale
+    b = bloom_create w h
+    p = ptr_cast(u32, buf_alloc (w*h*4))
+    for i in 0..(w*h)
+      p[i] = 0x77000000
+    end
+    for y in (172*scale)..(188*scale)
+      for x in (312*scale)..(328*scale)
+        p[y*w+x] = 0x77ffff00
+      end
+    end
+    bloom_apply b p 256 (36*scale) 21
+    row = 180*scale*w
+    sample = p[row+332*scale]
+    green = (sample >> 8) & 255
+    assert_eq (sample >> 24) 0x77
+    assert_eq (sample & 255) 0
+    assert_eq ((sample >> 16) & 255) green
+    assert (green > 10)
+    assert_eq p[row+440*scale] 0x77000000
+    if scale > 1; assert ((abs (green-halo)) <= 2); end
+    halo = green
+  end
+end
+
+test bloom_bounds_and_replay
+  // Neither the image nor the bars are aligned to a filter block.
+  w = 73
+  h = 43
+  b = bloom_create w h
+  raw = ptr_cast(u32, buf_alloc ((w*h+2)*4))
+  raw[0] = 12
+  raw[w*h+1] = 34
+  p = ptr_cast(u32, raw+4)
+  saved = ptr_cast(u32, buf_alloc (w*h*4))
+  for i in 0..(w*h)
+    p[i] = if i < w*5 || i >= w*(h-5) then 0xffffffff else 0xff000000 end
+  end
+  // An excluded white row cannot glow into the black image.
+  bloom_apply b p 256 5 0
+  for i in 0..(w*h)
+    if i < w*5 || i >= w*(h-5)
+      assert_eq p[i] 0xffffffff
+    else
+      assert_eq p[i] 0xff000000
+    end
+  end
+  for pass in 0..3
+    for i in 0..(w*h)
+      p[i] = 0xff000000 | ((i*1234567) & 0xffffff)
+    end
+    bloom_apply b p 0 0 9
+    assert_eq p[1] (0xff000000 | 1234567)
+    frame = if pass == 1 then 90 else 12 end
+    bloom_apply b p 180 5 frame
+    for i in 0..(w*h)
+      if pass == 0; saved[i] = p[i]; end
+      if pass == 2; assert_eq p[i] saved[i]; end
+    end
+  end
+  assert_eq raw[0] 12
+  assert_eq raw[w*h+1] 34
+end

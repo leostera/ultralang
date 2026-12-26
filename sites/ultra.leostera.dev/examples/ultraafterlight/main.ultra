@@ -2,22 +2,36 @@
 use UltraEngine/core
 use UltraEngine/animation
 use UltraEngine/world
-use UltraEngine/render/scene/model
+use UltraEngine/render/scene/lighting
 use UltraEngine/render/surface/effects
+use UltraEngine/render/surface/bloom
+use UltraEngine/render/surface/antialias
 
-const WIDTH = 640
-const HEIGHT = 360
+const WIDTH = 960
+const HEIGHT = 540
 const FRAMES = 600
-const SKY_WIDTH = 2176
-const SKY_HEIGHT = 1120
+const SKY_WIDTH = 2464
+const SKY_HEIGHT = 1264
+
+struct Sensor
+  view: Scene3D
+  bloom: Bloom
+  aa: EdgeAA
+end
 
 struct Film
   view: Scene3D
   sky: ptr u32
+  fast: Sensor
+  master: Sensor
+  sensor: Sensor
+  sun: Lighting
   ship: Pose
   mount: Pose
   halo: Pose
   shard: Pose
+  eye: Pose
+  texture: ptr i32
   play: Playback
   cameras: Track
   course: Track
@@ -28,11 +42,24 @@ end
 
 reg film 0..2147483647 0
 
-fn web_width () effects(pure)
-  return WIDTH
+fn web_width () effects(read,state)
+  if (reg_get film) == 0; return WIDTH; end
+  s:Film = reg_get film
+  return s.view.width
 
-fn web_height () effects(pure)
-  return HEIGHT
+fn web_height () effects(read,state)
+  if (reg_get film) == 0; return HEIGHT; end
+  s:Film = reg_get film
+  return s.view.height
+
+fn web_4k_scale () effects(pure)
+  return 4
+
+fn web_photo_width () effects(pure)
+  return WIDTH*4
+
+fn web_photo_height () effects(pure)
+  return HEIGHT*4
 
 fn _score (s:Film) effects(read,write,alloc)
   s.play = playback_create FRAMES
@@ -78,13 +105,14 @@ fn _firmament (sky:ptr u32) effects(read,write,trap)
       k = y*SKY_WIDTH+x
       grain = fx_hash k
       fine = (_grain x y 3) - 128
-      cloud = (_grain x y 7) - 128 + (((_grain x y 5)-128) >> 1) + (fine >> 2)
+      warp = (_grain x y 8) - 128
+      cloud = (_grain (x+warp) (y*2+warp) 7) - 128 + (((_grain (x+warp) (y*2) 5)-128) >> 1) + (fine >> 2)
       band = abs (y-685+(x-1000)*2/9+cloud)
       dust = max 0 (225-band/2)
       haze = (dust*dust) >> 8
       index = game_clamp ((y-130)/3+cloud/6) 0 256
-      col = fx_mix 0xff1d0f09 0xff5c3d18 index
-      col = fx_add col 0xff6f87df (haze*(135+cloud)/180)
+      col = fx_mix 0xff120807 0xff512712 index
+      col = fx_add col 0xff978ebd (haze*(117+cloud)/220)
       if grain > 65320
         col = fx_add col 0xfffee6d2 ((grain-65320)*2)
       end
@@ -95,12 +123,14 @@ fn _firmament (sky:ptr u32) effects(read,write,trap)
       r2 = radius*radius
       if d <= r2
         z = i64_from_f64 (sqrt (f64_from_i64 (r2-d)))
-        light = max 0 (-dx + dy/2 - z*2)
-        stripe = game_sin ((dy+dx/3+z/3+fine/12)*88)
+        light = max 0 (-dx + dy/2 - z*5/4)
+        latitude = dy+dx/3+z/4+fine/24+cloud/10
+        stripe = game_sin (latitude*103)
+        cloud = ((_grain x (4096+latitude*13) 6)-112) + (cloud>>2)
         streak = game_clamp (128 + cloud + (stripe>>5)) 0 255
-        cold = fx_mix 0xff1c0b08 0xff3a1f18 (streak/2)
-        col = fx_mix cold 0xff638aff (min 255 (light*(200+streak)/375))
-        col = fx_add col 0xffbeecff ((max 0 (67-z))*3)
+        cold = fx_mix 0xff170904 0xff543429 (streak/2)
+        col = fx_mix cold 0xff638aff (min 255 (light*(165+streak)/335))
+        col = fx_add col 0xffbeecff ((max 0 (81-z))*2)
       elif d < 115600
         rim = (115600-d) >> 8
         col = fx_add col 0xff7b9ee4 (rim*rim*rim>>17)
@@ -108,18 +138,24 @@ fn _firmament (sky:ptr u32) effects(read,write,trap)
       // Dust belts disappear behind the far side of the disk.
       q = dy+dx/3
       length = dx*dx+q*q*21
-      if (q > 0 || d > r2) && length > 90000 && length < 220000
+      if (q > 0 || d > r2) && length > 86500 && length < 284000
         stripes = game_sin (length/18)
-        gain = if length < 156000 then 96 else 54 end
+        gain = if length < 156000 then 127 else 78 end
+        if length > 203000; gain = 22; end
+        if length > 215000 && length < 220000; gain = 70; end
         if length > 143000 && length < 151000; gain = 12; end
         col = fx_mix col 0xff9bb9ee (gain + ((stripes*gain)>>11))
       end
       sun = (x-926)*(x-926)+(y-620)*(y-620)
-      col = fx_add col 0xff487cff (5800000/(14400+sun))
+      col = fx_add col 0xff2765ff (3670000/(17600+sun))
       if sun < 700
         col = 0xfff0ffff
       elif sun < 32000
         col = fx_add col 0xffb5eeff (320000/(400+sun))
+      end
+      if (abs (y-620)) < 4
+        spark = (4-(abs (y-620)))*(max 0 (510-(abs (x-926))))/20
+        col = fx_add col 0xff6aafff spark
       end
       sky[k] = col
     end
@@ -130,12 +166,27 @@ fn _sky (s:Film, yaw, pitch) effects(read,write,trap)
   v = s.view
   p = v.pixels
   sky = s.sky
-  dx = v.croll * 2 / s.scale
-  dy = v.sroll * 2 / s.scale
-  for y in 0..v.height
+  dx = v.croll * 4 / (3*s.scale)
+  dy = v.sroll * 4 / (3*s.scale)
+  for y in (54*s.scale)..(v.height-54*s.scale)
     x0 = (1088+yaw)*1024 - v.cx*dx + (y-v.cy)*dy
     y0 = (560-pitch)*1024 + v.cx*dy + (y-v.cy)*dx
     offset = y*v.width
+    if s.scale > 1
+      for x in 0..v.width
+        u = game_clamp (x0>>10) 0 (SKY_WIDTH-2)
+        w = game_clamp (y0>>10) 0 (SKY_HEIGHT-2)
+        k = w*SKY_WIDTH+u
+        a = (x0>>2)&255
+        b = (y0>>2)&255
+        c = fx_mix sky[k] sky[k+1] a
+        e = fx_mix sky[k+SKY_WIDTH] sky[k+SKY_WIDTH+1] a
+        p[offset+x] = fx_mix c e b
+        x0 += dx
+        y0 -= dy
+      end
+      continue
+    end
     for x in 0..v.width
       u = game_clamp (x0>>10) 0 (SKY_WIDTH-1)
       w = game_clamp (y0>>10) 0 (SKY_HEIGHT-1)
@@ -151,7 +202,7 @@ fn _flare (s:Film, pose:Pose, x, y, z, size, color) effects(read,write,trap)
   pose_point pose x y z
   v = s.view
   if !(scene_visible v pose.px pose.py pose.pz); return 0; end
-  r = game_clamp (v.focal*size/v.sz) 2 (90*s.scale)
+  r = game_clamp (v.focal*size/v.sz) 2 (135*s.scale)
   p = v.pixels
   cx = v.sx
   cy = v.sy
@@ -194,14 +245,31 @@ fn _gate (s:Film, t) effects(read,write,trap)
       end
       if i == 5 || i == 6 || i == 22 || (i > 40 && i < 45); continue; end
       lamp = if (i&7) == 2 then 0x6eeaff else 0xffb871 end
-      color = if i&1 then 0x352f42 else 0x453743 end
-      _band v p a b 802 802 (-54) 137 0xb46445
+      color = if i&1 then 0x5f5256 else 0x927365 end
+      _band v p a b 802 802 (-54) 137 0x73535d
       _band v p a b 802 827 (-55) (-76) 0xffdf9d
       _band v p a b 827 935 (-76) (-64) color
       _band v p a b 935 975 (-64) 35 0x11152b
       _band v p a b 866 877 (-79) (-79) lamp
       _band v p a b 942 952 (-68) (-68) 0x89574e
+      // A dark service trench runs through the middle of each plate.
+      // Rotate the outer hoops at a different rate from the core.
+      _band v p (a+2) (b-2) 884 925 (-89) (-86) 0x1e222e
+      _band v p (a+3) (b-3) 900 918 (-97) (-94) 0x786357
+      _band v p (a+5) (b-1) 832 851 (-84) (-90) 0x4a4540
+      _band v p (a+9) (a+16) 825 956 (-106) (-101) 0x121b2a
+      _band v p (a+19) (b-4) 890 896 (-98) (-98) 0x68f7fc
+      _band v p a b 799 799 8 125 0x342532
+      _band v p a b 798 798 22 47 0xff8536
+      for j in 0..3
+        start = a+j*16+9
+        _band v p start (start+8) 812 820 (-86) (-92) 0xfff3cb
+        _band v p start (start+13) 802 802 54 88 0x1e1620
+      end
       if (i&3) == 0
+        _band v p (a+4) (b-8) 1054 1112 (-85) (-67) 0x624646
+        _band v p (a+5) (a+14) 1014 1134 (-147) (-130) 0xb4825d
+        _band v p (a+1) (a+39) 1100 1106 (-152) (-152) lamp
         _band v p a (a+46) 783 1074 (-100) (-120) 0x1c1a2e
         _band v p a (a+5) 783 1076 (-103) (-122) 0xf9ab70
         _band v p (a+18) (a+40) 818 988 (-106) (-126) 0x644551
@@ -222,76 +290,365 @@ fn _beacons (s:Film, t) effects(read,write,trap)
   end
   return 1
 
+// Irregular fracture rings share their vertex noise with both neighboring
+// faces. Resolve the illuminated facets only for rocks large enough to see.
+fn _boulder (s:Film, p:Pose, seed, size, sides) effects(read,write,trap)
+  v = s.view
+  l = s.sun
+  x = size
+  y = size/5
+  u = size*4/5
+  w = 0
+  z = 0
+  q = -size/3
+  for i in 0..sides
+    next = (i+1)%sides
+    a = next*4096/sides
+    b = fx_hash (seed+next)
+    r = size*(42+(b&31))>>6
+    xx = r*(game_cos a)>>10
+    yy = r*(game_sin a)>>10
+    zz = size*((b>>9)-64)>>7
+    uu = r*(game_cos (a+170))>>10
+    ww = r*(game_sin (a+170))>>10
+    qq = -size/3-(size*((b>>2)&31)>>6)
+    if next == 0
+      xx = size
+      yy = size/5
+      zz = 0
+      uu = size*4/5
+      ww = 0
+      qq = -size/3
+    end
+    base = if (b&256) then 0x584d53 else 0x75645f end
+    lit_tri v l p x y z xx yy zz (size/6) (-size/5) (size*4/5) base 27
+    lit_tri v l p u w q uu ww qq (-size/4) (size/5) (-size) 0x584044 18
+    lit_tri v l p x y z xx yy zz u w q 0x67454a 42
+    lit_tri v l p u w q uu ww qq xx yy zz base 30
+    x = xx
+    y = yy
+    z = zz
+    u = uu
+    w = ww
+    q = qq
+  end
+  return 1
+
 fn _drift (s:Film, t) effects(read,write,trap)
   p = s.shard
   v = s.view
-  for i in 0..360
+  for i in 0..486
     seed = fx_hash (i+419)
-    phase = seed + t*(1+(i&1))/2
-    r = 920+((fx_hash (i*83))%2250)
+    phase = seed + (t*(1+(i&1))>>1)
+    r = 990+((fx_hash (i*83))%2250)
     x = r*(game_cos phase) >> 10
     y = r*(game_sin phase) >> 10
     z = (fx_hash (i*51))%6200-3500
     if !(scene_point v x y z); continue; end
-    size = 12+((seed&63)*(seed&63)>>5)
+    size = 6+((seed&63)*(seed&63)>>5)
     border = size*v.focal/v.sz*2
     if v.sx < -border || v.sy < -border || v.sx >= v.width+border || v.sy >= v.height+border; continue; end
     pose_set p x y z (seed+t*2) (seed-t) (t+seed)
-    h = size*3/4
-    m = size/2
-    model_tri v p size 0 0 0 h 0 0 0 m 0x815254
-    model_tri v p (-size) 0 0 0 h 0 0 0 m 0x453448
-    model_tri v p size 0 0 0 (-h) 0 0 0 m 0x452838
-    model_tri v p (-size) 0 0 0 (-h) 0 0 0 m 0x25182d
-    model_tri v p size 0 0 0 h 0 0 0 (-m) 0x503b47
-    model_tri v p (-size) 0 0 0 h 0 0 0 (-m) 0xf7a264
-    model_tri v p size 0 0 0 (-h) 0 0 0 (-m) 0x17172a
-    model_tri v p (-size) 0 0 0 (-h) 0 0 0 (-m) 0x30283d
+    if border < 9*s.scale
+      h = size*3/4
+      model_tri v p size 0 0 0 h 0 0 0 size 0x815254
+      model_tri v p (-size) 0 0 0 h 0 0 0 size 0x292337
+    else
+      sides = if size > 92 then 9 else 6 end
+      _boulder s p seed size sides
+    end
   end
   return 1
 
-fn _courier (s:Film, t) effects(read,write,trap)
-  p = s.ship
-  w = s.mount
+// Ice grains streak past the sensor at the threshold. Project both ends
+// of each short world-space trail using the current camera.
+fn _streaks (s:Film, t) effects(read,write,trap)
+  if t < 372; return 0; end
   v = s.view
-  // Arrow-shaped ceramic nose, midnight canopy and swept solar vanes.
-  for side in 0..2
-    sign = side*2-1
-    pale = if side then 0xfdb781 else 0xffebbb end
-    dark = if side then 0x68313e else 0xbc4f3e end
-    model_tri v p 0 8 212 (sign*49) 1 (-85) 0 48 (-48) pale
-    model_tri v p 0 8 212 (sign*49) 1 (-85) 0 (-32) (-66) 0x282039
-    model_tri v p 0 48 (-48) (sign*49) 1 (-85) 0 (-32) (-66) dark
-    model_tri v p 0 24 124 (sign*23) 23 4 0 56 (-18) 0x142541
-    model_tri v p 0 56 (-18) (sign*23) 23 4 0 40 (-62) 0x266282
-    model_tri v p 0 57 (-18) (sign*5) 51 0 0 24 124 0xfff4c8
-    pose_child p w (sign*32) 0 (-18) 0 0 (sign*43)
-    tip = sign*167
-    root = sign*55
-    model_tri v w 0 2 80 tip 2 (-110) root 10 (-56) 0xd54631
-    model_tri v w 0 2 80 0 6 (-25) root 10 (-56) pale
-    model_tri v w tip 2 (-110) root 10 (-56) (root*2) 8 (-108) dark
-    model_tri v w tip 2 (-110) (root*2) 8 (-108) (tip+sign*12) 45 (-138) 0xfc8150
-    model_tri v w tip 1 (-110) 0 1 80 0 (-14) (-35) 0x191b32
-    model_tri v w 0 (-14) (-35) tip 2 (-110) 0 6 (-25) 0x422038
-    model_tri v w 0 16 4 (sign*28) 86 (-106) (sign*23) 0 (-89) dark
-    model_tri v w 0 16 4 (sign*28) 86 (-106) (sign*14) 56 (-88) pale
-    pose_child p w (sign*54) 0 (-80) 0 0 0
-    length = 119+((game_sin (t*143)) >> 6)
-    for i in 0..8
-      ax = (game_cos (i*512)) >> 5
-      ay = (game_sin (i*512)) >> 5
-      bx = (game_cos (i*512+512)) >> 5
-      by = (game_sin (i*512+512)) >> 5
-      c = if i < 4 then 0xd78b61 else 0x27243b end
-      model_quad v w ax ay 69 bx by 69 (bx*3/4) (by*3/4) (-26) (ax*3/4) (ay*3/4) (-26) c
-      model_tri v w 0 0 (-26) (bx*3/4) (by*3/4) (-26) (ax*3/4) (ay*3/4) (-26) 0x17344a
-      model_tri v w 0 0 (-length) (bx/2) (by/2) (-27) (ax/2) (ay/2) (-27) 0x5ddfff
+  pixels = v.pixels
+  length = min 112 ((t-372)*2)
+  for i in 0..432
+    phase = fx_hash (i+684)
+    r = 172+((fx_hash (i+875))&1023)
+    x = (game_sin phase)*r>>10
+    y = (game_cos phase)*r>>10
+    z = 65+((phase*41-t*20)&2047)
+    if !(scene_visible v x y (z+v.z)); continue; end
+    u = v.sx
+    w = v.sy
+    scene_point v x y (z+v.z+length)
+    dx = u-v.sx
+    dy = w-v.sy
+    n = max 1 (max (abs dx) (abs dy))
+    intensity = min 220 ((length*(phase&255))>>7)
+    for j in 0..n
+      px = u-dx*j/n
+      py = w-dy*j/n
+      if px >= 0 && px < v.width && py >= 0 && py < v.height
+        k = py*v.width+px
+        pixels[k] = fx_add pixels[k] 0xffffd7ad (intensity*(n-j)/n)
+      end
     end
   end
+  return 1
+
+// Two elliptical cross-sections joined by a rib of ceramic or metal.
+// A negative gloss denotes a self-lit strip.
+fn _rib (s:Film, p:Pose, z, y, rx, ry, endZ, endY, width, height, color, gloss) effects(read,write,trap)
+  v = s.view
+  x = rx
+  h = y
+  u = width
+  w = endY
+  for i in 0..24
+    a = (i+1)*4096/24
+    sn = game_sin a
+    cs = game_cos a
+    b = rx*cs >> 10
+    c = y + (ry*sn >> 10)
+    d = width*cs >> 10
+    e = endY + (height*sn >> 10)
+    if gloss < 0
+      model_quad v p x h z b c z d e endZ u w endZ color
+    else
+      lit_quad v s.sun p x h z b c z d e endZ u w endZ color gloss
+    end
+    x = b
+    h = c
+    u = d
+    w = e
+  end
+  return 1
+
+fn _fuselage (s:Film) effects(read,write,trap)
+  p = s.ship
+  pearl = 0x9c9899
+  copper = 0xe35228
+  shell = 0x435573
+  _rib s p 233 3 1 1 170 5 18 12 shell 180
+  _rib s p 170 5 18 12 166 5 19 13 copper 130
+  _rib s p 166 5 19 13 82 6 39 23 pearl 130
+  _rib s p 82 6 39 23 79 6 40 24 shell 90
+  _rib s p 79 6 40 24 14 5 57 36 pearl 106
+  _rib s p 14 5 57 36 0 6 59 36 copper 154
+  _rib s p 0 6 59 36 (-47) 5 55 33 pearl 170
+  _rib s p (-47) 5 55 33 (-68) 2 44 29 shell 200
+  _rib s p (-68) 2 44 29 (-72) 2 45 29 copper 156
+  _rib s p (-72) 2 45 29 (-115) 1 29 19 0x25334b 155
+  _rib s p (-115) 1 29 19 (-124) 1 19 13 0x485975 215
+  _rib s p (-124) 1 19 13 (-125) 1 0 0 0x151523 42
+  // Cockpit canopy. The two seams sit proud of the glass.
+  glass = 0x154064
+  _rib s p 132 15 6 3 68 26 24 18 glass 230
+  _rib s p 68 26 25 19 64 27 25 19 shell 156
+  _rib s p 64 27 25 19 15 34 31 24 glass 245
+  _rib s p 15 34 32 25 10 34 32 25 copper 188
+  _rib s p 10 34 31 24 (-21) 34 26 20 glass 225
+  _rib s p (-21) 34 26 20 (-48) 31 17 13 shell 166
+  _rib s p (-48) 31 17 13 (-81) 21 10 6 pearl 147
+  for i in 0..6
+    h = 15-i*3
+    model_quad s.view p (-14) h (-126) 14 h (-126) 14 (h-1) (-126) (-14) (h-1) (-126) 0xff6e24
+  end
+  return 1
+
+// The leading and trailing edges sweep back at different rates. Bridge
+// beveled sections with alternating panel seams and a dark underside.
+fn _foil (s:Film, p:Pose, sign, start, endX, color) effects(read,write,trap)
+  x = sign*start
+  u = sign*endX
+  y = start*start/640
+  w = endX*endX/640
+  a = 82-start
+  b = 82-endX
+  c = -63-start/3-(max 0 (start-166))/2
+  d = -63-endX/3-(max 0 (endX-166))/2
+  l = s.sun
+  v = s.view
+  lit_quad v l p x y a u w b u (w+5) (b-11) x (y+5) (a-11) 0xf3aa6e 183
+  lit_quad v l p x (y+5) (a-11) u (w+5) (b-11) u (w+4) (d+13) x (y+4) (c+13) color 125
+  lit_quad v l p x (y+4) (c+13) u (w+4) (d+13) u w d x y c 0x5e6876 183
+  lit_quad v l p x y a u w b u (w-5) (b-15) x (y-5) (a-15) 0xa45435 145
+  lit_quad v l p x (y-5) (a-15) u (w-5) (b-15) u w d x y c 0x2a3348 80
+  return 1
+
+fn _wing (s:Film, sign) effects(read,write,trap)
+  p = s.mount
+  v = s.view
+  l = s.sun
+  pose_child s.ship p (sign*24) (-6) 4 0 0 (sign*15)
+  _foil s p sign 0 67 0xb23520
+  _foil s p sign 67 70 0x46394a
+  _foil s p sign 70 95 0xffebbe
+  _foil s p sign 95 98 0x493d50
+  _foil s p sign 98 128 0xe54621
+  _foil s p sign 128 136 0xffb254
+  _foil s p sign 136 143 0x653033
+  _foil s p sign 143 177 0xce3622
+  _foil s p sign 177 194 0x51354a
+  for j in 0..10
+    x = sign*(78+j*10)
+    y = x*x/640+6
+    z = -50-(abs x)/3
+    model_quad v p x y z (x+sign*5) (y+1) (z-2) (x+sign*5) y (z-8) x y (z-6) 0x101a37
+  end
+  fin = sign*190
+  lit_tri v l p fin 56 (-101) (fin+sign*27) 82 (-164) (fin-sign*32) 39 (-110) 0xff9b64 146
+  lit_tri v l p (fin+sign*27) 82 (-164) (fin-sign*32) 39 (-110) fin 44 (-160) 0x943429 168
+  // Canted stabilizers over each nacelle.
+  pose_child s.ship p (sign*54) 17 (-54) 0 0 (-sign*264)
+  lit_quad v l p 0 0 40 0 79 (-61) 0 87 (-94) 0 0 (-55) 0xd83119 160
+  lit_quad v l p 0 0 40 0 79 (-61) (sign*5) 66 (-68) (sign*7) 0 21 0xffbf80 146
+  lit_quad v l p (sign*7) 0 21 (sign*5) 66 (-68) 0 87 (-94) 0 0 (-55) 0xb33927 190
+  model_quad v p (sign*3) 61 (-57) (sign*3) 67 (-61) (sign*2) 73 (-89) (sign*2) 67 (-85) 0xffba71
+  return 1
+
+fn _turbine (s:Film, sign, t) effects(read,write,trap)
+  w = s.mount
+  v = s.view
+  pose_child s.ship w (sign*65) 0 (-80) 0 0 0
+  _rib s w 132 0 3 3 75 0 27 27 0x75443e 210
+  _rib s w 75 0 27 27 68 0 31 31 0xd9411d 170
+  _rib s w 68 0 31 31 22 0 33 33 0xbba58f 104
+  _rib s w 22 0 33 33 13 0 34 34 0x903020 170
+  _rib s w 13 0 34 34 3 0 34 34 0xe0ba8c 205
+  _rib s w 3 0 34 34 (-5) 0 33 33 0x23314d 130
+  _rib s w (-5) 0 33 33 (-9) 0 33 33 0x64d6ff (-1)
+  _rib s w (-9) 0 33 33 (-26) 0 32 32 0x544251 220
+  _rib s w (-26) 0 32 32 (-32) 0 28 28 0xd39a61 176
+  _rib s w (-32) 0 28 28 (-34) 0 24 24 0x162338 95
+  _rib s w (-34) 0 24 24 (-35) 0 18 18 0x429bea (-1)
+  _rib s w (-35) 0 18 18 (-36) 0 0 0 0xcdffff (-1)
+  for i in 0..16
+    a = i*256
+    x = game_cos a
+    y = game_sin a
+    u = game_cos (a+98)
+    h = game_sin (a+98)
+    model_quad v w (x*34>>10) (y*34>>10) 26 (u*34>>10) (h*34>>10) 26 (u*33>>10) (h*33>>10) 52 (x*33>>10) (y*33>>10) 52 0x493e46
+    model_quad v w (x*35>>10) (y*35>>10) 29 (u*35>>10) (h*35>>10) 29 (u*34>>10) (h*34>>10) 36 (x*34>>10) (y*34>>10) 36 0xffad6a
+  end
+  for i in 0..32
+    a = i*128
+    x = game_cos a
+    y = game_sin a
+    u = game_cos (a+74)
+    w2 = game_sin (a+74)
+    // Gaps reveal the black liner between the movable nozzle petals.
+    glow = if i&1 then 0xa59279 else 0x746052 end
+    lit_quad v s.sun w (x*35>>10) (y*35>>10) (-11) (u*35>>10) (w2*35>>10) (-11) (u*30>>10) (w2*30>>10) (-34) (x*30>>10) (y*30>>10) (-34) glow 201
+  end
+  length = 102 + (game_sin (t*213) >> 7)
+  // Taper the exhaust through several shock diamonds. The hot core is
+  // narrower than the nozzle and the last blue tip pulses with thrust.
+  _rib s w (-36) 0 14 14 (-48) 0 9 9 0xdefaff (-1)
+  _rib s w (-48) 0 9 9 (-57) 0 10 10 0xb6faff (-1)
+  _rib s w (-57) 0 10 10 (-69) 0 6 6 0x85e8ff (-1)
+  _rib s w (-69) 0 6 6 (-77) 0 7 7 0xa7efff (-1)
+  _rib s w (-77) 0 7 7 (-length) 0 1 1 0x71dcff (-1)
+  return 1
+
+fn _courier (s:Film, t) effects(read,write,trap)
+  _fuselage s
   for j in 0..2
-    _flare s p (j*108-54) 0 (-222) 72 0xffffaa36
-    _flare s p (j*108-54) 0 (-222) 24 0xffffffee
+    _wing s (j*2-1)
+    _turbine s (j*2-1) t
+  end
+  return 1
+
+fn _drive (s:Film, t) effects(read,write,trap)
+  for j in 0..2
+    x = j*130-65
+    _flare s s.ship x 0 (-184-(game_sin (t*213)>>7)) 38 0xffff8e23
+    _flare s s.ship x 0 (-142) 78 0xffff8e23
+    _flare s s.ship x 0 (-168) 31 0xffffffb6
+    _flare s s.ship ((j*2-1)*241) 81 (-153) 20 0xff4496ff
+  end
+  return 1
+
+// Tileable mineral texture. Dark cracks interrupt the fine-grained dust.
+fn _dust (map:ptr i32) effects(write)
+  for v in 0..256
+    for u in 0..256
+      ridge = (_grain u v 4)-128
+      grit = (_grain u v 2)-128
+      grain = ((fx_hash (v*256+u))>>8)-128
+      dip = max 0 (31-abs (ridge+grit/3))
+      map[v*256+u] = (ridge>>1)+(grit>>1)+(grain>>2)-dip*2
+    end
+  end
+  return 1
+
+// Compare nearby fragments in reciprocal depth. Let the sky and distant
+// bodies pass through the filter so they cannot cast a contact shadow.
+fn _occlude (z, d) effects(pure)
+  if d > z+(z>>7) && d < z+(z>>3); return 31; end
+  return 0
+
+// Reconstruct the visible surface in world space. The paint grid lives
+// in the ship's own frame so its panels bank with the wings.
+fn _finish (s:Film) effects(read,write,trap)
+  v = s.view
+  w = v.width
+  f = v.focal
+  tags = v.ids
+  p = v.pixels
+  depth = v.depth
+  m = s.ship.basis
+  eye = s.eye
+  map = s.texture
+  radius = 4*s.scale
+  rows = radius*w
+  for y in (54*s.scale)..(v.height-54*s.scale)
+    for x in radius..(w-radius)
+      i = w*y+x
+      z = depth[i]
+      if z == 0; continue; end
+      c = p[i]
+      above = depth[i-rows]
+      left = depth[i-radius]
+      light = 252 - (_occlude z above) - (_occlude z left) - ((_occlude z depth[i+rows])>>1) - ((_occlude z depth[i+radius])>>1)
+      edge = 0
+      if depth[i-s.scale] < z/2 || depth[i-w*s.scale] < z/2; edge = 37; end
+      kind = tags[i]
+      if kind == 3 || kind == 2
+        d = SCENE_INVERSE/z
+        pose_point eye ((x-v.cx)*d/f) ((v.cy-y)*d/f) d
+        if kind == 3
+          if (c&0xff0000) >= 0xf80000 && (c&0xff00) > 0xc000; continue; end
+          u = eye.px-s.ship.x
+          h = eye.py-s.ship.y
+          a = eye.pz-s.ship.z
+          lx = abs ((u*m[0]+h*m[1]+a*m[2])>>10)
+          lz = (u*m[6]+h*m[7]+a*m[8])>>10
+          ly = (u*m[3]+h*m[4]+a*m[5])>>10
+          t = lz+(lx>>2)
+          grit = map[(lx&255)+((t&255)<<8)]
+          if lx > 96
+            // Recessed trailing-edge slats and a narrow ceramic stripe.
+            t = lz+lx/3
+            if (t&31) < 2; light -= 50; end
+            if lx > 154 && lx < 160; c = fx_mix c 0xffd6ecff 188; end
+          elif lx < 28 && ly > 36 && lz > -18
+            // Reflected sky on the cockpit glass.
+            light += (lx*2)-32
+          elif ((lz+9)&31) < 2
+            light -= 43
+          end
+          light += (grit>>2) - 9 - ((lx>>2)&12)
+          if ly < 0; light -= 29; end
+        else
+          u = eye.px+(eye.pz>>1)
+          h = eye.py+(eye.pz>>2)
+          grit = map[(u&255)+((h&255)<<8)] + map[((u>>2)&255)+(((h>>2)&255)<<8)]
+          light += (grit*(min 128 (z>>8)))>>7
+        end
+      end
+      r = (((c&255)*light)>>8) + edge
+      g = ((((c>>8)&255)*light)>>8) + (edge>>1)
+      b = ((((c>>16)&255)*light)>>8) + (edge>>2)
+      p[i] = fx_rgb r g b
+    end
   end
   return 1
 
@@ -315,10 +672,10 @@ fn _expose (s:Film) effects(read,write,trap)
     cx = ax-658+a*2
     cy = ay+229-a
     cz = az-525-a
-    yaw = 568-a*2
-    pitch = -186+a/2
+    yaw = 572-a*2
+    pitch = -189+a/2
     roll = 126-a
-    lens = 437
+    lens = 546
   elif shot == 2
     a = t-360
     cx = ax*3/4
@@ -330,16 +687,25 @@ fn _expose (s:Film) effects(read,write,trap)
     lens = 366+a/5
   end
   v = s.view
-  scene_begin v cx cy cz yaw pitch roll (lens*s.scale)
+  scene_begin v cx cy cz yaw pitch roll (lens*s.scale*3/2)
   _sky s yaw pitch
+  pose_set s.eye cx cy cz yaw pitch roll
+  v.tag = 1
   _gate s t
+  v.tag = 2
   _drift s t
+  v.tag = 3
   _courier s t
+  _finish s
+  _drive s t
   _beacons s t
+  _streaks s t
   // A short dissolve to black joins the last shot to the first.
   fade = game_clamp (min (t*16) ((599-t)*8)) 0 256
   pixels = v.pixels
-  bars = 36*s.scale
+  bars = 54*s.scale
+  aa_apply s.sensor.aa pixels bars
+  bloom_apply s.sensor.bloom pixels 172 bars t
   for y in 0..v.height
     k = y*v.width
     if y < bars || y >= v.height-bars
@@ -367,16 +733,58 @@ fn web_reset () effects(read,write,state,trap)
   web_seek 0
   return 1
 
-// Choose the output size once per instance. A capture host can request
-// twice the linear resolution and write frames in any order.
+// Both cameras share the same geometry, sky, tracks and clock. Allocate
+// the larger framebuffer only when a 4K frame is actually requested.
+fn _sensor (scale) -> Sensor effects(read,write,alloc)
+  camera = alloc Sensor
+  width = WIDTH*scale
+  height = HEIGHT*scale
+  p = ptr_cast(u32, buf_alloc (width*height*4))
+  camera.view = scene_create p width height
+  camera.bloom = bloom_create width height
+  // Picking is complete when AA takes over the tag buffer.
+  camera.aa = aa_attach width height (ptr_cast(u32, camera.view.ids))
+  return camera
+
+fn _select (s:Film, scale) effects(read,write,alloc)
+  if scale == 4
+    if s.master == 0; s.master = _sensor 4; end
+    s.sensor = s.master
+    s.scale = 4
+  else
+    if s.fast == 0; s.fast = _sensor 1; end
+    s.sensor = s.fast
+    s.scale = 1
+  end
+  s.view = s.sensor.view
+  return 1
+
+fn web_resize (scale) -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get film) == 0; return ptr_cast(u32, 0); end
+  s:Film = reg_get film
+  _select s scale
+  _expose s
+  return s.view.pixels
+
+fn web_photo () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get film) == 0; return ptr_cast(u32, 0); end
+  s:Film = reg_get film
+  if s.scale == 4; return s.view.pixels; end
+  _select s 4
+  _expose s
+  _select s 1
+  return s.master.view.pixels
+
 fn web_open (scale) -> ptr u32 effects(read,write,alloc,state,trap)
   if (reg_get film) == 0
     f = alloc Film
-    f.scale = game_clamp scale 1 2
-    width = WIDTH*f.scale
-    height = HEIGHT*f.scale
-    p = ptr_cast(u32, buf_alloc (width*height*4))
-    f.view = scene_create p width height
+    f.fast = 0
+    f.master = 0
+    f.sun = light_create
+    light_set f.sun (-655) 408 414 0xc29f81 0x597cc8
+    f.eye = pose_create
+    f.texture = ptr_cast(i32, buf_alloc (256*256*4))
+    _dust f.texture
     f.ship = pose_create
     f.mount = pose_create
     f.halo = pose_create
@@ -386,15 +794,16 @@ fn web_open (scale) -> ptr u32 effects(read,write,alloc,state,trap)
     _score f
     reg_set film f
   end
-  web_reset
   s:Film = reg_get film
+  _select s scale
+  web_reset
   return s.view.pixels
 
 fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
   return web_open 1
 
-fn web_frame (pixels:ptr u32, x, y, down) effects(read,write,state,trap)
-  if (reg_get film) == 0 || pixels == 0; return 0; end
+fn web_step (x, y, down) effects(read,write,state,trap)
+  if (reg_get film) == 0; return 0; end
   s:Film = reg_get film
   if down && x >= 0
     span = s.view.width-1
@@ -402,9 +811,19 @@ fn web_frame (pixels:ptr u32, x, y, down) effects(read,write,state,trap)
   else
     playback_step s.play 1
   end
-  _expose s
   s.tick += 1
   return s.tick
+
+fn web_draw () effects(read,write,state,trap)
+  if (reg_get film) == 0; return 0; end
+  s:Film = reg_get film
+  _expose s
+  return s.tick
+
+fn web_frame (pixels:ptr u32, x, y, down) effects(read,write,state,trap)
+  if pixels == 0; return 0; end
+  web_step x y down
+  return web_draw
 
 fn web_checksum () effects(read,state)
   if (reg_get film) == 0; return 0; end
@@ -449,10 +868,28 @@ test afterlight_reversible_cuts
   web_seek 599
   web_frame p (-1) (-1) 0
   assert_eq (web_checksum) dark
-  web_frame p 320 18 1
+  web_frame p 480 18 1
   held = web_checksum
   web_seek 299
   assert_eq (web_checksum) held
   web_reset
   assert_eq (web_checksum) dark
+end
+
+test afterlight_deferred_draw
+  p = web_start
+  web_seek 214
+  web_frame p (-1) (-1) 0
+  check = web_checksum
+  web_seek 177
+  for i in 0..38
+    web_step (-1) (-1) 0
+  end
+  assert_eq (web_draw) 39
+  assert_eq (web_checksum) check
+  assert_eq (web_resize 1) p
+  assert_eq (web_width) WIDTH
+  assert_eq (web_height) HEIGHT
+  assert_eq (web_photo_width) 3840
+  assert_eq (web_photo_height) 2160
 end
