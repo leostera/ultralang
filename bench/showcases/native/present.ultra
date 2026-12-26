@@ -1,0 +1,280 @@
+use ./combat
+
+// The game and this final color pass run on one Metal queue. The drawable
+// stays at the output resolution even on a smaller or non-Retina monitor.
+// Only the independent, rarely changing controls strip uses CoreGraphics.
+struct GameDisplay
+  layer: i64
+  strip: i64
+  tx: i64
+  pipeline: i64
+  grid: MetalSize
+  group: MetalSize
+  next: i64
+  texture: i64
+  bind: i64
+  present: i64
+  cb: i64
+  completed: i64
+  host: StudioHost
+  offset_ns: i64
+  presented_time: i64
+  latest: i64
+  prior: i64
+  oldest: i64
+  observed: i64
+  first_us: i64
+  last_us: i64
+  longest_us: i64
+  width: i64
+  height: i64
+  scale: i64
+  label: i64
+end
+
+fn game_display_open (c:CombatCapture) -> GameDisplay effects(io)
+  h = c.host
+  v = c.view
+  mc = v.ctx
+  // On Intel the dispatch sizes have a different stack ABI.
+  if (native_image_target) == 1 || h.window == 0 || !h.window.layer; return 0; end
+  src = bytes_new 512
+  bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
+  bytes_push src "kernel void arenaBlit(device const uchar4* src [[buffer(0)]], texture2d<half,access::write> dst [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+  bytes_push src " if(p.x<dst.get_width() && p.y<dst.get_height()) dst.write(half4(src[p.y*dst.get_width()+p.x])*(1.h/255.h), p);\n}\n"
+  code = metal_compile_library mc src
+  bytes_free src
+  if !code; return 0; end
+  d = alloc GameDisplay
+  d.pipeline = metal_pipeline mc code "arenaBlit" 9
+  metal_release mc code
+  if !d.pipeline; return 0; end
+  ms = mc.fn_msg_send
+  rs = mc.fn_reg_sel
+  layer = ffi_call(rs, "layer")
+  d.layer = ffi_call(ms, ffi_call(mc.fn_get_class, "CAMetalLayer"), layer)
+  d.strip = ffi_call(ms, ffi_call(mc.fn_get_class, "CALayer"), layer)
+  d.tx = ffi_call(mc.fn_get_class, "CATransaction")
+  if !d.layer || !d.strip || !d.tx
+    metal_release mc d.pipeline
+    return 0
+  end
+  ffi_call(ms, d.layer, ffi_call(rs, "setDevice:"), mc.dev)
+  ffi_call(ms, d.layer, ffi_call(rs, "setPixelFormat:"), 80) // BGRA8Unorm
+  ffi_call(ms, d.layer, ffi_call(rs, "setFramebufferOnly:"), 0)
+  black = ffi_call(ms, ffi_call(mc.fn_get_class, "NSColor"), ffi_call(rs, "blackColor"))
+  ffi_call(ms, h.window.ns_window, ffi_call(rs, "setBackgroundColor:"), black)
+  d.next = ffi_call(rs, "nextDrawable")
+  d.texture = ffi_call(rs, "texture")
+  d.bind = ffi_call(rs, "setTexture:atIndex:")
+  d.host = h
+  // Convert our monotonic deadlines to QuartzCore media time once.
+  // No assumption that the host and display clocks share an epoch.
+  quartz = dl_open "/System/Library/Frameworks/QuartzCore.framework/QuartzCore"
+  now = if quartz then dl_sym quartz "CACurrentMediaTime" else 0 end
+  if now
+    out = h.platform.fout
+    ffi_call_fp(now, 0, 0, 0, 0, out)
+    d.offset_ns = (i64_from_f64 ((f64_from_bits out[0])*1000000000.0))-(clock_ns)
+    d.present = ffi_call(rs, "presentDrawable:atTime:")
+  end
+  if quartz; dl_close quartz; end
+  if !d.present
+    metal_release mc d.pipeline
+    return 0
+  end
+  d.presented_time = ffi_call(rs, "presentedTime")
+  ffi_call(ms, d.layer, ffi_call(rs, "setMaximumDrawableCount:"), 3)
+  ffi_call(ms, d.tx, ffi_call(rs, "begin"))
+  ffi_call(ms, d.tx, ffi_call(rs, "setDisableActions:"), 1)
+  add = ffi_call(rs, "addSublayer:")
+  ffi_call(ms, h.window.layer, add, d.layer)
+  ffi_call(ms, h.window.layer, add, d.strip)
+  ffi_call(ms, d.tx, ffi_call(rs, "commit"))
+  d.grid = alloc MetalSize
+  d.grid.width = (v.width+7)/8
+  d.grid.height = (v.height+7)/8
+  d.grid.depth = 1
+  d.group = alloc MetalSize
+  d.group.width = 8
+  d.group.height = 8
+  d.group.depth = 1
+  return d
+
+fn _display_frame (p:UiMacPlatform, layer, x, y, w, h) effects(io)
+  ia = p.iargs
+  fa = p.fargs
+  ia[0] = layer
+  ia[1] = ffi_call(p.fn_reg_sel, "setFrame:")
+  fa[0] = f64_bits (f64_from_i64 x)
+  fa[1] = f64_bits (f64_from_i64 y)
+  fa[2] = f64_bits (f64_from_i64 w)
+  fa[3] = f64_bits (f64_from_i64 h)
+  ui_macos_call_with_rect p p.fn_msg_send ia 2 fa
+
+fn game_display_layout (d:GameDisplay, c:CombatCapture, x, y, width, height, strip, label) effects(io)
+  h = c.host
+  v = c.view
+  p = h.platform
+  resized = d.width != h.width || d.height != h.height || d.scale != h.scale
+  bottom = max 0 (h.height-strip)
+  rows = (h.height-bottom)*h.scale
+  base = ptr_cast(u8,h.pixels)+bottom*h.scale*h.stride*4
+  ctx = ffi_call(p.fn_cg_bmp_create, base, h.stride, rows, 8, h.stride*4, p.cg_colorspace, 0x4001)
+  if !ctx; return 0; end
+  img = ffi_call(p.fn_cg_bmp_image, ctx)
+  ffi_call(p.fn_cg_ctx_release, ctx)
+  if !img; return 0; end
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+  pool = ffi_call(p.fn_pool_push)
+  ffi_call(ms, d.tx, ffi_call(rs, "begin"))
+  ffi_call(ms, d.tx, ffi_call(rs, "setDisableActions:"), 1)
+  if resized
+    flipped = ffi_call(ms, h.window.layer, ffi_call(rs, "isGeometryFlipped")) & 1
+    _display_frame p d.layer x (if flipped then y else h.height-y-height end) width height
+    _display_frame p d.strip 0 (if flipped then bottom else 0 end) h.width (h.height-bottom)
+    ia = p.iargs
+    fa = p.fargs
+    ia[0] = d.layer
+    ia[1] = ffi_call(rs, "setDrawableSize:")
+    fa[0] = f64_bits (f64_from_i64 v.width)
+    fa[1] = f64_bits (f64_from_i64 v.height)
+    ffi_call_fp(ms, ia, 2, fa, 2, 0)
+    d.width = h.width
+    d.height = h.height
+    d.scale = h.scale
+  end
+  ffi_call(ms, d.strip, p.sel_set_contents, img)
+  ffi_call(ms, d.tx, ffi_call(rs, "commit"))
+  if resized; ffi_call(ms, d.tx, ffi_call(rs, "flush")); end
+  ffi_call(p.fn_pool_pop, pool)
+  ffi_call(p.fn_cg_img_release, img)
+  d.label = label
+  return 1
+
+// In a timed run, read each timestamp just before its slot is needed.
+// Zero means dropped or still pending, never count that as presented.
+fn _display_stamp (d:GameDisplay, mc:MetalCtx, drawable) effects(io)
+  p = d.host.platform
+  ia = p.iargs
+  ia[0] = drawable
+  ia[1] = d.presented_time
+  ffi_call_fp(mc.fn_msg_send, ia, 2, 0, 0, p.fout)
+  return i64_from_f64 ((f64_from_bits p.fout[0])*1000000.0)
+
+fn _display_retire (d:GameDisplay, mc:MetalCtx, drawable) effects(io)
+  if !drawable; return 0; end
+  stamp = _display_stamp d mc drawable
+  if stamp > 0
+    if !d.observed
+      d.first_us = stamp
+    else
+      d.longest_us = max d.longest_us (stamp-d.last_us)
+    end
+    d.last_us = stamp
+    d.observed += 1
+  end
+  metal_release mc drawable
+  return 1
+
+// Drain the last presentation only after the next game draw, so it can
+// overlap CPU simulation. A committed command need not have succeeded.
+fn _display_drain (d:GameDisplay, mc:MetalCtx) effects(io)
+  if !d.cb; return 1; end
+  ffi_call(mc.fn_msg_send, d.cb, mc.sel_wait)
+  status = ffi_call(mc.fn_msg_send, d.cb, mc.sel_status)
+  metal_release mc d.cb
+  d.cb = 0
+  if status != 4
+    println "Metal presentation failed"
+    return 0
+  end
+  d.completed += 1
+  return 1
+
+fn game_display_draw (d:GameDisplay, v:StudioViewport, deadline_ns) effects(io)
+  mc = v.ctx
+  if !(_display_drain d mc); return 0; end
+  _display_retire d mc d.oldest
+  d.oldest = 0
+  ms = mc.fn_msg_send
+  pool = ffi_call(mc.fn_pool_push)
+  drawable = ffi_call(ms, d.layer, d.next)
+  tex = ffi_call(ms, drawable, d.texture)
+  if !tex || ffi_call(ms, tex, ffi_call(mc.fn_reg_sel, "width")) != v.width || ffi_call(ms, tex, ffi_call(mc.fn_reg_sel, "height")) != v.height
+    ffi_call(mc.fn_pool_pop, pool)
+    println "Metal drawable unavailable or wrong size"
+    return 0
+  end
+  cb = ffi_call(ms, mc.queue, mc.sel_cmd_buf)
+  if !deadline_ns
+    // The first drawable initializes the compositor before gameplay.
+    // Clear in GPU memory so unrendered source pixels are never shown.
+    blit = ffi_call(ms, cb, ffi_call(mc.fn_reg_sel, "blitCommandEncoder"))
+    if !blit
+      ffi_call(mc.fn_pool_pop, pool)
+      return 0
+    end
+    fill = ffi_call(mc.fn_reg_sel, "fillBuffer:range:value:")
+    ffi_call(ms, blit, fill, v.buffers[1], 0, v.width*v.height*4, 0)
+    ffi_call(ms, blit, mc.sel_end_enc)
+    deadline_ns = clock_ns
+  end
+  enc = ffi_call(ms, cb, mc.sel_comp_enc)
+  if !enc
+    ffi_call(mc.fn_pool_pop, pool)
+    return 0
+  end
+  ffi_call(ms, enc, mc.sel_set_pso, d.pipeline)
+  ffi_call(ms, enc, mc.sel_set_buf, v.buffers[1], 0, 0)
+  ffi_call(ms, enc, d.bind, tex, 0)
+  ffi_call(ms, enc, mc.sel_dispatch, d.grid, d.group)
+  ffi_call(ms, enc, mc.sel_end_enc)
+  ia = d.host.platform.iargs
+  fa = d.host.platform.fargs
+  ia[0] = cb
+  ia[1] = d.present
+  ia[2] = drawable
+  fa[0] = f64_bits ((f64_from_i64 (deadline_ns+d.offset_ns))/1000000000.0)
+  ffi_call_fp(ms, ia, 3, fa, 1, 0)
+  ffi_call(ms, cb, mc.sel_retain)
+  ffi_call(ms, cb, mc.sel_commit)
+  d.cb = cb
+  if d.presented_time
+    d.oldest = d.prior
+    d.prior = d.latest
+    d.latest = ffi_call(ms, drawable, mc.sel_retain)
+  end
+  ffi_call(mc.fn_pool_pop, pool)
+  return 1
+
+fn _display_wait (d:GameDisplay, mc:MetalCtx, timeout_ms) effects(io)
+  stop = (studio_now)+timeout_ms
+  while (studio_now) < stop && !(_display_stamp d mc d.latest)
+    studio_poll d.host 2
+  end
+
+fn game_display_start (d:GameDisplay, c:CombatCapture) effects(io)
+  mc = c.view.ctx
+  if !(game_display_draw d c.view 0) || !(_display_drain d mc); return 0; end
+  _display_wait d mc 120
+  metal_release mc d.latest
+  d.latest = 0
+  d.completed = 0
+  if !c.limit_ms; d.presented_time = 0; end
+  return 1
+
+fn game_display_close (d:GameDisplay, mc:MetalCtx) effects(io)
+  ok = _display_drain d mc
+  // Let the display server consume outstanding timed frames before
+  // detaching the layer. A hidden or skipped frame must not block exit.
+  if ok && d.latest; _display_wait d mc 50; end
+  _display_retire d mc d.oldest
+  _display_retire d mc d.prior
+  _display_retire d mc d.latest
+  remove = ffi_call(mc.fn_reg_sel, "removeFromSuperlayer")
+  ffi_call(mc.fn_msg_send, d.layer, remove)
+  ffi_call(mc.fn_msg_send, d.strip, remove)
+  metal_release mc d.pipeline
+  return ok

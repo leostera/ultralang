@@ -13,6 +13,13 @@ struct CombatCapture
   output: str
   count: i64
   live: i64
+  replay: i64
+  profile: i64
+  valid: i64
+  prior_tick: i64
+  warm: i64
+  begin: i64
+  draw: i64
   limit_ms: i64
 end
 
@@ -25,35 +32,49 @@ fn combat_close (c:CombatCapture, ok) effects(io,trap)
   if c.host != 0; studio_close c.host; end
   return !ok
 
-// Only parameters and color are bound. The queue rotates color in slot 1
-// after each frame. No scene picking or intermediate HDR buffers are used.
-fn _combat_target (v:StudioViewport, source:bytes, w, h, taps) effects(io)
-  if !(metal_pixel_kernel source "combat" "combat_sample" taps); return 0; end
+// Slot 1 is always the full display buffer. The movie writer can
+// rotate it independently of the scene (2) and history pair (3, 4).
+fn _combat_target (v:StudioViewport, source:bytes, w, h, raster, taps) effects(io)
+  if w < 1 || h < 1 || raster < 1 || raster > w || source == 0; return 0; end
+  if w != raster && (raster%16 || w*9 != h*16 || taps != 1); return 0; end
+  if !(metal_reconstruction source); return 0; end
+  if !(metal_shade_kernel source "combat" "combat_sample" "combat_motion" taps); return 0; end
   ctx = metal_open
   if ctx == 0; return 0; end
   v.ctx = ctx
-  v.buffers = vec_new 2
+  v.buffers = vec_new 5
   v.scalars = vec_new 1
   code = metal_compile_library ctx source
   if code
     v.pipeline = metal_pipeline ctx code "combat" 6
+    v.resolve = metal_pipeline ctx code "exposure" 8
     metal_release ctx code
   end
-  if !v.pipeline; println (metal_last_error ctx); return 0; end
-  params = metal_buffer_new ctx (COMBAT_WORDS*4)
-  if !params; return 0; end
-  vec_push v.buffers params
-  color = metal_buffer_new ctx (w*h*4)
-  if !color; return 0; end
-  vec_push v.buffers color
-  v.params = ptr_cast(i32,metal_buffer_ptr ctx params)
-  v.pixels = ptr_cast(u32,metal_buffer_ptr ctx color)
+  if !v.pipeline || !v.resolve; println (metal_last_error ctx); return 0; end
+  rows = if w == raster then h else raster*9/16 end
+  for i in 0..5
+    size = match i
+      0 => COMBAT_WORDS*8
+      1 => w*h*4
+      2 => raster*rows*8
+      _ => if raster == w then 4 else w*h*4 end
+    end
+    buffer = metal_buffer_new ctx size
+    if !buffer; return 0; end
+    vec_push v.buffers buffer
+  end
+  v.params = ptr_cast(i32,metal_buffer_ptr ctx v.buffers[0])
+  v.pixels = ptr_cast(u32,metal_buffer_ptr ctx v.buffers[1])
   if v.params == 0 || v.pixels == 0; return 0; end
   v.width = w
   v.height = h
   v.capacity = w*h
-  v.params[0] = w
-  v.params[1] = h
+  v.params[0] = raster
+  v.params[1] = rows
+  v.params[504] = w
+  v.params[505] = h
+  v.params[508] = 1
+  v.params[509] = w >= 1280
   return 1
 
 fn _combat_number (index) effects(io,trap)
@@ -64,19 +85,48 @@ fn _combat_number (index) effects(io,trap)
   end
   return parse_i64 (arg_ptr index) digits.len
 
-fn combat_open (source:bytes) -> CombatCapture effects(io,trap)
+fn combat_usage () effects(io)
+  println "Play: [--4k] --play, --play-ms N or --replay-ms N"
+  println "Capture: [--realtime | --4k] --frame 0..299 NEW.png or --movie NEW.mov"
+  println "Native captures accept --samples 1, 4, 8 or 16 before the output option."
+  println "Measure: --profile WIDTH (640..3840, divisible by 16)"
+  return 1
+
+fn combat_profile_tick (c:CombatCapture, tick) effects(io)
+  if !c.profile || c.warm || tick != 24; return tick; end
+  c.warm = 1
+  println "frame,simulationNs,drawAndWaitNs,pixelSum"
+  return 0
+
+fn combat_open (source:bytes, raster) -> CombatCapture effects(io,trap)
   c = alloc CombatCapture
-  if !arg_count || (arg 0) == "--play" || (arg 0) == "--play-ms"
-    if arg_count && (arg 0) == "--play-ms"
-      if arg_count != 2; return 0; end
-      c.limit_ms = _combat_number 1
+  if arg_count == 2 && (arg 0) == "--profile"
+    size = _combat_number 1
+    if size < 640 || size > 3840 || size%16; return 0; end
+    c.profile = 1
+    c.count = COMBAT_TICKS
+    c.view = alloc StudioViewport
+    if !(_combat_target c.view source 3840 2160 size 1)
+      combat_close c 0
+      return 0
+    end
+    return c
+  end
+  first = 0
+  if arg_count > 1 && (arg 0) == "--4k"; first = 1; end
+  if !arg_count || (arg first) == "--play" || (arg first) == "--play-ms" || (arg first) == "--replay-ms"
+    if first; raster = 3840; end
+    if arg_count && (arg first) != "--play"
+      if arg_count != first+2; return 0; end
+      c.limit_ms = _combat_number (first+1)
       if c.limit_ms < 1; return 0; end
-    elif arg_count > 1
+      c.replay = (arg first) == "--replay-ms"
+    elif arg_count > first+1
       return 0
     end
     c.live = 1
     c.view = alloc StudioViewport
-    if !(_combat_target c.view source 1280 720 1)
+    if !(_combat_target c.view source 3840 2160 raster 1)
       combat_close c 0
       return 0
     end
@@ -87,12 +137,16 @@ fn combat_open (source:bytes) -> CombatCapture effects(io,trap)
   if arg_count < 2; return 0; end
   w = 1280
   taps = 0
+  realtime = 0
   i = 0
   while i < arg_count
     flag:str = arg i
     if flag == "--4k" && w == 1280
       w = 3840
-    elif flag == "--samples" && !taps && i+1 < arg_count
+    elif flag == "--realtime" && w == 1280 && !taps
+      w = 3840
+      realtime = 1
+    elif flag == "--samples" && !realtime && !taps && i+1 < arg_count
       i += 1
       taps = _combat_number i
       if !(metal_tap_count taps); return 0; end
@@ -117,7 +171,8 @@ fn combat_open (source:bytes) -> CombatCapture effects(io,trap)
   c.host = studio_host 64 64 1
   if c.host == 0; return 0; end
   c.view = alloc StudioViewport
-  if !(_combat_target c.view source w (w*9/16) taps)
+  if !realtime; raster = w; end
+  if !(_combat_target c.view source w (w*9/16) raster taps)
     combat_close c 0
     return 0
   end
@@ -131,17 +186,64 @@ fn combat_open (source:bytes) -> CombatCapture effects(io,trap)
   end
   return c
 
+// The renderer can consume history only after an adjacent tick. This
+// also handles a restart, dropped frames and a repeated scripted loop.
+fn combat_history (valid, previous, tick) effects(pure)
+  return valid && tick > 0 && previous == tick-1
+
+fn _combat_remember (c:CombatCapture, tick) effects(write)
+  p = c.view.params
+  for i in 0..COMBAT_WORDS
+    p[COMBAT_WORDS+i] = p[i]
+  end
+  c.valid = 1
+  c.prior_tick = tick
+
 fn combat_draw (c:CombatCapture, tick) effects(io,state,trap)
-  if c.queue == 0 && tick+1 < c.count; return 1; end
-  if c.queue != 0 && !(movie_queue_begin c.queue); return 0; end
   v = c.view
-  if metal_launch_2d v.ctx v.pipeline ((v.width+7)/8) ((v.height+7)/8) 8 8 v.buffers v.scalars
+  p = v.params
+  if !c.profile && c.queue == 0 && tick+1 < c.count && p[0] == v.width
+    if tick+2 == c.count; _combat_remember c tick; end
+    return 1
+  end
+  if c.queue != 0 && !(movie_queue_begin c.queue); return 0; end
+  p[506] = combat_history c.valid c.prior_tick tick
+  failed = metal_launch_2d v.ctx v.pipeline ((p[0]+7)/8) ((p[1]+7)/8) 8 8 v.buffers v.scalars
+  if !failed
+    failed = metal_launch_2d v.ctx v.resolve ((v.width+15)/16) ((v.height+7)/8) 16 8 v.buffers v.scalars
+  end
+  if failed
     println (metal_last_error v.ctx)
     return 0
   end
+  old = v.buffers[3]
+  v.buffers[3] = v.buffers[4]
+  v.buffers[4] = old
+  _combat_remember c tick
+  if c.profile
+    done = clock_ns
+    if c.warm
+      simulation = c.draw-c.begin
+      draw = done-c.draw
+      key = 0
+      for i in 1..12
+        key += v.pixels[v.capacity*i/12]
+      end
+      println "{tick},{simulation},{draw},{key}"
+    end
+    return 1
+  end
   if c.queue != 0; return movie_queue_submit c.queue; end
   if c.live; return 1; end
+  if tick+1 < c.count; return 1; end
   return studio_bitmap c.host c.output v.pixels v.width v.height
+
+test combat_discontinuity
+  assert !(combat_history 0 0 1)
+  assert !(combat_history 1 299 0)
+  assert !(combat_history 1 3 5)
+  assert combat_history 1 3 4
+end
 
 test combat_resolves_light_before_quantization
   if metal_available
@@ -151,10 +253,11 @@ test combat_resolves_light_before_quantization
       bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
       bytes_push src "inline float3 combat_sample(constant int* p,uint2 xy,float2 offset) {\n"
       bytes_push src "    return float3(offset.x>0.f ? 1.f:0.f,offset.y>0.f ? 1.f:0.f,.5f);\n}\n"
+      bytes_push src "inline float2 combat_motion(constant int* p,constant int* old,float2 uv){return 0.f;}\n"
       c = alloc CombatCapture
       c.view = alloc StudioViewport
       c.live = 1
-      assert _combat_target c.view src 13 7 taps
+      assert _combat_target c.view src 13 7 13 taps
       assert combat_draw c 0
       // Half black and half white should resolve to sRGB 188, not 128.
       for j in 0..91
@@ -167,5 +270,57 @@ test combat_resolves_light_before_quantization
       end
       assert_eq (combat_close c 1) 0
     end
+  end
+end
+
+test combat_exposure_is_directional_and_resets
+  if metal_available
+    src = bytes_new 512
+    bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
+    bytes_push src "inline float3 combat_sample(constant int* p,uint2 xy,float2 j){return float3(xy.x>=64 ? 1.f:0.f,0.f,0.f);}\n"
+    bytes_push src "inline float2 combat_motion(constant int* p,constant int* old,float2 uv){return float2(.15f,0.f);}\n"
+    c = alloc CombatCapture
+    v = alloc StudioViewport
+    c.view = v
+    c.live = 1
+    assert _combat_target v src 128 9 128 1
+    assert combat_draw c 0
+    assert_eq (v.pixels[63]&255) 0
+    v.params[2] = 1
+    assert combat_draw c 1
+    assert (v.pixels[63]&255) > 0
+    assert (v.pixels[64]&255) < 255
+    assert_eq (v.pixels[46]&255) 0
+    assert_eq (v.pixels[92]&255) 255
+    v.params[2] = 3
+    assert combat_draw c 3
+    assert_eq (v.pixels[63]&255) 0
+    assert_eq (combat_close c 1) 0
+  end
+end
+
+test combat_reconstruction_rejects_stale_pixels
+  if metal_available
+    src = bytes_new 512
+    bytes_push src "#include <metal_stdlib>\nusing namespace metal;\n"
+    bytes_push src "inline float3 combat_sample(constant int* p,uint2 xy,float2 j){return float3(p[2]==0 ? 1.f:0.f,.5f,0.f);}\n"
+    bytes_push src "inline float2 combat_motion(constant int* p,constant int* old,float2 uv){return 0.f;}\n"
+    c = alloc CombatCapture
+    v = alloc StudioViewport
+    c.view = v
+    c.live = 1
+    assert _combat_target v src 48 27 16 1
+    for i in 0..12
+      t = i%10
+      v.params[2] = t
+      assert combat_draw c t
+      for j in 0..1296
+        pixel = v.pixels[j]
+        expected = if !t then 255 else 0 end
+        assert_eq (pixel&255) expected
+        assert_eq (pixel>>24) 255
+      end
+    end
+    assert_eq (combat_close c 1) 0
   end
 end

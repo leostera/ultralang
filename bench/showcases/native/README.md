@@ -1,6 +1,6 @@
 # Native games and six-shot reel
 
-On an Apple silicon Mac with Metal, play two short encounters or render their scripted inputs. Both use a fixed 60 Hz Ultra simulation. Ultra constructs the Metal shader source and the Mac GPU draws each frame. The live viewport is 1280 × 720. Frame rate settings describe simulation and export timing.
+On an Apple silicon Mac with Metal, play two short encounters or render their scripted inputs. Both use a fixed 60 Hz Ultra simulation. Ultra constructs the Metal shader source and the Mac GPU draws each frame. The default game window targets a **3840 × 2160 Metal drawable at 60 Hz**. The window can be resized independently. The compositor fits the picture to the available display. The real-time path reconstructs the output from a smaller scene buffer and recent frames. Use `--4k --play` for full-resolution shading at greater GPU cost.
 
 | Encounter | Goal and scope | Controls |
 | --- | --- | --- |
@@ -41,6 +41,21 @@ For finer edges, add `--samples N` before the output option. Choose 1, 4, 8 or 1
 "$RUN_NATIVE" "$bin/shooter" --frame 45 "$project/Foundry.png"
 "$RUN_NATIVE" "$bin/dungeon" --4k --samples 16 --frame 157 "$project/Nova.png"
 ```
+
+## Measure live 4K and record the same path
+
+The default scene dimensions are 1664 × 936 for Vesper and 1536 × 864 for Ashfall. Both paths render procedural particles, estimate motion from the current and previous simulation states, and apply directional shutter blur. The [reconstruction pass](../../../pkg/UltraEngine/render/metal/reconstruction.ultra) reprojects sharp history and discards it on restarts and missed simulation steps. Capture with `--realtime` to reproduce the default settings, including the temporal warm-up. The movie writer never skips a tick. For an independent full-resolution export, use `--4k` and optionally `--samples`.
+
+```sh
+"$RUN_NATIVE" "$bin/shooter" --play-ms 5000
+"$RUN_NATIVE" "$bin/dungeon" --replay-ms 10000
+"$RUN_NATIVE" "$bin/shooter" --profile 1664 > "$project/shooter.csv"
+"$RUN_NATIVE" "$bin/dungeon" --profile 1536 > "$project/dungeon.csv"
+"$RUN_NATIVE" "$bin/shooter" --realtime --movie "$project/Foundry.mov"
+"$RUN_NATIVE" "$bin/dungeon" --realtime --movie "$project/Chapel.mov"
+```
+
+Use `--play-ms` with live input or `--replay-ms` for a paced, looping encounter. The timed runs include window presentation. The render-only `--profile WIDTH` takes a 16:9 shading width from 640 to 3840 in steps of 16, with a fixed 4K output. It runs 24 warm-up frames, restarts and records 300 ticks with CPU time, synchronous GPU dispatch time and a pixel sum. Profile at 3840 to measure full shading. A file with 60 frames per second only describes the playback clock.
 
 ## Render the six masters and assemble the reel
 
