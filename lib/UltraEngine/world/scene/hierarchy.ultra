@@ -1,0 +1,299 @@
+use UltraEngine/world/space/pose
+
+// A handle is scoped to one World. Its low bits index a slot. Its high
+// bits count reuses. The whole handle fits a signed 32-bit picking tag.
+// Slot zero holds the root list and is never a valid entity.
+const WORLD_MAX_ID = 2147483647
+const WORLD_NO_MESH = -1
+
+struct WorldNode
+  id: i64
+  active: i64
+  parent: i64
+  first: i64
+  last: i64
+  prev: i64
+  next: i64
+  mesh: i64
+  x: i64
+  y: i64
+  z: i64
+  yaw: i64
+  pitch: i64
+  roll: i64
+  pose: Pose
+  dirty: i64
+  changed: i64
+end
+
+struct World
+  capacity: i64
+  count: i64
+  mask: i64
+  free: i64
+  slots: vec
+  order: ptr i32
+  reorder: i64
+  dirty: i64
+end
+
+// Reserve all nodes, poses and traversal space up front. Free nodes
+// reuse the sibling link as a stack of available slots.
+fn world_create (capacity) -> World effects(read,write,alloc)
+  w = alloc World
+  n = game_clamp capacity 0 65535
+  stride = 1
+  while stride <= n
+    stride *= 2
+  end
+  w.capacity = n
+  w.mask = stride-1
+  w.count = 0
+  w.free = if n then 1 else 0 end
+  w.order = ptr_cast(i32, buf_alloc ((n+1)*4))
+  w.slots = vec_new (n+1)
+  w.reorder = 0
+  w.dirty = 0
+  for i in 0..(n+1)
+    node = alloc WorldNode
+    node.id = i
+    node.active = 0
+    node.first = 0
+    node.last = 0
+    node.next = if i > 0 && i < n then i+1 else 0 end
+    node.changed = 0
+    node.pose = pose_create
+    vec_push w.slots node
+  end
+  return w
+
+fn _world_slot (w:World, index) -> WorldNode effects(read)
+  node:WorldNode = vec_get w.slots index
+  return node
+
+fn world_valid (w:World, id) effects(read)
+  if id <= 0 || id > WORLD_MAX_ID; return 0; end
+  index = id & w.mask
+  if !index || index > w.capacity; return 0; end
+  node = _world_slot w index
+  return node.active && node.id == id
+
+fn world_parent (w:World, id) effects(read)
+  if !(world_valid w id); return 0; end
+  node = _world_slot w (id & w.mask)
+  parent = _world_slot w node.parent
+  return parent.id
+
+// Pass zero to start at the first root. Only public handles escape.
+fn world_first (w:World, parent) effects(read)
+  if parent != 0 && !(world_valid w parent); return 0; end
+  owner = _world_slot w (parent & w.mask)
+  first = _world_slot w owner.first
+  return first.id
+
+fn world_next (w:World, id) effects(read)
+  if !(world_valid w id); return 0; end
+  node = _world_slot w (id & w.mask)
+  sibling = _world_slot w node.next
+  return sibling.id
+
+fn world_mesh (w:World, id) effects(read)
+  if !(world_valid w id); return WORLD_NO_MESH; end
+  node = _world_slot w (id & w.mask)
+  return node.mesh
+
+fn world_set_mesh (w:World, id, key) effects(read,write)
+  if key < WORLD_NO_MESH || !(world_valid w id); return 0; end
+  node = _world_slot w (id & w.mask)
+  node.mesh = key
+  return 1
+
+// Append so siblings visit in insertion order even when slots are recycled.
+fn _world_link (w:World, node:WorldNode, parent) effects(read,write)
+  owner = _world_slot w parent
+  index = node.id & w.mask
+  node.prev = owner.last
+  node.next = 0
+  node.parent = parent
+  if owner.last
+    tail = _world_slot w owner.last
+    tail.next = index
+  else
+    owner.first = index
+  end
+  owner.last = index
+  node.dirty = 1
+  w.dirty = 1
+  w.reorder = 1
+  return 1
+
+fn _world_unlink (w:World, node:WorldNode) effects(read,write)
+  owner = _world_slot w node.parent
+  if node.prev
+    before = _world_slot w node.prev
+    before.next = node.next
+  else
+    owner.first = node.next
+  end
+  if node.next
+    after = _world_slot w node.next
+    after.prev = node.prev
+  else
+    owner.last = node.prev
+  end
+  node.parent = 0
+  node.prev = 0
+  node.next = 0
+  w.reorder = 1
+  return 1
+
+fn world_spawn (w:World, parent) effects(read,write)
+  if !w.free || (parent != 0 && !(world_valid w parent)); return 0; end
+  node = _world_slot w w.free
+  w.free = node.next
+  node.active = 1
+  node.first = 0
+  node.last = 0
+  node.mesh = WORLD_NO_MESH
+  node.x = 0
+  node.y = 0
+  node.z = 0
+  node.yaw = 0
+  node.pitch = 0
+  node.roll = 0
+  _world_link w node (parent & w.mask)
+  w.count += 1
+  return node.id
+
+// Reparenting preserves local coordinates. Validate the entire proposed
+// ancestry before editing links so a rejected cycle leaves order intact.
+fn world_attach (w:World, id, parent) effects(read,write)
+  if !(world_valid w id); return 0; end
+  if parent != 0 && !(world_valid w parent); return 0; end
+  index = id & w.mask
+  node = _world_slot w index
+  target = parent & w.mask
+  if node.parent == target; return 1; end
+  ancestor = target
+  while ancestor
+    if ancestor == index; return 0; end
+    owner = _world_slot w ancestor
+    ancestor = owner.parent
+  end
+  _world_unlink w node
+  return _world_link w node target
+
+fn world_detach (w:World, id) effects(read,write)
+  return world_attach w id 0
+
+// Remove a subtree in postorder. Clear each first-child link before
+// descending, so ascending from the last sibling releases its parent.
+// A slot whose next generation would overflow is permanently retired.
+fn world_despawn (w:World, id) effects(read,write)
+  if !(world_valid w id); return 0; end
+  index = id & w.mask
+  root = _world_slot w index
+  _world_unlink w root
+  while index
+    node = _world_slot w index
+    if node.first
+      index = node.first
+      node.first = 0
+      continue
+    end
+    resume = if node.next then node.next else node.parent end
+    node.active = 0
+    node.id += w.mask+1
+    if node.id <= WORLD_MAX_ID
+      node.next = w.free
+      w.free = index
+    end
+    w.count -= 1
+    index = resume
+  end
+  return 1
+
+// Build the dense preorder only after structural edits. Walk parent
+// links on ascent so even a chain spanning the whole pool needs no stack.
+fn _world_order (w:World) effects(read,write)
+  if !w.reorder; return 0; end
+  root = _world_slot w 0
+  index = root.first
+  n = 0
+  while index
+    node = _world_slot w index
+    w.order[n] = index
+    n += 1
+    if node.first
+      index = node.first
+      continue
+    end
+    while !node.next && node.parent
+      node = _world_slot w node.parent
+    end
+    index = node.next
+  end
+  w.reorder = 0
+  return n
+
+fn world_at (w:World, position) effects(read,write)
+  if position < 0 || position >= w.count; return 0; end
+  _world_order w
+  node = _world_slot w w.order[position]
+  return node.id
+
+// Translation is in parent units. One full turn is 4096 angle units.
+// An unchanged sample costs no work on the next update.
+fn world_set (w:World, id, x, y, z, yaw, pitch, roll) effects(read,write)
+  if !(world_valid w id); return 0; end
+  node = _world_slot w (id & w.mask)
+  if node.x == x && node.y == y && node.z == z
+    if node.yaw == yaw && node.pitch == pitch && node.roll == roll; return 1; end
+  end
+  node.x = x
+  node.y = y
+  node.z = z
+  node.yaw = yaw
+  node.pitch = pitch
+  node.roll = roll
+  node.dirty = 1
+  w.dirty = 1
+  return 1
+
+// Visit parents first. A single bit passes change information to every
+// child in this walk, even when the child has an older slot than its
+// parent. Return the number of recomputed poses, zero on a clean frame.
+fn world_update (w:World) effects(read,write)
+  _world_order w
+  if !w.dirty; return 0; end
+  changed = 0
+  for i in 0..w.count
+    node = _world_slot w w.order[i]
+    owner = _world_slot w node.parent
+    node.changed = node.dirty || owner.changed
+    if !node.changed; continue; end
+    if node.parent
+      pose_child owner.pose node.pose node.x node.y node.z node.yaw node.pitch node.roll
+    else
+      pose_set node.pose node.x node.y node.z node.yaw node.pitch node.roll
+    end
+    node.dirty = 0
+    changed += 1
+  end
+  w.dirty = 0
+  return changed
+
+// Borrow a cached pose after world_update. Retain only the entity handle
+// across a despawn. Invalid handles return zero.
+fn world_pose (w:World, id) -> Pose effects(read)
+  if !(world_valid w id); return 0; end
+  node = _world_slot w (id & w.mask)
+  return node.pose
+
+// Move an entity in its parent's coordinate system without replacing
+// the local rotation. A physics binding can pass world-space positions
+// directly for root entities.
+fn world_set_position (w:World, id, x, y, z) effects(read,write)
+  if !(world_valid w id); return 0; end
+  node = _world_slot w (id & w.mask)
+  return world_set w id x y z node.yaw node.pitch node.roll

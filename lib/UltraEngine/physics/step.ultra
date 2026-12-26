@@ -1,0 +1,355 @@
+use UltraEngine/physics/queries
+
+fn _physics_round (x:f64) effects(pure)
+  if x < 0.0; return i64_from_f64 (x-0.5); end
+  return i64_from_f64 (x+0.5)
+
+fn _physics_clamp (x:f64, lo, hi) -> f64 effects(pure)
+  if x < (f64_from_i64 lo); return f64_from_i64 lo; end
+  if x > (f64_from_i64 hi); return f64_from_i64 hi; end
+  return x
+
+// A vertical impulse into a supported stack cannot accelerate the
+// support. Follow aligned, stationary centers toward the relevant wall.
+// Each link moves strictly along Y, independently of insertion order.
+fn _physics_backed (p:Physics3D, i, direction:f64) effects(read)
+  while p.dy[i] == 0.0
+    if !p.mass[i]; return 1; end
+    if direction < 0.0
+      if p.py[i] <= (f64_from_i64 (p.min_y+p.radius[i]))+0.0000001; return 1; end
+    elif p.py[i] >= (f64_from_i64 (p.max_y-p.radius[i]))-0.0000001
+      return 1
+    end
+    support = -1
+    for j in 0..p.count
+      if p.px[j] != p.px[i] || p.pz[j] != p.pz[i]; continue; end
+      dy = direction*(p.py[j]-p.py[i])
+      if dy > 0.0 && dy <= (f64_from_i64 (p.radius[i]+p.radius[j]))+0.0000001
+        support = j
+        break
+      end
+    end
+    if support == -1; return 0; end
+    i = support
+  end
+  return 0
+
+fn _physics_rebound (v:f64, bounce:f64, g:f64) -> f64 effects(pure)
+  // A rebound weaker than one gravity tick cannot leave its support.
+  if bounce < 1.0 && v*(v+g) <= 0.0; return 0.0; end
+  return v
+
+// Separate penetrations by inverse mass. At impact, change only the
+// closing normal velocity. Tangential motion passes through unchanged.
+fn _physics_pair (p:Physics3D, a, b, bounce:f64, impact) effects(read,write)
+  x = p.px[a]-p.px[b]
+  y = p.py[a]-p.py[b]
+  z = p.pz[a]-p.pz[b]
+  r = f64_from_i64 (p.radius[a]+p.radius[b])
+  square = x*x+y*y+z*z
+  if !impact && square >= r*r; return 0; end
+  distance = sqrt square
+  if distance == 0.0
+    // Coincident centers have no geometric normal. IDs fix the direction.
+    x = 1.0
+    y = 0.0
+    z = 0.0
+  else
+    x = x/distance
+    y = y/distance
+    z = z/distance
+  end
+  share = 0.0
+  if p.mass[a] && p.mass[b]
+    share = (f64_from_i64 p.mass[b]) / (f64_from_i64 (p.mass[a]+p.mass[b]))
+  elif p.mass[a]
+    share = 1.0
+  end
+  if r > distance
+    move_a = (r-distance)*share
+    move_b = (r-distance)*(1.0-share)
+    p.px[a] += x*move_a
+    p.py[a] += y*move_a
+    p.pz[a] += z*move_a
+    p.px[b] -= x*move_b
+    p.py[b] -= y*move_b
+    p.pz[b] -= z*move_b
+  end
+  if !impact; return 1; end
+  closing = (p.dx[b]-p.dx[a])*x + (p.dy[b]-p.dy[a])*y + (p.dz[b]-p.dz[a])*z
+  if closing > 0.0
+    vertical = x == 0.0 && z == 0.0
+    if vertical
+      if _physics_backed p a y; share = 0.0; end
+      if _physics_backed p b (-y); share = 1.0; end
+    end
+    push_a = (1.0+bounce)*closing*share
+    push_b = (1.0+bounce)*closing*(1.0-share)
+    p.dx[a] += x*push_a
+    p.dy[a] += y*push_a
+    p.dz[a] += z*push_a
+    p.dx[b] -= x*push_b
+    p.dy[b] -= y*push_b
+    p.dz[b] -= z*push_b
+    if vertical
+      g = f64_from_i64 p.gravity
+      if share == 0.0; p.dy[b] = _physics_rebound p.dy[b] bounce g; end
+      if share == 1.0; p.dy[a] = _physics_rebound p.dy[a] bounce g; end
+    end
+  end
+  return 1
+
+// Handle initial overlap and last tick's integer rounding before the sweep.
+// Two ordered passes give walls final priority in tightly packed clusters.
+fn _physics_project (p:Physics3D) effects(read,write)
+  for pass in 0..2
+    for a in 0..p.count
+      for b in (a+1)..p.count
+        if p.mass[a] || p.mass[b]; _physics_pair p a b 0.0 0; end
+      end
+    end
+    for i in 0..p.count
+      if !p.mass[i]; continue; end
+      r = p.radius[i]
+      p.px[i] = _physics_clamp p.px[i] (p.min_x+r) (p.max_x-r)
+      p.py[i] = _physics_clamp p.py[i] (p.min_y+r) (p.max_y-r)
+      p.pz[i] = _physics_clamp p.pz[i] (p.min_z+r) (p.max_z-r)
+    end
+  end
+
+fn _physics_wall (x:f64, v:f64, lo, hi) -> f64 effects(pure)
+  if v > 0.0000001; return ((f64_from_i64 hi)-x)/v; end
+  if v < -0.0000001; return ((f64_from_i64 lo)-x)/v; end
+  return 2.0
+
+fn _physics_advance (p:Physics3D, t:f64) effects(read,write)
+  for i in 0..p.count
+    p.px[i] += p.dx[i]*t
+    p.py[i] += p.dy[i]*t
+    p.pz[i] += p.dz[i]*t
+  end
+
+// Find the earliest collision over the remaining fraction of the tick.
+// At simultaneous contacts settle the floor/ceiling first, then pairs
+// closest to the support. A negative partner identifies a wall axis.
+fn _physics_sweep (p:Physics3D, bounce:f64) effects(read,write)
+  left = 1.0
+  while p.contacts < 64+p.count
+    first = 2.0
+    priority = 0.0
+    a = -1
+    b = -1
+    for i in 0..p.count
+      if p.mass[i]
+        r = p.radius[i]
+        tx = _physics_wall p.px[i] p.dx[i] (p.min_x+r) (p.max_x-r)
+        ty = _physics_wall p.py[i] p.dy[i] (p.min_y+r) (p.max_y-r)
+        tz = _physics_wall p.pz[i] p.dz[i] (p.min_z+r) (p.max_z-r)
+        if tx < first; first = tx; a = i; b = -1; end
+        if ty <= first; first = ty; a = i; b = -2; end
+        if tz < first; first = tz; a = i; b = -3; end
+      end
+      for j in (i+1)..p.count
+        if !p.mass[i] && !p.mass[j]; continue; end
+        dx = p.px[i]-p.px[j]
+        dy = p.py[i]-p.py[j]
+        dz = p.pz[i]-p.pz[j]
+        vx = p.dx[i]-p.dx[j]
+        vy = p.dy[i]-p.dy[j]
+        vz = p.dz[i]-p.dz[j]
+        r = f64_from_i64 (p.radius[i]+p.radius[j])
+        t = physics_approach dx dy dz vx vy vz r
+        if t >= 0.0 && t <= first
+          depth = (f64_from_i64 p.gravity)*(p.py[i]+p.py[j])
+          if t < first || (b >= 0 && depth > priority)
+            first = t
+            priority = depth
+            a = i
+            b = j
+          end
+        end
+      end
+    end
+    if first > left
+      _physics_advance p left
+      return 1
+    end
+    if first > 0.0
+      _physics_advance p first
+      left -= first
+    end
+    if b == -1
+      p.dx[a] = -p.dx[a]*bounce
+    elif b == -2
+      p.dy[a] = _physics_rebound (-p.dy[a]*bounce) bounce (f64_from_i64 p.gravity)
+    elif b == -3
+      p.dz[a] = -p.dz[a]*bounce
+    else
+      _physics_pair p a b bounce 1
+    end
+    p.contacts += 1
+  end
+  // Stop at the last safe instant rather than crossing an unresolved hit.
+  p.clipped = 1
+  return 0
+
+// Advance one fixed tick. Gravity is applied once, before continuous
+// collision detection. Use 0..1024 restitution, from inelastic to elastic.
+// The pair search favors small scenes: O(n²) per collision, no allocations.
+fn physics_step (p:Physics3D) effects(read,write)
+  p.contacts = 0
+  p.clipped = 0
+  gravity = game_clamp p.gravity (-PHYSICS_EXTENT) PHYSICS_EXTENT
+  bounce = (f64_from_i64 (game_clamp p.bounce 0 1024)) / 1024.0
+  for i in 0..p.count
+    p.px[i] = f64_from_i64 p.x[i]
+    p.py[i] = f64_from_i64 p.y[i]
+    p.pz[i] = f64_from_i64 p.z[i]
+    if !p.mass[i]
+      p.dx[i] = 0.0
+      p.dy[i] = 0.0
+      p.dz[i] = 0.0
+      continue
+    end
+    p.dx[i] = f64_from_i64 p.vx[i]
+    p.dy[i] = f64_from_i64 p.vy[i]
+    p.dz[i] = f64_from_i64 p.vz[i]
+    at_floor = gravity < 0 && p.y[i]-p.radius[i] <= p.min_y
+    at_ceiling = gravity > 0 && p.y[i]+p.radius[i] >= p.max_y
+    if p.vy[i] != 0 || !(at_floor || at_ceiling)
+      p.dy[i] += f64_from_i64 gravity
+    end
+  end
+  _physics_project p
+  _physics_sweep p bounce
+  for i in 0..p.count
+    p.x[i] = _physics_round p.px[i]
+    p.y[i] = _physics_round p.py[i]
+    p.z[i] = _physics_round p.pz[i]
+    p.vx[i] = _physics_round p.dx[i]
+    p.vy[i] = _physics_round p.dy[i]
+    p.vz[i] = _physics_round p.dz[i]
+  end
+  p.tick += 1
+  return p.tick
+
+test physics_high_speed_crossing
+  p = physics_create 2
+  p.bounce = 1024
+  a = physics_sphere p (-1000) 0 0 10 1
+  b = physics_sphere p 1000 0 0 10 1
+  physics_velocity p a 4000 17 0
+  physics_velocity p b (-4000) 17 0
+  assert_eq (physics_step p) 1
+  assert_eq p.contacts 1
+  assert_eq p.clipped 0
+  assert_eq p.x[a] (-3020)
+  assert_eq p.x[b] 3020
+  assert_eq p.vx[a] (-4000)
+  assert_eq p.vx[b] 4000
+  assert_eq p.y[b] 17
+  assert_eq p.vy[a] 17
+end
+
+test physics_mass_and_support
+  p = physics_create 3
+  p.bounce = 1024
+  a = physics_sphere p 0 0 0 10 1
+  b = physics_sphere p 0 0 20 10 3
+  c = physics_sphere p 0 0 100 10 0
+  assert_eq (physics_overlap p a b) 1
+  assert_eq (physics_velocity p c 0 0 999) 0
+  physics_velocity p a 0 0 80
+  physics_step p
+  assert_eq p.vz[a] (-40)
+  assert_eq p.vz[b] 40
+  physics_step p
+  assert_eq p.vz[b] (-40)
+  assert_eq p.z[b] 60
+  assert_eq p.z[c] 100
+end
+
+test physics_multiple_walls
+  p = physics_create 1
+  p.bounce = 1024
+  physics_bounds p (-55) (-55) (-55) 55 55 55
+  id = physics_sphere p 0 0 0 5 1
+  physics_velocity p id 300 (-300) 300
+  physics_step p
+  assert_eq p.contacts 9
+  assert_eq p.x[id] 0
+  assert_eq p.y[id] 0
+  assert_eq p.z[id] 0
+  assert_eq p.vx[id] (-300)
+  assert_eq p.vy[id] 300
+  assert_eq p.vz[id] (-300)
+  physics_velocity p id 500000 0 0
+  physics_step p
+  assert_eq p.clipped 1
+  assert ((abs p.x[id]) <= 50)
+end
+
+test physics_drop_and_rest
+  p = physics_create 1
+  physics_floor p 0
+  p.gravity = -3
+  id = physics_sphere p 0 100 0 10 1
+  physics_step p
+  assert_eq p.vy[id] (-3)
+  assert_eq p.y[id] 97
+  for i in 0..240
+    physics_step p
+    assert (p.y[id] >= 10)
+    assert_eq p.clipped 0
+  end
+  assert_eq p.tick 241
+  assert_eq (physics_limits p id) PHYSICS_FLOOR
+  assert_eq p.vy[id] 0
+end
+
+test physics_overlap_recovery
+  p = physics_create 2
+  a = physics_sphere p 4 8 16 10 0
+  b = physics_sphere p 4 8 16 10 1
+  physics_step p
+  assert_eq p.x[a] 4
+  assert_eq (abs (p.x[b]-p.x[a])) 20
+  assert_eq p.vx[b] 0
+  assert_eq p.clipped 0
+end
+
+test physics_stack_settles_in_both_orders
+  for reverse in 0..2
+    p = physics_create 10
+    physics_floor p 0
+    p.gravity = -3
+    for i in 0..10
+      row = if reverse then 9-i else i end
+      physics_sphere p 0 (550+100*row) 0 50 1
+    end
+    for tick in 0..120
+      physics_step p
+      assert_eq p.clipped 0
+    end
+    for i in 0..10
+      row = if reverse then 9-i else i end
+      assert_eq p.y[i] (50+100*row)
+      assert_eq p.vy[i] 0
+    end
+  end
+end
+
+test physics_oblique_impact_preserves_tangent
+  p = physics_create 2
+  p.bounce = 1024
+  a = physics_sphere p 0 0 0 10 1
+  b = physics_sphere p 12 16 0 10 1
+  physics_velocity p a 34 37 12
+  physics_step p
+  assert_eq p.vx[a] 4
+  assert_eq p.vy[a] (-3)
+  assert_eq p.vz[a] 12
+  assert_eq p.vx[b] 30
+  assert_eq p.vy[b] 40
+  assert_eq p.vz[b] 0
+end

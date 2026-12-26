@@ -1,0 +1,152 @@
+use UltraEngine/animation/sequence
+use UltraEngine/render/pipeline
+use UltraEngine/core/replay
+
+// Round a signed component to the nearest unit on the camera's 1024 scale.
+fn _view_ratio (component, length) effects(trap)
+  if component < 0; return -((length/2 - component*1024)/length); end
+  return (length/2 + component*1024)/length
+
+// Begin a shot from a composed world pose. The view transform is the
+// transpose of the rigid camera basis. Resolve its forward and right
+// vectors into the coefficients used by scene_to_view without recovering
+// rounded angles. A missing cut or expired handle leaves the view intact.
+fn sequence_view (s:Sequence, view:Scene3D, focal) effects(read,write,trap)
+  camera = sequence_camera s
+  if !camera; return 0; end
+  world_update s.world
+  pose = world_pose s.world camera
+  m = pose.basis
+  // Preserve fractional length near the poles by scaling before sqrt.
+  x = m[6]*1024
+  y = m[7]*1024
+  z = m[8]*1024
+  flat = i64_from_f64 (sqrt (f64_from_i64 (x*x+z*z)))
+  length = i64_from_f64 (sqrt (f64_from_i64 (x*x+y*y+z*z)))
+  if !length; return 0; end
+  sp = _view_ratio y length
+  cp = _view_ratio flat length
+  if !flat
+    // Looking straight up or down. The right vector fixes the horizon.
+    x = -m[2]*1024
+    z = m[0]*1024
+    flat = i64_from_f64 (sqrt (f64_from_i64 (x*x+z*z)))
+    if !flat; return 0; end
+  end
+  sy = _view_ratio x flat
+  cy = _view_ratio z flat
+  side = m[0]*cy - m[2]*sy
+  up = m[1]*cp - (((m[0]*sy + m[2]*cy)*sp) >> 10)
+  horizon = i64_from_f64 (sqrt (f64_from_i64 (side*side+up*up)))
+  if !horizon; return 0; end
+  scene_begin view pose.x pose.y pose.z 0 0 0 focal
+  view.syaw = sy
+  view.cyaw = cy
+  view.spitch = sp
+  view.cpitch = cp
+  view.sroll = _view_ratio up horizon
+  view.croll = _view_ratio side horizon
+  return 1
+
+test sequence_camera_on_rotated_parent
+  pixels = ptr_cast(u32, buf_alloc (64*64*4))
+  view = scene_create pixels 64 64
+  w = world_create 2
+  rig = world_spawn w 0
+  eye = world_spawn w rig
+  world_set w rig 50 (-20) 25 1024 0 0
+  world_set w eye 0 0 10 0 0 1024
+  s = sequence_create w 10 0 1
+  assert_eq (sequence_view s view 32) 0
+  sequence_cut s 0 eye
+  sequence_seek s 0
+  assert_eq (sequence_view s view 32) 1
+  assert_eq view.x 60
+  assert_eq view.y (-20)
+  assert_eq view.z 25
+  assert_eq (scene_point view 124 (-4) 25) 1
+  assert_eq view.sx 40
+  assert_eq view.sy 32
+  world_set w eye 0 0 10 0 1024 0
+  assert_eq (sequence_view s view 32) 1
+  assert_eq (scene_point view 60 44 9) 1
+  assert_eq view.sx 40
+  assert_eq view.sy 32
+  world_despawn w rig
+  replacement = world_spawn w 0
+  world_spawn w replacement
+  assert_eq (sequence_view s view 80) 0
+  assert_eq view.focal 32
+end
+
+test sequence_mesh_cut_and_reverse_seek
+  pixels = ptr_cast(u32, buf_alloc (64*64*4))
+  view = scene_create pixels 64 64
+  w = world_create 5
+  near = world_spawn w 0
+  far = world_spawn w 0
+  rig = world_spawn w 0
+  eye = world_spawn w rig
+  reverse = world_spawn w 0
+  world_set_mesh w near 0
+  world_set_mesh w far 1
+  world_set_position w far 0 0 176
+  world_set w rig 0 0 (-32) 1024 0 0
+  world_set w reverse 0 0 240 2048 0 0
+
+  pass = render_create 2 3
+  for i in 0..2
+    m = mesh_create 3 1
+    mesh_vertex m (-20) (-20) 0
+    mesh_vertex m 20 (-20) 0
+    mesh_vertex m 0 20 0
+    color = if i then 0x44bbff else 0xff7766 end
+    mesh_face m 0 1 2 color 0
+    assert_eq (render_bind pass i m (-1)) 1
+  end
+
+  // The dolly moves along the rig's local X as the front mesh crosses
+  // the frame. A reverse shot looks back through the same two objects.
+  s = sequence_create w 32 2 2
+  dolly = sequence_bind s eye 2
+  move = sequence_bind s near 2
+  sequence_key dolly 0 (-32) 0 0 (-1024) 0 0 TRACK_LINEAR
+  sequence_key dolly 32 (-64) 0 0 (-1024) 0 0 TRACK_HOLD
+  sequence_key move 0 (-32) 0 96 0 0 0 TRACK_LINEAR
+  sequence_key move 32 32 0 96 0 0 0 TRACK_HOLD
+  sequence_cut s 0 eye
+  sequence_cut s 24 reverse
+
+  color_sum = 0
+  depth_sum = 0
+  id_sum = 0
+  for i in 0..4
+    frame = if i == 0 then 0 else if i == 2 then 24 else 16 end end
+    sequence_seek s frame
+    assert_eq (sequence_view s view 64) 1
+    for j in 0..4096
+      pixels[j] = 0xff000000
+    end
+    assert_eq (render_world pass view w) 2
+    center = 32*64+32
+    if frame == 16
+      assert_eq view.z 16
+      assert_eq (scene_pick view 32 32) near
+      assert_eq view.depth[center] (SCENE_INVERSE/80)
+      assert_eq pixels[center] (hud_ink 0xff7766)
+    else
+      assert_eq (scene_pick view 32 32) far
+      assert_eq pixels[center] (hud_ink 0x44bbff)
+      if frame == 24; assert_eq view.depth[center] (SCENE_INVERSE/64); end
+    end
+    if i == 1
+      color_sum = game_digest pixels 4096
+      depth_sum = game_digest (ptr_cast(u32, view.depth)) 4096
+      id_sum = game_digest (ptr_cast(u32, view.ids)) 4096
+    elif i == 3
+      assert_eq (game_digest pixels 4096) color_sum
+      assert_eq (game_digest (ptr_cast(u32, view.depth)) 4096) depth_sum
+      assert_eq (game_digest (ptr_cast(u32, view.ids)) 4096) id_sum
+    end
+  end
+end

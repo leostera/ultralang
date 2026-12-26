@@ -7,9 +7,11 @@ import {fileURLToPath} from 'node:url'
 const root = fileURLToPath(new URL('../../lib/UltraEngine/', import.meta.url))
 const allowed = {
   core: [],
-  runtime: ['core'],
+  runtime: ['core','animation','world','render','physics','assets'],
   world: ['core'],
-  animation: ['core'],
+  animation: ['core','world'],
+  physics: ['core'],
+  assets: ['render'],
   render: ['core', 'world']
 }
 const files = readdirSync(root, {recursive:true})
@@ -40,6 +42,12 @@ function visit(file) {
     if (file !== 'lib.ultra') {
       assert(Object.hasOwn(allowed, layer), 'Undeclared engine library ' + layer)
       assert(layer === target || allowed[layer].includes(target), file + ' imports ' + dest)
+      if (layer === 'runtime' && group === 'input') {
+        assert(target === 'core' || dest.startsWith('runtime/input/'), file + ' pulls play into input')
+      }
+      if (layer === 'assets' && target === 'render') {
+        assert(dest === 'render/mesh/data.ultra' || dest === 'render/material/texture.ultra', file + ' depends on a renderer')
+      }
       if (layer === 'render' && group === 'scene') {
         assert(!dest.startsWith('render/hud/'), file + ' depends on the fixed HUD')
       }

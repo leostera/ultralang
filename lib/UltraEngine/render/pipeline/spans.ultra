@@ -1,0 +1,204 @@
+// Projected opaque triangles. Each vertex stores screen x, y and reciprocal
+// depth. Clip in view space before calling this path. Pixels on a top or
+// left edge belong to just one face, including after reversing winding.
+use UltraEngine/render/scene/triangles
+use UltraEngine/render/pipeline/paint
+
+fn _exclusion (dx, dy) effects(pure)
+  if dy < 0 || (dy == 0 && dx > 0); return 0; end
+  return 1
+
+fn _paint_row (v:Scene3D, material:MeshPaint, ink, points:ptr i64, a, b, c, u, w, lo, ey, dy, first, last, numerator, step_z, area) effects(read,write,trap)
+  pixels = v.pixels
+  ids = v.ids
+  depth = v.depth
+  tag = v.tag
+  // Interpolate U/Z and V/Z over the same coverage as the depth
+  // numerator. Removing the common area before division prevents
+  // affine distortion as a triangle recedes from the camera.
+  uv = material.uv
+  ia = (a/3)*2
+  ib = (b/3)*2
+  ic = (c/3)*2
+  ua = f64_from_i64 uv[ia]
+  ub = f64_from_i64 uv[ib]
+  uc = f64_from_i64 uv[ic]
+  va = f64_from_i64 uv[ia+1]
+  vb = f64_from_i64 uv[ib+1]
+  vc = f64_from_i64 uv[ic+1]
+  wb = (u+lo*ey)*points[b+2]
+  wc = (w-lo*dy)*points[c+2]
+  for k in first..last
+    z = numerator/area
+    if z > depth[k]
+      // Quantize the whole weighted coordinate once. Truncating a
+      // signed delta before adding its origin biases reversed edges.
+      fa = f64_from_i64 (numerator-wb-wc)
+      fb = f64_from_i64 wb
+      fc = f64_from_i64 wc
+      total = f64_from_i64 numerator
+      tx = i64_from_f64 ((fa*ua+fb*ub+fc*uc)/total)
+      ty = i64_from_f64 ((fa*va+fb*vb+fc*vc)/total)
+      sample = texture_sample material.texture tx ty material.level
+      pixels[k] = paint_modulate ink sample
+      ids[k] = tag
+      depth[k] = z
+    end
+    numerator += step_z
+    wb += ey*points[b+2]
+    wc -= dy*points[c+2]
+  end
+  return 1
+
+fn pipeline_face (v:Scene3D, points:ptr i64, a, b, c, ink, material:MeshPaint) effects(read,write,trap)
+  x = points[a]
+  y = points[a+1]
+  x1 = points[b]
+  y1 = points[b+1]
+  x2 = points[c]
+  y2 = points[c+1]
+  left = max 0 (min x (min x1 x2))
+  end_x = min (min v.width v.right) (1 + (max x (max x1 x2)))
+  top = max 0 (min y (min y1 y2))
+  bottom = min v.height (1 + (max y (max y1 y2)))
+  if left >= end_x || top >= bottom; return 0; end
+  dx = x1-x
+  dy = y1-y
+  ex = x2-x
+  ey = y2-y
+  area = dx*ey-dy*ex
+  if area == 0; return 0; end
+  if area < 0
+    area = -area
+    dx = -dx
+    dy = -dy
+    ex = -ex
+    ey = -ey
+  end
+  bias_b = _exclusion (-ex) (-ey)
+  bias_c = _exclusion dx dy
+  cap = area - (_exclusion (ex-dx) (ey-dy))
+  db = points[b+2]-points[a+2]
+  dc = points[c+2]-points[a+2]
+  step_z = db*ey-dc*dy
+  row_b = (left-x)*ey-(top-y)*ex
+  row_c = (top-y)*dx-(left-x)*dy
+  base = points[a+2]*area
+  right = end_x-left
+  step_a = dy-ey
+  tag = v.tag
+  pixels = v.pixels
+  depth = v.depth
+  ids = v.ids
+  for line in top..bottom
+    // The three signed edge functions are linear in X. Intersect their
+    // nonnegative intervals with [0,right) to obtain this row's span.
+    u = row_b
+    w = row_c
+    row_b -= ex
+    row_c += dx
+    lo = 0
+    hi = right
+    d = u-bias_b
+    if d < 0
+      if ey <= 0; continue; end
+      lo = (ey-d-1)/ey
+    elif ey < 0
+      hi = min hi (1+d/(-ey))
+    end
+    d = w-bias_c
+    if d < 0
+      if dy >= 0; continue; end
+      lo = max lo ((-dy-d-1)/(-dy))
+    elif dy > 0
+      hi = min hi (1+d/dy)
+    end
+    d = cap-u-w
+    if d < 0
+      if step_a <= 0; continue; end
+      lo = max lo ((step_a-d-1)/step_a)
+    elif step_a < 0
+      hi = min hi (1+d/(-step_a))
+    end
+    if lo >= hi; continue; end
+    start = line*v.width+left
+    numerator = base+u*db+w*dc+lo*step_z
+    if v.wire
+      for j in lo..hi
+        index = start+j
+        z = numerator/area
+        if z > depth[index]
+          weight_b = u+j*ey
+          weight_c = w-j*dy
+          weight_a = area-weight_b-weight_c
+          depth[index] = z
+          ids[index] = tag
+          pixels[index] = if 19*(min weight_a (min weight_b weight_c)) >= area then 0xff2d1c10 else ink end
+        end
+        numerator += step_z
+      end
+      continue
+    end
+    if material != 0
+      _paint_row v material ink points a b c u w lo ey dy (start+lo) (start+hi) numerator step_z area
+      continue
+    end
+    for k in (start+lo)..(start+hi)
+      z = numerator/area
+      if z > depth[k]
+        depth[k] = z
+        ids[k] = tag
+        pixels[k] = ink
+      end
+      numerator += step_z
+    end
+  end
+  return 1
+
+// Differential test with alternating winding, different vertex depths,
+// equal-depth ties, a cropped viewport and triangles crossing every edge.
+test pipeline_span_equivalence
+  a = ptr_cast(u32, buf_alloc (83*57*4))
+  b = ptr_cast(u32, buf_alloc (83*57*4))
+  v = scene_create a 83 57
+  w = scene_create b 83 57
+  q = ptr_cast(i64, buf_alloc 72)
+  t = ptr_cast(i64, buf_alloc 72)
+  plain:MeshPaint = 0
+  seed = 136
+  for batch in 0..16
+    scene_begin v 0 0 0 0 0 0 64
+    scene_begin w 0 0 0 0 0 0 64
+    v.right = 68+(batch&7)
+    w.right = v.right
+    for i in 0..(83*57)
+      a[i] = 0
+      b[i] = 0
+    end
+    for i in 0..32
+      for j in 0..3
+        k = j*3
+        seed = (seed*1664525+1013904223)&0xffffffff
+        x = ((seed>>8)&127)-64
+        y = ((seed>>16)&127)-64
+        z = 16+(seed>>25)
+        t[k] = x
+        t[k+1] = y
+        t[k+2] = z
+        q[k] = 41+x*64/z
+        q[k+1] = 28-y*64/z
+        q[k+2] = SCENE_INVERSE/z
+      end
+      v.tag = i
+      w.tag = i
+      rgb = seed&0xffffff
+      scene_tri v t[0] t[1] t[2] t[3] t[4] t[5] t[6] t[7] t[8] rgb
+      pipeline_face w q 0 3 6 (hud_ink rgb) plain
+    end
+    for i in 0..(83*57)
+      assert_eq a[i] b[i]
+      assert_eq v.ids[i] w.ids[i]
+      assert_eq v.depth[i] w.depth[i]
+    end
+  end
+end

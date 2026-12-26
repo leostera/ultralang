@@ -1,0 +1,195 @@
+use UltraEngine/animation/playback/clock
+use UltraEngine/animation/tracks/scalar
+use UltraEngine/world/scene
+
+// One motion drives the six local channels of a particular generation.
+// Angles are continuous values in 4096 units per turn, so a key can
+// describe multiple revolutions without choosing a shortest path.
+struct SequenceMotion
+  world: World
+  entity: i64
+  duration: i64
+  x: Track
+  y: Track
+  z: Track
+  yaw: Track
+  pitch: Track
+  roll: Track
+end
+
+struct Sequence
+  world: World
+  clock: Playback
+  motions: vec
+  capacity: i64
+  cuts: Track
+  changed: i64
+end
+
+fn sequence_create (w:World, duration, actors, cuts) -> Sequence effects(read,write,alloc)
+  s = alloc Sequence
+  s.world = w
+  s.clock = playback_create duration
+  s.capacity = game_clamp actors 0 w.capacity
+  s.motions = vec_new (max 1 s.capacity)
+  s.cuts = track_create cuts
+  if cuts <= 0; s.cuts.capacity = 0; end
+  s.changed = 0
+  return s
+
+// Bind at authoring time. Reject duplicate writers. Replace a stale
+// binding with a new object so old references cannot edit the new motion.
+fn sequence_bind (s:Sequence, id, keys) -> SequenceMotion effects(read,write,alloc)
+  if keys <= 0 || !(world_valid s.world id); return 0; end
+  actors:vec = s.motions
+  slot = actors.len
+  for i in 0..actors.len
+    actor:SequenceMotion = actors[i]
+    if actor.entity == id; return 0; end
+    if !(world_valid s.world actor.entity); slot = i; end
+  end
+  if slot >= s.capacity; return 0; end
+  motion = alloc SequenceMotion
+  motion.world = s.world
+  motion.entity = id
+  motion.duration = s.clock.duration
+  motion.x = track_create keys
+  motion.y = track_create keys
+  motion.z = track_create keys
+  motion.yaw = track_create keys
+  motion.pitch = track_create keys
+  motion.roll = track_create keys
+  if slot == actors.len; vec_push actors motion
+  else; actors[slot] = motion; end
+  return motion
+
+// The first channel validates timing, curve and space for all six.
+// A key at duration is a useful endpoint for interpolation into a loop.
+fn sequence_key (m:SequenceMotion, frame, x, y, z, yaw, pitch, roll, curve) effects(read,write)
+  if m == 0; return 0; end
+  if frame > m.duration || !(world_valid m.world m.entity); return 0; end
+  if !(track_key m.x frame x curve); return 0; end
+  track_key m.y frame y curve
+  track_key m.z frame z curve
+  track_key m.yaw frame yaw curve
+  track_key m.pitch frame pitch curve
+  track_key m.roll frame roll curve
+  return 1
+
+// Shots switch at the cut frame. A zero camera clears the selection.
+fn sequence_cut (s:Sequence, frame, camera) effects(read,write)
+  if frame >= s.clock.duration; return 0; end
+  if camera && !(world_valid s.world camera); return 0; end
+  return track_key s.cuts frame camera TRACK_HOLD
+
+fn sequence_camera (s:Sequence) effects(read,trap)
+  cuts = s.cuts
+  if !cuts.count || s.clock.frame < cuts.times[0]; return 0; end
+  camera = track_sample cuts s.clock.frame
+  return if world_valid s.world camera then camera else 0 end
+
+// Sample the requested instant directly. All local changes land before
+// the hierarchy walk, regardless of the order in which actors were bound.
+fn _sequence_apply (s:Sequence) effects(read,write,trap)
+  frame = s.clock.frame
+  actors:vec = s.motions
+  for i in 0..actors.len
+    m:SequenceMotion = actors[i]
+    if !(world_valid s.world m.entity) || !m.x.count; continue; end
+    x = track_sample m.x frame
+    y = track_sample m.y frame
+    z = track_sample m.z frame
+    yaw = track_sample m.yaw frame
+    pitch = track_sample m.pitch frame
+    roll = track_sample m.roll frame
+    world_set s.world m.entity x y z yaw pitch roll
+  end
+  s.changed = world_update s.world
+  return frame
+
+fn sequence_seek (s:Sequence, frame) effects(read,write,trap)
+  playback_seek s.clock frame
+  return _sequence_apply s
+
+fn sequence_step (s:Sequence, delta) effects(read,write,trap)
+  playback_step s.clock delta
+  return _sequence_apply s
+
+test sequence_seek_and_reverse
+  w = world_create 2
+  ship = world_spawn w 0
+  lamp = world_spawn w ship
+  s = sequence_create w 40 2 0
+  local = sequence_bind s lamp 2
+  root = sequence_bind s ship 2
+  assert_eq (sequence_bind s ship 1) 0
+  sequence_key local 0 0 0 10 0 0 0 TRACK_EASE
+  sequence_key local 40 0 0 30 0 0 2048 TRACK_HOLD
+  sequence_key root 0 0 10 0 0 0 0 TRACK_LINEAR
+  assert_eq (sequence_key root 0 0 0 0 0 0 0 TRACK_HOLD) 0
+  assert_eq (sequence_key root 41 0 0 0 0 0 0 TRACK_HOLD) 0
+  sequence_key root 40 200 10 0 2048 0 0 TRACK_HOLD
+  assert_eq (sequence_seek s 20) 20
+  p = world_pose w lamp
+  assert_eq p.x 120
+  assert_eq p.y 10
+  pose_point p 10 0 0
+  assert_eq p.py 20
+  assert_eq (sequence_step s 80) 20
+  assert_eq s.clock.wraps 2
+  assert_eq s.changed 0
+  assert_eq (sequence_step s (-21)) 39
+  assert_eq s.clock.wraps (-1)
+  assert_eq (sequence_seek s (-20)) 20
+  assert_eq s.clock.wraps 0
+  assert_eq p.x 120
+  assert_eq (sequence_camera s) 0
+end
+
+test sequence_shot_boundaries
+  w = world_create 2
+  wide = world_spawn w 0
+  closeup = world_spawn w 0
+  s = sequence_create w 24 0 3
+  assert_eq (sequence_cut s 2 wide) 1
+  assert_eq (sequence_cut s 2 closeup) 0
+  assert_eq (sequence_cut s 24 closeup) 0
+  assert_eq (sequence_cut s 13 closeup) 1
+  assert_eq (sequence_cut s 22 0) 1
+  sequence_seek s 1
+  assert_eq (sequence_camera s) 0
+  sequence_step s 1
+  assert_eq (sequence_camera s) wide
+  sequence_seek s 13
+  assert_eq (sequence_camera s) closeup
+  sequence_step s (-1)
+  assert_eq (sequence_camera s) wide
+  sequence_seek s 23
+  assert_eq (sequence_camera s) 0
+end
+
+test sequence_stale_camera_and_motion
+  w = world_create 1
+  old = world_spawn w 0
+  s = sequence_create w 30 1 2
+  prior = sequence_bind s old 2
+  sequence_key prior 0 100 0 0 0 0 0 TRACK_HOLD
+  sequence_cut s 0 old
+  sequence_seek s 0
+  assert_eq (sequence_camera s) old
+  world_despawn w old
+  fresh = world_spawn w 0
+  world_set_position w fresh 12 0 0
+  sequence_seek s 10
+  assert_eq (sequence_camera s) 0
+  assert_eq (sequence_cut s 11 old) 0
+  p = world_pose w fresh
+  assert_eq p.x 12
+  next_motion = sequence_bind s fresh 1
+  assert_eq (sequence_key prior 12 77 0 0 0 0 0 TRACK_HOLD) 0
+  assert_eq (sequence_key next_motion 0 42 0 0 0 0 0 TRACK_HOLD) 1
+  sequence_cut s 13 fresh
+  sequence_seek s 14
+  assert_eq (sequence_camera s) fresh
+  assert_eq p.x 42
+end

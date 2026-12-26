@@ -1,0 +1,121 @@
+use UltraEngine/world/scene
+use UltraEngine/physics
+
+// Link a body's world-space center to a root entity. Physics owns only
+// translation, leaving orientation and descendant animation to the caller.
+// Keep complete entity handles here so slot reuse never transfers motion.
+struct PhysicsLinks
+  world: World
+  bodies: Physics3D
+  entities: ptr i32
+end
+
+fn physics_links (w:World, p:Physics3D) -> PhysicsLinks effects(read,write,alloc)
+  links = alloc PhysicsLinks
+  links.world = w
+  links.bodies = p
+  links.entities = ptr_cast(i32, buf_alloc (p.capacity*4))
+  for i in 0..p.capacity
+    links.entities[i] = 0
+  end
+  return links
+
+// Rebinding a body is atomic. Two bodies may not drive the same entity.
+fn physics_bind (links:PhysicsLinks, body, entity) effects(read,write)
+  w = links.world
+  n = links.bodies.count
+  if body < 0 || body >= n; return 0; end
+  if !(world_valid w entity) || (world_parent w entity) != 0; return 0; end
+  for i in 0..n
+    if i != body && links.entities[i] == entity; return 0; end
+  end
+  links.entities[body] = entity
+  return 1
+
+fn physics_unbind (links:PhysicsLinks, body) effects(read,write)
+  if body < 0 || body >= links.bodies.count || !links.entities[body]; return 0; end
+  links.entities[body] = 0
+  return 1
+
+// Copy once after the last simulation tick, then call world_update after
+// other transform edits. Despawning or parenting a root drops its binding
+// on the next sync. The corresponding sphere stays in the simulation.
+fn physics_sync (links:PhysicsLinks) effects(read,write)
+  w = links.world
+  p = links.bodies
+  copied = 0
+  for i in 0..p.count
+    id = links.entities[i]
+    if !id; continue; end
+    if (world_parent w id) != 0 || !(world_set_position w id p.x[i] p.y[i] p.z[i])
+      links.entities[i] = 0
+      continue
+    end
+    copied += 1
+  end
+  return copied
+
+fn physics_tick (links:PhysicsLinks) effects(read,write)
+  tick = physics_step links.bodies
+  physics_sync links
+  return tick
+
+test physics_moves_a_rotated_hierarchy
+  w = world_create 2
+  root = world_spawn w 0
+  nose = world_spawn w root
+  world_set w root 0 0 0 1024 0 0
+  world_set w nose 0 0 10 0 0 0
+  p = physics_create 2
+  links = physics_links w p
+  id = physics_sphere p 0 20 30 5 1
+  wall = physics_sphere p 30 20 30 5 0
+  p.bounce = 1024
+  physics_velocity p id 27 0 0
+  assert_eq (physics_bind links id root) 1
+  assert_eq (physics_bind links wall root) 0
+  assert_eq (physics_bind links id nose) 0
+  assert_eq (physics_tick links) 1
+  assert_eq (world_update w) 2
+  pose = world_pose w nose
+  // Contact at x=20. Seven units of travel remain after reflection.
+  assert_eq pose.x 23
+  assert_eq pose.y 20
+  assert_eq pose.z 30
+  assert_eq (physics_sync links) 1
+  assert_eq (world_update w) 0
+  assert_eq (physics_unbind links id) 1
+  assert_eq (physics_tick links) 2
+  assert_eq (world_update w) 0
+  assert_eq pose.x 23
+end
+
+test physics_rejects_stale_and_parented_roots
+  w = world_create 2
+  old = world_spawn w 0
+  p = physics_create 1
+  id = physics_sphere p 100 200 300 5 1
+  links = physics_links w p
+  assert_eq (physics_bind links id old) 1
+  world_despawn w old
+  fresh = world_spawn w 0
+  assert_ne old fresh
+  world_set w fresh 8 9 10 0 0 0
+  assert_eq (physics_sync links) 0
+  assert_eq links.entities[id] 0
+  assert_eq (physics_bind links id old) 0
+  assert_eq (physics_bind links id fresh) 1
+  owner = world_spawn w 0
+  world_set w owner 40 0 0 0 0 0
+  world_attach w fresh owner
+  assert_eq (physics_sync links) 0
+  world_update w
+  pose = world_pose w fresh
+  assert_eq pose.x 48
+  world_detach w fresh
+  assert_eq (physics_sync links) 0
+  assert_eq (physics_bind links id fresh) 1
+  assert_eq (physics_sync links) 1
+  world_update w
+  assert_eq pose.x 100
+end

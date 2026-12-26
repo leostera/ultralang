@@ -1,0 +1,500 @@
+use UltraEngine/render/pipeline/clip
+use UltraEngine/render/mesh
+use UltraEngine/render/scene/lighting
+use UltraEngine/world/scene
+
+// Render resources belong to the renderer. The world stores integer keys,
+// so the same world can appear in multiple views with different budgets.
+struct RenderPass
+  slots: i64
+  detail: ptr i64
+  proxy: ptr i64
+  cutoff: ptr i64
+  gloss: ptr i64
+  paints: ptr i64
+  clip: PaintClip
+  light: Lighting
+  capacity: i64
+  xyz: ptr i64
+  projected: ptr i64
+  drawn: i64
+  rejected: i64
+  missing: i64
+  proxies: i64
+  vertices: i64
+  faces: i64
+  fallback: i64
+end
+
+fn _reset_pass (r:RenderPass) effects(write)
+  r.drawn = 0
+  r.rejected = 0
+  r.missing = 0
+  r.proxies = 0
+  r.vertices = 0
+  r.faces = 0
+  r.fallback = 0
+  return 1
+
+fn render_create (slots, max_vertices) -> RenderPass effects(read,write,alloc,trap)
+  r = alloc RenderPass
+  _reset_pass r
+  r.light = light_create
+  r.clip = paint_clip_create
+  r.capacity = game_clamp max_vertices 0 MESH_VERTEX_LIMIT
+  r.slots = game_clamp slots 0 65536
+  n = (max 1 r.slots)*8
+  r.detail = ptr_cast(i64, buf_alloc n)
+  r.proxy = ptr_cast(i64, buf_alloc n)
+  r.cutoff = ptr_cast(i64, buf_alloc n)
+  r.paints = ptr_cast(i64, buf_alloc n)
+  r.gloss = ptr_cast(i64, buf_alloc n)
+  n = (max 1 r.capacity)*24
+  r.xyz = ptr_cast(i64, buf_alloc n)
+  r.projected = ptr_cast(i64, buf_alloc n)
+  for i in 0..r.slots
+    r.detail[i] = 0
+    r.cutoff[i] = 0
+  end
+  return r
+
+// Mesh storage is borrowed. Replacing a resource clears its previous
+// detail threshold. Pass -1 for unlit color or 0..256 for specular gloss.
+fn render_bind (r:RenderPass, key, m:Mesh, gloss) effects(read,write)
+  if key < 0 || key >= r.slots || m == 0; return 0; end
+  if m.faces == 0 || m.vertices > r.capacity || gloss < -1 || gloss > 256; return 0; end
+  r.detail[key] = m
+  r.cutoff[key] = 0
+  r.gloss[key] = gloss
+  r.paints[key] = 0
+  return 1
+
+// UVs belong to the detailed mesh. A proxy can have different topology
+// and uses its own baked vertex-independent face colors.
+fn render_paint (r:RenderPass, key, mat:MeshPaint) effects(read,write)
+  if key < 0 || key >= r.slots || mat == 0; return 0; end
+  if r.detail[key] == 0; return 0; end
+  m:Mesh = r.detail[key]
+  if mat.count < m.vertices; return 0; end
+  r.paints[key] = mat
+  return 1
+
+// Switch at a positive distance along the camera's forward axis.
+fn render_lod (r:RenderPass, key, proxy:Mesh, distance) effects(read,write)
+  if key < 0 || key >= r.slots || proxy == 0 || distance <= 0; return 0; end
+  if r.detail[key] == 0 || proxy.faces == 0 || proxy.vertices > r.capacity; return 0; end
+  r.proxy[key] = proxy
+  r.cutoff[key] = distance
+  return 1
+
+// Each shared vertex incurs the object transform, camera transform and
+// perspective division once. Depth zero sends just the affected faces
+// through depth and guard clipping. Retain world space for lighting.
+fn _project (r:RenderPass, v:Scene3D, p:Pose, m:Mesh) effects(read,write,trap)
+  local = m.xyz
+  xyz = r.xyz
+  out = r.projected
+  for i in 0..m.vertices
+    k = i*3
+    pose_point p local[k] local[k+1] local[k+2]
+    x = p.px
+    y = p.py
+    z = p.pz
+    xyz[k] = x
+    xyz[k+1] = y
+    xyz[k+2] = z
+    d = scene_to_view v x y z
+    if d < SCENE_NEAR || d > SCENE_FAR
+      out[k+2] = 0
+    else
+      x = v.sx*v.focal/d
+      y = v.sy*v.focal/d
+      if (abs x) > PROJECTION_LIMIT || (abs y) > PROJECTION_LIMIT
+        out[k+2] = 0
+      else
+        out[k] = v.cx+x
+        out[k+1] = v.cy-y
+        out[k+2] = SCENE_INVERSE/d
+      end
+    end
+  end
+  return m.vertices
+
+fn _shade_face (r:RenderPass, v:Scene3D, a, b, c, rgb, gloss) effects(read,trap)
+  xyz = r.xyz
+  x = xyz[a]
+  y = xyz[a+1]
+  z = xyz[a+2]
+  u = xyz[b]-x
+  h = xyz[b+1]-y
+  k = xyz[b+2]-z
+  i = xyz[c]-x
+  j = xyz[c+1]-y
+  w = xyz[c+2]-z
+  nx = h*w-k*j
+  ny = k*i-u*w
+  nz = u*j-h*i
+  // Large mesh edges can produce a valid normal whose squared length
+  // cannot fit an i64. Preserve its direction before normalization.
+  while (max (abs nx) (max (abs ny) (abs nz))) > 1073741823
+    nx /= 2
+    ny /= 2
+    nz /= 2
+  end
+  // Keep small facets from losing the fractional part of a unit normal.
+  if (max (abs nx) (max (abs ny) (abs nz))) < 65536
+    nx *= 8192
+    ny *= 8192
+    nz *= 8192
+  end
+  return light_shade v r.light ((x*3+u+i)/3) ((y*3+h+j)/3) ((z*3+k+w)/3) nx ny nz rgb gloss
+
+// The pass owns the pick tag for the duration of an instance, including
+// clipped triangles. Picking a visible face returns the entity handle.
+fn _instance (r:RenderPass, v:Scene3D, p:Pose, m:Mesh, gloss, id, mat:MeshPaint, stream:GpuStream) effects(read,write,trap)
+  if m.vertices > r.capacity || m.faces == 0 || (mat != 0 && mat.count < m.vertices)
+    r.missing += 1
+    return 0
+  end
+  if !(mesh_visible v p m)
+    r.rejected += 1
+    return 0
+  end
+  if stream != 0 && mat != 0
+    stream.error = GPU_TEXTURE
+    return 0
+  end
+  r.vertices += _project r v p m
+  r.faces += m.faces
+  r.drawn += 1
+  v.tag = id
+  xyz = r.xyz
+  out = r.projected
+  indices = m.indices
+  colors = m.colors
+  for i in 0..m.faces
+    a = indices[3*i]*3
+    b = indices[3*i+1]*3
+    c = indices[3*i+2]*3
+    if mat != 0
+      // Canonicalize the three indexed corners before interpolation so
+      // equivalent input windings also add floating terms in the same order.
+      low = min a (min b c)
+      high = max a (max b c)
+      b = a+b+c-low-high
+      a = low
+      c = high
+    end
+    rgb = colors[i]
+    if gloss >= 0; rgb = _shade_face r v a b c rgb gloss; end
+    if out[a+2] == 0 || out[b+2] == 0 || out[c+2] == 0
+      r.fallback += 1
+      paint_clipped v r.clip mat xyz a b c (hud_ink rgb) stream
+    else
+      if stream != 0
+        gpu_triangle stream out a b c (hud_ink rgb) id
+      else
+        pipeline_face v out a b c (hud_ink rgb) mat
+      end
+    end
+    if stream != 0 && stream.error; return 0; end
+  end
+  return 1
+
+fn _draw_world (r:RenderPass, v:Scene3D, w:World, stream:GpuStream) effects(read,write,trap)
+  _reset_pass r
+  world_update w
+  saved = v.tag
+  for i in 0..w.count
+    id = world_at w i
+    key = world_mesh w id
+    if key < 0; continue; end
+    if key >= r.slots || r.detail[key] == 0
+      r.missing += 1
+      continue
+    end
+    p = world_pose w id
+    handle = r.detail[key]
+    paint = r.paints[key]
+    if r.cutoff[key] > 0 && (scene_to_view v p.x p.y p.z) >= r.cutoff[key]
+      handle = r.proxy[key]
+      r.proxies += 1
+      paint = 0
+    end
+    mesh:Mesh = handle
+    mat:MeshPaint = paint
+    _instance r v p mesh r.gloss[key] id mat stream
+    if stream != 0 && stream.error; break; end
+  end
+  v.tag = saved
+  return r.drawn
+
+fn render_world (r:RenderPass, v:Scene3D, w:World) effects(read,write,trap)
+  software:GpuStream = 0
+  return _draw_world r v w software
+
+// The GPU owns color, depth and IDs. Expose viewport dimensions during
+// projection only. Never submit a partial stream on overflow or bad input.
+fn gpu_world (g:GpuStream, r:RenderPass, w:World) effects(read,write,trap)
+  g.count = 0
+  g.error = 0
+  v = g.camera
+  v.width = g.width
+  v.height = g.height
+  v.cx = g.width >> 1
+  v.cy = g.height >> 1
+  v.right = g.width
+  _draw_world r v w g
+  v.width = 0
+  v.height = 0
+  v.cx = 0
+  v.cy = 0
+  v.right = 0
+  if r.missing && !g.error; g.error = GPU_MISSING; end
+  if g.error
+    g.count = 0
+    return -1
+  end
+  return g.count
+
+test gpu_clip_and_retry
+  w = world_create 1
+  id = world_spawn w 0
+  world_set_mesh w id 0
+  m = mesh_create 3 1
+  mesh_vertex m (-16) (-16) 0
+  mesh_vertex m 16 (-16) 0
+  mesh_vertex m 0 16 (-24)
+  mesh_face m 0 1 2 0x884455 77
+  pass = render_create 1 3
+  g = gpu_create 64 64 2
+  assert_eq (gpu_world g pass w) (-1)
+  assert_eq g.error GPU_MISSING
+  assert_eq (render_bind pass 0 m (-1)) 1
+  world_set w id 0 0 32 0 0 0
+  short = gpu_create 64 64 1
+  assert_eq (gpu_world short pass w) (-1)
+  assert_eq short.count 0
+  assert_eq short.error GPU_FULL
+  assert_eq (gpu_world g pass w) 6
+  assert_eq pass.fallback 1
+  assert_eq g.camera.width 0
+  for i in 0..6
+    assert_eq g.words[i*5+3] 0xff554488
+    assert_eq g.words[i*5+4] id
+  end
+  scene_begin short.camera 0 0 (-64) 0 0 0 32
+  assert_eq (gpu_world short pass w) 3
+  assert_eq short.error 0
+  assert_eq pass.fallback 0
+  tile = texture_create 1 1
+  render_paint pass 0 (paint_create tile 3 0)
+  assert_eq (gpu_world g pass w) (-1)
+  assert_eq g.error GPU_TEXTURE
+  assert_eq g.count 0
+  render_bind pass 0 m 100
+  world_set w id 6000 0 64 0 0 0
+  assert_eq (gpu_world g pass w) 0
+  assert_eq pass.rejected 1
+  assert_eq g.error 0
+end
+
+test pipeline_camera_and_pick
+  pixels = ptr_cast(u32, buf_alloc (64*64*4))
+  v = scene_create pixels 64 64
+  w = world_create 4
+  root = world_spawn w 0
+  child = world_spawn w root
+  world_set_mesh w child 1
+  world_set w root 0 0 64 0 0 0
+  m = mesh_create 3 1
+  mesh_vertex m (-25) (-24) 0
+  mesh_vertex m 25 (-24) 0
+  mesh_vertex m 0 25 (-16)
+  mesh_face m 0 1 2 0xff7000 0
+  pass = render_create 2 3
+  assert_eq (render_world pass v w) 0
+  assert_eq pass.missing 1
+  assert_eq (render_bind pass 2 m 0) 0
+  assert_eq (render_bind pass 1 m (-1)) 1
+  assert_eq (render_lod pass 1 m 96) 1
+  v.tag = 712
+  assert_eq (render_world pass v w) 1
+  assert_eq (scene_pick v 32 32) child
+  assert_eq v.tag 712
+  assert_eq pass.proxies 0
+  assert_eq pass.fallback 0
+  world_set w root 0 0 118 0 0 0
+  scene_begin v 0 0 0 0 0 0 32
+  assert_eq (render_world pass v w) 1
+  assert_eq pass.proxies 1
+  world_set w root 0 0 24 0 0 0
+  scene_begin v 0 0 0 0 0 0 32
+  assert_eq (render_world pass v w) 1
+  assert_eq pass.fallback 1
+  assert_eq (scene_pick v 32 32) child
+  world_set w child 400 0 0 0 0 0
+  assert_eq (render_world pass v w) 0
+  assert_eq pass.rejected 1
+  assert_eq pass.vertices 0
+end
+
+test pipeline_perspective_and_coverage
+  frame = ptr_cast(u32, buf_alloc (64*64*4))
+  reference = ptr_cast(u32, buf_alloc (64*64*4))
+  v = scene_create frame 64 64
+  ref = scene_create reference 64 64
+  w = world_create 1
+  id = world_spawn w 0
+  world_set_mesh w id 0
+  m = mesh_create 3 1
+  mesh_vertex m (-16) 16 32
+  mesh_vertex m 32 32 64
+  mesh_vertex m (-16) (-16) 32
+  mesh_face m 0 1 2 0xffffff id
+  pass = render_create 1 3
+  t = texture_create 2 2
+  t.pixels[0] = 0xff0000ff
+  t.pixels[1] = 0xff00ff00
+  t.pixels[2] = 0xffff0000
+  t.pixels[3] = 0xff00ffff
+  mat = paint_create t 3 0
+  assert_eq (paint_uv mat 3 0 0) 0
+  paint_uv mat 1 49152 0
+  paint_uv mat 2 0 49152
+  assert_eq (render_paint pass 0 mat) 0
+  render_bind pass 0 m (-1)
+  assert_eq (render_paint pass 0 mat) 1
+  render_world pass v w
+  // At (32,24) the projected weights are (1/4,1/2,1/4) but the
+  // second vertex is twice as far away. Its corrected weight is 1/3.
+  // Only a perspective-correct sample hits the red texel center here.
+  assert_eq frame[24*64+32] 0xff0000ff
+  for i in 0..4
+    z = if i == 3 then SCENE_FAR-48 else -20-i*7 end
+    world_set w id 0 0 z 0 0 0
+    scene_begin v 0 0 0 0 0 0 32
+    scene_begin ref 0 0 0 0 0 0 32
+    ref.tag = id
+    scene_tri ref (-16) 16 (z+32) 32 32 (z+64) (-16) (-16) (z+32) 0xffffff
+    render_world pass v w
+    assert_eq pass.fallback 1
+    for j in 0..4096
+      assert_eq v.depth[j] ref.depth[j]
+      assert_eq v.ids[j] ref.ids[j]
+      if v.depth[j]; assert_ne frame[j] 0xffffffff; end
+    end
+  end
+end
+
+test pipeline_wide_normal
+  pass = render_create 1 3
+  p = ptr_cast(u32, buf_alloc (4*4*4))
+  v = scene_create p 4 4
+  // The cross product is over 10^12. A direct squared norm overflows.
+  pass.xyz[0] = -500000
+  pass.xyz[1] = -500000
+  pass.xyz[2] = 500
+  pass.xyz[3] = 500000
+  pass.xyz[4] = -500000
+  pass.xyz[5] = 500
+  pass.xyz[6] = 0
+  pass.xyz[7] = 1000000
+  pass.xyz[8] = 500
+  expected = light_shade v pass.light 0 0 500 0 0 1024 0xbc8244 114
+  assert_eq (_shade_face pass v 0 3 6 0xbc8244 114) expected
+end
+
+test pipeline_guard_preserves_slope
+  pixels = ptr_cast(u32, buf_alloc (64*64*4))
+  v = scene_create pixels 64 64
+  w = world_create 1
+  world_set_mesh w (world_spawn w 0) 0
+  m = mesh_create 3 1
+  // Every point on this triangle has x+2y >= 48, but in the
+  // frustum at z=16 even the upper right corner has x+2y <= 0.75.
+  mesh_vertex m 4096 (-1600) 16
+  mesh_vertex m (-80) 64 16
+  mesh_vertex m 80 0 16
+  mesh_face m 0 1 2 0xffffff 0
+  pass = render_create 1 3
+  render_bind pass 0 m (-1)
+  for mode in 0..3
+    scene_begin v 0 0 0 0 0 0 2048
+    if mode == 1; v.wire = 1; end
+    if mode == 2
+      tex = texture_create 1 1
+      tex.pixels[0] = 0xffcccc99
+      render_paint pass 0 (paint_create tex 3 0)
+    end
+    render_world pass v w
+    for i in 0..4096
+      assert_eq v.depth[i] 0
+    end
+  end
+  // The same guard must keep a giant face that really covers the view.
+  mesh_clear m
+  mesh_vertex m 4096 (-1600) 16
+  mesh_vertex m 0 4096 16
+  mesh_vertex m (-4096) (-1600) 16
+  mesh_face m 0 1 2 0xffffff 0
+  render_world pass v w
+  assert_eq pixels[32*64+32] 0xffcccc99
+end
+
+test pipeline_cyclic_uv
+  pixels = ptr_cast(u32, buf_alloc (64*64*4))
+  first = ptr_cast(u32, buf_alloc (64*64*4))
+  v = scene_create pixels 64 64
+  w = world_create 1
+  world_set_mesh w (world_spawn w 0) 0
+  t = texture_create 4096 1
+  for i in 0..4096
+    t.pixels[i] = if i&1 then 0xff000000 else 0xffffffff end
+  end
+  mat = paint_create t 3 0
+  pass = render_create 1 3
+  m = mesh_create 3 1
+  for variation in 0..2
+    paint_uv mat 1 (65535-variation*131070) 0
+    for j in 0..6
+      mesh_clear m
+      mesh_vertex m (-16) 16 32
+      mesh_vertex m (16+16*variation) (16+16*variation) (32+32*variation)
+      mesh_vertex m (-16) (-16) 32
+      step = 1+j/3
+      mesh_face m (j%3) ((j+step)%3) ((j+step*2)%3) 0xffffff 0
+      render_bind pass 0 m (-1)
+      render_paint pass 0 mat
+      scene_begin v 0 0 0 0 0 0 32
+      render_world pass v w
+      for i in 0..4096
+        if v.depth[i]
+          if j == 0; first[i] = pixels[i]; end
+          assert_eq pixels[i] first[i]
+        end
+      end
+    end
+  end
+end
+
+test pipeline_small_normal
+  pass = render_create 1 3
+  v = scene_create (ptr_cast(u32, buf_alloc 64)) 4 4
+  light_set pass.light 1024 0 0 0x808080 0
+  prev = 0
+  for i in 0..5
+    k = 1<<i
+    for j in 0..9
+      pass.xyz[j] = 0
+    end
+    pass.xyz[2] = 16
+    pass.xyz[3] = k
+    pass.xyz[5] = 16+k
+    pass.xyz[7] = k
+    pass.xyz[8] = 16+k
+    rgb = _shade_face pass v 0 3 6 0xffffff 0
+    if i; assert_eq prev rgb; end
+    prev = rgb
+  end
+end

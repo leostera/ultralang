@@ -1,0 +1,144 @@
+use UltraEngine/render/pipeline/gpu
+use UltraEngine/render/pipeline/spans
+
+// Cutting against two depth planes and four guard planes adds at most
+// six vertices. Carry position and UVs through the same intersections.
+const PROJECTION_LIMIT = 131072
+struct PaintClip
+  a: ptr i64
+  b: ptr i64
+  screen: ptr i64
+  face: MeshPaint
+end
+
+fn paint_clip_create () -> PaintClip effects(read,write,alloc)
+  clip = alloc PaintClip
+  clip.a = ptr_cast(i64, buf_alloc (45*8))
+  clip.b = ptr_cast(i64, buf_alloc (45*8))
+  clip.screen = ptr_cast(i64, buf_alloc (27*8))
+  clip.face = alloc MeshPaint
+  clip.face.count = 9
+  clip.face.uv = ptr_cast(i64, buf_alloc (18*8))
+  return clip
+
+fn _point (v:Scene3D, q:ptr i64, offset, xyz:ptr i64, at, mat:MeshPaint) effects(read,write,trap)
+  scene_to_view v xyz[at] xyz[at+1] xyz[at+2]
+  q[offset] = v.sx
+  q[offset+1] = v.sy
+  q[offset+2] = v.sz
+  if mat != 0
+    q[offset+3] = mat.uv[(at/3)*2]
+    q[offset+4] = mat.uv[(at/3)*2+1]
+  else
+    q[offset+3] = 0
+    q[offset+4] = 0
+  end
+  return 1
+
+fn _cut (q:ptr i64, dst:ptr i64, n, plane, near) effects(read,write,trap)
+  if n < 3; return 0; end
+  a = (n-1)*5
+  out = 0
+  for i in 0..n
+    b = i*5
+    keep_a = if near then q[a+2] >= plane else q[a+2] <= plane end
+    keep_b = if near then q[b+2] >= plane else q[b+2] <= plane end
+    if keep_a != keep_b && q[a+2] != plane && q[b+2] != plane
+      // Always measure from the inside end, including when a neighboring
+      // face traverses this shared edge in the opposite direction.
+      start = if keep_a then a else b end
+      finish = if keep_a then b else a end
+      rise = q[start+2]-plane
+      run = q[start+2]-q[finish+2]
+      for k in 0..5
+        dst[out+k] = q[start+k]+(q[finish+k]-q[start+k])*rise/run
+      end
+      dst[out+2] = plane
+      out += 5
+    end
+    if keep_b
+      for k in 0..5
+        dst[out+k] = q[b+k]
+      end
+      out += 5
+    end
+    a = b
+  end
+  return out/5
+
+// In homogeneous view coordinates the guard boundary is a plane through
+// the eye. Keep a full focal length of slack for rounding a cut to whole
+// world units. These planes sit well outside the visible frame.
+fn _guard (v:Scene3D, q:ptr i64, dst:ptr i64, n, axis, sign) effects(read,write,trap)
+  if n < 3; return 0; end
+  f = v.focal*sign
+  size = PROJECTION_LIMIT-v.focal
+  a = (n-1)*5
+  da = q[a+2]*size+q[a+axis]*f
+  out = 0
+  for j in 0..n
+    b = j*5
+    db = q[b+2]*size+q[b+axis]*f
+    if (da < 0 && db > 0) || (da > 0 && db < 0)
+      inside = if da > 0 then a else b end
+      outside = if da > 0 then b else a end
+      fraction = (f64_from_i64 (max da db))/(f64_from_i64 (abs (da-db)))
+      for k in 0..5
+        delta = f64_from_i64 (q[outside+k]-q[inside+k])
+        dst[out+k] = q[inside+k]+i64_from_f64 (delta*fraction)
+      end
+      out += 5
+    end
+    if db >= 0
+      for k in 0..5
+        dst[out+k] = q[b+k]
+      end
+      out += 5
+    end
+    da = db
+    a = b
+  end
+  return out/5
+
+fn paint_clipped (v:Scene3D, clip:PaintClip, mat:MeshPaint, xyz:ptr i64, a, b, c, ink, stream:GpuStream) effects(read,write,trap)
+  q = clip.a
+  _point v q 0 xyz a mat
+  _point v q 5 xyz b mat
+  _point v q 10 xyz c mat
+  n = _cut q clip.b 3 SCENE_NEAR 1
+  if n < 3; return 0; end
+  n = _cut clip.b q n SCENE_FAR 0
+  if n < 3; return 0; end
+  n = _guard v q clip.b n 0 1
+  n = _guard v clip.b q n 0 (-1)
+  n = _guard v q clip.b n 1 1
+  n = _guard v clip.b q n 1 (-1)
+  if n < 3; return 0; end
+  f:MeshPaint = 0
+  if mat != 0
+    f = clip.face
+    f.texture = mat.texture
+    f.level = mat.level
+  end
+  points = clip.screen
+  for j in 0..n
+    x = q[5*j]
+    y = q[5*j+1]
+    z = q[5*j+2]
+    points[3*j] = v.cx+game_clamp (x*v.focal/z) (-131072) 131072
+    points[3*j+1] = v.cy-game_clamp (y*v.focal/z) (-131072) 131072
+    points[3*j+2] = SCENE_INVERSE/z
+    if f != 0
+      f.uv[2*j] = q[5*j+3]
+      f.uv[2*j+1] = q[5*j+4]
+    end
+  end
+  count = 0
+  for j in 2..n
+    if stream != 0
+      count += gpu_triangle stream points 0 (3*j-3) (3*j) ink v.tag
+    else
+      count += pipeline_face v points 0 (3*j-3) (3*j) ink f
+    end
+  end
+  return count

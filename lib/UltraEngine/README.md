@@ -60,6 +60,24 @@ For a shot, append keys in increasing frame order. Check `track_key` for rejecti
 
 [UltraRift](../../examples/ultrarift/) uses the camera for its flight guide. [UltraPutt](../../examples/ultraputt/) projects a trajectory using the same simulation that advances the ball. Their scoring, physics and rules live beside the games.
 
+## Build a shared scene
+
+Start with [a pickable indexed box](render/pipeline/). The [camera-cut test](runtime/play/lib.ultra) then puts two moving bodies in front of a textured set, changes cameras during a collision and verifies what the viewer can pick on each frame.
+
+| Task | Module and contract |
+| --- | --- |
+| Create, attach and remove objects | [World hierarchy and handle lifetimes](world/scene/) |
+| Reuse vertices and compute bounds | [Indexed meshes](render/mesh/) |
+| Store or load geometry | [UMSH version 1](assets/mesh/) |
+| Sample a repeating texture | [Bilinear filters and mip levels](render/material/) |
+| Bind meshes, light, cull and pick | [Render passes and GPU streams](render/pipeline/) |
+| Move bodies and cast rays | [Fixed-step physics](physics/) |
+| Animate transforms and cameras | [Sequences and cuts](animation/sequence/) |
+
+For a game, advance the solver only on fixed ticks. For a film, sample the desired frame with `sequence_seek`. Call `sequence_view` to begin the selected camera and `render_world` to submit the scene. Use separate entities for bodies and animated attachments so two systems never overwrite the same translation. Seeking a camera does not rewind the simulation.
+
+The [capability map](../../docs/rfds/RFD0041-ultra-engine-runtime.md) describes current limits and the [scene benchmark](../../bench/engine/) compares both software paths with the GPU stream.
+
 ## Check a change
 
 From the repository root, use the verified toolchain to run `ultrac test --native --lib-dir lib --deny-legacy-ptrs lib/UltraEngine/lib.ultra`. Also run `ultra test lib/UltraEngine --verify-opt` to compile each test module with its own imports. The full package can supply a dependency that an individual module forgot to import. Run `node bench/showcases/check-layers.mjs` for the import checks and see the [frame results](../../bench/showcases/README.md) for replay methodology. The [architecture decision](../../docs/rfds/RFD0040-ultra-engine.md) describes where a new module belongs.

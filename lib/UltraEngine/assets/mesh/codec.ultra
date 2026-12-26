@@ -1,0 +1,158 @@
+use UltraEngine/render/mesh/data
+
+// UMSH v1 is little-endian. A 16-byte header is followed by 9-byte
+// XYZ triples, then ABC indices, three RGB bytes and an i32 tag per face.
+const MESH_ASSET_VERSION = 1
+const MESH_ASSET_HEADER = 16
+
+fn _asset_width (vertices) effects(pure)
+  if vertices <= 256; return 1; end
+  if vertices <= 65536; return 2; end
+  return 3
+
+fn _asset_size (vertices, faces) effects(pure)
+  if vertices < 3 || vertices > MESH_VERTEX_LIMIT; return 0; end
+  if faces < 1 || faces > MESH_FACE_LIMIT; return 0; end
+  return MESH_ASSET_HEADER+9*vertices+faces*(3*(_asset_width vertices)+7)
+
+fn _asset_get (src:ptr u8, offset, width) effects(read)
+  value = src[offset]
+  if width > 1; value += src[offset+1] << 8; end
+  if width > 2; value += src[offset+2] << 16; end
+  if width > 3; value += src[offset+3] << 24; end
+  return value
+
+fn _asset_coord (src:ptr u8, offset) effects(read)
+  value = _asset_get src offset 3
+  return if value >= 0x800000 then value-0x1000000 else value end
+
+fn _asset_put (dst:ptr u8, offset, width, value) effects(write)
+  dst[offset] = value & 255
+  if width > 1; dst[offset+1] = (value >> 8) & 255; end
+  if width > 2; dst[offset+2] = (value >> 16) & 255; end
+  if width > 3; dst[offset+3] = (value >> 24) & 255; end
+  return offset+width
+
+fn mesh_asset_size (m:Mesh) effects(read)
+  if m == 0; return 0; end
+  if m.vertices > m.vertex_capacity || m.faces > m.face_capacity; return 0; end
+  return _asset_size m.vertices m.faces
+
+// The byte buffer must be separate from the mesh's own arrays. Validate
+// the source and capacity before touching the caller's output.
+fn mesh_asset_write (m:Mesh, dst:ptr u8, capacity) effects(read,write)
+  size = mesh_asset_size m
+  if size == 0 || size > capacity || dst == 0; return 0; end
+  for i in 0..(m.vertices*3)
+    n = m.xyz[i]
+    if n < -MESH_COORD_LIMIT || n > MESH_COORD_LIMIT; return 0; end
+  end
+  for i in 0..m.faces
+    k = 3*i
+    if !(mesh_triangle_valid m m.indices[k] m.indices[k+1] m.indices[k+2]); return 0; end
+    if !(mesh_material_valid m.colors[i] m.tags[i]); return 0; end
+  end
+  _asset_put dst 0 4 0x48534d55
+  _asset_put dst 4 4 MESH_ASSET_VERSION
+  _asset_put dst 8 4 m.vertices
+  _asset_put dst 12 4 m.faces
+  cursor = MESH_ASSET_HEADER
+  for i in 0..(m.vertices*3)
+    cursor = _asset_put dst cursor 3 m.xyz[i]
+  end
+  width = _asset_width m.vertices
+  for i in 0..m.faces
+    for j in 0..3
+      cursor = _asset_put dst cursor width m.indices[i*3+j]
+    end
+    rgb = m.colors[i]
+    dst[cursor] = (rgb >> 16) & 255
+    dst[cursor+1] = (rgb >> 8) & 255
+    dst[cursor+2] = rgb & 255
+    cursor = _asset_put dst (cursor+3) 4 m.tags[i]
+  end
+  return cursor
+
+fn _asset_area (src:ptr u8, a, b, c) effects(read)
+  ax = _asset_coord src a
+  ay = _asset_coord src (a+3)
+  az = _asset_coord src (a+6)
+  bx = _asset_coord src b
+  by = _asset_coord src (b+3)
+  bz = _asset_coord src (b+6)
+  cx = _asset_coord src c
+  cy = _asset_coord src (c+3)
+  cz = _asset_coord src (c+6)
+  return mesh_has_area ax ay az bx by bz cx cy cz
+
+// Reject incomplete and trailing data. Check every coordinate before
+// computing any cross product, and every index before dereferencing it.
+fn mesh_asset_valid (src:ptr u8, length) effects(read)
+  if src == 0 || length < MESH_ASSET_HEADER; return 0; end
+  if (_asset_get src 0 4) != 0x48534d55; return 0; end
+  if (_asset_get src 4 4) != MESH_ASSET_VERSION; return 0; end
+  vertices = _asset_get src 8 4
+  faces = _asset_get src 12 4
+  if (_asset_size vertices faces) != length; return 0; end
+  for i in 0..(3*vertices)
+    n = _asset_coord src (MESH_ASSET_HEADER+3*i)
+    if n < -MESH_COORD_LIMIT || n > MESH_COORD_LIMIT; return 0; end
+  end
+  width = _asset_width vertices
+  cursor = MESH_ASSET_HEADER+9*vertices
+  for i in 0..faces
+    a = _asset_get src cursor width
+    b = _asset_get src (cursor+width) width
+    c = _asset_get src (cursor+2*width) width
+    if a >= vertices || b >= vertices || c >= vertices; return 0; end
+    if !(_asset_area src (MESH_ASSET_HEADER+9*a) (MESH_ASSET_HEADER+9*b) (MESH_ASSET_HEADER+9*c)); return 0; end
+    cursor += 3*width+7
+  end
+  return 1
+
+fn mesh_asset_vertices (src:ptr u8, length) effects(read)
+  if !(mesh_asset_valid src length); return 0; end
+  return _asset_get src 8 4
+
+fn mesh_asset_faces (src:ptr u8, length) effects(read)
+  if !(mesh_asset_valid src length); return 0; end
+  return _asset_get src 12 4
+
+fn _asset_decode (m:Mesh, src:ptr u8, vertices, faces) effects(read,write)
+  if vertices > m.vertex_capacity || faces > m.face_capacity; return 0; end
+  mesh_clear m
+  cursor = MESH_ASSET_HEADER
+  for i in 0..vertices
+    x = _asset_coord src cursor
+    y = _asset_coord src (cursor+3)
+    z = _asset_coord src (cursor+6)
+    mesh_vertex m x y z
+    cursor += 9
+  end
+  width = _asset_width vertices
+  for i in 0..faces
+    a = _asset_get src cursor width
+    b = _asset_get src (cursor+width) width
+    c = _asset_get src (cursor+2*width) width
+    cursor += 3*width
+    rgb = (src[cursor] << 16) | (src[cursor+1] << 8) | src[cursor+2]
+    tag = _asset_get src (cursor+3) 4
+    if tag >= 0x80000000; tag -= 0x100000000; end
+    mesh_face m a b c rgb tag
+    cursor += 7
+  end
+  return 1
+
+// Reuse a caller-owned destination. On failure no field or buffer changes.
+fn mesh_asset_read (m:Mesh, src:ptr u8, length) effects(read,write)
+  if m == 0 || !(mesh_asset_valid src length); return 0; end
+  return _asset_decode m src (_asset_get src 8 4) (_asset_get src 12 4)
+
+// Allocate only after full validation. The result owns all its data.
+fn mesh_asset_load (src:ptr u8, length) -> Mesh effects(read,write,alloc)
+  if !(mesh_asset_valid src length); return 0; end
+  vertices = _asset_get src 8 4
+  faces = _asset_get src 12 4
+  m = mesh_create vertices faces
+  _asset_decode m src vertices faces
+  return m
