@@ -12,6 +12,32 @@
 
 The race runs on autopilot when idle. Dragging takes the wheel and engages the drift. In UltraDusk the same drag steers the camera and accelerates the flight. In UltraSilk it pulls the fabric. The games and simulations perform all of this work in Ultra.
 
+## Games, graphics and interactive tools
+
+The seventeen additions took 12,240 measured frames across the two input modes. Each tick plus Canvas submission fit within 16.67 ms on this machine. Audio playback, file decoding, downloads and the optional comparison of imported modules run outside the measured tick. Each final idle checksum matched a native 120-tick run.
+
+| Program | Resolution | Idle p95 | Drag p95 | 120 native ticks, median | Samples |
+| --- | --- | ---: | ---: | ---: | --- |
+| [UltraSwarm](https://ultra.leostera.dev/examples/ultraswarm/) | 640 × 360 | 3.8 ms | 3.8 ms | 250 ms | [87abdb0e](results/2026-12-26T01-25-33-586Z-87abdb0e.json) |
+| [UltraBreach](https://ultra.leostera.dev/examples/ultrabreach/) | 640 × 360 | 3.6 ms | 3.0 ms | 246 ms | [c1ec0bc2](results/2026-12-26T01-19-28-935Z-c1ec0bc2.json) |
+| [UltraBurrow](https://ultra.leostera.dev/examples/ultraburrow/) | 640 × 360 | 3.3 ms | 3.4 ms | 216 ms | [c1ec0bc2](results/2026-12-26T01-19-28-935Z-c1ec0bc2.json) |
+| [UltraSiege](https://ultra.leostera.dev/examples/ultrasiege/) | 640 × 360 | 3.3 ms | 3.3 ms | 257 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
+| [UltraOrbit](https://ultra.leostera.dev/examples/ultraorbit/) | 640 × 360 | 0.9 ms | 1.0 ms | 192 ms | [af562f5a](results/2026-12-26T01-20-54-098Z-af562f5a.json) |
+| [UltraFoundry](https://ultra.leostera.dev/examples/ultrafoundry/) | 640 × 360 | 2.4 ms | 2.5 ms | 355 ms | [597640b8](results/2026-12-26T01-26-49-747Z-597640b8.json) |
+| [UltraVault](https://ultra.leostera.dev/examples/ultravault/) | 640 × 360 | 6.7 ms | 6.6 ms | 445 ms | [87abdb0e](results/2026-12-26T01-25-33-586Z-87abdb0e.json) |
+| [UltraPulse](https://ultra.leostera.dev/examples/ultrapulse/) | 640 × 360 | 3.1 ms | 3.1 ms | 218 ms | [82110fcc](results/2026-12-26T01-30-59-441Z-82110fcc.json) |
+| [UltraColony](https://ultra.leostera.dev/examples/ultracolony/) | 640 × 360 | 2.6 ms | 2.5 ms | 197 ms | [82110fcc](results/2026-12-26T01-30-59-441Z-82110fcc.json) |
+| [UltraGlass](https://ultra.leostera.dev/examples/ultraglass/) | 640 × 360 | 6.5 ms | 6.1 ms | 361 ms | [c1ec0bc2](results/2026-12-26T01-19-28-935Z-c1ec0bc2.json) |
+| [UltraEmber](https://ultra.leostera.dev/examples/ultraember/) | 640 × 360 | 5.3 ms | 3.7 ms | 540 ms | [87abdb0e](results/2026-12-26T01-25-33-586Z-87abdb0e.json) |
+| [UltraOcean](https://ultra.leostera.dev/examples/ultraocean/) | 640 × 360 | 6.6 ms | 6.6 ms | 417 ms | [af562f5a](results/2026-12-26T01-20-54-098Z-af562f5a.json) |
+| [UltraCity](https://ultra.leostera.dev/examples/ultracity/) | 640 × 360 | 5.0 ms | 4.6 ms | 647 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
+| [UltraScope](https://ultra.leostera.dev/examples/ultrascope/) | 768 × 432 | 0.6 ms | 0.6 ms | 503 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
+| [UltraPixel](https://ultra.leostera.dev/examples/ultrapixel/) | 768 × 432 | 2.3 ms | 2.4 ms | 194 ms | [597640b8](results/2026-12-26T01-26-49-747Z-597640b8.json) |
+| [UltraMesh](https://ultra.leostera.dev/examples/ultramesh/) | 768 × 432 | 6.2 ms | 6.6 ms | 405 ms | [597640b8](results/2026-12-26T01-26-49-747Z-597640b8.json) |
+| [UltraReplay](https://ultra.leostera.dev/examples/ultrareplay/) | 768 × 432 | 0.6 ms | 0.6 ms | 189 ms | [3e447691](results/2026-12-26T01-29-41-581Z-3e447691.json) |
+
+We use the latest complete run for each program. We repeated the three programs from [7ce0f962](results/2026-12-26T01-23-30-959Z-7ce0f962.json) because fresh executable launches took several seconds even with a zero-frame workload. The table includes process startup in the native column. UltraScope and UltraReplay were retested after their input fixes. The samples contain the commit, source and Wasm digests, host details, timings and all checksums.
+
 ## UltraLensing optimization
 
 ![Chrome tick and Canvas submission time before and after optimizing UltraLensing. Native process medians below.](lensing-comparison.svg)
