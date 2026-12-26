@@ -1,0 +1,522 @@
+// UltraFlux · two luminous inks suspended in a planar fluid.
+// Positions and velocities use eight fractional bits. Every step is 1/60 s.
+// The solver works at half resolution in each direction. The ink keeps
+// a full-resolution history so fine structures can travel between cells.
+
+const WIDTH = 480
+const HEIGHT = 270
+const NX = 240
+const NY = 135
+const MOTES = 2400
+const PREROLL = 34
+
+struct Fluid
+  vx: ptr i32
+  vy: ptr i32
+  u: ptr i32
+  v: ptr i32
+  curl: ptr i32
+  divergence: ptr i32
+  pressure: ptr i32
+  scratch: ptr i32
+  dye: ptr i64
+  next_dye: ptr i64
+  rgba: ptr u32
+  palette: ptr u32
+  mote_x: ptr i32
+  mote_y: ptr i32
+  clock: i64
+  last_x: i64
+  last_y: i64
+end
+
+reg reservoir 0..2147483647 0
+
+fn web_width () -> i64 effects(pure)
+  return WIDTH
+
+fn web_height () -> i64 effects(pure)
+  return HEIGHT
+
+fn _grid () -> ptr i32 effects(write,alloc)
+  raw = buf_alloc (NX * NY * 4)
+  mem_set raw 0 (NX * NY * 4)
+  return ptr_cast(i32, raw)
+
+// A parabolic sine with a second-order correction. A full turn takes
+// 4096 units and amplitude is 1024. Used only for the motion of the jets.
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  q = 1024 - ((x * x) >> 10)
+  q -= (q * (1024 - q) * 230) >> 20
+  return if (phase & 2048) != 0 then -q else q end
+
+fn _clamp (x, lo, hi) effects(pure)
+  return min hi (max lo x)
+
+// Mix the inks with a smooth highlight shoulder. The color mapping
+// lives in a two-dimensional lookup table outside the rendering loop.
+fn _table (lut:ptr u32) effects(read,write,trap)
+  for hot in 0..256
+    for cold in 0..256
+      // Carmine to amber and ultramarine to turquoise. Compress shared
+      // highlights to preserve color where the two sheets intersect.
+      r1 = min 255 (hot * 3)
+      g1 = max 0 (min 246 ((hot - 38) * 3 / 2))
+      b1 = (hot >> 1) + (max 0 (hot - 176))
+      r2 = max 0 ((cold - 110) * 3 / 2)
+      g2 = min 249 (cold * 2)
+      b2 = min 249 (cold * 3)
+      red = r1 + r2 - ((r1 * r2) >> 8)
+      green = g1 + g2 - ((g1 * g2) >> 8)
+      blue = b1 + b2 - ((b1 * b2) >> 8)
+      lut[hot * 256 + cold] = 0xff000000 | (min (4 + red) 255) | ((min (5 + green) 255) << 8) | ((min (14 + blue) 255) << 16)
+    end
+  end
+end
+
+// Inject a smooth impulse with zero velocity at its outer radius.
+// Twist applies a torque around the emitter. Push translates the core.
+fn _impulse (s:Fluid, cx, cy, r, twist, push_x, push_y) effects(read,write,trap)
+  vx = s.vx
+  vy = s.vy
+  rr = r * r
+  norm = 1048576 / rr
+  for y in (max 1 (cy - r))..(min (NY - 1) (cy + r + 1))
+    dy = y - cy
+    for x in (max 1 (cx - r))..(min (NX - 1) (cx + r + 1))
+      dx = x - cx
+      d = rr - dx * dx - dy * dy
+      if d <= 0; continue; end
+      weight = (d * norm) >> 10
+      weight = (weight * weight) >> 10
+      k = y * NX + x
+      vx[k] += (((push_x - twist * dy) * weight + 512) >> 10)
+      vy[k] += (((push_y + twist * dx) * weight + 512) >> 10)
+    end
+  end
+end
+
+fn _sample (grid:ptr i32, k, x, y) effects(read)
+  a = grid[k] * (256 - x) + grid[k + 1] * x
+  b = grid[k + NX] * (256 - x) + grid[k + NX + 1] * x
+  return (a * (256 - y) + b * y + 32768) >> 16
+
+// Backtrace each cell into the previous velocity field. The one-cell
+// border remains still. A light drag dissipates energy between strokes.
+fn _transport (s:Fluid) effects(read,write)
+  vx = s.vx
+  vy = s.vy
+  u = s.u
+  v = s.v
+  for y in 1..(NY - 1)
+    for x in 1..(NX - 1)
+      i = y * NX + x
+      a = _clamp ((x << 8) - vx[i]) 0 ((NX - 1) * 256 - 1)
+      b = _clamp ((y << 8) - vy[i]) 0 ((NY - 1) * 256 - 1)
+      j = (b >> 8) * NX + (a >> 8)
+      u[i] = ((_sample vx j (a & 255) (b & 255)) * 253 + 128) >> 8
+      v[i] = ((_sample vy j (a & 255) (b & 255)) * 253 + 128) >> 8
+    end
+  end
+end
+
+// Restore rolling eddies lost to bilinear sampling. The curl gradient
+// points into a vortex. Its perpendicular gives the tangential force.
+fn _confine (s:Fluid) effects(read,write,trap)
+  u = s.u
+  v = s.v
+  curl = s.curl
+  for y in 1..(NY - 1)
+    for x in 1..(NX - 1)
+      i = y * NX + x
+      curl[i] = v[i + 1] - v[i - 1] - u[i + NX] + u[i - NX]
+    end
+  end
+  for y in 1..(NY - 1)
+    for x in 1..(NX - 1)
+      i = y * NX + x
+      dx = (abs curl[i + 1]) - (abs curl[i - 1])
+      dy = (abs curl[i + NX]) - (abs curl[i - NX])
+      length = (abs dx) + (abs dy) + 8
+      spin = curl[i] * 38 / length
+      u[i] += (dy * spin + 128) >> 8
+      v[i] -= (dx * spin + 128) >> 8
+    end
+  end
+end
+
+// Warm-start the discrete pressure solve with last tick's pressure.
+// Subtract the pressure gradient to keep ink from collapsing into sinks.
+fn _project (s:Fluid) effects(read,write)
+  vx = s.vx
+  vy = s.vy
+  u = s.u
+  v = s.v
+  p = s.pressure
+  q = s.scratch
+  d = s.divergence
+  for y in 1..(NY - 1)
+    for x in 1..(NX - 1)
+      i = y * NX + x
+      d[i] = (u[i - 1] - u[i + 1] + v[i - NX] - v[i + NX]) >> 1
+    end
+  end
+  for pass in 0..6
+    for y in 1..(NY - 1)
+      for x in 1..(NX - 1)
+        i = y * NX + x
+        q[i] = (p[i + 1] + p[i - 1] + p[i + NX] + p[i - NX] + d[i] + 2) >> 2
+      end
+    end
+    tmp = p
+    p = q
+    q = tmp
+  end
+  for y in 1..(NY - 1)
+    for x in 1..(NX - 1)
+      i = y * NX + x
+      vx[i] = _clamp (u[i] - ((p[i + 1] - p[i - 1]) >> 1)) (-768) 768
+      vy[i] = _clamp (v[i] - ((p[i + NX] - p[i - NX]) >> 1)) (-768) 768
+    end
+  end
+end
+
+// Two 15-bit pigments travel in the low halves of separate 32-bit lanes.
+// This leaves room for the products of the two 8-bit interpolation weights.
+fn _pigment (grid:ptr i64, k, x, y) effects(read)
+  a = grid[k] * (256 - x) + grid[k + 1] * x
+  b = grid[k + WIDTH] * (256 - x) + grid[k + WIDTH + 1] * x
+  return ((a * (256 - y) + b * y) >> 16) & 0x7fff00007fff
+
+fn _advect (s:Fluid) effects(read,write)
+  vx = s.vx
+  vy = s.vy
+  dye = s.dye
+  dst = s.next_dye
+  for y in 1..(HEIGHT - 2)
+    for x in 1..(WIDTH - 2)
+      i = (y >> 1) * NX + (x >> 1)
+      xw = (x & 1) << 7
+      yw = (y & 1) << 7
+      a = _clamp ((x << 8) - 2 * (_sample vx i xw yw)) 0 ((WIDTH - 1) * 256 - 1)
+      b = _clamp ((y << 8) - 2 * (_sample vy i xw yw)) 0 ((HEIGHT - 1) * 256 - 1)
+      j = (b >> 8) * WIDTH + (a >> 8)
+      ink = _pigment dye j (a & 255) (b & 255)
+      dst[y * WIDTH + x] = ((ink * 254) >> 8) & 0x7fff00007fff
+    end
+  end
+  s.dye = dst
+  s.next_dye = dye
+end
+
+// Soft pigment deposits. Thin concentric bands separate into streamers
+// as the outer edge of the drop travels past its core.
+fn _drop (dye:ptr i64, cx, cy, r, hot, strength) effects(read,write,trap)
+  rr = r * r
+  norm = 1048576 / rr
+  for y in (max 1 (cy - r))..(min (HEIGHT - 2) (cy + r + 1))
+    dy = y - cy
+    for x in (max 1 (cx - r))..(min (WIDTH - 2) (cx + r + 1))
+      dx = x - cx
+      d = rr - dx * dx - dy * dy
+      if d <= 0; continue; end
+      w = (d * norm) >> 10
+      w = ((w * w) >> 10) + (max 0 (220 - 4 * (abs (w - 410))))
+      i = y * WIDTH + x
+      ink = dye[i]
+      a = ink & 32767
+      b = ink >> 32
+      if hot
+        a = min 32767 (a + ((w * strength) >> 10))
+      else
+        b = min 32767 (b + ((w * strength) >> 10))
+      end
+      dye[i] = a | (b << 32)
+    end
+  end
+end
+
+fn _jets (s:Fluid, tick) effects(read,write,trap)
+  for jet in 0..6
+    phase = tick * (4 + jet) + jet * 719
+    x = 240 + ((_wave (phase + 110)) * 151 + (_wave (3 * phase + jet * 911)) * 40) / 1024
+    y = 135 + ((_wave (phase * 2 + jet * 356)) * 71 + (_wave (phase + 270)) * 31) / 1024
+    twist = if (jet & 1) == 0 then 2 else -2 end
+    push_x = (_wave (phase + 1100)) / 64
+    push_y = (_wave (2 * phase + jet * 356 + 1024)) / 64
+    _impulse s (x >> 1) (y >> 1) 24 twist push_x push_y
+    light = 1550 + (_wave (phase * 8))
+    _drop s.dye x y 12 (jet & 1) light
+    px = x + ((_wave (phase * 5)) >> 5)
+    py = y + ((_wave (phase * 5 + 1024)) >> 5)
+    _impulse s (px >> 1) (py >> 1) 11 (-twist * 4) push_y (-push_x)
+    _drop s.dye px py 6 ((jet + 1) & 1) 3600
+  end
+end
+
+fn _pointer (s:Fluid, x, y, down) effects(read,write,trap)
+  if x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT
+    s.last_x = -1
+    return 0
+  end
+  dx = 0
+  dy = 0
+  if s.last_x >= 0
+    dx = _clamp (x - s.last_x) (-20) 20
+    dy = _clamp (y - s.last_y) (-20) 20
+  end
+  s.last_x = x
+  s.last_y = y
+  if down
+    _impulse s (x >> 1) (y >> 1) 22 8 (dx * 18) (dy * 18)
+    _drop s.dye x y 16 ((s.clock >> 5) & 1) 2900
+    _drop s.dye x y 4 (1 - ((s.clock >> 5) & 1)) 800
+  else
+    _impulse s (x >> 1) (y >> 1) 18 (-2) (dx * 9) (dy * 9)
+  end
+  return 0
+
+// A second view of the velocity field. These tracers move forward while
+// dye is sampled backwards. Each is born at a deterministic position.
+fn _drift (s:Fluid) effects(read,write,trap)
+  xs = s.mote_x
+  ys = s.mote_y
+  for i in 0..MOTES
+    x = 0
+    y = 0
+    if s.clock == 0 || ((i + s.clock) & 255) == 0
+      seed = ((i + s.clock * 47) * 1664525 + 1013904223) & 0x7fffffff
+      x = 256 + ((seed >> 5) % ((NX - 4) * 256))
+      seed = (seed * 1664525 + 1013904223) & 0x7fffffff
+      y = 256 + ((seed >> 5) % ((NY - 4) * 256))
+    else
+      x = xs[i]
+      y = ys[i]
+    end
+    cell = (y >> 8) * NX + (x >> 8)
+    xs[i] = _clamp (x + (_sample s.vx cell (x & 255) (y & 255))) 256 ((NX - 2) * 256 - 1)
+    ys[i] = _clamp (y + (_sample s.vy cell (x & 255) (y & 255))) 256 ((NY - 2) * 256 - 1)
+  end
+end
+
+fn _spark (pixels:ptr u32, i, intensity) effects(read,write)
+  c = pixels[i]
+  r = min 255 ((c & 255) + intensity)
+  g = min 255 (((c >> 8) & 255) + intensity)
+  b = min 255 (((c >> 16) & 255) + intensity)
+  pixels[i] = 0xff000000 | r | (g << 8) | (b << 16)
+end
+
+fn _edge (x, y) effects(pure)
+  return min (min x (WIDTH - 1 - x)) (min y (HEIGHT - 1 - y))
+
+fn _glints (s:Fluid, pixels:ptr u32) effects(read,write)
+  xs = s.mote_x
+  ys = s.mote_y
+  for i in 0..MOTES
+    x = xs[i]
+    y = ys[i]
+    dx = x & 127
+    dy = y & 127
+    j = (y >> 7) * WIDTH + (x >> 7)
+    age = (i + s.clock) & 255
+    rim = _clamp (((_edge (x >> 7) (y >> 7)) - 3) * 3) 0 32
+    fade = min rim (min age (255 - age))
+    intensity = (fade * (if (i & 15) == 0 then 260 else 64 end)) >> 5
+    _spark pixels j ((intensity * (128 - dx) * (128 - dy)) >> 14)
+    _spark pixels (j + 1) ((intensity * dx * (128 - dy)) >> 14)
+    _spark pixels (j + WIDTH) ((intensity * (128 - dx) * dy) >> 14)
+    _spark pixels (j + WIDTH + 1) ((intensity * dx * dy) >> 14)
+  end
+end
+
+fn _step (s:Fluid, x, y, down) effects(read,write,trap)
+  _jets s s.clock
+  _pointer s x y down
+  _transport s
+  _confine s
+  _project s
+  _advect s
+  _drift s
+  s.clock += 1
+end
+
+fn _paint (s:Fluid, pixels:ptr u32) effects(read,write)
+  ink = s.dye
+  lut = s.palette
+  for y in 0..HEIGHT
+    for x in 0..WIDTH
+      i = y * WIDTH + x
+      sample = ink[i]
+      hot = sample & 32767
+      cold = sample >> 32
+      // A grazing light picks up ridges in either film of dye.
+      if x > 0 && y > 0
+        near = ink[i - WIDTH - 1]
+        slope = hot + cold - (near & 32767) - (near >> 32)
+        hot += (hot - (near & 32767)) + (slope >> 2)
+        cold += (cold - (near >> 32)) + (slope >> 2)
+      end
+      a = _clamp (hot / 112) 0 255
+      b = _clamp (cold / 112) 0 255
+      border = _edge x y
+      if border < 12
+        a = (a * border) / 12
+        b = (b * border) / 12
+      end
+      pixels[i] = lut[a * 256 + b]
+    end
+  end
+  _glints s pixels
+end
+
+fn _seed (s:Fluid) effects(read,write,trap)
+  s.clock = 0
+  s.last_x = -1
+  s.last_y = -1
+  vx = s.vx
+  vy = s.vy
+  p = s.pressure
+  dye = s.dye
+  next = s.next_dye
+  for i in 0..(NX * NY)
+    vx[i] = 0
+    vy[i] = 0
+    p[i] = 0
+  end
+  for i in 0..(WIDTH * HEIGHT)
+    dye[i] = 0
+    next[i] = 0
+  end
+  // Two rippling sheets of suspended dye.
+  for x in 1..(WIDTH - 2)
+    height = 166 - x / 7 + ((_wave (x * 11)) * 31 + (_wave (x * 51)) * 6) / 1024
+    for y in 1..(HEIGHT - 2)
+      u = y - height
+      a = max 0 (112 - (abs (u - 37)) * 2)
+      b = max 0 (112 - (abs (u + 37)) * 2)
+      texture = 1670 + (_wave (u * 160 + x * 4)) + ((_wave (u * 610 - x * 11)) >> 1)
+      hot = (a * a * (max 0 texture)) >> 11
+      cold = (b * b * (max 0 texture)) >> 11
+      dye[y * WIDTH + x] = hot | (cold << 32)
+    end
+  end
+  for band in 0..14
+    x = 8 + band * 17
+    y = 70 + ((_wave (band * 961)) >> 5)
+    spin = if (band & 1) == 0 then -57 else 57 end
+    _impulse s x y (34 + (band % 5) * 4) spin 0 0
+  end
+  for i in 0..PREROLL
+    _step s (-1) (-1) 0
+  end
+end
+
+fn web_reset () -> i64 effects(read,write,state,trap)
+  if (reg_get reservoir) == 0; return 0; end
+  s:Fluid = reg_get reservoir
+  _seed s
+  _paint s s.rgba
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get reservoir) == 0
+    fluid = alloc Fluid
+    fluid.vx = _grid
+    fluid.vy = _grid
+    fluid.u = _grid
+    fluid.v = _grid
+    fluid.mote_x = ptr_cast(i32, buf_alloc (4 * MOTES))
+    fluid.mote_y = ptr_cast(i32, buf_alloc (4 * MOTES))
+    fluid.curl = _grid
+    fluid.divergence = _grid
+    fluid.pressure = _grid
+    fluid.scratch = _grid
+    fluid.dye = ptr_cast(i64, buf_alloc (WIDTH * HEIGHT * 8))
+    fluid.next_dye = ptr_cast(i64, buf_alloc (WIDTH * HEIGHT * 8))
+    fluid.rgba = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+    fluid.palette = ptr_cast(u32, buf_alloc (256 * 256 * 4))
+    _table fluid.palette
+    reg_set reservoir fluid
+  end
+  s:Fluid = reg_get reservoir
+  web_reset
+  return s.rgba
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,state,trap)
+  if (reg_get reservoir) == 0 || pixels == 0; return 0; end
+  s:Fluid = reg_get reservoir
+  _step s x y down
+  _paint s pixels
+  return s.clock - PREROLL
+
+fn _digest (pixels:ptr u32) effects(read)
+  checksum = 5381
+  for i in 0..(WIDTH * HEIGHT)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 60
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = _digest pixels
+  println "UltraFlux frames={count} checksum={digest}"
+  return 0
+
+// Full-frame checksum for headless hosts, including benchmark harnesses.
+fn web_checksum () -> i64 effects(read,state)
+  if (reg_get reservoir) == 0; return 0; end
+  s:Fluid = reg_get reservoir
+  return _digest s.rgba
+
+test flux_fixed_step_replay
+  p = web_start
+  assert_eq (web_width) 480
+  assert_eq (web_height) 270
+  assert_eq (web_checksum) 1116543997
+  assert_eq (web_frame p (-1) (-1) 0) 1
+  assert_eq (web_checksum) 2085117169
+  for i in 1..60
+    web_frame p (-1) (-1) 0
+  end
+  assert_eq (web_checksum) 815382941
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) 1116543997
+  assert_eq (web_frame p (-1) (-1) 0) 1
+  assert_eq (web_checksum) 2085117169
+end
+
+test flux_pointer_and_edges
+  p = web_start
+  web_frame p 240 135 0
+  stirred = web_checksum
+  assert_ne stirred 2085117169
+  web_reset
+  web_frame p 240 135 1
+  assert_ne (web_checksum) stirred
+  web_frame p 0 0 1
+  web_frame p 479 269 1
+  web_frame p 479 0 1
+  web_frame p 0 269 1
+  assert_eq (p[0] >> 24) 255
+  assert_eq (p[WIDTH * HEIGHT - 1] >> 24) 255
+  web_reset
+  web_frame p 480 270 1
+  assert_eq (web_checksum) 2085117169
+end

@@ -1,0 +1,358 @@
+// UltraLensing. One renderer for a native process and a browser canvas.
+// Distances in the orbit table are measured in Schwarzschild radii.
+// The light paths use a non-spinning hole. Disk colour is art directed.
+
+const WIDTH = 768
+const HEIGHT = 432
+const N = 331776
+const SAMPLES = 2048
+
+struct Observatory
+  mapping: ptr i64
+  bloom: ptr i32
+  output: ptr u32
+  sky: ptr u32
+  paths: ptr i32
+  texture: ptr u8
+  palette: ptr u32
+  dirty: i64
+  tick: i64
+  tilt: i64
+  roll: i64
+  zoom: i64
+end
+
+reg telescope 0..2147483647 0
+
+fn web_width () effects(pure)
+  return WIDTH
+fn web_height () effects(pure)
+  return HEIGHT
+
+// A ray starts at infinity with inverse radius u=0 and slope 1/b.
+// Leapfrog integration gives u''=1.5*u*u-u at steps of pi/256.
+// Rows are quarter-pixel impact parameters. The second half-turn
+// lets us see the far underside of the disk in the same image.
+fn integrate_paths (paths:ptr i32) effects(write)
+  step = 0.01227184630308513
+  for b in 0..SAMPLES
+    u = 0.0
+    slope = 112.0 / ((f64_from_i64 b) + 0.5)
+    for a in 0..512
+      idx = b * 512 + a
+      paths[idx] = if u > 0.4 then 640 else 6144 end
+      if slope == 0.0; continue; end
+      if u > 0.041 && u <= 0.4
+        paths[idx] = i64_from_f64 (256.0 / u)
+      end
+      u = u + slope * step
+      if u >= 1.0 || u <= 0.0
+        slope = 0.0
+      else
+        slope = slope + step * u * (1.5 * u - 1.0)
+      end
+    end
+  end
+  return 0
+
+// atan2(y,x) for the upper half plane. One half turn is 256 units.
+fn half_angle (y:f64, x:f64) -> f64 effects(pure)
+  ax = if x < 0.0 then 0.0 - x else x end
+  t = if ax > y then y / ax else ax / (y + 0.0000001) end
+  a = t * (64.0 + (1.0 - t) * (19.938 + 5.414 * t))
+  if ax < y; a = 128.0 - a; end
+  return if x < 0.0 then 256.0 - a else a end
+
+fn hash_byte (v) effects(pure)
+  h = (v ^ (v >> 13)) * 2654435761
+  h = ((h ^ (h >> 16)) & 0xffffffff) * 2246822519
+  return (h ^ (h >> 13)) & 255
+
+fn octave (x, y, scale, width) effects(trap)
+  ix = x / scale
+  iy = y / scale
+  k = ix + iy * 8191
+  l = (ix + 1) % width + iy * 8191
+  fx = x % scale
+  fy = y % scale
+  a = (hash_byte k) * (scale - fx) + (hash_byte l) * fx
+  b = (hash_byte (k + 8191)) * (scale - fx) + (hash_byte (l + 8191)) * fx
+  return (a * (scale - fy) + b * fy) / (scale * scale)
+
+// Angular texture wraps. Narrow radial bands break into eddies at four scales.
+fn make_plasma (dst:ptr u8) effects(write,trap)
+  for r in 0..512
+    for x in 0..1024
+      q = (x + r * 4) & 1023
+      eddy = octave q (r * 5) 64 16
+      twist = (q + eddy) & 1023
+      v = eddy * 2 + (octave twist (r * 5) 16 64) * 3
+      v += (octave q (r * 2) 4 256) * 2 + (hash_byte (x + 1024 * r))
+      dst[r * 1024 + x] = v >> 3
+    end
+  end
+  return 0
+
+fn rgba (r, g, b) effects(pure)
+  return 0xff000000 | (min r 255) | ((min g 255) << 8) | ((min b 255) << 16)
+
+fn background (sky:ptr u32, palette:ptr u32) effects(write,trap)
+  for n in 0..2048
+    // Piecewise film response. Cool shadows become copper, then white-hot.
+    red = (n * 300) / (n + 94)
+    green = (n * n * 269) / (n * n + 69000)
+    blue = (n * n * 255) / (n * n + 340000)
+    palette[n] = rgba red green blue
+  end
+  for j in 0..HEIGHT
+    for i in 0..WIDTH
+      x = i - 384
+      y = j - 216
+      b = i64_from_f64 (sqrt (f64_from_i64 (x * x + y * y)))
+      k = j * WIDTH + i
+      haze = octave i j 128 6
+      dust = octave (i + haze) (j + 3 * haze) 64 16
+      d = (haze * dust + 4096) >> 11
+      star = hash_byte (k + 5731)
+      s = 0
+      if star >= 253 && (hash_byte (k * 73)) > 227; s = hash_byte k; end
+      halo = 700 / (30 + (abs (b - 74)))
+      sky[k] = rgba (d + halo + s) (d + s) (d * 2 + 9 + (s * 5 >> 2))
+    end
+  end
+  return 0
+
+fn web_reset () effects(read,write,state)
+  if (reg_get telescope) == 0; return 0; end
+  v:Observatory = reg_get telescope
+  v.dirty = 1
+  v.tick = 0
+  v.roll = 202
+  v.tilt = 126
+  v.zoom = 1024
+  return 0
+
+fn web_start () effects(read,write,alloc,state,trap)
+  if (reg_get telescope) == 0
+    v:Observatory = alloc Observatory
+    v.mapping = ptr_cast(i64, buf_alloc (N * 8))
+    v.bloom = ptr_cast(i32, buf_alloc (41472 * 4))
+    v.output = ptr_cast(u32, buf_alloc (N * 4))
+    v.sky = ptr_cast(u32, buf_alloc (N * 4))
+    v.paths = ptr_cast(i32, buf_alloc (SAMPLES * 512 * 4))
+    v.texture = ptr_cast(u8, buf_alloc (1024 * 512))
+    v.palette = ptr_cast(u32, buf_alloc (2048 * 4))
+    integrate_paths v.paths
+    make_plasma v.texture
+    background v.sky v.palette
+    reg_set telescope v
+  end
+  web_reset
+  scene:Observatory = reg_get telescope
+  return scene.output
+
+// A hotter inner disk rotates faster. Shear uses the same clock for every ray.
+fn emission (gas:ptr u8, r, angle, ticks, approach) effects(read,trap)
+  if r < 742 || r >= 4812; return 0; end
+  row = (r - 736) >> 3
+  speed = 740000 / (r + ((r * r) >> 11))
+  phase = ((angle + ((ticks * speed) >> 6)) & 8191)
+  index = (row << 10) + (phase >> 3)
+  a = gas[index]
+  b = gas[(row << 10) + (((phase >> 3) + 1) & 1023)]
+  c = gas[index + 1024]
+  d = gas[((row + 1) << 10) + (((phase >> 3) + 1) & 1023)]
+  top = a + ((b - a) * (phase & 7) >> 3)
+  bottom = c + ((d - c) * (phase & 7) >> 3)
+  heat = top + (((bottom - top) * (r & 7)) >> 3)
+  grain = hash_byte (row * 17)
+  intensity = max 0 (heat + (grain >> 3) - 57)
+  power = (intensity * intensity * (293 + approach)) >> 11
+  falloff = (min 128 (r - 742)) * (4812 - r)
+  return (power * falloff) / ((r - 462) * 2360)
+
+// Interpolate between adjacent trajectories and between angular steps.
+fn crossing (table:ptr i32, k, f, g) effects(read)
+  a = table[k] * (256 - f) + table[k + 1] * f
+  b = table[k + 512] * (256 - f) + table[k + 513] * f
+  return (a * (256 - g) + b * g) >> 16
+
+// Recompute the optical map only when the observer moves.
+fn aim (v:Observatory) effects(read,write)
+  theta = (f64_from_i64 v.tilt) / 1024.0
+  roll = (f64_from_i64 v.roll) / 1024.0
+  lens = 4096.0 / (f64_from_i64 v.zoom)
+  cos_roll = 1.0 / (sqrt (1.0 + roll * roll))
+  sin_roll = roll * cos_roll
+  paths = v.paths
+  data = v.mapping
+  for py in 0..HEIGHT
+    yy = (f64_from_i64 py) - 215.5
+    for px in 0..WIDTH
+      xx = (f64_from_i64 px) - 383.5
+      k = py * WIDTH + px
+      radius = sqrt (xx * xx + yy * yy)
+      dist = i64_from_f64 (radius * lens * 256.0)
+      b = dist >> 8
+      if b < 41
+        data[k] = 0
+        continue
+      end
+      dx = xx * cos_roll - yy * sin_roll
+      dy = xx * sin_roll + yy * cos_roll
+      phi = half_angle (theta * radius) dy
+      af = min 65279 (i64_from_f64 (phi * 256.0))
+      a = af >> 8
+      off = (b << 9) + a
+      r = crossing paths off (af & 255) (dist & 255)
+      r2 = crossing paths (off + 256) (af & 255) (dist & 255)
+      az = 0
+      side = 0
+      if (r > 742 && r < 4812) || (r2 > 742 && r2 < 4812)
+        ax = if dx < 0.0 then 0.0 - dx else dx end
+        az = i64_from_f64 ((half_angle (ax * theta) dy) * 16.0)
+        if dx < 0.0; az = -az; end
+        side = i64_from_f64 (180.0 * dx / radius)
+      end
+      // The two radii, angle, lateral brightness bias and impact fit in 59 bits.
+      data[k] = r | (r2 << 13) | ((az & 8191) << 26) | ((side + 180) << 39) | (b << 48)
+    end
+  end
+  return 0
+
+// Separable tent filter on a quarter-size image. Bilinear reconstruction
+// keeps the glow smooth around the brightest parts of the disk.
+fn glow (p:ptr u32, blur:ptr i32) effects(read,write)
+  for j in 0..108
+    row = j * 192
+    for i in 3..189
+      k = row + i
+      blur[k + 20736] = (blur[k] * 4 + (blur[k - 1] + blur[k + 1]) * 3 + (blur[k - 2] + blur[k + 2]) * 2 + blur[k - 3] + blur[k + 3]) >> 4
+    end
+  end
+  for i in 576..20160
+    k = i + 20736
+    blur[i] = (blur[k] * 4 + (blur[k - 192] + blur[k + 192]) * 3 + (blur[k - 384] + blur[k + 384]) * 2 + blur[k - 576] + blur[k + 576]) >> 4
+  end
+  for j in 0..428
+    q = j & 3
+    for i in 0..764
+      idx = (j >> 2) * 192 + (i >> 2)
+      if blur[idx] + blur[idx + 1] + blur[idx + 192] + blur[idx + 193] < 256; continue; end
+      t = i & 3
+      a = blur[idx] * (4 - t) + blur[idx + 1] * t
+      b = blur[idx + 192] * (4 - t) + blur[idx + 193] * t
+      g = (a * (4 - q) + b * q) >> 11
+      k = j * WIDTH + i
+      c = p[k]
+      p[k] = rgba ((c & 255) + g) (((c >> 8) & 255) + (g >> 1)) (((c >> 16) & 255) + (g >> 2))
+    end
+  end
+  return 0
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,state,trap)
+  if (reg_get telescope) == 0 || pixels == 0; return 0; end
+  v:Observatory = reg_get telescope
+  old_roll = v.roll
+  old_tilt = v.tilt
+  old_zoom = v.zoom
+  if x >= 0 && y >= 0
+    v.roll += ((x - 245) - v.roll) / 6
+    v.tilt += ((48 + y * 2) - v.tilt) / 6
+  end
+  target = if down != 0 then 1440 else 1024 end
+  v.zoom += (target - v.zoom) / 5
+  if (abs (target - v.zoom)) < 5; v.zoom = target; end
+  ticks = v.tick
+  v.tick = (ticks + 1) & 524287
+  if v.dirty || old_tilt != v.tilt || old_roll != v.roll || old_zoom != v.zoom
+    aim v
+    v.dirty = 0
+  end
+  gas = v.texture
+  palette = v.palette
+  sky = v.sky
+  data = v.mapping
+  blur = v.bloom
+  for i in 0..41472
+    blur[i] = 0
+  end
+  for row in 0..HEIGHT
+    for col in 0..WIDTH
+      k = row * WIDTH + col
+      sample = data[k]
+      b = sample >> 48
+      r = sample & 8191
+      r2 = (sample >> 13) & 8191
+      light = 0
+      if (r > 742 && r < 4812) || (r2 > 742 && r2 < 4812)
+        az = (sample >> 26) & 8191
+        side = ((sample >> 39) & 511) - 180
+        light = emission gas r az ticks side
+        if r2 > 742 && r2 < 4812 && light < 96
+          light += (emission gas r2 (az + 4096) ticks side) * 3 >> 2
+        end
+      end
+      gap = abs (b - 291)
+      if gap < 66; light += 4300 / (6 + gap * gap); end
+      bg = if b < 291 then 0xff050203 else sky[k] end
+      if light < 1
+        pixels[k] = bg
+      else
+        blur[(row >> 2) * 192 + (col >> 2)] += min 768 light
+        c = palette[min 2047 light]
+        ambient = max 0 (128 - light)
+        red = (c & 255) + (((bg & 255) * ambient) >> 7)
+        green = ((c >> 8) & 255) + ((((bg >> 8) & 255) * ambient) >> 7)
+        blue = ((c >> 16) & 255) + ((((bg >> 16) & 255) * ambient) >> 7)
+        pixels[k] = rgba red green blue
+      end
+    end
+  end
+  glow pixels blur
+  return v.tick
+
+fn checksum (pixels:ptr u32) effects(read)
+  crc = 2166136261
+  for i in 0..N
+    crc = ((crc ^ pixels[i]) * 16777619) & 0xffffffff
+  end
+  return crc
+
+fn web_checksum () -> i64 effects(read,state)
+  if (reg_get telescope) == 0; return 0; end
+  v:Observatory = reg_get telescope
+  return checksum v.output
+
+fn main () effects(read,write,alloc,io,state,trap)
+  frames = 120
+  if arg_count > 1; return 2; end
+  if (arg_count) > 0
+    p = ptr_cast(u8, arg_ptr 0)
+    frames = 0
+    for i in 0..(arg_len 0)
+      if p[i] < 48 || p[i] > 57 || frames > 3600; return 2; end
+      frames = frames * 10 + p[i] - 48
+    end
+    if frames < 1 || frames > 36000; return 2; end
+  end
+  pixels = ptr_cast(u32, web_start)
+  for i in 0..frames
+    web_frame pixels -1 -1 0
+  end
+  result = checksum pixels
+  println "UltraLensing frames={frames} checksum={result}"
+  return 0
+
+test orbit_crossings_and_shadow
+  pixels = ptr_cast(u32, web_start)
+  web_frame pixels -1 -1 0
+  assert_eq pixels[216 * WIDTH + 384] 0xff060408
+  first = checksum pixels
+  assert_eq first 3219745672
+  web_frame pixels 140 280 1
+  assert_ne (checksum pixels) first
+  web_reset
+  web_frame pixels -1 -1 0
+  assert_eq (checksum pixels) first
+end
