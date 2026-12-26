@@ -206,14 +206,16 @@ struct __UComp
   cf_nn_off: i64
   cf_stmt: i64         // per open block: 1 when its value is not used by an enclosing statement
   in_main: i64
-  stmt_val: i64        // the statement just compiled was an expression
+  stmt_val: i64        // 1 when the statement just compiled was a call, 2 when any other expression
   prev_stmt_val: i64
+  stmt_line: i64       // line of the statement just compiled
   val_k: i64           // kind and string id of that expression, and of the one before
   val_sid: i64
   prev_val_k: i64
   prev_val_sid: i64
   prev_term: i64       // the previous statement left the block (return, break, ...)
   cf_rk: i64           // per open block: joined kind of its arms, or -1 before the first
+  cf_bare: i64         // per open block: 2 while no arm ends in a call, then 1
   cf_np: i64           // per open block: name its value is assigned to
   cf_nl: i64
   cf_dk: i64           // per open block: type its value must have, or 0
@@ -247,6 +249,7 @@ struct __UComp
   fn_param_kind: i64
   fn_ret_kind: i64
   cur_fn_ret_kind: i64
+  fn_ret_i64: i64      // per function: 1 when its header says `-> i64`
   cur_fn_is_pure: i64
   cur_fn_is_kernel: i64
   cur_fn_bound: i64
@@ -431,7 +434,7 @@ struct __UComp
   in_fmt_callee: i64
 end
 
-fn ultra_new () effects(write,alloc)
+fn ultra_new () -> UltraEnv effects(write,alloc)
   u = alloc UltraEnv
   u.code = vec_new 256
   u.fn_map = map_new
@@ -685,7 +688,7 @@ fn ultra_out_clear (u:UltraEnv) effects(read,write)
 fn ultra_format (u:UltraEnv) effects(read)
   return u.canon_src
 
-fn ultra_hash (u:UltraEnv) effects(read,write,alloc)
+fn ultra_hash (u:UltraEnv) -> bytes effects(read,write,alloc)
   h:bytes = u.hash_hex
   if h == 0 || h.len == 0
     if u.canon_src != 0
@@ -734,7 +737,7 @@ fn __u_err (c:__UComp, msg_p, msg_l) effects(read,write,alloc)
   bytes_push eb msg_p msg_l
   return 0
 
-fn __u_mod_key (c:__UComp, mid, np, nl) effects(read,write,alloc)
+fn __u_mod_key (c:__UComp, mid, np, nl) -> bytes effects(read,write,alloc)
   kb:bytes = c.mod_key_tmp
   bytes_clear kb
   if mid < 10
@@ -5102,15 +5105,31 @@ fn __u_bind_text (c:__UComp, lp, ll, lslot, rhs, k, sid) effects(read,write,allo
   map_set_i64 c.loc_kind lp ll 20
   return rhs
 
-// Reports a returned float when the function does not declare it. Returns 1 after reporting.
-fn __u_check_float_return (c:__UComp, k) effects(read,write,alloc)
-  if (__u_is_float_kind k) == 0 || c.cur_fn_ret_kind != 0; return 0; end
+// 1 when the current statement calls something for its effect: any call but one that only makes
+// a value, such as `fmt "{x}"` or `vec_new`.
+fn __u_is_effect_call (c:__UComp) effects(read)
+  if (__u_tok_kind c 0) != 1; return 0; end
+  p = __u_tok_ptr c 0; l = __u_tok_len c 0
+  if (map_has c.loc_map p l) != 0; return 0; end
+  if (__u_tok_eq c 0 "fmt" 3) != 0 || (__u_tok_eq c 0 "alloc" 5) != 0 || (__u_tok_eq c 0 "if" 2) != 0 || (__u_tok_eq c 0 "array" 5) != 0; return 0; end
+  return if (__u_tok_eq c 0 "bytes_new" 9) != 0 || (__u_tok_eq c 0 "vec_new" 7) != 0 || (__u_tok_eq c 0 "map_new" 7) != 0 then 0 else 1 end
+
+// Reports a returned float, text or object that the function does not declare. Returns 1 after
+// reporting.
+fn __u_check_undeclared_return (c:__UComp, kind) effects(read,write,alloc)
+  k = if kind == 20 then 19 else kind end
+  if c.cur_fn_ret_kind != 0 || ((__u_is_float_kind k) == 0 && (__u_is_object_kind k) == 0); return 0; end
   em = bytes_new 96
-  bytes_push em "this function returns "
-  __u_append_kind_name c em k
-  bytes_push em ": add '-> "
-  __u_append_kind_name c em k
-  bytes_push em "' to its header"
+  if c.cur_fn_id >= 0 && (vec_get c.fn_ret_i64 c.cur_fn_id) != 0
+    bytes_push em "return type mismatch: expected i64, got "
+    __u_append_kind_name c em k
+  else
+    bytes_push em "this function returns "
+    __u_append_kind_name c em k
+    bytes_push em ": add '-> "
+    __u_append_kind_name c em k
+    bytes_push em "' to its header"
+  end
   __u_err_bytes c em
   return 1
 
@@ -11458,11 +11477,11 @@ fn __u_emit_utf8_for (c:__UComp, p_s, n_s, idx_s, ch_s) effects(read,write,alloc
 // last statement (print, assignment, loop) exits 0 instead of with a leftover value.
 fn __u_mark_stmt_block (c:__UComp, is_stmt) effects(read,write,alloc)
   cfk:vec = c.cf_kind
-  cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk; cfnp:vec = c.cf_np; cfnl:vec = c.cf_nl; cfdk:vec = c.cf_dk
-  while cfs.len < cfk.len; vec_push cfs 0; vec_push cfr -1; vec_push cfnp 0; vec_push cfnl 0; vec_push cfdk 0; end
+  cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk; cfb:vec = c.cf_bare; cfnp:vec = c.cf_np; cfnl:vec = c.cf_nl; cfdk:vec = c.cf_dk
+  while cfs.len < cfk.len; vec_push cfs 0; vec_push cfr -1; vec_push cfb 2; vec_push cfnp 0; vec_push cfnl 0; vec_push cfdk 0; end
   if cfk.len > 0
     d = cfk.len - 1
-    cfs[d] = is_stmt; cfr[d] = -1; cfnp[d] = 0; cfnl[d] = 0; cfdk[d] = 0
+    cfs[d] = is_stmt; cfr[d] = -1; cfb[d] = 2; cfnp[d] = 0; cfnl[d] = 0; cfdk[d] = 0
   end
   return 0
 
@@ -11481,6 +11500,7 @@ fn __u_store_branch (c:__UComp, depth, dst) effects(read,write,alloc)
   cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk
   if c.prev_term == 0 && depth <= cfs.len
     d = depth - 1
+    if c.prev_stmt_val != 2; vec_set c.cf_bare d 1; end
     k = if c.prev_stmt_val != 0 then c.prev_val_k else 0 end
     sid = if c.prev_stmt_val != 0 && k == 0 then c.prev_val_sid else -1 end
     jk = cfr[d]
@@ -11513,8 +11533,10 @@ fn __u_store_branch (c:__UComp, depth, dst) effects(read,write,alloc)
 fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
   c.val_k = 0; c.val_sid = -1
   cfs:vec = c.cf_stmt; cfr:vec = c.cf_rk; cfnp:vec = c.cf_np; cfnl:vec = c.cf_nl; cfdk:vec = c.cf_dk
+  c.stmt_val = 1
   if depth > cfs.len; return 0; end
   d = depth - 1
+  c.stmt_val = vec_get c.cf_bare d
   if cfnl[d] < 0
     __u_emit c 32 cfnp[d] lslot 0
     return 0
@@ -11532,7 +11554,7 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc)
     __u_append_kind_name c em k
     return __u_err_bytes c em
   end
-  if cfs[d] == 0 && want == 0 && cfnl[d] == 0; __u_check_float_return c k; end
+  if cfs[d] == 0 && want == 0 && cfnl[d] == 0; __u_check_undeclared_return c k; end
   if cfnl[d] == 0; return 0; end
   if (__u_retype c cfnp[d] cfnl[d] -1 k d) == -1; return 0; end
   if k == 19
@@ -11687,7 +11709,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   if (__u_check_result_used c) != 0; return 0; end
   c.prev_stmt_val = c.stmt_val; c.prev_val_k = c.val_k; c.prev_val_sid = c.val_sid
   c.prev_term = c.cf_term
-  c.stmt_val = 0
+  c.stmt_val = 0; c.stmt_line = c.cur_line
   cv:vec = c.code
   cfk:vec = c.cf_kind
   cfj:vec = c.cf_jpc
@@ -13169,7 +13191,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         end
       end
       __u_end_value_block c depth vs
-      c.last_slot = vs; c.stmt_val = 1
+      c.last_slot = vs
       return 0
     end
     if kind == 5
@@ -13280,7 +13302,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         end
         __u_emit c 2 mret lpc 0
         __u_end_value_block c depth mret
-        c.last_slot = mret; c.stmt_val = 1
+        c.last_slot = mret
       elif mret == -2
         __u_end_value_block c depth lpc
         __u_lin_check_exit c 0 0 0 0
@@ -13290,10 +13312,10 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         lpc = __u_emit_narrow c lpc c.cur_fn_ret_kind
         __u_emit c 30 lpc 0 0
         c.cf_term = 1
-        c.last_slot = lpc; c.stmt_val = 1
+        c.last_slot = lpc
       else
         __u_end_value_block c depth lpc
-        c.last_slot = lpc; c.stmt_val = 1
+        c.last_slot = lpc
       end
       return 0
     end
@@ -14007,7 +14029,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_err_bytes c em
       return 0
     end
-    if ((__u_is_payload_enum_kind c ret_k) != 0 && c.cur_fn_ret_kind != 0 && ret_k != c.cur_fn_ret_kind) || (c.cur_fn_ret_kind != 0 && (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0) || (__u_check_float_return c ret_k) != 0
+    if (__u_check_undeclared_return c (__u_eff_kind ret_k c.last_str_id)) != 0; return 0; end
+    if c.cur_fn_ret_kind != 0 && (((__u_is_payload_enum_kind c ret_k) != 0 && ret_k != c.cur_fn_ret_kind) || (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0)
       em = bytes_new 128
       bytes_push em "return type mismatch: expected "
       __u_append_kind_name c em c.cur_fn_ret_kind
@@ -14367,7 +14390,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     return 0
   end
   // The byte count io_write returns is not an exit status.
-  c.stmt_val = if (__u_tok_eq c 0 "io_write" 8) != 0 then 0 else 1 end
+  c.stmt_val = if (__u_tok_eq c 0 "io_write" 8) != 0 then 0 elif (__u_is_effect_call c) != 0 then 1 else 2 end
   c.val_k = c.last_expr_kind; c.val_sid = c.last_str_id
   if (__u_is_result_kind c.last_expr_kind) != 0
     c.res_line = c.cur_line
@@ -14606,6 +14629,7 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
       rk = __u_parse_type c (rp + 2) eff_i
       if c.had_err != 0; return 0; end
       frk[fid] = rk
+      if rk == 0 && (__u_tok_eq c (rp + 2) "i64" 3) != 0; vec_set c.fn_ret_i64 fid 1; end
     else
       __u_err c "unexpected tokens in function header" 36
       return 0
@@ -14613,7 +14637,7 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
   end
   return 1
 
-fn __u_build_canon (c:__UComp) effects(read,write,alloc)
+fn __u_build_canon (c:__UComp) -> bytes effects(read,write,alloc)
   out = bytes_new 1024
   if c.effect_decl_count > 0
     ednb:bytes = c.effect_decl_names
@@ -16620,7 +16644,7 @@ fn __u_append_re_rt (out:bytes) effects(read,write,alloc)
   bytes_push out "  end_all = ov.len\n  nj = jmps.len\n  for k in 0..nj\n    __ure_set pr jmps[k] 8 end_all 0\n  end\n  return 0\nend\nfn __ure_is_pure_lit (p, n, ere) effects(read,write,alloc,trap)\n"
   bytes_push out "  if n <= 0; return 0; end\n  for i in 0..n\n    c = (ptr_cast(u8, p)[i])\n    if c == '^' || c == '$' || c == '.' || c == '*' || c == '[' || c == '\\\\'; return 0; end\n"
   bytes_push out "    if ere != 0 && (c == '+' || c == '?' || c == '(' || c == ')' || c == '{' || c == '}' || c == '|'); return 0; end\n  end\n  return 1\nend\n"
-  bytes_push out "fn __ure_compile (pat_p, pat_l, flags) effects(read,write,alloc,trap)\n  if pat_l < 0 || (pat_l > 0 && pat_p == 0); return 0; end\n  ere = flags & 1\n  icase = (flags >> 1) & 1\n  nl = (flags >> 2) & 1\n"
+  bytes_push out "fn __ure_compile (pat_p, pat_l, flags) -> __UReProg effects(read,write,alloc,trap)\n  if pat_l < 0 || (pat_l > 0 && pat_p == 0); return 0; end\n  ere = flags & 1\n  icase = (flags >> 1) & 1\n  nl = (flags >> 2) & 1\n"
   bytes_push out "  pr = alloc __UReProg\n  pr.kind = 0\n  pr.flags = flags\n  pr.has_br = 0\n  pr.bol_only = 0\n  pr.lit_b = 0\n  pr.ops = vec_new 32\n  pr.arg_a = vec_new 32\n"
   bytes_push out "  pr.arg_b = vec_new 32\n  pr.cbits = vec_new 16\n  pr.ngroups = 0\n  pr.cur_v = vec_new 32\n  pr.nxt_v = vec_new 32\n  pr.vis_v = vec_new 32\n  pr.gen = 0\n"
   bytes_push out "  pr.stk_v = vec_new 32\n  if (__ure_is_pure_lit pat_p pat_l ere) != 0\n    lb = bytes_new pat_l\n    if icase != 0\n      for i in 0..pat_l\n"
@@ -16729,7 +16753,7 @@ fn __u_append_z_rt (out:bytes) effects(read,write,alloc)
   bytes_push out "        if d.err != 0; return 0; end\n        cur_len = out.len - member_start\n        if mdist <= 0 || mdist > cur_len; d.err = 1; return 0; end\n"
   bytes_push out "        for k in 0..mlen\n          b = out[out.len - mdist]\n          bytes_push_u8 out b\n        end\n      else\n        d.err = 1; return 0\n      end\n"
   bytes_push out "    end\n  end\n  rem = d.bbits & 7\n  if rem != 0\n    d.bbuf = d.bbuf >> rem\n    d.bbits = d.bbits - rem\n  end\n  while d.bbits >= 8\n    d.pos = d.pos - 1\n"
-  bytes_push out "    d.bbits = d.bbits - 8\n  end\n  d.bbuf = 0; d.bbits = 0\n  return 1\nend\nfn __uz_decompress (ptr, len, mode) effects(read,write,alloc,trap)\n"
+  bytes_push out "    d.bbits = d.bbits - 8\n  end\n  d.bbuf = 0; d.bbits = 0\n  return 1\nend\nfn __uz_decompress (ptr, len, mode) -> bytes effects(read,write,alloc,trap)\n"
   bytes_push out "  if ptr == 0 || len <= 0 || (mode & (255 ^ (-1))) != 0; return 0; end\n  fmt = mode & 15\n  if fmt > 2; return 0; end\n"
   bytes_push out "  out = bytes_new (if len * 4 > 64 then len * 4 else 64 end)\n  d = alloc __UZDec\n  d.inp = ptr; d.inl = len; d.pos = 0; d.bbuf = 0; d.bbits = 0; d.err = 0\n  if fmt == 0\n"
   bytes_push out "    if (__uz_inflate_raw d out 0) == 0; return 0; end\n    return out\n  end\n  if fmt == 1\n    if len < 6; return 0; end\n    cmf = (ptr_cast(u8, ptr)[0])\n"
@@ -16781,7 +16805,7 @@ fn __u_append_z_rt (out:bytes) effects(read,write,alloc)
   bytes_push out "  if raw.len > stored_sz\n    pos = 0\n    while pos < len\n      chunk = len - pos\n      if chunk > 65535; chunk = 65535; end\n"
   bytes_push out "      bf = if pos + chunk >= len then 1 else 0 end\n      bytes_push_u8 out bf\n      bytes_push_u8 out (chunk & 255)\n      bytes_push_u8 out ((chunk >> 8) & 255)\n"
   bytes_push out "      nc = chunk ^ 0xFFFF\n      bytes_push_u8 out (nc & 255)\n      bytes_push_u8 out ((nc >> 8) & 255)\n      bytes_push out (ptr + pos) chunk\n      pos += chunk\n    end\n"
-  bytes_push out "  else\n    bytes_push out (bytes_as_ptr raw) raw.len\n  end\n  return 0\nend\nfn __uz_compress (ptr, len, mode) effects(read,write,alloc,trap)\n"
+  bytes_push out "  else\n    bytes_push out (bytes_as_ptr raw) raw.len\n  end\n  return 0\nend\nfn __uz_compress (ptr, len, mode) -> bytes effects(read,write,alloc,trap)\n"
   bytes_push out "  if len < 0 || (len > 0 && ptr == 0) || (mode & (255 ^ (-1))) != 0; return 0; end\n  fmt = mode & 15\n  lvl = (mode >> 4) & 15\n  if fmt > 2 || lvl > 9; return 0; end\n"
   bytes_push out "  eff_lvl = if lvl == 0 then 6 else lvl end\n  out = bytes_new (len + 64)\n  if fmt == 1\n    bytes_push_u8 out 0x78\n"
   bytes_push out "    bytes_push_u8 out (if eff_lvl <= 1 then 0x01 elif eff_lvl >= 9 then 0xDA else 0x9C end)\n    __uz_deflate_raw ptr len eff_lvl out\n    ad = __uz_adler32 ptr len\n"
@@ -16844,7 +16868,7 @@ struct __UFiberCfg
   err_buf: i64
 end
 
-fn __uf_new (err_buf) effects(write,alloc)
+fn __uf_new (err_buf) -> __UFiberCfg effects(write,alloc)
   g = alloc __UFiberCfg
   g.effect_clause = bytes_new 64
   g.pool = bytes_new 1024
@@ -18246,14 +18270,22 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   end
   __u_defer_reset c
   __u_lin_reset c
-  if is_test != 0 || (c.in_main != 0 && (c.stmt_val == 0 || (__u_is_float_kind c.val_k) != 0))
+  val_k = __u_eff_kind c.val_k c.val_sid
+  if is_test != 0 || (c.in_main != 0 && (c.stmt_val == 0 || (__u_is_float_kind val_k) != 0 || (__u_is_object_kind val_k) != 0))
     slot = __u_alloc_tmp c
     __u_emit c 1 slot 0 0
   else
     if c.stmt_val != 0 && c.had_err == 0 && c.cf_term == 0
+      if c.stmt_val == 2 || (vec_get c.fn_ret_i64 c.cur_fn_id) != 0
+        // Without its own `end`, the function ends at the header of the next one.
+        next_line = c.cur_line
+        c.cur_line = c.stmt_line
+        __u_check_undeclared_return c val_k
+        c.cur_line = next_line
+      end
       slot = __u_fit_text c slot c.val_k c.val_sid c.cur_fn_ret_kind
       if (__u_is_float_kind c.last_expr_kind) != 0 || (__u_is_float_kind c.cur_fn_ret_kind) != 0
-        if c.cur_fn_ret_kind != c.last_expr_kind && (__u_check_float_return c c.last_expr_kind) == 0
+        if c.cur_fn_ret_kind != c.last_expr_kind && (__u_check_undeclared_return c c.last_expr_kind) == 0
           em = bytes_new 128
           bytes_push em "return type mismatch: expected "
           __u_append_kind_name c em c.cur_fn_ret_kind
@@ -19467,13 +19499,13 @@ fn ultra_effect_report (u:UltraEnv, p, n, out:bytes) effects(read,write,alloc,tr
   end
   return 1
 
-fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
+fn __u_compile_raw (src_p, src_l, err_buf) -> __UComp effects(read,write,alloc,trap)
   return __u_compile_mode_ex src_p src_l err_buf 0 0 0
 
-fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,write,alloc,trap)
+fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) -> __UComp effects(read,write,alloc,trap)
   return __u_compile_mode_ex src_p src_l err_buf status_p status_l 0
 
-fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) effects(read,write,alloc,trap)
+fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) -> __UComp effects(read,write,alloc,trap)
   fib_src = 0
   fiber_headers = vec_new 8
   next_header = 0
@@ -19717,7 +19749,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.cf_nn_pool = vec_new 16
   c.cf_nn_off = vec_new 8
   c.cf_stmt = vec_new 8
-  c.cf_rk = vec_new 8; c.cf_np = vec_new 8; c.cf_nl = vec_new 8; c.cf_dk = vec_new 8
+  c.cf_rk = vec_new 8; c.cf_bare = vec_new 8; c.cf_np = vec_new 8; c.cf_nl = vec_new 8; c.cf_dk = vec_new 8
   c.cf_res = vec_new 8; c.res_line = 0
   c.val_k = 0; c.val_sid = -1; c.prev_val_k = 0; c.prev_val_sid = -1; c.prev_term = 0
   c.in_main = 0; c.stmt_val = 0; c.prev_stmt_val = 0
@@ -19748,6 +19780,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.fn_param_off = vec_new 32
   c.fn_param_kind = vec_new 64
   c.fn_ret_kind = vec_new 32
+  c.fn_ret_i64 = vec_new 32
   c.cur_fn_ret_kind = 0
   c.cur_fn_is_pure = 0
   c.cur_fn_is_kernel = 0
@@ -20180,7 +20213,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       vec_push fhl hdr_l_p1
       vec_push fhln ln
       vec_push fpo 0
-      vec_push frk 0
+      vec_push frk 0; vec_push c.fn_ret_i64 0
       c.fn_count = fid + 1
       continue
     end
@@ -20290,7 +20323,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       vec_push fhl 0
       vec_push fhln ln
       vec_push fpo 0
-      vec_push frk 0
+      vec_push frk 0; vec_push c.fn_ret_i64 0
       fm_ts:vec = c.fn_mod; fip_ts:vec = c.fn_is_pure; fik_ts:vec = c.fn_is_kernel; fisr_ts:vec = c.fn_isr_vec; frec_ts:vec = c.fn_reclaim_attr
       vec_push fm_ts c.cur_mod; vec_push fip_ts 0; vec_push fik_ts 0; vec_push fisr_ts (-1); vec_push frec_ts 0
       c.fn_count = fid + 1
@@ -20774,7 +20807,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       vec_push fhl hdr_len_p1
       vec_push fhln ln
       vec_push fpo 0
-      vec_push frk 0
+      vec_push frk 0; vec_push c.fn_ret_i64 0
       c.fn_count = fid + 1
     end
   end
@@ -23979,7 +24012,7 @@ fn __u_opt_dce_scan_fn_target (cv:vec, s_pc, e_pc, nl, target_id, live:vec, q:ve
   end
   return 0
 
-fn __u_opt_dce_target (u:UltraEnv, is_test, target_id) effects(read,write,alloc)
+fn __u_opt_dce_target (u:UltraEnv, is_test, target_id) -> vec effects(read,write,alloc)
   nf = u.fn_count
   live = vec_new (if nf > 0 then nf else 1 end)
   if nf <= 0
@@ -24058,10 +24091,10 @@ fn __u_opt_dce_target (u:UltraEnv, is_test, target_id) effects(read,write,alloc)
   end
   return live
 
-fn ultra_opt_dce_target (u:UltraEnv, is_test, target_id) effects(read,write,alloc)
+fn ultra_opt_dce_target (u:UltraEnv, is_test, target_id) -> vec effects(read,write,alloc)
   return __u_opt_dce_target u is_test target_id
 
-fn ultra_opt_dce (u:UltraEnv, is_test) effects(read,write,alloc)
+fn ultra_opt_dce (u:UltraEnv, is_test) -> vec effects(read,write,alloc)
   return __u_opt_dce_target u is_test (-1)
 
 fn __u_check_proto_compat (u:UltraEnv, c:__UComp) effects(read,write,alloc)
