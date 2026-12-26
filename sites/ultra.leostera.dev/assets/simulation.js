@@ -1,3 +1,5 @@
+import {bindFullscreen} from './fullscreen.js'
+
 // Ultra owns simulation, input response and the RGBA image. This bridge
 // delivers fixed ticks, DOM input and an unmodified framebuffer to Canvas.
 async function surface(canvas, slug) {
@@ -77,6 +79,7 @@ export async function mount(root, slug) {
   const counter = root.querySelector('output')
   const motion = matchMedia('(prefers-reduced-motion: reduce)')
   let playing = !motion.matches
+  let poster = !playing && typeof sim.web_seek === 'function'
   let visible = false
   let x = -1n, y = -1n, down = 0n
   let stop
@@ -162,27 +165,27 @@ export async function mount(root, slug) {
   }
   toggle.addEventListener('click', () => {
     playing = !playing
+    if (poster) {
+      sim.web_reset()
+      poster = false
+    }
     schedule()
     if (playing && sim.web_keys) canvas.focus({preventScroll:true})
   })
   reset.addEventListener('click', () => {
     clearInput()
+    poster = false
     sim.web_reset()
     if (sim.web_keys) canvas.focus({preventScroll:true})
     sim.web_frame(pixels, x, y, down)
     present()
     schedule()
   })
-  full.hidden = !(document.fullscreenEnabled && root.requestFullscreen)
-  full.addEventListener('click', async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen()
-      else await root.requestFullscreen()
-    } catch { full.hidden = true }
-  })
-  document.addEventListener('fullscreenchange', () => {
-    full.textContent = document.fullscreenElement === root ? 'Exit fullscreen' : 'Fullscreen'
-  })
+  const screen = document.createElement('div')
+  screen.className = 'sim-screen'
+  canvas.before(screen)
+  screen.append(canvas)
+  bindFullscreen(root, full, {focus: sim.web_keys ? canvas : full})
   button('save').addEventListener('click', () => {
     const link = document.createElement('a')
     link.download = slug + '.png'
@@ -195,7 +198,9 @@ export async function mount(root, slug) {
     visible = entry.isIntersecting
     schedule()
   }).observe(canvas)
-  sim.web_frame(pixels, x, y, down)
+  // A paused film should open on its poster shot, before playback fades in.
+  if (poster) sim.web_seek(270n)
+  else sim.web_frame(pixels, x, y, down)
   present()
   root.querySelector('fieldset').disabled = false
   schedule()

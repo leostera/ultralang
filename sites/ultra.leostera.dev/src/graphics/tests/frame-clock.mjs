@@ -5,16 +5,18 @@ import assert from 'node:assert/strict'
 import {mount} from '../../../assets/simulation.js'
 
 let ticks = 0, paints = 0, frame, observer
-const stub = { addEventListener() {} }
+const stub = { addEventListener() {}, setAttribute() {}, dataset:{} }
 const handlers = {}
 let sample, cancels = 0
 const canvas = {
+  before() {},
   addEventListener(name, f) {handlers[name] = f},
   getBoundingClientRect: () => ({left:0, top:0, width:1, height:1}),
   setPointerCapture() {}, getContext: () => ({ putImageData() { paints++ } }) }
 const root = {querySelector: selector => selector === 'canvas' ? canvas : {...stub}}
 Object.defineProperty(globalThis,'performance',{value:{now:()=>0}})
 globalThis.window = globalThis.document = stub
+stub.createElement = () => ({append() {}})
 globalThis.matchMedia = () => stub
 globalThis.requestAnimationFrame = f => {frame = f;return 1}
 globalThis.cancelAnimationFrame = () => {frame = undefined}

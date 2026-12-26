@@ -1,3 +1,5 @@
+import {bindFullscreen} from './fullscreen.js'
+
 export function mount(root, ready) {
   const section = root.closest('.ex-live')
   section.querySelector('#live-label').textContent = 'UltraRayTrace studio'
@@ -12,6 +14,7 @@ export function mount(root, ready) {
           <button type="button" data-model="original" aria-pressed="false">Original mesh</button>
         </div>
         <span>CPU · WebAssembly</span>
+        <button type="button" data-full hidden>Fullscreen</button>
       </figcaption>
       <div class="ray-view">
         <canvas width="320" height="180" aria-label="UltraRayTrace 3D view. Drag horizontally to orbit or use the camera slider."></canvas>
@@ -54,6 +57,7 @@ export function mount(root, ready) {
     </div>`
 
   const el = selector => root.querySelector(selector)
+  bindFullscreen(el('.ray-live'), el('[data-full]'))
   const canvas = el('canvas')
   const ctx = canvas.getContext('2d')
   const progress = el('progress')

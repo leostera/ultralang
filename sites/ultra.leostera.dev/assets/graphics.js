@@ -1,4 +1,5 @@
 import {gameAudio} from './game-audio.js'
+import {bindFullscreen} from './fullscreen.js'
 
 // SDL scancodes. Button order is also the keyboard legend and touch layout.
 const scans = {'←':80, '→':79, '↑':82, '↓':81, Space:44, Enter:40}
@@ -220,12 +221,12 @@ export async function mount(root,slug) {
   canvas.onkeydown=event=>{
     if (event.ctrlKey || event.metaKey || event.altKey) return
     const key=event.code
+    if (key==='Escape' && root.classList.contains('gfx-full')) return
     if (key==='Escape' || key==='KeyP' || (read('audio_start') && key==='Space')) {
       if (key!=='Escape') event.preventDefault()
       if (!event.repeat) run(key==='Escape' ? false : !running(),true)
       return
     }
-    if (key==='KeyF') { if (!event.repeat) expand.click();return }
     if (key==='KeyR' && !editable) { if (!event.repeat) reset.click();return }
     if (key==='Enter' && (!spec.menu || read('finished'))) {
       event.preventDefault()
@@ -313,26 +314,10 @@ export async function mount(root,slug) {
     } catch {status.textContent='Audio unavailable'}
   }
 
-  function fullScreen(on) {
-    root.classList.toggle('gfx-full',on)
-    document.documentElement.classList.toggle('gfx-expanded',on)
-    expand.setAttribute('aria-pressed',String(on))
-    expand.title=on ? 'Exit full screen' : 'Full screen'
-    expand.setAttribute('aria-label',expand.title)
-    focus()
-  }
-  document.addEventListener('fullscreenchange',()=>fullScreen(document.fullscreenElement===root))
-  document.addEventListener('keydown',e=>{
-    if (e.code==='Escape' && root.classList.contains('gfx-full') && !document.fullscreenElement) fullScreen(false)
+  bindFullscreen(root,expand,{
+    icon:true,focus:canvas,
+    onChange:on=>root.classList.toggle('gfx-full',on)
   })
-  expand.onclick=async()=>{
-    if (document.fullscreenElement===root) await document.exitFullscreen()
-    else if (root.classList.contains('gfx-full')) fullScreen(false)
-    else {
-      try { await root.requestFullscreen() }
-      catch { fullScreen(true) }
-    }
-  }
 
   restart(true)
   const observer=new IntersectionObserver(([entry])=>{

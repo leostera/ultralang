@@ -1,3 +1,5 @@
+import {bindFullscreen} from './fullscreen.js'
+
 const markup = `
 <div class="gfx-screen ash-stage">
   <canvas tabindex="0" aria-label="UltraAshfall dungeon. Click to move, attack, or collect an item." aria-describedby="ash-help"></canvas>
@@ -222,8 +224,8 @@ export async function mount(root) {
       if(e.target===canvas&&keys.includes(e.code))e.preventDefault()
       return
     }
+    if(e.code==='Escape'&&root.classList.contains('gfx-full'))return
     if(e.code==='KeyP'||e.code==='Escape'){action(11);return}
-    if(e.code==='KeyF'){expand.click();return}
     if(e.target===canvas&&w.web_key(BigInt(keys.indexOf(e.code)),1n)){
       e.preventDefault()
       input()
@@ -241,23 +243,12 @@ export async function mount(root) {
     catch{sound.stop();text(toast,'Audio unavailable');toast.hidden=false}
     if(prompt.hidden)focus()
   }
-  function full(on){
-    root.classList.toggle('gfx-full',on)
-    document.documentElement.classList.toggle('gfx-expanded',on)
-    expand.setAttribute('aria-pressed',String(on))
-    expand.title=on?'Exit full screen':'Full screen'
-    expand.setAttribute('aria-label',expand.title)
-    if(prompt.hidden)focus()
-    resize()
-  }
-  expand.onclick=async()=>{
-    if(document.fullscreenElement===root)await document.exitFullscreen()
-    else if(root.classList.contains('gfx-full'))full(false)
-    else try{await root.requestFullscreen()}catch{full(true)}
-  }
-  document.addEventListener('fullscreenchange',()=>full(document.fullscreenElement===root))
-  document.addEventListener('keydown',e=>{
-    if(e.code==='Escape'&&root.classList.contains('gfx-full')&&!document.fullscreenElement)full(false)
+  bindFullscreen(root,expand,{
+    icon:true,focus:canvas,
+    onChange:on=>{
+      root.classList.toggle('gfx-full',on)
+      resize()
+    }
   })
   new ResizeObserver(resize).observe(canvas.parentElement)
   new IntersectionObserver(([entry])=>{visible=entry.isIntersecting;sync()}).observe(canvas)

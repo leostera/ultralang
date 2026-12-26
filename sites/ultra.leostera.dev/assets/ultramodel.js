@@ -1,5 +1,7 @@
 // DOM and media controls for the UltraModel example. The worker transfers
 // completed rows and a ready-to-save PNG from Ultra's own framebuffer.
+import {bindFullscreen} from './fullscreen.js'
+
 export function mount(root) {
   const find = selector => root.querySelector(selector)
   const film = find('[data-model-mode=film]'), build = find('[data-model-mode=build]')
@@ -13,6 +15,12 @@ export function mount(root) {
   const reduced = matchMedia('(prefers-reduced-motion: reduce), (forced-colors: active)')
   let onScreen = true, manuallyPaused = false
   let worker, png, summary = ''
+
+  // Keep the view switch and download action with either kind of frame.
+  const full = document.createElement('button')
+  full.type = 'button'
+  find('figcaption').append(full)
+  bindFullscreen(find('.model-preview'), full)
 
   function canAutoplay() {
     return !video.hidden && onScreen && !document.hidden && !reduced.matches &&
