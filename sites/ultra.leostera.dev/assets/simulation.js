@@ -1,27 +1,15 @@
 // Ultra owns simulation, input response and the RGBA image. This bridge
 // delivers fixed ticks, DOM input and an unmodified framebuffer to Canvas.
-export async function mount(root, slug) {
+async function surface(canvas, slug) {
   const response = await fetch('/wasm/examples/' + slug + '.wasm')
   if (!response.ok) throw new Error('Wasm download failed: ' + response.status)
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer())
   const sim = instance.exports
   const pixels = sim.web_start()
-  const canvas = root.querySelector('canvas')
   const width = canvas.width = Number(sim.web_width())
   const height = canvas.height = Number(sim.web_height())
   const context = canvas.getContext('2d', {alpha: false})
-  const button = key => root.querySelector('[data-' + key + ']')
-  const toggle = button('play')
-  const reset = button('reset')
-  const full = button('full')
-  const counter = root.querySelector('output')
-  const motion = matchMedia('(prefers-reduced-motion: reduce)')
-  let playing = !motion.matches
-  let visible = false
-  let x = -1n, y = -1n, down = 0n, view
-  let elapsed = 0, last = null, animation = 0, frames = 0, start = 0
-  const tickMs = 1000 / 60
-
+  let view
   function present() {
     if (!view || view.data.buffer !== sim.memory.buffer) {
       const bytes = new Uint8ClampedArray(sim.memory.buffer, Number(pixels), width * height * 4)
@@ -29,6 +17,12 @@ export async function mount(root, slug) {
     }
     context.putImageData(view, 0, 0)
   }
+  return {sim, pixels, width, height, present}
+}
+
+function animate(tick, present, counter) {
+  const tickMs = 1000 / 60
+  let elapsed = 0, last = null, animation, frames = 0, start = 0
   function update(now) {
     // Use the animation clock throughout. Round to the nearest tick so
     // alternating 16.6 and 16.7 ms intervals each produce one presentation.
@@ -41,28 +35,88 @@ export async function mount(root, slug) {
     last = now
     if (elapsed >= tickMs) {
       while (elapsed >= tickMs) {
-        sim.web_frame(pixels, x, y, down)
+        tick()
         elapsed -= tickMs
       }
       present()
       frames++
     }
-    if (now - start >= 750) {
+    if (counter && now - start >= 750) {
       counter.value = Math.round(frames * 1000 / (now - start)) + ' fps'
       start = now
       frames = 0
     }
     animation = requestAnimationFrame(update)
   }
+  animation = requestAnimationFrame(update)
+  return () => cancelAnimationFrame(animation)
+}
+
+// Previews share the live player's Wasm and clock. Load only on intent.
+export async function preview(link, signal) {
+  const canvas = document.createElement('canvas')
+  canvas.setAttribute('aria-hidden', 'true')
+  const slug = link.pathname.split('/')[2]
+  const {sim, pixels, present} = await surface(canvas, slug)
+  if (signal.aborted) return
+  const tick = () => sim.web_frame(pixels, -1n, -1n, 0n)
+  tick()
+  present()
+  link.querySelector('img').after(canvas)
+  const stop = animate(tick, present)
+  signal.addEventListener('abort', () => {stop(); canvas.remove()}, {once:true})
+}
+
+export async function mount(root, slug) {
+  const canvas = root.querySelector('canvas')
+  const {sim, pixels, width, height, present} = await surface(canvas, slug)
+  const button = key => root.querySelector('[data-' + key + ']')
+  const toggle = button('play')
+  const reset = button('reset')
+  const full = button('full')
+  const counter = root.querySelector('output')
+  const motion = matchMedia('(prefers-reduced-motion: reduce)')
+  let playing = !motion.matches
+  let visible = false
+  let x = -1n, y = -1n, down = 0n
+  let stop
+  const keys = new Set()
+  const bindings = {ArrowLeft:1, KeyA:1, ArrowRight:2, KeyD:2, Space:4}
+  function sendKeys() {
+    let mask = 0
+    for (const code of keys) mask |= bindings[code]
+    sim.web_keys(BigInt(mask))
+  }
+  function clearInput() {
+    release()
+    if (keys.size) { keys.clear(); sendKeys() }
+  }
+  if (sim.web_keys) {
+    canvas.tabIndex = 0
+    canvas.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight A D Space')
+    window.addEventListener('keydown', event => {
+      if (!playing || !visible || !Object.hasOwn(bindings, event.code)) return
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      if (event.target !== canvas && event.target !== document.body) return
+      event.preventDefault()
+      if (event.repeat) return
+      release()
+      keys.add(event.code)
+      sendKeys()
+    })
+    window.addEventListener('keyup', event => {
+      if (keys.delete(event.code)) sendKeys()
+    })
+    window.addEventListener('blur', clearInput)
+    canvas.addEventListener('blur', clearInput)
+  }
   function schedule() {
-    cancelAnimationFrame(animation)
+    stop?.()
     toggle.textContent = playing ? 'Pause' : 'Play'
     counter.value = playing ? width + ' × ' + height : 'Paused'
     if (playing && visible && !document.hidden) {
-      last = null
-      elapsed = frames = 0
-      animation = requestAnimationFrame(update)
-    }
+      stop = animate(() => sim.web_frame(pixels, x, y, down), present, counter)
+    } else clearInput()
   }
   function locate(event) {
     const bounds = canvas.getBoundingClientRect()
@@ -75,6 +129,7 @@ export async function mount(root, slug) {
   }
   canvas.addEventListener('pointerdown', event => {
     if (!event.isPrimary) return
+    if (sim.web_keys) canvas.focus({preventScroll:true})
     canvas.setPointerCapture(event.pointerId)
     down = 1n
     locate(event)
@@ -83,10 +138,15 @@ export async function mount(root, slug) {
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture', 'pointerleave']) {
     canvas.addEventListener(type, event => { if (event.isPrimary) release() })
   }
-  toggle.addEventListener('click', () => { playing = !playing; schedule() })
+  toggle.addEventListener('click', () => {
+    playing = !playing
+    schedule()
+    if (playing && sim.web_keys) canvas.focus({preventScroll:true})
+  })
   reset.addEventListener('click', () => {
-    release()
+    clearInput()
     sim.web_reset()
+    if (sim.web_keys) canvas.focus({preventScroll:true})
     sim.web_frame(pixels, x, y, down)
     present()
     schedule()

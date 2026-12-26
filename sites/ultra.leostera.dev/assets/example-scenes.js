@@ -516,3 +516,40 @@ for (const code of document.querySelectorAll('.ex-command code')) {
   code.replaceChildren(parts[0]);
   for (const part of parts.slice(1)) code.append('/', document.createElement('wbr'), part);
 }
+
+// Start just the focused or hovered example. A still remains available
+// without WebAssembly, when motion is paused, or on touch-only devices.
+const previews = document.querySelector('.lab-previews');
+if (previews && window.WebAssembly) {
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  let pending, current;
+  function stop() {
+    clearTimeout(pending);
+    current?.abort();
+    current = null;
+  }
+  function start(link) {
+    stop();
+    if (reduce.matches || document.documentElement.dataset.motion === 'paused') return;
+    pending = setTimeout(async () => {
+      const controller = current = new AbortController();
+      try {
+        const {preview} = await import('./simulation.js');
+        if (!controller.signal.aborted) await preview(link, controller.signal);
+      } catch {
+        controller.abort();
+      }
+    }, 140);
+  }
+  for (const link of previews.querySelectorAll('a')) {
+    link.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') start(link); });
+    link.addEventListener('pointerleave', stop);
+    link.addEventListener('focus', () => { if (link.matches(':focus-visible')) start(link); });
+    link.addEventListener('blur', stop);
+  }
+  reduce.addEventListener('change', stop);
+  document.addEventListener('visibilitychange', stop);
+  new MutationObserver(stop).observe(document.documentElement, {attributes:true,attributeFilter:['data-motion']});
+  new MutationObserver(stop).observe(previews, {attributes:true,attributeFilter:['hidden']});
+  new IntersectionObserver(([entry]) => { if (!entry.isIntersecting) stop(); }).observe(previews);
+}

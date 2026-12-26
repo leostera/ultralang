@@ -5,6 +5,9 @@ import {readFileSync} from 'node:fs'
 
 const root = new URL('../../../', import.meta.url)
 for (const [slug,width,height,expected] of [
+  ['ultradrift',640,360,206351475n],
+  ['ultradusk',640,360,1326009491n],
+  ['ultrasilk',576,324,1745697300n],
   ['ultralensing',768,432,3476016379n],
   ['ultraflux',480,270,815382941n]
 ]) {

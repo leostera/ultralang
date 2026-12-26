@@ -26,7 +26,7 @@ async function show(){
     note.textContent='WebAssembly is unavailable in this browser. See the source and local instructions below.'
     return
   }
-  if (slug === 'ultralensing' || slug === 'ultraflux') {
+  if (root.classList.contains('sim')) {
     const { mount } = await import('./simulation.js')
     await mount(root, slug)
   } else if(group==='apps'){

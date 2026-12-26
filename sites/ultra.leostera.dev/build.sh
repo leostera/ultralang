@@ -117,12 +117,13 @@ done
 
 echo "==> [5/6] Generating /examples & all subpages via pure-UltraLang src/examples_gen.ultra (use web/html)"
 mkdir -p "$SITE_DIR/examples"
+labs=(ultradrift ultradusk ultrasilk ultralensing ultraflux)
 for slug in \
   ultrac ultra ultraboot \
   ultragrep ultrashasum ultrawc ultragzip ultratar ultrajq ultraawk ultrafind ultrased ultrasort ultradiff ultracsv \
   ultradb ultrasql ultragit ultramake \
   ultrahttp_actors ultrakv_otp \
-  ultralensing ultraflux ultraray ultramodel ashfall galaga doomlike asteroids snake synth_seq life_studio \
+  "${labs[@]}" ultraray ultramodel ashfall galaga doomlike asteroids snake synth_seq life_studio \
   microgpt; do
   mkdir -p "$SITE_DIR/examples/$slug"
 done
@@ -180,7 +181,7 @@ cp "$REPO_ROOT/examples/ashfall/main.ultra" "$SITE_DIR/examples/ashfall/main.ult
 "$ULTRAC" build --native --deny-legacy-ptrs "$SITE_DIR/src/examples_gen.ultra" -o "$EXAMPLES_GEN_BIN" --lib-dir "$LIB_DIR"
 "$EXAMPLES_GEN_BIN" "$SITE_DIR/examples"
 
-for slug in ultralensing ultraflux; do
+for slug in "${labs[@]}"; do
   src="examples/$slug/main.ultra"
   "$ULTRAC" test --native --deny-legacy-ptrs "$src" --lib-dir "$WASM_LIB"
   "$ULTRAC" build --native --target wasm --strip --deny-legacy-ptrs "$src" --lib-dir "$WASM_LIB" -o "$SCRATCH/$slug.wasm"
@@ -229,7 +230,7 @@ for runtime in bun node; do
       const fs = require("node:fs");
       const directory = process.argv[1] + "/../examples";
       const examples = fs.readdirSync(directory, {withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>"examples/"+d.name+".wasm");
-      if (examples.length !== 33) throw Error("Expected a module per example page");
+      if (examples.length !== 36) throw Error("Expected a module per example page");
       // Keep the browser boundary auditable. Standalone examples need no
       // host functions. CLI modules can only ask for the WASI calls we serve.
       const wasi = new Set([
@@ -255,7 +256,7 @@ for runtime in bun node; do
         }
         displayNames.add(label);
         const source = html.split("<summary>Browser source</summary>")[1]?.split("</details>")[0];
-        if (["UltraFlux", "UltraLensing"].includes(label)) {
+        if (html.includes("class=\"ex-mount sim\"")) {
           const folder = name.slice(0, -5);
           const input = folder + "/main.ultra";
           if (!fs.readFileSync(input).equals(fs.readFileSync(site + "/" + input))) throw Error("Stale source " + input);
