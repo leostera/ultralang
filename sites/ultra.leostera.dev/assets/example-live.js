@@ -26,7 +26,10 @@ async function show(){
     note.textContent='WebAssembly is unavailable in this browser. See the source and local instructions below.'
     return
   }
-  if(group==='apps'){
+  if (slug === 'ultralensing' || slug === 'ultraflux') {
+    const { mount } = await import('./simulation.js')
+    await mount(root, slug)
+  } else if(group==='apps'){
     root.classList.add('graphics-live')
     linkStyles('/graphics.css')
     const {mount}=slug==='ashfall' ? await import('./ashfall.js') : await import('./graphics.js')

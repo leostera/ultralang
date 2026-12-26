@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+base="$PWD"
 cd "$(dirname "$0")"
 repo="$(cd ../.. && pwd)"
 uc_arg=""
@@ -14,7 +15,11 @@ while [[ $# -gt 0 ]]; do
 done
 export ULTRA_LIB_PATH="${lib_arg:-${ULTRA_LIB_DIR:-$repo/lib}}"
 uc="${uc_arg:-${ULTRAC_BIN:-ultrac}}"
-work="$(mktemp -d)"
+# The compiler runs from a fresh directory. Resolve command-line paths
+# before changing directories, preserving plain command names on PATH.
+if [[ "$uc" == */* && "$uc" != /* ]]; then uc="$base/$uc"; fi
+if [[ "$ULTRA_LIB_PATH" != /* ]]; then ULTRA_LIB_PATH="$base/$ULTRA_LIB_PATH"; fi
+work="$(mktemp -d "${TMPDIR:-/tmp}/ultra-games.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 output="${GRAPHICS_WASM_DIR:-wasm/examples}"
 mkdir -p "$output"
@@ -32,7 +37,12 @@ build_example() {
     fi
     sources+=("$repo/examples/$slug/$i.ultra")
   done
+  # Keep the source capsule independent of the random staging directory.
+  # This path also matches the command published on the example page.
+  local source="sites/ultra.leostera.dev/examples/$slug/browser.ultra"
   local preserved="${GRAPHICS_SOURCE_DIR:-examples}/$slug/browser.ultra"
+  if [[ ! -f "$preserved" ]]; then preserved="examples/$slug/browser.ultra"; fi
+  mkdir -p "$work/${source%/*}"
   {
     if [[ "$use_live" -eq 1 ]]; then
       awk -v slug="$slug" -f src/graphics/browser.awk "${sources[@]}"
@@ -78,13 +88,13 @@ fn web_present (src:ptr u32, dst:ptr u32, reduced) effects(read,write,alloc,stat
   art_draw src dst
   return dst
 EOF
-  } | sed 's/[[:blank:]]*$//' > "$work/$slug.ultra"
-  if ! "$uc" build --native --target wasm --deny-legacy-ptrs "$work/$slug.ultra" --lib-dir "$ULTRA_LIB_PATH" -o "$work/$slug.wasm"; then
+  } | sed 's/[[:blank:]]*$//' > "$work/$source"
+  if ! (cd "$work" && "$uc" build --native --target wasm --deny-legacy-ptrs "$source" --lib-dir "$ULTRA_LIB_PATH" -o "$slug.wasm"); then
     echo "Failed to compile $slug" >&2
     exit 1
   fi
   mkdir -p "${GRAPHICS_SOURCE_DIR:-examples}/$slug"
-  cp "$work/$slug.ultra" "${GRAPHICS_SOURCE_DIR:-examples}/$slug/browser.ultra"
+  cp "$work/$source" "${GRAPHICS_SOURCE_DIR:-examples}/$slug/browser.ultra"
   cp "$work/$slug.wasm" "$output/$slug.wasm"
 }
 build_example snake 640 480 init_snake 'frame ren keys rect' schema logic render main

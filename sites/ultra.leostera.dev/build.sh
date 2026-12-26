@@ -51,6 +51,14 @@ if [[ -z "$ULTRAC" || ! -x "$ULTRAC" ]]; then
   exit 1
 fi
 
+# Run from the repo so guide excerpts resolve against the exact sources
+# and the embedded module headers are independent of the checkout path.
+if [[ "$ULTRAC" != /* ]]; then ULTRAC="$PWD/$ULTRAC"; fi
+LIB_DIR=$(cd "$LIB_DIR" && pwd)
+cd "$REPO_ROOT"
+WASM_LIB="$LIB_DIR"
+if [[ "$LIB_DIR" == "$REPO_ROOT/lib" ]]; then WASM_LIB=lib; fi
+
 echo "==> Using zero-cc ultrac: $ULTRAC"
 echo "==> Using lib dir: $LIB_DIR"
 
@@ -65,6 +73,9 @@ fi
 "$ULTRAC" check "$SITE_DIR/src/bench_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" check "$SITE_DIR/src/changelog_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" check --deny-legacy-ptrs "$SITE_DIR/src/examples_gen.ultra" --lib-dir "$LIB_DIR"
+
+# Refresh browser sources before reading their excerpts.
+bash "$SITE_DIR/build-graphics.sh" --ultrac "$ULTRAC" --lib-dir "$LIB_DIR"
 
 echo "==> [2/6] Running zero-cc native inline tests on site_gen.ultra, bench_gen.ultra, changelog_gen.ultra, examples_gen.ultra & app.ultra"
 "$ULTRAC" test --native "$SITE_DIR/src/site_gen.ultra" --lib-dir "$LIB_DIR"
@@ -111,7 +122,7 @@ for slug in \
   ultragrep ultrashasum ultrawc ultragzip ultratar ultrajq ultraawk ultrafind ultrased ultrasort ultradiff ultracsv \
   ultradb ultrasql ultragit ultramake \
   ultrahttp_actors ultrakv_otp \
-  ultraray ultramodel ashfall galaga doomlike asteroids snake synth_seq life_studio \
+  ultralensing ultraflux ultraray ultramodel ashfall galaga doomlike asteroids snake synth_seq life_studio \
   microgpt; do
   mkdir -p "$SITE_DIR/examples/$slug"
 done
@@ -169,16 +180,24 @@ cp "$REPO_ROOT/examples/ashfall/main.ultra" "$SITE_DIR/examples/ashfall/main.ult
 "$ULTRAC" build --native --deny-legacy-ptrs "$SITE_DIR/src/examples_gen.ultra" -o "$EXAMPLES_GEN_BIN" --lib-dir "$LIB_DIR"
 "$EXAMPLES_GEN_BIN" "$SITE_DIR/examples"
 
+for slug in ultralensing ultraflux; do
+  src="examples/$slug/main.ultra"
+  "$ULTRAC" test --native --deny-legacy-ptrs "$src" --lib-dir "$WASM_LIB"
+  "$ULTRAC" build --native --target wasm --strip --deny-legacy-ptrs "$src" --lib-dir "$WASM_LIB" -o "$SCRATCH/$slug.wasm"
+  cp "$src" "$SITE_DIR/examples/$slug/main.ultra"
+  cp "$SCRATCH/$slug.wasm" "$WASM_DIR/examples/"
+done
+
 echo "==> [6/6] Compiling src/app.ultra -> wasm/app.wasm (zero-cc WebAssembly 1.0)"
-"$ULTRAC" build --native --target wasm "$SITE_DIR/src/app.ultra" -o "$WASM_DIR/app.wasm" --lib-dir "$LIB_DIR"
+"$ULTRAC" build --native --target wasm sites/ultra.leostera.dev/src/app.ultra -o "$WASM_DIR/app.wasm" --lib-dir "$WASM_LIB"
 
 if [[ "$REBUILD_ALL" -eq 1 || ! -f "$WASM_DIR/checker.wasm" ]]; then
   echo "==> Rebuilding wasm/checker.wasm"
-  "$ULTRAC" build --native --target wasm "$LIB_DIR/std/checker.ultra" -o "$WASM_DIR/checker.wasm" --lib-dir "$LIB_DIR"
+  (cd "$LIB_DIR" && "$ULTRAC" build --native --target wasm "std/checker.ultra" -o "$WASM_DIR/checker.wasm" --lib-dir .)
 fi
 if [[ "$REBUILD_ALL" -eq 1 || ! -f "$WASM_DIR/ultrac_compiler.wasm" ]]; then
   echo "==> Rebuilding wasm/ultrac_compiler.wasm"
-  "$ULTRAC" build --native --target wasm "$LIB_DIR/compiler/lib.ultra" -o "$WASM_DIR/ultrac_compiler.wasm" --lib-dir "$LIB_DIR"
+  (cd "$LIB_DIR" && "$ULTRAC" build --native --target wasm "compiler/lib.ultra" -o "$WASM_DIR/ultrac_compiler.wasm" --lib-dir .)
 fi
 
 echo "==> Building the live WebAssembly examples"
@@ -196,12 +215,11 @@ for slug in ultrashasum ultragzip ultratar ultrajq ultrafind ultradiff ultracsv 
   cp "$SCRATCH/$slug.wasm" "$WASM_DIR/examples/"
 done
 bash "$SITE_DIR/build-tools.sh" --ultrac "$ULTRAC" --lib-dir "$LIB_DIR"
-bash "$SITE_DIR/build-graphics.sh" --ultrac "$ULTRAC" --lib-dir "$LIB_DIR"
-"$ULTRAC" build --native --target wasm --deny-legacy-ptrs "$REPO_ROOT/examples/ashfall/main.ultra" --lib-dir "$LIB_DIR" -o "$SCRATCH/ashfall.wasm"
+"$ULTRAC" build --native --target wasm --deny-legacy-ptrs examples/ashfall/main.ultra --lib-dir "$WASM_LIB" -o "$SCRATCH/ashfall.wasm"
 cp "$SCRATCH/ashfall.wasm" "$WASM_DIR/examples/"
-"$ULTRAC" build --native --target wasm --deny-legacy-ptrs "$SCRATCH/ultraray/web.ultra" --lib-dir "$SCRATCH/lib" -o "$SCRATCH/ultraray.wasm"
+(cd "$SCRATCH" && "$ULTRAC" build --native --target wasm --deny-legacy-ptrs "ultraray/web.ultra" --lib-dir lib -o "$SCRATCH/ultraray.wasm")
 cp "$SCRATCH/ultraray.wasm" "$WASM_DIR/examples/"
-"$ULTRAC" build --native --target wasm --deny-legacy-ptrs "$MODEL_ZIP/ultramodel/web.ultra" --lib-dir "$MODEL_ZIP/lib" -o "$SCRATCH/ultramodel.wasm"
+(cd "$MODEL_ZIP" && "$ULTRAC" build --native --target wasm --deny-legacy-ptrs "ultramodel/web.ultra" --lib-dir lib -o "$SCRATCH/ultramodel.wasm")
 cp "$SCRATCH/ultramodel.wasm" "$WASM_DIR/examples/"
 
 echo "==> Validating WebAssembly 1.0 artifacts (bun + node)"
@@ -211,7 +229,7 @@ for runtime in bun node; do
       const fs = require("node:fs");
       const directory = process.argv[1] + "/../examples";
       const examples = fs.readdirSync(directory, {withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>"examples/"+d.name+".wasm");
-      if (examples.length !== 31) throw Error("Expected a module per example page");
+      if (examples.length !== 33) throw Error("Expected a module per example page");
       // Keep the browser boundary auditable. Standalone examples need no
       // host functions. CLI modules can only ask for the WASI calls we serve.
       const wasi = new Set([
@@ -237,6 +255,12 @@ for runtime in bun node; do
         }
         displayNames.add(label);
         const source = html.split("<summary>Browser source</summary>")[1]?.split("</details>")[0];
+        if (["UltraFlux", "UltraLensing"].includes(label)) {
+          const folder = name.slice(0, -5);
+          const input = folder + "/main.ultra";
+          if (!fs.readFileSync(input).equals(fs.readFileSync(site + "/" + input))) throw Error("Stale source " + input);
+          if (!fs.statSync(site + "/" + folder + "/preview.jpg").size) throw Error("Missing preview " + label);
+        }
         if (!source?.includes(".ultra\"")) throw Error("Missing Ultra source for " + page);
         for (const [, path] of source.matchAll(/href="(\/[^"]+)"/g)) {
           if (!fs.existsSync(site + path)) throw Error("Missing " + path + " on " + page);
@@ -266,6 +290,8 @@ for runtime in bun node; do
     ' "$WASM_DIR" "$runtime"
   fi
 done
+
+if command -v node >/dev/null 2>&1; then node "$SITE_DIR/src/graphics/tests/simulations.mjs"; fi
 
 CF_ASSETS="$SITE_DIR/.cloudflare/output/v1/workers/default/assets"
 if [[ -d "$CF_ASSETS" ]]; then
