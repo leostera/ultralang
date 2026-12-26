@@ -1,0 +1,898 @@
+// UltraPutt · Three rounds on the lantern islands.
+// World units are centimetres. A ball retains eight fractional bits.
+use UltraEngine/core
+use UltraEngine/runtime/input
+use UltraEngine/render/hud
+use UltraEngine/render/scene
+
+const W = 640
+const H = 360
+const FP = 256
+const RADIUS = 13
+const LIMIT = 240
+const LENGTH = 960
+const PIN = 864
+
+struct Ball
+  x:i64
+  z:i64
+  vx:i64
+  vz:i64
+  bank:i64
+  sunk:i64
+end
+
+struct Game
+  pixels:ptr u32
+  pad:GamePad
+  view:Scene3D
+  ball:Ball
+  ghost:Ball
+  ticks:i64
+  time:i64
+  hole:i64
+  shots:i64
+  total:i64
+  roll:i64
+  won:i64
+  power:i64
+  angle:i64
+  anchor_x:i64
+  anchor_y:i64
+  grip_x:i64
+  grip_y:i64
+  drag:i64
+  held:i64
+  notice:i64
+  contact:i64
+end
+
+reg game 0..2147483647 0
+
+fn web_width () effects(pure)
+  return W
+
+fn web_height () effects(pure)
+  return H
+
+fn _pin (hole) effects(pure)
+  if hole == 1; return 76; end
+  if hole == 2; return 142; end
+  return 0
+
+fn _ground (hole, z) effects(pure)
+  if hole == 2; return (game_clamp (z - 240) 0 240) / 3; end
+  if hole == 3; return (game_clamp ((min z (LENGTH-z)) - 240) 0 180) / 3; end
+  return 0
+
+fn _size (x, z) effects(pure)
+  return i64_from_f64 (sqrt (f64_from_i64 (x*x + z*z)))
+
+// Binary search over a half turn, then reflect westward headings.
+fn _heading (x, z) effects(pure)
+  if x == 0; return if z < 0 then 2048 else 0 end; end
+  a = 0
+  b = 2048
+  for j in 0..11
+    mid = (a+b) >> 1
+    if (game_cos mid) * (abs x) > (game_sin mid) * z
+      a = mid
+    else
+      b = mid
+    end
+  end
+  return if x < 0 then -b else b end
+
+fn _setup (s:Game, number) effects(read,write)
+  s.hole = number
+  if number == 1; s.total = 0; end
+  s.shots = 0
+  s.won = 0
+  s.roll = 0
+  s.time = 0
+  s.drag = 0
+  s.notice = 0
+  s.contact = 0
+  s.power = 61
+  s.angle = 52
+  b = s.ball
+  b.x = (-80) * FP
+  if number == 2; b.x = (-138) * FP; s.angle = 700; s.power = 41; end
+  if number == 3; b.x = 0; s.angle = 0; end
+  b.z = 84 * FP
+  b.vx = 0
+  b.vz = 0
+  b.bank = 0
+  b.sunk = 0
+  return 0
+
+fn _strike (s:Game, b:Ball) effects(read,write)
+  b.x = s.ball.x
+  b.z = s.ball.z
+  b.bank = 0
+  b.sunk = 0
+  speed = s.power * 51
+  b.vx = speed * (game_sin s.angle) / 1024
+  b.vz = speed * (game_cos s.angle) / 1024
+  return 1
+
+// Raised cheeks flank the opening. Keep ball centres one radius away.
+fn _barrier (b:Ball, left, right, z) effects(read,write)
+  lo = (left-RADIUS)*FP
+  hi = (right+RADIUS)*FP
+  near = (z-18-RADIUS)*FP
+  far = (z+18+RADIUS)*FP
+  if b.x <= lo || b.x >= hi || b.z <= near || b.z >= far; return 0; end
+  if min (b.x-lo) (hi-b.x) < (min (b.z-near) (far-b.z))
+    b.x = if b.x-lo < hi-b.x then lo else hi end
+    b.vx = -b.vx * 4 / 5
+  else
+    b.z = if b.z-near < far-b.z then near else far end
+    b.vz = -b.vz * 4 / 5
+  end
+  b.bank = 1
+  return 1
+
+// Resolve an actual moving blade at the ball's height. The radial and
+// tangential components are in the rotating frame of the windmill.
+fn _sweep (b:Ball, time) effects(read,write)
+  if (abs (b.z - 480 * FP)) > (20 * FP); return 0; end
+  x = b.x / FP
+  for k in 0..4
+    angle = time * 9 + k * 1024
+    sn = game_sin angle
+    cs = game_cos angle
+    reach = (sn*x + cs*103) / 1024
+    offset = (cs*x - sn*103) / 1024
+    if reach > 0 && reach < 146 && (abs offset) <= 26
+      if b.vz > 0
+        b.z = 459 * FP
+        b.vz = -(max 510 (b.vz * 3 / 5))
+      else
+        b.z = 501 * FP
+        b.vz = max 510 ((-b.vz) * 3 / 5)
+      end
+      b.vx += 310
+      b.bank = 2
+      return 1
+    end
+  end
+  return 0
+
+// Integrate one tick. The dotted preview calls this exact function too.
+// A shallow shot rolls back off a ramp. A fast one can run over the cup.
+fn _advance (hole, b:Ball, time) effects(read,write,trap)
+  z = b.z / FP
+  if hole == 2 && z > 240 && z < 480; b.vz -= 58; end
+  if hole == 3 && z > 240 && z < 420; b.vz -= 58; end
+  if hole == 3 && z > 540 && z < 720; b.vz += 58; end
+  b.x += b.vx
+  b.z += b.vz
+  b.bank = 0
+  edge = (LIMIT - RADIUS) * FP
+  if b.x < -edge || b.x > edge
+    b.x = game_clamp b.x (-edge) edge
+    b.vx = -b.vx * 4 / 5
+    b.bank = 1
+  end
+  if b.z < RADIUS*FP || b.z > (LENGTH-RADIUS)*FP
+    b.z = game_clamp b.z (RADIUS*FP) ((LENGTH-RADIUS)*FP)
+    b.vz = -b.vz * 4 / 5
+    b.bank = 1
+  end
+  if hole == 1
+    _barrier b (-LIMIT) (-132) 360
+    _barrier b 116 LIMIT 600
+  elif hole == 2
+    _barrier b (-LIMIT) (-50) 210
+    _barrier b 12 LIMIT 570
+  else
+    _barrier b (-LIMIT) (-112) 480
+    _barrier b 112 LIMIT 480
+    _sweep b time
+  end
+  dx = b.x / FP - (_pin hole)
+  dz = b.z / FP - PIN
+  speed = _size b.vx b.vz
+  if dx*dx + dz*dz <= 26*26 && speed < 13*FP
+    b.x = (_pin hole) * FP
+    b.z = PIN * FP
+    b.sunk = 1
+    b.vx = 0
+    b.vz = 0
+    return 0
+  end
+  if speed <= 30
+    b.vx = 0
+    b.vz = 0
+    // A stall on the slope reverses on the following tick.
+    if hole == 2 && z > 240 && z < 480; return 1; end
+    if hole == 3 && ((z > 240 && z < 420) || (z > 540 && z < 720)); return 1; end
+    return 0
+  end
+  b.vx = b.vx * (speed-30) / speed
+  b.vz = b.vz * (speed-30) / speed
+  return 1
+
+// Project a pull gesture back onto the horizontal plane at the ball.
+// This accounts for foreshortening and the oblique camera.
+fn _pull (s:Game, x, y) effects(read,write,trap)
+  v = s.view
+  s.grip_x = x
+  s.grip_y = y
+  dx = s.anchor_x - x
+  dy = y - s.anchor_y
+  len = _size dx dy
+  if len < 6; s.drag = 1; return 0; end
+  s.drag = 2
+  bx = s.ball.x / FP
+  bz = s.ball.z / FP
+  height = (_ground s.hole bz) + RADIUS
+  scene_point v bx height bz
+  forward = dy * v.sz * 1024 / (v.y - height)
+  side = dx*1024 + (v.sx - v.cx) * v.cpitch * forward / (v.focal * 1024)
+  wx = (side * v.cyaw + forward * v.syaw) >> 10
+  wz = (forward * v.cyaw - side * v.syaw) >> 10
+  s.angle = _heading wx wz
+  s.power = game_clamp (len * 2 / 3) 5 100
+  return 1
+
+fn _play (s:Game, x, y, down) effects(read,write,trap)
+  keys = pad_tick s.pad
+  press = s.pad.pressed
+  active = x >= 0 && y >= 0 && x < W && y < H
+  tap = active && down && !s.held
+  s.time += 1
+  if s.notice; s.notice -= 1; end
+  if press & PAD_RESET
+    _setup s 1
+  elif s.won
+    s.won += 1
+    if s.won > 18 && (tap || (press & PAD_ACTION))
+      _setup s (if s.hole < 3 then s.hole+1 else 1 end)
+    end
+  elif s.roll
+    b = s.ball
+    s.roll = _advance s.hole b s.time
+    if b.bank; s.notice = 30; s.contact = b.bank; end
+    if b.sunk; s.won = 1
+    elif !s.roll
+      dx = (_pin s.hole) - b.x / FP
+      dz = PIN - b.z / FP
+      s.angle = _heading dx dz
+      s.power = game_clamp ((_size dx dz) / 14 + 22) 9 88
+    end
+  else
+    if tap
+      s.anchor_x = x
+      s.anchor_y = y
+      s.drag = 1
+    end
+    if !s.drag
+      if keys & PAD_LEFT; s.angle -= 10; end
+      if keys & PAD_RIGHT; s.angle += 10; end
+      if keys & PAD_UP; s.power = min 100 (s.power+1); end
+      if keys & PAD_DOWN; s.power = max 5 (s.power-1); end
+    elif active
+      _pull s x y
+    end
+    if (!s.drag && (press & PAD_ACTION)) || (!down && s.drag == 2)
+      _strike s s.ball
+      s.shots += 1
+      s.total += 1
+      s.roll = 1
+      s.notice = 0
+    end
+    if !down; s.drag = 0; end
+  end
+  s.held = down
+  return 1
+
+// Faceted solids of revolution. The same primitive builds the granite
+// shoreline, trees, lighthouse, hole rim and the golf ball.
+fn _tier (v:Scene3D, x, y, z, radius, crown, height, color) effects(read,write,trap)
+  for j in 0..12
+    a = j * 4096 / 12
+    b = (j+1) * 4096 / 12
+    u = game_cos a
+    w = game_sin a
+    m = game_cos b
+    n = game_sin b
+    ax = x + (radius*u >> 10)
+    az = z + (radius*w >> 10)
+    bx = x + (radius*m >> 10)
+    bz = z + (radius*n >> 10)
+    cx = x + (crown*m >> 10)
+    cz = z + (crown*n >> 10)
+    dx = x + (crown*u >> 10)
+    dz = z + (crown*w >> 10)
+    h = y + height
+    shade = hud_mix color 0x10143a (88+(u-w)/16)
+    if height
+      scene_tri v ax y az bx y bz dx h dz shade
+      if crown; scene_tri v dx h dz bx y bz cx h cz shade; end
+    end
+    if crown; scene_tri v dx h dz cx h cz x h z color; end
+  end
+  return 1
+
+fn _water (s:Game) effects(read,write,trap)
+  p = s.pixels
+  high = 0x8ee3e3
+  low = 0x145588
+  if s.hole == 2; high = 0xffb985; low = 0x493279; end
+  if s.hole == 3; high = 0x486ea6; low = 0x100f32; end
+  for row in 0..H
+    tint = 28 + row*218 / H + (game_wave (row*49 + s.time*4)) / 106
+    hud_span p 0 W row (hud_mix high low tint)
+  end
+  // Reflected sunlight drifts across the swell.
+  sun = if s.hole == 2 then 0xd27e3b else 0x274945 end
+  if s.hole == 3; sun = 0x2a3962; end
+  hud_glow p 406 12 207 109 sun
+  for k in 0..65
+    x = 417 + (game_sin (s.time*5+k*1281)) / 17
+    y = (game_scatter (k*56)) % 138
+    color = hud_mix high 0xffedac (125 + (game_sin (s.time*35+k*69))/9)
+    hud_span p x (x+3+k%11) y color
+  end
+  for i in 0..880
+    r = game_scatter (i*21)
+    y = (game_scatter (i+723)) % H
+    x = r % 684 - 22 + (game_sin (s.time*12 + i*128)) / 62
+    tint = 28 + y*218 / H + (game_wave (r + s.time*11)) / 22
+    c = hud_mix high low tint
+    if i % 11 == 0; c = hud_mix c 0xfff6d7 (83 + (game_cos (s.time*19 + i*17)) / 13); end
+    hud_span p x (x + 4 + r % 17) y c
+    if (r & 7) == 0; hud_span p (x+5) (x+13) (y+3) c; end
+  end
+  return 0
+
+fn _pine (s:Game, x, y, z, height, k) effects(read,write,trap)
+  v = s.view
+  shade = if k % 2 then 0x177a70 else 0x225861 end
+  top = if k % 2 then 0x6cc475 else 0x419e74 end
+  if s.hole == 2; top = if k % 2 then 0xff8541 else 0xffcf56 end; shade = 0xc55043; end
+  if s.hole == 3; top = 0x51b1c1; shade = 0x254974; end
+  scene_box v x (y+15) z 5 16 5 0 0x854741
+  _tier v x (y+16) z (height/3) 0 (height*3/4) shade
+  _tier v x (y+height/3) z (height/4) 0 (height*2/3) top
+  return 1
+
+fn _island (s:Game, x, z, r, top) effects(read,write,trap)
+  v = s.view
+  hue = if s.hole == 3 then 0x445987 else 0xb68b73 end
+  rim = if s.hole == 3 then 0x32789a else 0x62d8d4 end
+  _tier v x (-164) z 0 (r + 58 + (game_sin (s.time*13))/121) 0 rim
+  _tier v x (-160) z 0 (r+32) 0 0x285c7e
+  for k in 0..18
+    a = k*228 + ((s.time*3) & 4095)
+    offset = r + 48 + (game_sin (s.time*25+k*221))/140
+    u = x + (game_cos a)*offset / 1024
+    w = z + (game_sin a)*offset / 1024
+    scene_box v u (-154) w 13 1 3 (1024-a) (hud_mix rim 0xd4fcfd (108 + (game_sin (s.time*17+k*191))/10))
+  end
+  _tier v x (-156) z (r+18) (r-4) (top+144) hue
+  _tier v x (top-12) z r (r-5) 12 (if s.hole == 3 then 0x3f8390 else 0x97c773 end)
+  for i in 0..9
+    a = i * 455
+    u = x+(game_sin a)*r/1024
+    w = z+(game_cos a)*r/1024
+    h = 26 + (game_scatter i) % 70
+    scene_box v u (h-160) w 33 h 24 a (hud_mix hue 0x394564 (i*17))
+  end
+  return 1
+
+fn _beacon (s:Game, x, z) effects(read,write,trap)
+  v = s.view
+  _island s x z 147 (-12)
+  _pine s (x+74) (-12) (z-63) 109 1
+  _pine s (x-4) (-12) (z+108) 74 2
+  _pine s (x-62) (-12) (z+77) 85 1
+  _tier v x (-12) z 71 64 18 0x495570
+  for j in 0..5
+    _tier v x (6+j*44) z (54-4*j) (50-4*j) 44 (if j%2 then 0xfc564c else 0xfff1d4 end)
+  end
+  _tier v x 226 z 49 49 10 0x2f3a51
+  _tier v x 236 z 29 29 39 0xffe579
+  _tier v x 275 z 44 9 34 0xe95246
+  scene_box v x 317 z 3 12 3 0 0x293553
+  for i in 0..6
+    a = 684*i
+    scene_box v (x+(game_cos a)*29/1024) 255 (z+(game_sin a)*29/1024) 2 20 2 0 0x343457
+  end
+  scene_box v (x-46) 35 (z-13) 5 27 13 0 0x303960
+  scene_box v (x-39) 120 (z-8) 4 12 8 0 0x303960
+  scene_box v (x-32) 197 (z-8) 4 12 8 0 0x303960
+  scene_point v x 255 z
+  hud_glow s.pixels v.sx v.sy (30+(game_sin (s.time*19))/68) 22 0xac6d19
+  return 1
+
+fn _coast (s:Game) effects(read,write,trap)
+  v = s.view
+  _beacon s (-504) 709
+  _island s 625 136 161 (-28)
+  for k in 0..7
+    a = k*587
+    _pine s (625+104*(game_cos a)/1024) (-28) (136+102*(game_sin a)/1024) (96+(game_scatter k)%110) k
+  end
+  _island s 500 995 210 (-48)
+  for k in 0..7
+    _pine s (350+k*46) (-48) (992+(game_sin (k*997))/11) (89+(game_scatter k)%79) k
+  end
+  for j in 0..3
+    x = if j == 0 then -526 else if j == 1 then 292 else -772 end end
+    z = if j == 0 then 1190 else if j == 1 then -271 else 351 end end
+    _island s x z 65 (-83)
+    _pine s x (-83) z 94 j
+  end
+  // Small sailing cutter with a rocking mast and two triangular sails.
+  u = 99 + (game_sin (s.time*5)) / 31
+  h = -143 + (game_cos (s.time*17)) / 197
+  w = -137
+  scene_box v u h w 59 11 18 632 0xf9bf61
+  scene_box v u (h+57) w 3 54 3 0 0xa5573b
+  scene_tri v (u-4) (h+99) (w+4) (u-4) (h+25) (w+4) (u-43) (h+25) (w+43) 0xfff3ce
+  scene_tri v (u+4) (h+78) (w-4) (u+4) (h+25) (w-4) (u+35) (h+25) (w-35) 0xff7657
+  return 1
+
+// Each sloped patch joins two exact samples of the playing surface.
+fn _patch (v:Scene3D, left, right, y, h, z, back, color) effects(read,write,trap)
+  scene_tri v left y z right y z left h back color
+  scene_tri v right y z right h back left h back color
+  return 1
+
+fn _rail (v:Scene3D, x, z, y, h, color) effects(read,write,trap)
+  _patch v (x-10) (x+10) (y+21) (h+21) z (z+60) color
+  scene_tri v (x-10) (y-22) z (x-10) (y+21) z (x-10) (h+21) (z+60) 0xe0bb95
+  scene_tri v (x-10) (y-22) z (x-10) (h-22) (z+60) (x-10) (h+21) (z+60) 0xe0bb95
+  return 1
+
+fn _fairway (s:Game) effects(read,write,trap)
+  v = s.view
+  cliff = if s.hole == 3 then 0x314669 else 0xa35e50 end
+  scene_box v 0 (-160) 480 322 2 536 0 0x368599
+  scene_box v 0 (-150) 480 308 2 525 0 0x164966
+  scene_box v 0 (-95) 480 254 68 488 0 cliff
+  for i in 0..16
+    z = i*60
+    y = _ground s.hole z
+    h = _ground s.hole (z+60)
+    edge = if i%4 == 0 then 0xff8961 else 0xfff2cf end
+    shade = if i%2 then 0x62d68b else 0x54c982 end
+    if s.hole == 2; shade = if i%2 then 0x89ce5e else 0x7dc357 end; end
+    if s.hole == 3; shade = if i%2 then 0x39a8a0 else 0x379b98 end; end
+    _patch v (-240) 240 y h z (z+60) shade
+    for n in 0..11
+      seed = game_scatter (n+i*116)
+      a = seed % 408 - 204
+      t = seed % 52 + 4
+      b = z+t
+      level = (_ground s.hole b) + 2
+      scene_tri v a level b (a+9) level b (a+4) (level+1) (b+5) (hud_mix shade 0xbdf786 67)
+    end
+    _patch v (-240) (-212) (y+1) (h+1) z (z+60) 0x339166
+    _patch v 212 240 (y+1) (h+1) z (z+60) 0x339166
+    // Drop a continuous skirt below both sloping playing edges.
+    scene_tri v (-242) (y-14) z (-242) (-58) z (-242) (h-14) (z+60) 0x935046
+    scene_tri v (-242) (-58) z (-242) (-58) (z+60) (-242) (h-14) (z+60) 0x75434e
+    _rail v (-250) z y h edge
+    _rail v 250 z y h edge
+    rise = (y+h)/2
+    scene_box v (-241) (rise-53) (z+30) 15 34 30 0 0x634762
+    scene_box v (-241) (rise-30) (z+30) 20 10 30 0 0x8c5654
+    for k in 0..2
+      m = game_scatter (i*15+k*71)
+      depth = 42 + m%34
+      scene_box v ((2*k-1)*(255+m%12)) (depth-163) (z+30) (21+m%18) depth 34 (m%680) (hud_mix cliff 0x384066 (m%164))
+    end
+    if i%4 == 0
+      scene_box v (-249) (y+24) (z+10) 7 4 7 0 0xffd46b
+      scene_box v 249 (y+24) (z+10) 7 4 7 0 0xffd46b
+    end
+  end
+  level = _ground s.hole LENGTH
+  scene_box v 0 (-19) (-10) 260 40 10 0 0xffedca
+  scene_box v 0 (level-19) 970 260 40 10 0 0xffedca
+  for j in 0..10
+    k = game_scatter j
+    depth = 37 + k%36
+    scene_box v (j*53-235) (depth-164) (-8) 26 depth 31 (k%425) (hud_mix cliff 0x3d3851 (k%124))
+  end
+  for i in 0..5
+    x = i*106 - 210
+    scene_box v x 21 (-9) 22 1 10 0 0xff7e58
+    scene_box v x (level+21) 969 22 1 10 0 0xff7e58
+  end
+  return 1
+
+fn _bumper (v:Scene3D, left, right, h, z) effects(read,write,trap)
+  x = (left+right)/2
+  width = (right-left)/2
+  scene_box v x h (z+9) width 1 24 0 0x30886d
+  scene_box v x (h+17) z width 17 18 0 0xfd664c
+  scene_box v x (h+36) z width 2 18 0 0xffc868
+  for i in 0..(width / 20)
+    scene_box v (left+20+i*40) (h+39) z 9 1 17 0 0xff6d48
+  end
+  return 1
+
+fn _mill (s:Game) effects(read,write,trap)
+  v = s.view
+  _bumper v (-240) (-112) 60 480
+  _bumper v 112 240 60 480
+  for i in 0..2
+    x = (2*i-1)*142
+    scene_box v x 144 480 30 56 18 0 0xf7dcb2
+    scene_box v x 119 480 32 8 20 0 0xcc4a43
+    scene_box v x 163 461 9 13 1 0 0xffd055
+  end
+  scene_box v 0 190 507 153 17 12 0 0xffedc0
+  scene_box v 0 214 507 177 8 25 0 0xcf454b
+  scene_box v 0 177 494 24 27 15 0 0x555472
+  for k in 0..4
+    angle = 9*s.time + k*1024
+    sn = game_sin angle
+    cs = game_cos angle
+    for j in 0..3
+      near = 44*j
+      far = near+44
+      half = 7+4*j
+      ax = (sn*near - cs*half)/1024
+      ay = 176-(cs*near + sn*half)/1024
+      bx = (sn*near + cs*half)/1024
+      by = 176-(cs*near - sn*half)/1024
+      cx = (sn*far + cs*half)/1024
+      cy = 176-(cs*far - sn*half)/1024
+      dx = (sn*far - cs*half)/1024
+      dy = 176-(cs*far + sn*half)/1024
+      color = if j == 1 then 0xffeac2 else 0xff5945 end
+      scene_tri v ax ay 480 bx by 480 cx cy 480 color
+      scene_tri v ax ay 480 cx cy 480 dx dy 480 color
+    end
+  end
+  scene_box v 0 176 463 18 18 9 0 0xffcb64
+  return 1
+
+fn _green (s:Game) effects(read,write,trap)
+  v = s.view
+  if s.hole == 1
+    _bumper v (-240) (-132) 0 360
+    _bumper v 116 240 0 600
+  elif s.hole == 2
+    _bumper v (-240) (-50) 0 210
+    _bumper v 12 240 80 570
+  else
+    _mill s
+  end
+  if s.hole > 1
+    for k in 0..3
+      z = 287 + k*44
+      y = (_ground s.hole z) + 3
+      for j in 0..2
+        x = (j*2-1)*46
+        scene_tri v x y z 0 (y+14) (z+42) 0 (y+8) (z+22) 0xe9ff9e
+      end
+    end
+  end
+  x = _pin s.hole
+  y = _ground s.hole PIN
+  _tier v x (y+2) PIN 0 57 0 0x23826a
+  _tier v x (y+4) PIN 0 33 0 0xffefbf
+  _tier v x (y+6) PIN 0 27 0 0x142137
+  scene_box v x (y+64) (PIN+14) 3 61 3 0 0xfff5df
+  scene_tri v x (y+123) (PIN+14) x (y+72) (PIN+14) (x+65) (y+99+(game_sin (s.time*39))/116) (PIN-29) 0xff382e
+  return 1
+
+fn _ball (s:Game) effects(read,write,trap)
+  if s.won; return 0; end
+  v = s.view
+  x = s.ball.x / FP
+  z = s.ball.z / FP
+  y = _ground s.hole z
+  _tier v (x+5) (y+2) (z+4) 0 18 0 0x245366
+  _tier v x (y+3) z 6 RADIUS 10 0xe9ecff
+  _tier v x (y+13) z RADIUS 9 10 0xfffcf3
+  _tier v x (y+23) z 9 3 3 0xffffff
+  scene_point v x (y+RADIUS) z
+  hud_disk s.pixels (v.sx-1) (v.sy-1) 3 0xfffef9
+  scene_point v x (y+RADIUS) z
+  // The pin and the rails can occlude a resting ball at this angle.
+  // Keep its position legible through the obstacles.
+  if !(scene_visible v x (y+30) z)
+    hud_ring s.pixels v.sx v.sy 6 0xfff7b7
+  elif !s.roll
+    hud_ring s.pixels v.sx (v.sy+5) (10+(game_sin (s.time*39))/490) 0xfff7b7
+  end
+  return 1
+
+fn _guide (s:Game) effects(read,write,trap)
+  b = s.ghost
+  _strike s b
+  v = s.view
+  prev_x = b.x/FP
+  prev_z = b.z/FP
+  color = 0xfffcda
+  for i in 0..210
+    moving = _advance s.hole b (s.time+i+2)
+    if b.bank == 1; color = 0xffd05c; end
+    if b.bank == 2; color = 0xff8054; end
+    x = b.x/FP
+    z = b.z/FP
+    dx = x-prev_x
+    dz = z-prev_z
+    if !moving || dx*dx+dz*dz > 28*28
+      prev_x = x
+      prev_z = z
+      scene_point v x ((_ground s.hole z)+RADIUS) z
+      if !moving
+        hud_ring s.pixels v.sx v.sy 6 (if b.sunk then 0xfff15e else color end)
+        break
+      end
+      hud_disk s.pixels v.sx (v.sy+1) 2 0x166556
+      hud_disk s.pixels v.sx v.sy 2 color
+    end
+  end
+  return 1
+
+fn _score (s:Game) effects(read,write,trap)
+  p = s.pixels
+  dark = 0x10233a
+  cream = 0xfff6dd
+  coral = 0xff8752
+  mint = 0x8af1cb
+  hud_box p 10 10 196 43 dark
+  hud_box p 10 10 38 43 coral
+  hud_number p 21 21 3 dark s.hole 1
+  if s.hole == 1; hud_label p 58 17 2 cream "BREAKWATER"
+  elif s.hole == 2; hud_label p 58 17 2 cream "SUNSET RISE"
+  else; hud_label p 58 17 2 cream "NIGHT MILL"; end
+  hud_label p 59 39 1 mint "HOLE"
+  hud_number p 90 39 1 mint s.hole 1
+  hud_label p 97 39 1 mint "/3   PAR"
+  hud_number p 153 39 1 mint (if s.hole == 1 then 2 else 3 end) 1
+  hud_box p 497 10 133 43 dark
+  hud_label p 508 18 1 mint "STROKES"
+  hud_label p 579 18 1 mint "TOTAL"
+  hud_number p 517 32 2 cream (min 99 s.shots) 2
+  hud_number p 580 32 2 cream (min 999 s.total) 3
+  hud_box p 10 309 165 41 dark
+  hud_label p 20 317 2 cream "POWER"
+  if s.power == 100; hud_number p 126 317 2 mint s.power 3
+  else; hud_pair p 138 317 2 mint s.power; end
+  hud_box p 20 338 144 5 0x324d60
+  hud_box p 20 338 (144*s.power/100) 5 (if s.power > 80 then coral else mint end)
+  for i in 1..10
+    hud_box p (20+i*144/10) 338 1 5 dark
+  end
+  hud_box p 191 323 439 27 dark
+  if s.won
+    for i in 0..58
+      seed = game_scatter (i*718)
+      n = (s.won + i*5) % 107
+      x = (seed*7+s.won/2) % W
+      y = 12 + n*3 + (game_wave (n*39+i*17)) / 36
+      hud_box p x y 3 (3+i%4) (if i%2 then cream else coral end)
+    end
+    hud_box p 177 138 286 83 dark
+    hud_box p 177 138 286 4 coral
+    if s.shots == 1; hud_label p 253 155 2 mint "HOLE IN ONE"
+    else; hud_label p 259 155 2 mint "IN THE CUP"; end
+    if s.hole == 3
+      hud_label p 200 190 2 cream "FINAL"
+      hud_number p 287 190 2 cream s.total 3
+      hud_label p 349 190 2 mint "PAR 8"
+      hud_label p 238 330 2 cream "TAP OR SPACE TO PLAY AGAIN"
+    else
+      if s.shots == 1
+        hud_label p 243 190 2 cream "PERFECT LINE"
+      else
+        hud_number p 247 190 2 cream s.shots 2
+        hud_label p 286 190 2 cream "STROKES"
+      end
+      hud_label p 235 330 2 cream "TAP OR SPACE FOR NEXT HOLE"
+    end
+  elif s.notice && s.roll
+    hud_label p 242 330 2 coral (if s.contact == 2 then "BLADE HIT / TRY THE GAP" else "BANK SHOT" end)
+  elif s.roll
+    hud_label p 213 330 2 mint "ROLLING"
+  elif s.drag
+    if s.drag == 1; hud_label p 213 330 2 cream "PULL BACK TO SET POWER"
+    elif s.ghost.sunk; hud_label p 213 330 2 mint "ON TARGET / RELEASE TO PUTT"
+    else; hud_label p 213 330 2 cream "RELEASE TO PUTT"; end
+    hud_ring p s.anchor_x s.anchor_y 7 cream
+    dx = s.grip_x - s.anchor_x
+    dy = s.grip_y - s.anchor_y
+    len = max 1 (_size dx dy)
+    for i in 1..(len/8)
+      hud_disk p (s.anchor_x + i*8*dx/len) (s.anchor_y + i*8*dy/len) 1 coral
+    end
+    hud_ring p s.grip_x s.grip_y 5 coral
+  else
+    if s.ghost.sunk; hud_label p 205 330 2 mint "ON TARGET"
+    else; hud_label p 205 330 2 cream "DRAG BACK TO PUTT"; end
+    hud_label p 438 330 2 mint "ARROWS + SPACE"
+  end
+  return 1
+
+fn _render (s:Game, p:ptr u32) effects(read,write,trap)
+  v = s.view
+  v.pixels = p
+  scene_begin v (-785) 965 (-295) 518 (-480) 0 550
+  v.cy = 164
+  _water s
+  _coast s
+  _fairway s
+  _green s
+  _ball s
+  if !s.roll && !s.won; _guide s; end
+  _score s
+  return 1
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.ticks = 0
+  s.held = 0
+  pad_clear s.pad
+  _setup s 1
+  _render s s.pixels
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get game) == 0
+    app = alloc Game
+    app.pixels = ptr_cast(u32, buf_alloc (W * H * 4))
+    app.view = scene_create app.pixels W H
+    app.pad = pad_create
+    app.ball = alloc Ball
+    app.ghost = alloc Ball
+    reg_set game app
+  end
+  s:Game = reg_get game
+  web_reset
+  return s.pixels
+
+fn web_keys (mask) effects(read,write,state)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  return pad_push s.pad mask
+
+fn web_cancel () effects(read,write,state)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  s.drag = 0
+  s.held = 0
+  return pad_clear s.pad
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get game) == 0 || pixels == 0; return 0; end
+  s:Game = reg_get game
+  s.pixels = pixels
+  _play s x y down
+  s.ticks += 1
+  _render s pixels
+  return s.ticks
+
+fn web_checksum () effects(read,state)
+  if (reg_get game) == 0; return 0; end
+  s:Game = reg_get game
+  return game_digest s.pixels (W * H)
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraPutt frames={count} checksum={digest}"
+  return 0
+
+// Headless input replay keeps the complete 60 Hz physics and skip-free
+// keyboard transitions, without rendering hundreds of intermediate images.
+fn _replay (s:Game, mask, n) effects(read,write,trap)
+  pad_push s.pad mask
+  for i in 0..n
+    _play s (-1) (-1) 0
+  end
+  return 1
+
+test putt_round
+  web_start
+  s:Game = reg_get game
+  _replay s (PAD_UP | PAD_RIGHT) 7
+  _replay s PAD_UP 4
+  _replay s PAD_ACTION 1
+  _replay s 0 152
+  assert (s.won > 0)
+  _replay s PAD_ACTION 1
+  assert_eq s.hole 2
+  _replay s (PAD_DOWN | PAD_RIGHT) 2
+  _replay s PAD_RIGHT 14
+  _replay s PAD_ACTION 1
+  _replay s 0 110
+  _replay s (PAD_UP | PAD_LEFT) 3
+  _replay s PAD_LEFT 22
+  _replay s PAD_ACTION 1
+  _replay s 0 171
+  _replay s PAD_ACTION 1
+  _replay s 0 132
+  assert (s.won > 0)
+  assert_eq s.shots 3
+  _replay s PAD_ACTION 1
+  assert_eq s.hole 3
+  _replay s PAD_UP 9
+  _replay s PAD_ACTION 1
+  _replay s 0 152
+  assert (s.won > 0)
+  assert_eq s.total 5
+  _replay s PAD_ACTION 1
+  assert_eq s.hole 1
+  assert_eq s.total 0
+end
+
+test putt_pointer_and_cancel
+  p = web_start
+  s:Game = reg_get game
+  digest = web_checksum
+  web_frame p 320 180 1
+  web_frame p 398 255 1
+  assert_eq s.drag 2
+  assert_eq s.ghost.sunk 1
+  assert_eq s.ball.sunk 0
+  web_cancel
+  web_frame p (-1) (-1) 0
+  assert_eq s.total 0
+  web_frame p 320 180 1
+  web_frame p 398 255 1
+  web_frame p (-1) (-1) 0
+  _replay s 0 112
+  assert (s.won > 0)
+  assert_eq s.shots 1
+  web_reset
+  assert_eq (web_checksum) digest
+end
+
+test putt_ramp_and_bank
+  web_start
+  s:Game = reg_get game
+  b = s.ball
+  b.x = 220*FP
+  b.z = 350*FP
+  b.vx = 9*FP
+  b.vz = 58
+  _advance 2 b 0
+  assert_eq b.x (227*FP)
+  assert (b.vx < 0)
+  assert_eq b.bank 1
+  b.vx = 0
+  b.vz = 58
+  assert_eq (_advance 2 b 1) 1
+  _advance 2 b 2
+  assert (b.vz < 0)
+end
+
+test putt_blade_phase
+  web_start
+  s:Game = reg_get game
+  b = s.ball
+  b.x = 0
+  b.z = 480*FP
+  b.vz = 8*FP
+  assert_eq (_sweep b 57) 0
+  assert_eq (_sweep b 0) 1
+  assert (b.vz < 0)
+  assert_eq b.bank 2
+end
