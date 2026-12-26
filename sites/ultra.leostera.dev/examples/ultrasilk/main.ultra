@@ -1,0 +1,444 @@
+// UltraSilk · 3D cloth driven by travelling gusts.
+// All coordinates use 256 units per pixel. One step is 1/60 second.
+const WIDTH = 576
+const HEIGHT = 324
+const COLS = 121
+const ROWS = 57
+const NODES = 6897
+const PREROLL = 12
+
+struct Silk
+  x:ptr i32
+  y:ptr i32
+  z:ptr i32
+  prev_x:ptr i32
+  prev_y:ptr i32
+  prev_z:ptr i32
+  screen_x:ptr i32
+  screen_y:ptr i32
+  light:ptr i64
+  finish:ptr u32
+  depth:ptr i32
+  rgba:ptr u32
+  backdrop:ptr u32
+  clock:i64
+  grabbed:i64
+end
+
+reg loom 0..2147483647 0
+
+fn web_width () -> i64 effects(pure)
+  return WIDTH
+
+fn web_height () -> i64 effects(pure)
+  return HEIGHT
+
+// Period 4096, peak amplitude 1024.
+fn _sin (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  y -= (y * (1024 - y) * 230) >> 20
+  return if (phase & 2048) == 0 then y else -y end
+
+// Relax stretched warp and weft segments. The two ends have equal mass.
+fn _stitch (x:ptr i32, y:ptr i32, z:ptr i32, a, b, rest) effects(read,write,trap)
+  dx = x[b] - x[a]
+  dy = y[b] - y[a]
+  dz = z[b] - z[a]
+  span = i64_from_f64 (sqrt (f64_from_i64 (dx * dx + dy * dy + dz * dz)))
+  if span <= rest; return 0; end
+  f = (span - rest) * 356 / span
+  px = dx * f / 1024
+  py = dy * f / 1024
+  pz = dz * f / 1024
+  x[a] += px
+  y[a] += py
+  z[a] += pz
+  x[b] -= px
+  y[b] -= py
+  z[b] -= pz
+  return 0
+
+// Favor nearer threads when picking a point, then keep it until release.
+fn _pick (s:Silk, mx, my, down) effects(read,write)
+  if !down || mx < 0 || my < 0 || mx >= WIDTH || my >= HEIGHT
+    s.grabbed = -1
+    return 0
+  end
+  if s.grabbed >= 0; return 0; end
+  best = 2147483647
+  for i in 0..NODES
+    dx = s.screen_x[i] - mx * 16
+    dy = s.screen_y[i] - my * 16
+    cost = dx * dx + dy * dy - s.z[i] * 2
+    if cost < best
+      best = cost
+      s.grabbed = i
+    end
+  end
+  return 0
+
+fn _drive (p:ptr i32, old:ptr i32, k, target, blown) effects(read,write)
+  now = p[k]
+  velocity = (now - old[k]) * 222 / 256
+  old[k] = now
+  p[k] = now + velocity + (target - now) * blown / 256
+  return 0
+
+// Each wind mode propagates at a different rate. Drive the mesh toward
+// that pressure field, retaining momentum from the previous two positions.
+fn _wind (s:Silk, mx, my, down) effects(read,write,trap)
+  _pick s mx my down
+  t = s.clock
+  hold = s.grabbed
+  x = s.x
+  y = s.y
+  z = s.z
+  for j in 0..ROWS
+    for i in 0..COLS
+      k = j * COLS + i
+      sweep = _sin (43 * i + 15 * j - 10 * t)
+      crest = _sin (19 * i - 37 * j - 7 * t)
+      eddy = _sin (82 * i - 52 * j - 17 * t + crest / 2 + sweep / 3)
+      pleat = _sin (138 * i + 31 * j - 17 * t + sweep * 3 / 4 + eddy / 3)
+      ripple = _sin (309 * i - 74 * j - 25 * t + sweep + crest / 3)
+      txp = (i - 60) * 1360 + 288 * 256 + crest * 3
+      typ = (j - 28) * 872 + (i - 60) * 205 + 162 * 256 + sweep * 9 + eddy * 2
+      tzp = crest * 7 + sweep * 7 + eddy * 8 + pleat * 6 + ripple * 2
+      if t == 0
+        x[k] = txp
+        y[k] = typ
+        z[k] = tzp
+        s.prev_x[k] = txp
+        s.prev_y[k] = typ
+        s.prev_z[k] = tzp
+      else
+        _drive x s.prev_x k txp 11
+        _drive y s.prev_y k typ 11
+        _drive z s.prev_z k tzp 29
+      end
+    end
+  end
+  if hold >= 0
+    // Lift a patch, distributing the pull across adjacent threads.
+    gx = hold % COLS
+    gy = hold / COLS
+    dx = mx * 256 - x[hold]
+    dy = my * 256 + 14500 - y[hold]
+    dz = 26880 - z[hold]
+    for j in (max 0 (gy - 18))..(min ROWS (gy + 19))
+      for i in (max 0 (gx - 18))..(min COLS (gx + 19))
+        r2 = (i - gx) * (i - gx) + (j - gy) * (j - gy)
+        if r2 >= 324; continue; end
+        gain = (324 - r2) * (324 - r2)
+        k = j * COLS + i
+        x[k] += dx * gain / 600000
+        y[k] += dy * gain / 600000
+        z[k] += dz * gain / 600000
+      end
+    end
+  end
+  for j in 0..ROWS
+    for i in 0..COLS
+      k = j * COLS + i
+      if i > 0; _stitch x y z k (k - 1) 1600; end
+      if j > 0; _stitch x y z k (k - COLS) 1070; end
+    end
+  end
+  s.clock += 1
+  return 0
+
+fn _lobe (u) effects(pure)
+  v = (max 0 (min 1024 u))
+  w = (v * v) >> 10
+  h = (w * w) >> 10
+  q = (h * h) >> 10
+  return (q * q) >> 10
+
+// Silk is lit with three broad lobes and a narrower reflection from
+// warp threads. Tabulate the finish once, then index it by normal.
+fn _satin (table:ptr u32) effects(write)
+  for j in 0..512
+    for i in 0..512
+      nx = i * 4 - 1024
+      ny = j * 4 - 1024
+      nz = i64_from_f64 (sqrt (f64_from_i64 (max 0 (1048576 - nx * nx - ny * ny))))
+      diffuse = max 0 ((nz * 5 - nx * 7 - ny * 5) / 10)
+      warm = _lobe ((nz * 88 - nx * 47 - ny * 8) / 100)
+      cool = _lobe ((nz * 55 + nx * 81 + ny * 20) / 100)
+      rim = _lobe ((nz * 46 - nx * 12 + ny * 88) / 100)
+      spec = _lobe (1024 - (abs (nx + 260)) / 2)
+      r = 34 + diffuse / 4 + warm / 5 + cool / 11 + rim / 4 + spec / 10
+      g = 2 + diffuse / 42 + warm / 5 + cool / 10 + rim / 10 + spec / 13
+      b = 24 + diffuse / 22 + warm / 11 + cool / 4 + rim / 7 + spec / 16
+      table[j * 512 + i] = r | (g << 10) | (b << 20)
+    end
+  end
+  return 0
+
+fn _light (s:Silk) effects(read,write,trap)
+  x = s.x
+  y = s.y
+  z = s.z
+  for j in 0..ROWS
+    for i in 0..COLS
+      k = j * COLS + i
+      s.screen_x[k] = x[k] >> 4
+      s.screen_y[k] = (y[k] - z[k] * 5 / 9) >> 4
+      a = if i > 0 then k - 1 else k end
+      b = if i < COLS - 1 then k + 1 else k end
+      c = if j > 0 then k - COLS else k end
+      d = if j < ROWS - 1 then k + COLS else k end
+      ux = x[b] - x[a]
+      uy = y[b] - y[a]
+      uz = z[b] - z[a]
+      vx = x[d] - x[c]
+      vy = y[d] - y[c]
+      vz = z[d] - z[c]
+      nx = (uy * vz - uz * vy) / 256
+      ny = (uz * vx - ux * vz) / 256
+      nz = (ux * vy - uy * vx) / 256
+      length = 1 + (i64_from_f64 (sqrt (f64_from_i64 (nx * nx + ny * ny + nz * nz))))
+      nx = 512 + nx * 512 / length
+      ny = 512 + ny * 512 / length
+      ao = min 288 (max 83 (207 + z[k] / 189))
+      s.light[k] = nx | (ny << 21) | (ao << 42)
+    end
+  end
+  return 0
+
+// Barycentric coordinates use 11 fraction bits. Each attribute lane has 21
+// bits for interpolating the normal and occlusion in one register.
+fn _face (s:Silk, p:ptr u32, a, b, c, u, v, dir) effects(read,write,trap)
+  x = s.screen_x
+  y = s.screen_y
+  z = s.z
+  depth = s.depth
+  finish = s.finish
+  ax = x[a]
+  ay = y[a]
+  left = max 0 ((min ax (min x[b] x[c])) >> 4)
+  right = min (WIDTH - 1) ((max ax (max x[b] x[c])) >> 4)
+  top = max 0 ((min ay (min y[b] y[c])) >> 4)
+  bottom = min (HEIGHT - 1) ((max ay (max y[b] y[c])) >> 4)
+  if left > right || top > bottom; return 0; end
+  dx = x[b] - ax
+  dy = y[b] - ay
+  ex = x[c] - ax
+  ey = y[c] - ay
+  area = dx * ey - dy * ex
+  if area == 0; return 0; end
+  if area < 0
+    area = -area
+    dx = -dx
+    dy = -dy
+    ex = -ex
+    ey = -ey
+  end
+  row_b = (left * 16 + 8 - ax) * ey - (top * 16 + 8 - ay) * ex
+  row_c = (top * 16 + 8 - ay) * dx - (left * 16 + 8 - ax) * dy
+  ca = s.light[a]
+  cb = s.light[b]
+  cc = s.light[c]
+  for py in top..(bottom + 1)
+    nb = row_b
+    nc = row_c
+    for px in left..(right + 1)
+      if (nb | nc | (area - nb - nc)) >= 0
+        wb = nb * 2048 / area
+        wc = nc * 2048 / area
+        wa = 2048 - wb - wc
+        sample_z = (wa * z[a] + wb * z[b] + wc * z[c]) >> 11
+        k = py * WIDTH + px
+        if sample_z > depth[k]
+          depth[k] = sample_z
+          shade = ca * wa + cb * wb + cc * wc
+          nx = (shade >> 12) & 511
+          ny = (shade >> 33) & 511
+          ao = (shade >> 53) & 511
+          base = finish[ny * 512 + nx]
+          r = min 255 (((base & 1023) * ao) >> 8)
+          g = min 255 ((((base >> 10) & 1023) * ao) >> 8)
+          blue = min 255 (((base >> 20) * ao) >> 8)
+          warp = u + dir * wb
+          weft = v + dir * wc
+          // Fine cross-grain and gold thread near both free edges.
+          hem = min weft (114688 - weft)
+          grain = (((warp * 16349 + weft * 7239) >> 13) + px + py) & 3
+          if hem < 7200
+            motif = (abs ((warp & 8191) - 4096)) / 2 + (abs (hem - 4040))
+            edge = min (hem - 630) ((abs (hem - 1685)) - 400)
+            diamond = min (motif - 500) ((abs (motif - 1375)) - 320)
+            dist = min (min edge diamond) ((abs (hem - 6410)) - 420)
+            weight = max 0 (min 512 (256 - dist))
+            sheen = min 255 (76 + r + g + (blue >> 2))
+            r += ((sheen - r) * weight) / 512
+            g += ((sheen * 3 / 4 - g) * weight) / 512
+            blue += ((sheen * 2 / 5 - blue) * weight) / 512
+          end
+          r -= (grain * r) >> 5
+          g -= (grain * g) >> 5
+          blue -= (grain * blue) >> 5
+          p[k] = 0xff000000 | r | (g << 8) | (blue << 16)
+        end
+      end
+      nb += ey * 16
+      nc -= dy * 16
+    end
+    row_b -= ex * 16
+    row_c += dx * 16
+  end
+  return 0
+
+// March in the direction of the key light. A fold above the local
+// horizon screens the light from the folds behind it. A soft shoulder
+// leaves some of the blue fill in shadow.
+fn _shadows (depth:ptr i32, p:ptr u32) effects(read,write)
+  for j in 0..HEIGHT
+    horizon = -2147483647
+    for i in 0..WIDTH
+      k = j * WIDTH + i
+      z = depth[k]
+      horizon = max z (horizon - 300)
+      if z < -1000000 || horizon == z; continue; end
+      gap = horizon - z
+      lost = min 142 (gap >> 6)
+      color = p[k]
+      r = ((color & 255) * (256 - lost)) >> 8
+      g = (((color >> 8) & 255) * (256 - lost)) >> 8
+      b = (((color >> 16) & 255) * (256 - lost / 2)) >> 8
+      p[k] = 0xff000000 | r | (g << 8) | (b << 16)
+    end
+  end
+  return 0
+
+fn _draw (s:Silk, p:ptr u32) effects(read,write,trap)
+  _light s
+  for k in 0..(WIDTH * HEIGHT)
+    s.depth[k] = -2147483647
+    p[k] = s.backdrop[k]
+  end
+  for j in 0..(ROWS - 1)
+    for i in 0..(COLS - 1)
+      k = j * COLS + i
+      _face s p k (k + 1) (k + COLS) (i * 2048) (j * 2048) 1
+      _face s p (k + COLS + 1) (k + COLS) (k + 1) ((i + 1) * 2048) ((j + 1) * 2048) (-1)
+    end
+  end
+  _shadows s.depth p
+  return 0
+
+fn web_reset () -> i64 effects(read,write,state,trap)
+  if (reg_get loom) == 0; return 0; end
+  s:Silk = reg_get loom
+  s.clock = 0
+  for i in 0..PREROLL
+    _wind s (-1) (-1) 0
+  end
+  _draw s s.rgba
+  return 1
+
+fn _nodes () -> ptr i32 effects(alloc)
+  return ptr_cast(i32, buf_alloc (NODES * 4))
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get loom) == 0
+    cloth = alloc Silk
+    cloth.x = _nodes
+    cloth.y = _nodes
+    cloth.z = _nodes
+    cloth.prev_x = _nodes
+    cloth.prev_y = _nodes
+    cloth.prev_z = _nodes
+    cloth.screen_x = _nodes
+    cloth.screen_y = _nodes
+    cloth.light = ptr_cast(i64, buf_alloc (NODES * 8))
+    cloth.finish = ptr_cast(u32, buf_alloc (512 * 512 * 4))
+    _satin cloth.finish
+    cloth.depth = ptr_cast(i32, buf_alloc (WIDTH * HEIGHT * 4))
+    cloth.rgba = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+    cloth.backdrop = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+    for j in 0..HEIGHT
+      for i in 0..WIDTH
+        k = j * WIDTH + i
+        glow = max 0 (14 - ((i - 288) * (i - 288) + (j - 135) * (j - 135)) / 7000)
+        grain = ((k * 2654435761) >> 16) & 3
+        cloth.backdrop[k] = 0xff050203 + 0x010101 * grain + 0x010001 * glow
+      end
+    end
+    reg_set loom cloth
+  end
+  s:Silk = reg_get loom
+  web_reset
+  return s.rgba
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,state,trap)
+  if (reg_get loom) == 0 || pixels == 0; return 0; end
+  s:Silk = reg_get loom
+  _wind s x y down
+  _draw s pixels
+  return s.clock - PREROLL
+fn _digest (pixels:ptr u32) effects(read)
+  checksum = 5381
+  for i in 0..(WIDTH * HEIGHT)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = _digest pixels
+  println "UltraSilk frames={count} checksum={digest}"
+  return 0
+
+// Full-frame checksum for headless hosts, including benchmark harnesses.
+fn web_checksum () -> i64 effects(read,state)
+  if (reg_get loom) == 0; return 0; end
+  s:Silk = reg_get loom
+  return _digest s.rgba
+
+test silk_clock_and_replay
+  p = web_start
+  assert_eq (web_width) 576
+  assert_eq (web_height) 324
+  assert_eq (web_checksum) 1176666526
+  for i in 0..60
+    assert_eq (web_frame p (-1) (-1) 0) (i + 1)
+  end
+  assert_eq (web_checksum) 1745697300
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) 1176666526
+  assert_eq (web_frame p 576 324 1) 1
+  assert_eq (web_checksum) 896014840
+end
+
+test silk_drag_and_release
+  p = web_start
+  s:Silk = reg_get loom
+  web_frame p 288 162 1
+  held = s.grabbed
+  assert (held >= 0 && held < NODES)
+  assert_ne (web_checksum) 896014840
+  web_frame p 0 0 1
+  web_frame p 575 323 1
+  assert_eq s.grabbed held
+  web_frame p 575 323 0
+  assert_eq s.grabbed (-1)
+  web_reset
+  assert_eq (web_checksum) 1176666526
+end

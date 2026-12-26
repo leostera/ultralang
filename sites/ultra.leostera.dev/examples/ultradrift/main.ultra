@@ -1,0 +1,832 @@
+// UltraDrift · a sunset time trial on the Aster coast.
+// One tick is 1/60 second. All projection, physics and drawing use integers.
+const W = 640
+const H = 360
+const SKY = 164
+const LAP = 40960
+const HISTORY = 8192
+
+struct Rally
+  pixels: ptr u32
+  sky: ptr u32
+  road: ptr i32
+  record: ptr i32
+  best: ptr i32
+  ticks: i64
+  keys: i64
+  racing: i64
+  lap: i64
+  elapsed: i64
+  previous: i64
+  fastest: i64
+  distance: i64
+  speed: i64
+  offset: i64
+  lateral: i64
+  steer: i64
+  drift: i64
+  charge: i64
+  boost: i64
+end
+
+reg race 0..2147483647 0
+
+fn web_width () effects(pure)
+  return W
+
+fn web_height () effects(pure)
+  return H
+
+fn _bound (x, lo, hi) effects(pure)
+  return min hi (max lo x)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  y = 1024 - ((x * x) >> 10)
+  return if (phase & 2048) == 0 then y else -y end
+
+fn _scatter (key) effects(pure)
+  k = (key * 179424673 + 34877) & 0x7fffffff
+  return (k ^ (k >> 13) ^ (k >> 21)) & 65535
+
+// Palette literals are 0xRRGGBB, framebuffer bytes are R, G, B, A.
+fn _ink (c) effects(pure)
+  return 0xff000000 | ((c & 255) << 16) | (c & 65280) | (c >> 16)
+
+fn _mix (a, b, amount) effects(pure)
+  k = _bound amount 0 256
+  red = ((a >> 16) * (256 - k) + (b >> 16) * k) >> 8
+  green = ((a & 65280) * (256 - k) + (b & 65280) * k) >> 8
+  blue = ((a & 255) * (256 - k) + (b & 255) * k) >> 8
+  return (red << 16) | (green & 65280) | blue
+
+fn _span (p:ptr u32, x, right, y, rgb) effects(write)
+  if y < 0 || y >= H; return 0; end
+  first = max 0 x
+  last = min W right
+  value = _ink rgb
+  for i in first..last
+    p[y * W + i] = value
+  end
+  return 0
+
+fn _box (p:ptr u32, x, y, w, h, color) effects(write)
+  for row in (max 0 y)..(min H (y + h))
+    _span p x (x + w) row color
+  end
+end
+
+fn _beam (p:ptr u32, x, y, dx, dy, thick, color) effects(write,trap)
+  steps = max 1 (max (abs dx) (abs dy))
+  for t in 0..(steps + 1)
+    xx = x + dx * t / steps
+    _span p xx (xx + thick) (y + dy * t / steps) color
+  end
+end
+
+// A compact additive falloff for the road lights and the streaks
+// reflected in the road. Integer channel clamping keeps the bloom local.
+fn _glow (p:ptr u32, cx, cy, rx, ry, color) effects(read,write,trap)
+  for y in (max 0 (cy - ry))..(min H (cy + ry + 1))
+    dy = (y - cy) * 256 / ry
+    for x in (max 0 (cx - rx))..(min W (cx + rx + 1))
+      dx = (x - cx) * 256 / rx
+      weight = 256 - ((dx * dx + dy * dy) >> 8)
+      if weight <= 0; continue; end
+      weight = (weight * weight) >> 8
+      i = y * W + x
+      c = p[i]
+      r = min 255 ((c & 255) + ((weight * (color >> 16)) >> 8))
+      g = min 255 (((c >> 8) & 255) + ((weight * ((color >> 8) & 255)) >> 8))
+      b = min 255 (((c >> 16) & 255) + ((weight * (color & 255)) >> 8))
+      p[i] = 0xff000000 | (b << 16) | (g << 8) | r
+    end
+  end
+end
+
+fn _ridge (x, seed) effects(pure)
+  a = _wave (x * 11 + seed)
+  b = _wave (x * 41 + seed)
+  c = _wave (x * 89)
+  return (a * 5 + b * 2 + c) / 380 + ((_scatter x) & 3)
+
+// A panorama wider than the viewport follows the yaw of the road.
+fn _panorama (sky:ptr u32) effects(write,trap)
+  for x in 0..1024
+    dx = x - 529
+    far = 116 + (_ridge x 149) - (abs dx) / 17
+    near = 132 + (_ridge (x + 114) 2136) - (abs dx) / 13
+    for y in 0..SKY
+      c = _mix 0x130b36 0x702983 (y * 4)
+      if y > 64; c = _mix 0x702983 0xff5276 ((y - 64) * 4); end
+      if y > 127; c = _mix 0xff5276 0xffc470 ((y - 127) * 8); end
+      dy = y - 100
+      d = dx * dx + dy * dy
+      warm = 2840000 / (d + 11600)
+      c = _mix c 0xff733e warm
+      if y < 67 && ((_scatter (x + y * 1024)) & 511) == 1
+        c = _mix c 0xffdef7 (190 - y)
+      end
+      if y < 95
+        // Thin horizontal banks of high-altitude dust.
+        mist = (_scatter (y / 3)) + x * 5
+        if (mist & 2047) < 370
+          c = _mix c 0xff628d (27 + y / 3)
+        end
+      end
+      if d < 3481
+        if dy < -15 || y % 9 > (dy + 15) / 10
+          c = _mix 0xfffabc 0xff6640 ((y - 40) * 2)
+        end
+      end
+      if y > far; c = _mix 0x913076 0xf86976 (y * 3 - 238); end
+      if y > near; c = _mix 0x351258 0xb93468 (y * 2 - 180); end
+      sky[y * 1024 + x] = _ink c
+    end
+    // Skyline, two depths, with independently lit strips of windows.
+    for layer in 0..2
+      stride = 9 + layer * 9
+      block = (x + 41 * layer) / stride
+      r = _scatter (block + layer * 411)
+      u = (x + 41 * layer) % stride
+      top = SKY - 5 - (r % 37) - (abs dx) / 40 + 13 * layer
+      if (r & 7) == 1; top -= 16; end
+      if (abs dx) < 140; top += 19; end
+      if u > stride - 3; continue; end
+      if u < 2 && (r & 1) != 0; top -= 4; end
+      if u == 3 && (r & 15) == 1; top -= 12; end
+      for y in (max 0 top)..SKY
+        fill = if layer == 0 then 0x592256 else 0x1c123a end
+        if u == 0; fill = 0xac2967; end
+        if y == top && (r & 7) == 1; fill = 0xff9b6c; end
+        if (u % 3) != 0 && (y % 4) == 1 && ((_scatter (x / 3 + y * 21)) & 3) == 0
+          fill = if (r & 1) == 1 then 0xff7864 else 0x8585eb end
+        end
+        sky[y * 1024 + x] = _ink fill
+      end
+    end
+  end
+end
+
+// Positive bends turn right. Four wavelengths share one seamless lap.
+fn _bend (z) effects(pure)
+  q = z / 10
+  return ((_wave (q * 4 + 772)) * 64 + (_wave (q * 7)) * 40 + (_wave (q * 11 + 200)) * 28 + (_wave (q * 2)) * 12) / 1024
+
+fn _grid (s:Rally) effects(write)
+  s.lap = 1
+  s.elapsed = 0
+  s.previous = 0
+  s.fastest = 0
+  s.distance = 0
+  s.speed = 208
+  s.offset = 0
+  s.lateral = 0
+  s.steer = 0
+  s.drift = 0
+  s.charge = 0
+  s.boost = 0
+end
+
+// Store forward and transverse position together at every tick. Even
+// driving on the shoulder at the speed floor takes fewer than 8192 ticks.
+fn _advance (s:Rally, x, down) effects(read,write)
+  manual = x >= 0 || down != 0 || s.keys != 0
+  if manual && s.racing == 0
+    _grid s
+    s.racing = 1
+  end
+  s.ticks += 1
+  turn = _bend s.distance
+  force = turn * s.speed * s.speed / 65536
+  steer = 0
+  if x >= 0; steer = _bound ((x - 320) / 2) (-128) 128; end
+  if (s.keys & 3) != 0
+    steer = ((s.keys & 2) / 2 - (s.keys & 1)) * 128
+  end
+  if s.racing == 0
+    steer = force - s.offset / 9
+  elif s.speed < 135 && (abs s.offset) > 740 && (abs steer) < 20
+    // On the shoulder, releasing the wheel lets the tire camber guide
+    // the car back to the tarmac. The throttle then recovers gradually.
+    steer -= s.offset / 18
+  end
+  s.steer = (s.steer * 3 + steer) / 4
+  target = s.steer - force
+  sliding = down != 0 || (s.keys & 4) != 0
+  if sliding && s.speed > 145
+    s.drift = 1
+    // Lower tire grip increases lateral inertia and permits a sharper turn.
+    s.lateral = (s.lateral * 15 + target + s.steer / 3) / 16
+    if turn * s.steer > 2800 && (abs s.offset) < 800
+      s.charge = min 90 (s.charge + 1)
+    end
+  else
+    if s.drift && s.charge > 18; s.boost = s.charge; end
+    s.charge = 0
+    s.drift = 0
+    s.lateral = (s.lateral * 4 + target) / 5
+  end
+  s.offset += s.lateral / 4
+  if (abs s.offset) >= 815
+    s.speed = max 72 (s.speed - 7)
+    s.boost = 0
+    s.charge = 0
+    if (abs s.offset) >= 1000
+      s.offset = _bound s.offset (-995) 995
+      s.lateral = -s.offset / 9
+    end
+  elif s.boost > 0
+    s.boost -= 1
+    s.speed = min 312 (s.speed + 5)
+  else
+    cap = if s.drift then 226 else 255 end
+    if s.speed < cap; s.speed += 1; end
+    if s.speed > cap; s.speed -= 1; end
+  end
+  s.distance += s.speed / 10
+  if s.racing
+    s.record[s.elapsed] = (s.distance << 12) | (s.offset + 1024)
+    s.elapsed += 1
+  end
+  if s.distance >= LAP
+    s.distance -= LAP
+    if s.racing
+      if s.fastest == 0 || s.elapsed < s.fastest
+        history = s.record
+        s.record = s.best
+        s.best = history
+        s.fastest = s.elapsed
+      end
+      s.previous = s.elapsed
+      s.elapsed = 0
+      s.lap += 1
+    end
+  end
+end
+
+// A crown of individually drooping fronds, with the tallest pair upright.
+fn _palm (p:ptr u32, x, y, size, side) effects(write,trap)
+  trunk = 0x120b2d
+  for i in 0..size
+    width = 1 + (size - i / 2) / 23
+    cx = x + (i * i / (size * 9)) * side
+    _span p (cx - width) (cx + width + 1) (y - i) trunk
+    if i % 7 == 0; _span p (cx - width) (cx + width) (y - i) 0x381339; end
+  end
+  top = y - size
+  base = x + size / 9 * side
+  for j in 0..10
+    sign = (j & 1) * 2 - 1
+    length = max 3 (size * (53 - 6 * (j / 2)) / 100)
+    arch = (j / 2) * 9 + 3 * (j & 1) - 4
+    if j > 7; arch = -26; end
+    for i in 0..length
+      h = top + (i * (i * 28 / length - 24 - arch) / 37) + (i * (4 - arch)) / 110
+      xx = base + i * sign
+      tuft = 1 + (i * (length - i)) / (length * 3)
+      notch = if i % 3 == 0 then 0 else tuft / 2 end
+      _box p xx (h - tuft / 2) 1 (tuft + notch) trunk
+    end
+  end
+end
+
+fn _lamp (p:ptr u32, x, y, size, side) effects(read,write,trap)
+  h = max 3 size
+  thick = max 1 (h / 28)
+  color = if side < 0 then 0x26eaff else 0xff3384 end
+  _box p (x - thick) (y - h) (thick * 3) h 0x0c0e2b
+  _box p x (y - h) thick (h / 2) color
+  _box p (x - 1) (y - h) (thick + 2) (h / 3) 0xffedff
+  glow = if side < 0 then 0x107da0 else 0xb01452 end
+  _glow p x (y - h * 5 / 6) (max 4 (h / 3)) (max 6 (h / 2)) glow
+  _glow p x (y + h / 3) (max 3 (h / 9)) (max 6 (h / 3)) glow
+  _box p (x - h / 5) (y - h + 2) (h * 2 / 5) 1 color
+end
+
+fn _highway (s:Rally, p:ptr u32) effects(read,write,trap)
+  z = s.distance
+  look = _bend (z + 1200)
+  scroll = 192 + (_wave (z / 5)) / 13 + s.offset / 24 + look / 3
+  sky = s.sky
+  for y in 0..SKY
+    for x in 0..W
+      p[y * W + x] = sky[y * 1024 + x + scroll]
+    end
+  end
+  // Project road-space distance onto horizontal bands. The horizon
+  // compresses the most distant bends into the vanishing point.
+  road = s.road
+  for i in 0..(H - SKY)
+    row = i + SKY
+    d = 90000 / (i + 6) - 675
+    slot = (z + d + LAP) % LAP
+    bend = _bend (z + (132 - i) * 8)
+    half = (i * 13) / 8 + 7
+    center = 320 + bend * (132 - i) * (132 - i) / 12400 - half * s.offset / 1400
+    road[i] = center
+    l = center - half
+    r = center + half
+    // Distant water and neon reflections on the shoulder.
+    base = _mix 0x491451 0x120d2d (i * 3)
+    if (slot & 255) < 11; base = 0x6a2a73; end
+    _span p 0 W row base
+    beam = 529 - scroll + ((_scatter (slot / 18)) & 31) - 16
+    glare = _mix 0xe44877 base (i * 4 + ((slot * 47) & 63))
+    _span p (beam - 19 - (slot & 31)) (beam + 24 + (slot & 15)) row glare
+    for lane in 0..7
+      x = center + (half * ((lane - 3) * 3) / 2)
+      if lane != 3; _span p x (x + 1) row 0x5a286a; end
+    end
+    // Rubber, road aggregate, warm center lane and blue shoulder spill.
+    grain = (_scatter (slot * 19)) & 15
+    asphalt = _mix 0x11112b 0x59345d (grain + (max 0 (150 - i)))
+    _span p l r row asphalt
+    glaze = _mix asphalt 0xbf3e7b (grain + (max 0 (70 - i)))
+    _span p (center - half / 5) (center + half / 5) row glaze
+    if slot < 58
+      width = max 1 (half / 11)
+      for square in 0..22
+        a = l + square * width
+        tile = if ((square + slot / 29) & 1) == 0 then 0xc4b6df else 0x3b315c end
+        _span p a (min r (a + width)) row tile
+      end
+    end
+    for edge in 0..2
+      sign = edge * 2 - 1
+      x = center + half * sign
+      t = 1 + half / 54
+      rim = if edge == 0 then 0x1eddfd else 0xff2373 end
+      fade = if edge == 0 then 0x244080 else 0x702060 end
+      for k in 0..5
+        a = x - sign * t * (7 - k)
+        _span p (a - t) (a + t) row (_mix asphalt fade (k * 55))
+      end
+      _span p (x - t) (x + t + 1) row rim
+      _span p x (x + 1) row 0xfcf0ff
+      a = x + sign * t * 3
+      strip = if (slot & 127) < 64 then rim else fade end
+      _span p (a - t * 2) (a + t * 2) row strip
+      // Two dashed lines, darkened tire tracks, and road stitches.
+      a = center + (half * sign / 3)
+      if (slot & 255) < 119; _span p (a - t) (a + t) row 0xe0c0f4; end
+      a = center + half * sign / 8
+      if slot > 58; _span p (a - t) (a + t) row (_mix asphalt 0x100a28 160); end
+      if (slot & 1023) < 173
+        a = center + half * sign * 3 / 4
+        _span p (a - t * 2) (a + t * 2) row (_mix asphalt fade 140)
+      end
+    end
+  end
+  // Draw back to front, quantized in world distance, not screen rows.
+  for n in 0..25
+    depth = (24 - n) * 256 - (z & 255)
+    i = 90000 / (depth + 675) - 6
+    if i >= H - SKY; continue; end
+    y = SKY + i
+    center = road[i]
+    k = (z / 256 + 24 - n) % 160
+    for edge in 0..2
+      sign = edge * 2 - 1
+      a = center + sign * (i * 2 + 10)
+      if (k + edge * 2) % 4 == 1
+        _palm p (a + sign * (i / 3)) y (i * 2) sign
+      else
+        _lamp p a y (i * 4 / 5) sign
+      end
+    end
+  end
+end
+
+// The old run uses the same road projection as the scenery. Only show a
+// rival ahead, so the ghost can never cover the player's cockpit.
+fn _rival (s:Rally, p:ptr u32) effects(read,write,trap)
+  if s.fastest == 0 || s.elapsed >= s.fastest; return 0; end
+  sample = s.best[s.elapsed]
+  lead = (sample >> 12) - s.distance
+  if lead < 0 || lead > 5600; return 0; end
+  i = 90000 / (lead + 675) - 6
+  w = 1 + (i * 6 / 13)
+  y = SKY + i
+  x = s.road[i] + ((sample & 4095) - 1024) * i / 624
+  for j in 0..(w * 4 / 5)
+    wing = min w (w * 3 / 5 + j)
+    if j % 3 == 0; _span p (x - wing) (x + wing) (y - w * 4 / 5 + j) 0x329bab; end
+  end
+  _box p (x - w) (y - w / 3) (w * 2) (1 + w / 18) 0xb3ffff
+  _box p (x - w / 2) (y - w) w 1 0x4cfbff
+  return 0
+
+// The rear axle follows the camera, the roof yaws into the bend.
+// A strip of cyan light grazes one flank and a rose light grazes the other.
+fn _coupe (s:Rally, p:ptr u32) effects(read,write,trap)
+  x = 320 + s.offset / 17
+  shake = if (abs s.offset) > 814 then ((s.ticks * 7) & 3) else 0 end
+  y = 231 + shake
+  slip = (s.steer * (1 + s.drift)) / 15
+  left = 0x49edff
+  right = 0xff366b
+  for j in 0..12
+    _span p (x - 82 + j) (x + 82 - j) (y + 71 + j) 0x0b071d
+  end
+  _glow p x (y + 86) 112 13 0x570e64
+  for edge in 0..2
+    _glow p (x - 39 + edge * 78) (y + 97) 23 41 0x5a0738
+  end
+  // Tire trails, boost jets and displaced dust.
+  for k in 0..2
+    dir = k * 2 - 1
+    tire = x + dir * 54
+    if s.drift || shake > 0
+      _beam p (tire - 7) (y + 72) (dir * 16 - slip * 3) 62 13 0x080719
+      for j in 0..38
+        u = (j * 31 + s.ticks * 3) & 63
+        noise = _scatter (j * 13 + k * 199)
+        dx = (noise & 127) - 56 - slip * 2
+        dy = ((noise >> 8) & 127) - 57
+        size = 2 + u / 13
+        c = _mix 0xffab78 0x4a2a62 (u * 4)
+        if s.drift
+          c = _mix 0xaadfff 0x49325a (u * 4)
+        end
+        _box p (tire + dx * u / 46) (y + 68 + dy * u / 64) (size * 2) size c
+      end
+    end
+    _box p (tire - 12) (y + 54) 24 24 0x09051a
+    _box p (tire - 7) (y + 65) 4 12 0x171530
+    if s.boost > 0
+      a = x + dir * 36
+      _beam p (a - 6) (y + 70) (dir * 12) (41 + (s.ticks & 7)) 13 0x226be6
+      _beam p (a - 4) (y + 70) (dir * 7) 32 9 0x16ecff
+      _beam p (a - 2) (y + 70) (dir * 3) 20 5 0xfffaff
+    end
+  end
+  for j in 0..77
+    center = x + slip * (70 - j) / 60
+    wing = 38 + j * 3 / 4
+    if j >= 29; wing = 60 + (j - 29) * 2; end
+    wing = min 73 wing
+    if j > 46; wing = 73 - (j - 46) / 4; end
+    a = center - wing
+    b = center + wing
+    row = y + j
+    paint = _mix 0x9032c1 0x162763 (j * 8)
+    if j < 4; paint = 0xff8964; end
+    if j >= 29; paint = _mix 0xff4070 0x562098 ((j - 29) * 17); end
+    if j >= 43; paint = 0x170b34; end
+    if j >= 55; paint = 0x4a2379; end
+    if j >= 60; paint = 0x201445; end
+    if j >= 67; paint = 0x0b081d; end
+    _span p (a - 2) (b + 2) row 0x0c0824
+    _span p a b row paint
+    _span p a (a + 3) row left
+    _span p (b - 3) b row right
+    if j > 3 && j < 32
+      glass = _mix 0xff7f59 0x60287b ((j - 4) * 11)
+      if j > 18; glass = _mix 0x60287b 0x162357 ((j - 18) * 17); end
+      _span p (a + 5) (b - 5) row 0x1c1236
+      _span p (a + 9) (b - 9) row glass
+      _span p (a + 9) (a + 14) row 0x4758a7
+      if j > 10 && j % 5 < 3; _span p (a + 6) (b - 6) row 0x190e38; end
+    end
+    if j >= 32 && j < 42
+      _span p (a + 5) (a + 14) row 0x515eff
+      _span p (b - 14) (b - 5) row 0xd32e71
+    end
+    if j == 42; _span p a b row 0xffac78; end
+    if j == 55; _span p a b row 0xd748c4; end
+    if j == 63; _span p a b row 0x9248d3; end
+    if j == 69; _span p a b row 0x612e97; end
+  end
+  cx = x + slip / 3
+  _box p (cx - 67) (y + 44) 134 10 0x470d37
+  _box p (cx - 76) (y + 47) 152 2 0xff2158
+  for k in 0..2
+    d = k * 2 - 1
+    a = cx + d * 40 - 24
+    _box p a (y + 45) 48 8 0xff1449
+    _box p a (y + 46) 48 2 0xffdfaa
+    _box p a (y + 50) 48 1 0xffb674
+    _box p (a + 16) (y + 45) 2 8 0x7d123e
+    _box p (a + 32) (y + 45) 2 8 0x7d123e
+    _glow p (a + 24) (y + 49) 52 17 0x8c0e15
+    _glow p (a + 24) (y + 49) 73 3 0x9f152a
+    // Mirrors, rear wing uprights and twin exhausts.
+    a = x + slip + d * 63
+    _box p (a - 5) (y + 24) 10 6 0x0e0b29
+    _box p (a - 5) (y + 24) 10 2 0xb889df
+    _box p (cx + d * 45 - 2) (y + 31) 5 8 0x0e0a22
+    a = x + d * 35 - 7
+    _box p a (y + 67) 15 6 0x886bb9
+    _box p (a + 1) (y + 69) 13 4 0x060411
+    _box p (a + 3) (y + 70) 9 3 0xff672e
+  end
+  _box p (cx - 73) (y + 30) 146 5 0x130b2b
+  _box p (cx - 73) (y + 30) 146 1 0xff969c
+  _box p (cx - 12) (y + 55) 24 10 0x090621
+  _box p (cx - 10) (y + 56) 20 7 0xffd5b4
+  _box p (cx - 3) (y + 45) 6 4 0xffca68
+  _box p (cx - 1) (y + 44) 2 4 0x470d37
+  for j in 0..8
+    _box p (cx - 8 + j * 2) (y + 57) 1 (3 + j % 3) 0x2c183a
+  end
+  for j in 0..7
+    _box p (x - 18 + j * 6) (y + 70) 3 6 0x482569
+  end
+end
+
+// Seven rows of five bits each. The top-left pixel is bit 34.
+fn _glyph (ch) effects(pure)
+  if ch == '0'; return 0x3a33ae62e; end
+  if ch == '1'; return 0x11842108e; end
+  if ch == '2'; return 0x78217421f; end
+  if ch == '3'; return 0x78217043e; end
+  if ch == '4'; return 0x8ca97c42; end
+  if ch == '5'; return 0x7e10f043e; end
+  if ch == '6'; return 0x3a10f462e; end
+  if ch == '7'; return 0x7c2222108; end
+  if ch == '8'; return 0x3a317462e; end
+  if ch == '9'; return 0x3a317842e; end
+  if ch == 'A'; return 0x3a31fc631; end
+  if ch == 'B'; return 0x7a31f463e; end
+  if ch == 'C'; return 0x3e108420f; end
+  if ch == 'D'; return 0x7a318c63e; end
+  if ch == 'E'; return 0x7e10f421f; end
+  if ch == 'F'; return 0x7e10f4210; end
+  if ch == 'G'; return 0x3e10bc62f; end
+  if ch == 'H'; return 0x4631fc631; end
+  if ch == 'I'; return 0x38842108e; end
+  if ch == 'K'; return 0x4654c5251; end
+  if ch == 'L'; return 0x42108421f; end
+  if ch == 'M'; return 0x4775ac631; end
+  if ch == 'N'; return 0x4739ace71; end
+  if ch == 'O'; return 0x3a318c62e; end
+  if ch == 'P'; return 0x7a31f4210; end
+  if ch == 'R'; return 0x7a31f5251; end
+  if ch == 'S'; return 0x3e107043e; end
+  if ch == 'T'; return 0x7c8421084; end
+  if ch == 'U'; return 0x46318c62e; end
+  if ch == 'V'; return 0x46318a944; end
+  if ch == 'W'; return 0x4631ad6aa; end
+  if ch == 'X'; return 0x462a22a31; end
+  if ch == 'Y'; return 0x462a21084; end
+  if ch == '.'; return 0xc6; end
+  if ch == ':'; return 0xc6018c0; end
+  if ch == '-'; return 0xf8000; end
+  if ch == '/'; return 0x42222210; end
+  return 0
+
+fn _letter (p:ptr u32, x, y, scale, color, ch) effects(write)
+  bits = _glyph ch
+  for i in 0..35
+    if ((bits >> (34 - i)) & 1) != 0
+      _box p (x + (i % 5) * scale) (y + (i / 5) * scale) scale scale color
+    end
+  end
+end
+
+fn _label (p:ptr u32, x, y, scale, color, text:ptr u8) effects(read,write)
+  i = 0
+  while text[i] != 0
+    _letter p (x + i * scale * 6) y scale color text[i]
+    i += 1
+  end
+end
+
+fn _pair (p:ptr u32, x, y, scale, color, value) effects(write)
+  _letter p x y scale color (48 + value / 10 % 10)
+  _letter p (x + 6 * scale) y scale color (48 + value % 10)
+end
+
+fn _timer (p:ptr u32, x, y, color, ticks) effects(write)
+  _letter p x y 2 color (48 + (ticks / 3600) % 10)
+  _letter p (x + 10) y 2 color ':'
+  _pair p (x + 20) y 2 color (ticks / 60 % 60)
+  _letter p (x + 41) y 2 color '.'
+  _pair p (x + 52) y 2 color (ticks % 60 * 100 / 60)
+end
+
+fn _hud (s:Rally, p:ptr u32) effects(read,write)
+  snow = 0xfff5ee
+  mint = 0x50ffff
+  orange = 0xffab55
+  hot = 0xff3982
+  _box p 12 8 89 39 0x130c2b
+  _box p 12 8 2 39 mint
+  _box p 541 8 89 39 0x130c2b
+  _box p 628 8 2 39 orange
+  _label p 18 14 1 mint "LAP"
+  _pair p 44 14 1 mint s.lap
+  _timer p 17 27 snow s.elapsed
+  _label p 599 14 1 orange "BEST"
+  if s.fastest != 0
+    _timer p 548 27 snow s.fastest
+  else
+    _label p 548 27 2 snow "-:--.--"
+  end
+  for i in 0..71
+    c = if i * LAP <= s.distance * 71 then mint else 0x513265 end
+    h = if i % 10 == 0 then 7 else 3 end
+    _box p (179 + 4 * i) (20 - h / 2) 3 h c
+  end
+  _box p 15 299 113 45 0x0e0b24
+  _letter p 20 304 4 snow (48 + s.speed / 100)
+  _pair p 44 304 4 snow s.speed
+  _label p 96 324 1 mint "KM/H"
+  for j in 0..21
+    c = if j * 15 < s.speed then mint else 0x3e2862 end
+    if j >= 15 && j * 15 < s.speed; c = hot; end
+    _box p (20 + j * 5) 336 4 4 c
+  end
+  if s.racing == 0
+    _box p 232 325 176 25 0x100c29
+    _label p 243 330 2 snow "STEER TO RACE"
+  elif s.previous > 0 && s.elapsed < 165
+    _box p 244 325 152 25 0x100c29
+    _label p 253 330 2 orange "LAST"
+    _timer p 312 330 snow s.previous
+  end
+  if (abs s.offset) >= 815
+    _box p 523 316 104 25 0x200d2b
+    _label p 535 321 2 orange "OFFROAD"
+  elif s.boost > 0 || s.drift != 0
+    _box p 523 310 104 36 0x100c29
+    k = s.charge
+    if s.drift
+      _label p 544 316 2 hot "DRIFT"
+    else
+      _label p 544 316 2 mint "BOOST"
+      k = s.boost
+    end
+    _box p 530 336 k 4 orange
+  end
+end
+
+fn _render (s:Rally, p:ptr u32) effects(read,write,trap)
+  _highway s p
+  _rival s p
+  _coupe s p
+  _hud s p
+end
+
+fn web_reset () effects(read,write,state,trap)
+  if (reg_get race) == 0; return 0; end
+  s:Rally = reg_get race
+  _grid s
+  s.keys = 0
+  s.ticks = 0
+  s.racing = 0
+  _render s s.pixels
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get race) == 0
+    r = alloc Rally
+    r.pixels = ptr_cast(u32, buf_alloc (W * H * 4))
+    r.sky = ptr_cast(u32, buf_alloc (1024 * SKY * 4))
+    r.road = ptr_cast(i32, buf_alloc ((H - SKY) * 4))
+    r.record = ptr_cast(i32, buf_alloc (HISTORY * 4))
+    r.best = ptr_cast(i32, buf_alloc (HISTORY * 4))
+    _panorama r.sky
+    reg_set race r
+  end
+  s:Rally = reg_get race
+  web_reset
+  return s.pixels
+
+fn web_keys (mask) effects(state,write)
+  if (reg_get race) == 0; return 0; end
+  s:Rally = reg_get race
+  s.keys = mask & 7
+  return 1
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) effects(read,write,state,trap)
+  if (reg_get race) == 0 || pixels == 0; return 0; end
+  s:Rally = reg_get race
+  _advance s x down
+  _render s pixels
+  return s.ticks
+
+fn web_checksum () effects(read,state)
+  if (reg_get race) == 0; return 0; end
+  s:Rally = reg_get race
+  pixels = s.pixels
+  checksum = 5381
+  for i in 0..(W * H)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = web_checksum
+  println "UltraDrift frames={count} checksum={digest}"
+  return 0
+
+test drift_fixed_step_replay
+  p = web_start
+  assert_eq (web_width) 640
+  assert_eq (web_height) 360
+  assert_eq (web_checksum) 1342227100
+  assert_eq (web_frame p (-1) (-1) 0) 1
+  assert_eq (web_checksum) 1724753902
+  for i in 1..60
+    web_frame p (-1) (-1) 0
+  end
+  assert_eq (web_checksum) 206351475
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) 1342227100
+end
+
+test drift_turn_charge_and_release
+  p = web_start
+  s:Rally = reg_get race
+  assert_eq s.racing 0
+  web_keys 6
+  for i in 0..26
+    web_frame p (-1) (-1) 0
+  end
+  assert_eq s.racing 1
+  assert_eq s.drift 1
+  assert (s.charge > 18)
+  web_keys 0
+  old_speed = s.speed
+  web_frame p (-1) (-1) 0
+  assert_eq s.drift 0
+  assert (s.boost > 0)
+  assert (s.speed > old_speed)
+  web_reset
+  web_frame p 0 120 0
+  assert (s.steer < 0)
+  web_keys 2
+  web_frame p 0 120 0
+  assert (s.steer > 0)
+  web_reset
+  assert_eq s.keys 0
+  assert_eq s.racing 0
+end
+
+test drift_personal_record
+  p = web_start
+  s:Rally = reg_get race
+  _advance s 320 0
+  for t in 0..HISTORY
+    if s.lap == 2; break; end
+    x = 320 + 2 * ((_bend s.distance) - s.offset / 10)
+    _advance s x 0
+    assert ((abs s.offset) < 1000)
+    assert (s.elapsed < HISTORY)
+  end
+  assert (s.fastest > 0)
+  assert_eq s.fastest s.previous
+  assert_eq s.elapsed 0
+  fastest = s.fastest
+  finish = s.best[fastest - 1]
+  assert ((finish >> 12) >= LAP)
+  // Hug the barrier for the entire second lap. The first ghost survives.
+  for i in 0..500
+    _advance s 0 0
+  end
+  assert ((s.best[s.elapsed] >> 12) > s.distance)
+  _rival s p
+  for t in 0..HISTORY
+    if s.lap == 3; break; end
+    _advance s 0 0
+    assert (s.elapsed < HISTORY)
+  end
+  assert_eq s.lap 3
+  assert (s.previous > fastest)
+  assert_eq s.fastest fastest
+  assert_eq s.best[fastest - 1] finish
+  web_reset
+  assert_eq s.fastest 0
+end
+
+test drift_shoulder_recovery
+  web_start
+  s:Rally = reg_get race
+  for i in 0..90
+    _advance s 0 0
+  end
+  assert (s.speed < 135)
+  for i in 0..55
+    _advance s (-1) 0
+  end
+  assert ((abs s.offset) < 815)
+  assert (s.speed > 72)
+end

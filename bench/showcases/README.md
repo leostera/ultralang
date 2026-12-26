@@ -1,6 +1,20 @@
 # Can a Wasm scene fit a 60 Hz frame budget?
 
-![Chrome tick and Canvas submission time before and after optimizing UltraLensing. Native process medians below.](frames.svg)
+![UltraDrift, UltraDusk and UltraSilk frame times and native process medians](frames.svg)
+
+[Measurements at a0ecd545](results/2026-12-26T01-03-13-471Z-a0ecd545.json) cover the same 360 warmed frames per interaction on an M1 Ultra in headless Chrome 159. Every tested frame fit the 16.67 ms budget. We compared the measured Wasm files and sources against the website copies byte for byte.
+
+| Program | Resolution | Idle p95 | Drag p95 | 120 native ticks, median |
+| --- | --- | ---: | ---: | ---: |
+| [UltraDrift](https://ultra.leostera.dev/examples/ultradrift/) | 640 × 360 | 0.8 ms | 0.8 ms | 566 ms |
+| [UltraDusk](https://ultra.leostera.dev/examples/ultradusk/) | 640 × 360 | 4.6 ms | 4.7 ms | 748 ms |
+| [UltraSilk](https://ultra.leostera.dev/examples/ultrasilk/) | 576 × 324 | 4.3 ms | 4.7 ms | 566 ms |
+
+The race runs on autopilot when idle. Dragging takes the wheel and engages the drift. In UltraDusk the same drag steers the camera and accelerates the flight. In UltraSilk it pulls the fabric. The games and simulations perform all of this work in Ultra.
+
+## UltraLensing optimization
+
+![Chrome tick and Canvas submission time before and after optimizing UltraLensing. Native process medians below.](lensing-comparison.svg)
 
 On an Apple M1 Ultra in headless Chrome 159, **UltraLensing drag p95 fell from 17.2 to 12.4 ms** after the camera remap began exploiting symmetry. The [baseline](results/2026-12-26T00-05-51-158Z-06b99332.json) exceeded 16.67 ms on 303 of 360 drag ticks. The [second run](results/2026-12-26T00-08-26-894Z-0450e352.json) had zero overruns. Idle p95 held at 5.2 ms. Final checksums matched across revisions for both inputs.
 
@@ -21,8 +35,8 @@ Use Node 22.16 or newer, Playwright and Chrome. From the repository root, set `W
 ```sh
 export CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 export ULTRA_LIB_PATH="$PWD/lib"
-node bench/showcases/run.mjs
+node bench/showcases/run.mjs bench/showcases/results ultradrift ultradusk ultrasilk
 node bench/showcases/report.mjs
 ```
 
-The run accepts an output directory followed by optional app names. The report compares the newest two results by default. For specific files use `node bench/showcases/report.mjs after.json frames.svg before.json`. The console JSON also gives per-repeat p95s, overruns and submission rates. Site and benchmark edits set the recorded dirty flag. The runner requires clean example, CLI, compiler and library inputs.
+The run accepts an output directory followed by optional app names. The report charts the newest result by default. To compare two runs of the same harness, host and inputs, use `node bench/showcases/report.mjs after.json frames.svg before.json`. The console JSON also gives per-repeat p95s, overruns and submission rates. Site and benchmark edits set the recorded dirty flag. The runner requires clean example, CLI, compiler and library inputs.

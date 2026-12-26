@@ -1,0 +1,397 @@
+// UltraDusk · a flight along a flooded mountain pass.
+// World coordinates wrap after 1,024 units. Position uses 8 fractional bits.
+// The lake plane is zero. Terrain heights are stored in 1/128 world units.
+
+const WIDTH = 640
+const HEIGHT = 360
+const HORIZON = 182
+const SIDE = 1024
+const CELLS = 1048576
+
+struct Fjord
+  rock: ptr u32
+  noise: ptr u8
+  palette: ptr u32
+  sky: ptr u32
+  image: ptr u32
+  cover: ptr i32
+  tick: i64
+  travel: i64
+  speed: i64
+  turn: i64
+  lift: i64
+end
+
+reg flight 0..2147483647 0
+
+fn web_width () effects(pure)
+  return WIDTH
+
+fn web_height () effects(pure)
+  return HEIGHT
+
+fn _rgb (r, g, b) effects(pure)
+  return 0xff000000 | (min 255 (max 0 r)) | ((min 255 (max 0 g)) << 8) | ((min 255 (max 0 b)) << 16)
+
+fn _wave (phase) effects(pure)
+  x = (phase & 2047) - 1024
+  q = 1024 - ((x * x) >> 10)
+  q -= (q * (1024 - q) * 230) >> 20
+  return if (phase & 2048) != 0 then -q else q end
+
+fn _mix (a, b, t) effects(pure)
+  v = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8
+  u = ((a & 0xff00) * (256 - t) + (b & 0xff00) * t) >> 8
+  return 0xff000000 | (v & 0xff00ff) | (u & 0xff00)
+
+// Interpolate a tileable noise octave on a power-of-two lattice.
+fn _field (noise:ptr u8, x, z, shift) effects(read)
+  step = 1 << shift
+  a = x & (step - 1)
+  b = z & (step - 1)
+  i = (x - a) & 1023
+  j = (i + step) & 1023
+  k = ((z - b) & 1023) << 10
+  l = (k + (step << 10)) & 1048575
+  p = noise[k + i] * (step - a) + noise[k + j] * a
+  q = noise[l + i] * (step - a) + noise[l + j] * a
+  return (p * (step - b) + q * b) >> (shift * 2)
+
+fn _river (z) effects(pure)
+  return 512 + ((_wave (z * 8)) >> 5) + ((_wave (z * 16 + 317)) >> 6)
+
+// Bend the octave grid before folding the noise into ridges. A shallow
+// central trough keeps a continuous flight path through the mountains.
+fn _terrain (s:Fjord) effects(read,write)
+  n = s.noise
+  rock = s.rock
+  seed = 731
+  for i in 0..CELLS
+    seed = (seed * 1664525 + 1013904223) & 0xffffffff
+    n[i] = seed >> 24
+  end
+  for z in 0..SIDE
+    middle = _river z
+    for x in 0..SIDE
+      i = z * SIDE + x
+      u = x + ((_field n x z 6) >> 2)
+      v = z + ((_field n x z 5) >> 3)
+      h = (_field n u v 7) - 128
+      h += ((_field n u v 6) - 128) * 3 >> 2
+      h += ((_field n u v 5) - 128) >> 1
+      h += ((_field n u v 4) - 128) >> 2
+      h += ((_field n u v 3) - 128) >> 3
+      ridge = max 0 (158 - (abs h))
+      bank = min 300 ((abs (x - middle)) - 36)
+      bank += ((_field n x z 5) - 128) >> 3
+      rough = ((_field n u v 2) - 128) * 3 + n[i] - 128
+      level = max 0 (bank * (44 + ridge) * 3 / 8 + rough * 2 / 3 - 1280)
+      rock[i] = level << 8
+    end
+  end
+  // Store a shaded material index beneath the elevation. The sun grazes
+  // the far face of each ridge. High snowy peaks catch more of its light.
+  for i in 0..CELLS
+    h = rock[i] >> 8
+    if h == 0; continue; end
+    a = rock[(i + 1024) & 1048575] >> 8
+    b = rock[(i - 1024) & 1048575] >> 8
+    c = rock[(i + 1) & 1048575] >> 8
+    d = rock[(i - 1) & 1048575] >> 8
+    sun = b - a + ((d - c) >> 2)
+    snow = min 256 (max 0 ((h - 6500 + n[i] * 5) >> 4))
+    light = 14 + (max 0 (sun >> 2)) + (n[i] >> 4)
+    light += ((snow * (max 32 (148 + (sun >> 1)))) >> 8)
+    rock[i] = (h << 8) | (min 255 light)
+  end
+end
+
+fn _colors (lut:ptr u32) effects(write)
+  for depth in 0..256
+    haze = min 249 (depth * 2 - ((depth * depth) >> 8))
+    mist = _mix (_rgb 107 57 108) (_rgb 246 127 119) depth
+    for i in 0..256
+      c = _mix (_rgb 5 10 28) (_rgb 79 61 110) (min 256 (i * 3))
+      if i >= 86; c = _mix c (_rgb 249 148 132) (min 256 ((i - 85) * 2)); end
+      if i >= 214; c = _mix c (_rgb 255 229 183) ((i - 214) * 6); end
+      lut[depth * 256 + i] = _mix c mist haze
+    end
+  end
+end
+
+// The sky is an environment strip. Each tick selects a window that follows
+// the heading and shares its sun position with the lake reflection.
+fn _sunset (s:Fjord) effects(read,write,trap)
+  sky = s.sky
+  n = s.noise
+  for y in 0..HORIZON
+    base = _mix (_rgb 10 8 43) (_rgb 112 49 113) (min 256 (y * 3))
+    if y > 85; base = _mix base (_rgb 251 87 105) (min 256 ((y - 85) * 5)); end
+    if y > 136; base = _mix base (_rgb 255 181 106) ((y - 136) * 5); end
+    for x in 0..SIDE
+      dx = x - 507
+      dy = y - 109
+      r = dx * dx + dy * dy
+      glow = 986000 / (4100 + r)
+      i = y * SIDE + x
+      grain = n[i]
+      q = y * 6 + ((_field n x y 5) >> 3)
+      clouds = (_field n x q 7) + ((_field n x q 5) >> 1) + ((_field n x q 3) >> 2)
+      cloud = max 0 (clouds - 218)
+      shade = (cloud * (max 0 (y - 46))) >> 7
+      c = _mix base (_rgb 64 23 89) (min 105 shade)
+      spark = if grain == 255 && y < 80 then (80 - y) else 0 end
+      d = (grain >> 5) - 4 + spark
+      red = (c & 255) + glow + d
+      green = ((c >> 8) & 255) + (glow >> 1) + d
+      blue = ((c >> 16) & 255) + (glow >> 3) + d
+      if r < 540
+        green += 70
+        blue += 38 + (max 0 (122 - y)) * 3
+      end
+      sky[i] = _rgb red green blue
+    end
+  end
+  // Beyond the tiled height field, three cloud-softened ridgelines.
+  for layer in 0..3
+    for x in 0..SIDE
+      a = _field n x (layer * 137) 6
+      b = _field n x (layer * 275) 4
+      c = _field n x (layer * 359) 2
+      ridge = 119 + layer * 13 + ((a * 9 + b * 4 + c + (n[x] >> 2)) >> 6)
+      for y in ridge..HORIZON
+        k = y * SIDE + x
+        edge = max 0 (116 - (abs (x - 507)))
+        haze = max 0 (min 255 ((y - 130) * 3 + edge - layer * 34 + (n[k] >> 4)))
+        far = _rgb (212 - layer * 35) (93 - layer * 19) (120 - layer * 13)
+        sky[k] = _mix far (_rgb 255 171 113) haze
+      end
+    end
+  end
+end
+
+// Sweep terrain from near to far. Every column tracks its first uncovered
+// row so a hidden face can be rejected before shading or drawing it.
+fn _ridges (s:Fjord, image:ptr u32, camera, altitude, turn) effects(read,write,trap)
+  cover = s.cover
+  rock = s.rock
+  lut = s.palette
+  for x in 0..WIDTH
+    cover[x] = HEIGHT
+  end
+  // Resolve the slopes nearest the plane at quarter-unit intervals.
+  // Beyond the banks use progressively larger slices, up to two units.
+  z = 48
+  while z < 3600
+    distance = s.travel + (z << 6)
+    row = (distance >> 8) & 1023
+    k = row << 10
+    l = ((row + 1) & 1023) << 10
+    frac = distance & 255
+    dx = (z * 16384) / 400
+    left = (camera << 8) + (turn - 320) * dx
+    scale = 819200 / z
+    tint = (z >> 4) << 8
+    for x in 0..WIDTH
+      u = left + dx * x
+      i = (u >> 16) & 1023
+      j = (i + 1) & 1023
+      a = rock[k + i]
+      b = rock[k + j]
+      c = rock[l + i]
+      d = rock[l + j]
+      h = 0
+      light = 0
+      if (a | b | c | d) != 0
+        f = (u >> 8) & 255
+        near = (a >> 8) * (256 - f) + (b >> 8) * f
+        far = (c >> 8) * (256 - f) + (d >> 8) * f
+        h = (near * (256 - frac) + far * frac) >> 16
+        sun1 = (a & 255) * (256 - f) + (b & 255) * f
+        sun2 = (c & 255) * (256 - f) + (d & 255) * f
+        light = (sun1 * (256 - frac) + sun2 * frac) >> 16
+      end
+      y = HORIZON + (((altitude - h) * scale) >> 16)
+      high = cover[x]
+      if y >= high; continue; end
+      y = max 0 y
+      color = if h > 0 then lut[tint + light] else 0 end
+      for line in y..high
+        image[line * WIDTH + x] = color
+      end
+      cover[x] = y
+    end
+    if z < 260
+      z += 1
+    elif z < 604
+      z += 2
+    elif z < 1820
+      z += 4
+    else
+      z += 8
+    end
+  end
+end
+
+// A rippled mirror reuses the visible sky and cliff silhouette. The
+// unresolved surface normal grows rougher towards the camera.
+fn _lake (s:Fjord, image:ptr u32, turn) effects(read,write,trap)
+  n = s.noise
+  for y in HORIZON..HEIGHT
+    d = y - HORIZON
+    phase = y * 416 + s.travel + s.tick * 12
+    row = ((phase >> 8) & 1023) << 10
+    next = (row + 1024) & 1048575
+    f = phase & 255
+    for x in 0..WIDTH
+      i = y * WIDTH + x
+      if image[i] != 0; continue; end
+      shift = x >> 2
+      w = _field n x (phase >> 8) 3
+      v = _field n x ((phase >> 8) + 1) 3
+      wave = w - 128 + (((v - w) * f) >> 8)
+      fine = ((n[row + shift] * (256 - f) + n[next + shift] * f) >> 8) - 128
+      delta = ((wave * 2 + fine) * (d + 12)) >> 12
+      pick = max 0 (min (HORIZON - 1) (HORIZON - 1 - d + delta))
+      c = image[pick * WIDTH + x]
+      c = _mix c (_rgb 8 14 43) (72 + (d >> 1))
+      glow = max 0 (83 - (abs (x + turn - 315)) * 2)
+      fire = max 0 ((fine + wave + 12) * glow >> 6)
+      image[i] = _rgb ((c & 255) + fire) (((c >> 8) & 255) + (fire >> 1)) (((c >> 16) & 255) + (fire >> 3))
+    end
+  end
+end
+
+fn _render (s:Fjord, image:ptr u32) effects(read,write,trap)
+  sky = s.sky
+  turn = (s.turn >> 5) + ((_wave (s.tick * 3)) >> 6)
+  row = s.travel >> 8
+  t = s.travel & 255
+  camera = (_river row) * (256 - t) + (_river (row + 1)) * t
+  altitude = 2580 + (s.lift >> 1) + ((_wave (s.tick * 5)) >> 2)
+  for y in 0..HORIZON
+    for x in 0..WIDTH
+      image[y * WIDTH + x] = sky[y * SIDE + 192 + x + turn]
+    end
+  end
+  for i in (HORIZON * WIDTH)..(HEIGHT * WIDTH)
+    image[i] = 0
+  end
+  _ridges s image camera altitude turn
+  _lake s image turn
+end
+
+fn web_reset () -> i64 effects(read,write,state,trap)
+  if (reg_get flight) == 0; return 0; end
+  s:Fjord = reg_get flight
+  s.tick = 0
+  s.travel = 0
+  s.speed = 84
+  s.turn = 0
+  s.lift = 0
+  _render s s.image
+  return 1
+
+fn web_start () -> ptr u32 effects(read,write,alloc,state,trap)
+  if (reg_get flight) == 0
+    scene = alloc Fjord
+    scene.rock = ptr_cast(u32, buf_alloc (CELLS * 4))
+    scene.noise = ptr_cast(u8, buf_alloc CELLS)
+    scene.sky = ptr_cast(u32, buf_alloc (HORIZON * SIDE * 4))
+    scene.palette = ptr_cast(u32, buf_alloc (65536 * 4))
+    scene.image = ptr_cast(u32, buf_alloc (WIDTH * HEIGHT * 4))
+    scene.cover = ptr_cast(i32, buf_alloc (WIDTH * 4))
+    _terrain scene
+    _colors scene.palette
+    _sunset scene
+    reg_set flight scene
+  end
+  s:Fjord = reg_get flight
+  web_reset
+  return s.image
+
+fn web_frame (pixels:ptr u32, x:i64, y:i64, down:i64) -> i64 effects(read,write,state,trap)
+  if (reg_get flight) == 0 || pixels == 0; return 0; end
+  s:Fjord = reg_get flight
+  heading = 0
+  lift = 0
+  boost = 84
+  if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT
+    heading = (x - 320) * 14
+    lift = (180 - y) * 15
+    if down != 0; boost = 322; end
+  end
+  s.turn += (heading - s.turn) >> 4
+  s.lift += (lift - s.lift) >> 4
+  s.speed += (boost - s.speed) >> 3
+  s.travel = (s.travel + s.speed) & 262143
+  s.tick += 1
+  _render s pixels
+  return s.tick
+
+fn _digest (pixels:ptr u32) effects(read)
+  checksum = 5381
+  for i in 0..(WIDTH * HEIGHT)
+    checksum = ((checksum * 33) ^ pixels[i]) & 0x7fffffff
+  end
+  return checksum
+
+fn main () -> i64 effects(read,write,alloc,io,state,trap)
+  count = 120
+  if arg_count > 0
+    if (arg_len 0) == 0 || arg_count > 1; return 2; end
+    count = 0
+    p = ptr_cast(u8, arg_ptr 0)
+    for i in 0..(arg_len 0)
+      c = p[i]
+      if c < '0' || c > '9'; return 2; end
+      count = count * 10 + c - '0'
+      if count > 36000; return 2; end
+    end
+  end
+  pixels = web_start
+  for i in 0..count
+    web_frame pixels (-1) (-1) 0
+  end
+  digest = _digest pixels
+  println "UltraDusk frames={count} checksum={digest}"
+  return 0
+
+// Full-frame checksum for headless hosts, including benchmark harnesses.
+fn web_checksum () -> i64 effects(read,state)
+  if (reg_get flight) == 0; return 0; end
+  s:Fjord = reg_get flight
+  return _digest s.image
+
+test dusk_replay
+  pixels = web_start
+  assert_eq (web_width) 640
+  assert_eq (web_height) 360
+  assert_eq (web_checksum) 1041749130
+  for i in 0..60
+    assert_eq (web_frame pixels (-1) (-1) 0) (i + 1)
+  end
+  assert_eq (web_checksum) 1326009491
+  assert_eq (web_reset) 1
+  assert_eq (web_checksum) 1041749130
+  web_frame pixels (-1) (-1) 0
+  assert_eq (web_checksum) 301234548
+end
+
+test dusk_steering_and_wrap
+  pixels = web_start
+  web_frame pixels 0 0 0
+  assert_eq (web_checksum) 790119395
+  web_reset
+  web_frame pixels 0 0 1
+  assert_eq (web_checksum) 2126694656
+  web_reset
+  web_frame pixels 640 360 1
+  assert_eq (web_checksum) 301234548
+  s:Fjord = reg_get flight
+  s.travel = 262143
+  web_frame pixels 639 359 1
+  assert s.travel < 322
+  assert_eq (pixels[0] >> 24) 255
+  assert_eq (pixels[WIDTH * HEIGHT - 1] >> 24) 255
+end
