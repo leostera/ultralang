@@ -291,7 +291,10 @@ for runtime in bun node; do
   fi
 done
 
-if command -v node >/dev/null 2>&1; then node "$SITE_DIR/src/graphics/tests/simulations.mjs"; fi
+if command -v node >/dev/null 2>&1; then
+  node "$SITE_DIR/src/graphics/tests/simulations.mjs"
+  node "$SITE_DIR/src/graphics/tests/frame-clock.mjs"
+fi
 
 CF_ASSETS="$SITE_DIR/.cloudflare/output/v1/workers/default/assets"
 if [[ -d "$CF_ASSETS" ]]; then

@@ -19,7 +19,7 @@ export async function mount(root, slug) {
   let playing = !motion.matches
   let visible = false
   let x = -1n, y = -1n, down = 0n, view
-  let elapsed = 0, last = 0, animation = 0, frames = 0, start = 0
+  let elapsed = 0, last = null, animation = 0, frames = 0, start = 0
   const tickMs = 1000 / 60
 
   function present() {
@@ -30,8 +30,14 @@ export async function mount(root, slug) {
     context.putImageData(view, 0, 0)
   }
   function update(now) {
+    // Use the animation clock throughout. Round to the nearest tick so
+    // alternating 16.6 and 16.7 ms intervals each produce one presentation.
+    if (last === null) {
+      last = start = now
+      elapsed = tickMs / 2
+    }
     // Bound catch-up after a stall. Never advance the physics with a larger dt.
-    elapsed += Math.min(now - last, 2 * tickMs)
+    elapsed += Math.max(0, Math.min(now - last, 2 * tickMs))
     last = now
     if (elapsed >= tickMs) {
       while (elapsed >= tickMs) {
@@ -53,7 +59,7 @@ export async function mount(root, slug) {
     toggle.textContent = playing ? 'Pause' : 'Play'
     counter.value = playing ? width + ' × ' + height : 'Paused'
     if (playing && visible && !document.hidden) {
-      last = start = performance.now()
+      last = null
       elapsed = frames = 0
       animation = requestAnimationFrame(update)
     }
