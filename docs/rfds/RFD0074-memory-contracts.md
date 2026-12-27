@@ -1,4 +1,4 @@
-# RFD 0073 · Memory contracts for Ultra
+# RFD 0074 · Memory contracts for Ultra
 
 ## Proposal
 
